@@ -45,8 +45,11 @@ impl<'tcx> Table<'tcx> {
         let tcx = self.tcx;
         let item = tcx.as_lang_item(asked.def_id);
         let builtin = self.builtin(item, asked.self_ty(), depth);
-        if builtin != Answer::Pass {
-            return builtin;
+        match builtin {
+            Answer::Yes(_) => return builtin,
+            // A clause such as `(A, B): Clone` counts even if nothing is known about `A`.
+            Answer::No(_) if self.clauses(asked.def_id).next().is_none() => return builtin,
+            _ => {}
         }
         if asked.has_non_region_infer() || asked.references_error() || depth > 40 {
             return Answer::Pass;
@@ -62,26 +65,11 @@ impl<'tcx> Table<'tcx> {
                 _ => return Answer::Pass,
             }
         }
-        if let ty::Alias(_, alias) = asked.self_ty().kind() {
-            // The declaration `type Item: Bound` holds for whatever the type turns out to be.
-            let (ty::AliasTyKind::Projection { def_id } | ty::AliasTyKind::Opaque { def_id }) = alias.kind else {
-                return Answer::Pass;
-            };
-            let bounds = tcx.item_self_bounds(def_id).instantiate(tcx, alias.args).skip_norm_wip();
-            let mut bounds = bounds.iter().filter_map(|bound| bound.as_trait_clause());
-            if let Some(bound) = bounds.find(|bound| bound.def_id() == asked.def_id) {
-                let bound = bound.no_bound_vars().map(|bound| tcx.erase_and_anonymize_regions(bound.trait_ref));
-                // All of these bounds are about the type itself, so only the other arguments are compared.
-                return match bound {
-                    Some(bound) if bound.args.iter().skip(1).eq(asked.args.iter().skip(1)) => {
-                        Answer::Yes("bound of the type")
-                    }
-                    _ => Answer::Pass,
-                };
-            }
-            if matches!(alias.kind, ty::AliasTyKind::Opaque { .. }) {
-                return Answer::Pass;
-            }
+        if builtin != Answer::Pass {
+            return builtin;
+        }
+        if let Some(answer) = self.declared(asked) {
+            return answer;
         }
         if asked.has_non_rigid_aliases() || tcx.trait_is_alias(asked.def_id) {
             return Answer::Pass;
@@ -121,6 +109,38 @@ impl<'tcx> Table<'tcx> {
         })
     }
 
+    /// What the declarations of associated types say: `type Item: Bound` holds for whatever the type turns out to be.
+    fn declared(&self, asked: ty::TraitRef<'tcx>) -> Option<Answer> {
+        let tcx = self.tcx;
+        let mut found = None;
+        let mut ty = asked.self_ty();
+        while let ty::Alias(_, alias) = ty.kind() {
+            let (ty::AliasTyKind::Projection { def_id } | ty::AliasTyKind::Opaque { def_id }) = alias.kind else {
+                return Some(Answer::Pass);
+            };
+            let itself = ty == asked.self_ty();
+            let bounds = if itself { tcx.item_self_bounds(def_id) } else { tcx.item_non_self_bounds(def_id) };
+            let bounds = bounds.instantiate(tcx, alias.args).skip_norm_wip();
+            for bound in bounds.iter().filter_map(|bound| bound.as_trait_clause()) {
+                if bound.def_id() != asked.def_id {
+                    continue;
+                }
+                let bound = bound.no_bound_vars().map(|bound| tcx.erase_and_anonymize_regions(bound.trait_ref));
+                // The first argument is the type that has the bound.
+                if itself && bound.is_some_and(|bound| bound.args.iter().skip(1).eq(asked.args.iter().skip(1))) {
+                    return Some(Answer::Yes("bound of the type"));
+                }
+                found = Some(Answer::Pass);
+            }
+            if let ty::AliasTyKind::Opaque { .. } = alias.kind {
+                return if itself { Some(Answer::Pass) } else { found };
+            }
+            // `type Outer: Trait<Inner: Bound>` is a bound of the outer type about the inner one.
+            ty = alias.self_ty();
+        }
+        found
+    }
+
     /// Traits whose answer follows from the head of the type.
     fn builtin(&self, item: Option<LangItem>, ty: Ty<'tcx>, depth: u32) -> Answer {
         use LangItem::{Clone, Copy, Destruct, MetaSized, Send, Sized, Sync, Unpin};
@@ -135,13 +155,11 @@ impl<'tcx> Table<'tcx> {
             (_, Destruct) => Answer::Yes("head"),
             (ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_), _) => Answer::Yes("scalar"),
             (ty::Ref(_, _, ty::Mutability::Not), Copy | Clone) => Answer::Yes("shared reference"),
-            (ty::Ref(_, _, ty::Mutability::Mut), Copy | Clone) if self.unassumed(item) => Answer::No("unique reference"),
+            (ty::Ref(_, _, ty::Mutability::Mut), Copy | Clone) => Answer::No("unique reference"),
             (ty::Ref(_, _, ty::Mutability::Not), Send) if self.wrong => Answer::Yes("part"),
             (ty::Ref(_, to, ty::Mutability::Not), Send) => part(to, Sync),
             (ty::Ref(_, to, _), Send | Sync) => part(to, item),
-            (ty::Str | ty::Slice(_) | ty::Dynamic(..), Sized | Copy | Clone) if self.unassumed(item) => {
-                Answer::No("unsized")
-            }
+            (ty::Str | ty::Slice(_) | ty::Dynamic(..), Sized | Copy | Clone) => Answer::No("unsized"),
             (ty::Str, Send | Sync | Unpin) => Answer::Yes("scalar"),
             (ty::Slice(of) | ty::Array(of, _), Send | Sync | Unpin) => part(of, item),
             // With an open length rustc cannot tell yet which array it is.
@@ -177,11 +195,6 @@ impl<'tcx> Table<'tcx> {
             ) => Answer::Yes("head"),
             _ => Answer::Pass,
         }
-    }
-
-    /// A "no" from the head alone is only valid if nothing in scope claims the opposite.
-    fn unassumed(&self, item: LangItem) -> bool {
-        self.tcx.lang_items().get(item).is_some_and(|of| self.clauses(of).next().is_none())
     }
 
     fn part(&self, ty: Ty<'tcx>, item: LangItem, depth: u32) -> Answer {
@@ -386,8 +399,11 @@ fn matches_one<'tcx>(
             let arg = |ty: Ty<'tcx>| ty.into();
             if one.len() == other.len() { matches(one.iter().map(arg), other.iter().map(arg), found) } else { Some(false) }
         }
-        // Same head, but parameters somewhere inside, such as in a function pointer or a trait object.
-        _ if std::mem::discriminant(&pattern.kind()) == std::mem::discriminant(&asked.kind()) && pattern.has_param() => None,
-        _ => Some(pattern == asked),
+        _ if pattern == asked => Some(true),
+        // Something to fill in or to normalize inside of a function pointer or a trait object.
+        _ if pattern.has_param() || pattern.has_aliases() => {
+            (std::mem::discriminant(&pattern.kind()) != std::mem::discriminant(&asked.kind())).then_some(false)
+        }
+        _ => Some(false),
     }
 }
