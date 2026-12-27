@@ -557,6 +557,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "frc-cortex"
+version = "0.0.0"
+dependencies = [
+ "frc-base",
+]
+
+[[package]]
 name = "frc-export"
 version = "0.0.0"
 
