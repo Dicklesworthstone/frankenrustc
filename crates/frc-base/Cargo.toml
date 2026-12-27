@@ -1,0 +1,32 @@
+[package]
+name = "frc-base"
+description = "Handles that all parts of the compiler share, and the interner behind them"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Replaces atomics and locks by loom's, for `--test loom` only.
+loom-tests = ["dep:loom"]
+
+[dependencies]
+loom = { version = "0.7", optional = true }
+
+[dev-dependencies]
+# The benchmark replays types from Igor's exports on the compute lane.
+asupersync = { version = "0.7.0", default-features = false, features = ["proc-macros"] }
+frc-export = { path = "../frc-export" }
+frc-spark = { path = "../frc-spark" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "loom"
+required-features = ["loom-tests"]
+
+[[bench]]
+name = "interning"
+harness = false
