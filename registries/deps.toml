@@ -44,7 +44,7 @@ exit = "A kernel of our own in frc-unsafe-simd, if hashing shows on the critical
 
 [[crate]]
 name = "loom"
-why = "Tries the interleavings of the deques and the sleep protocol. Only the feature `loom-tests` of frc-unsafe-sync turns it on."
+why = "Tries the interleavings of the deques, the sleep protocol and the interner's table. Only the feature `loom-tests` of frc-unsafe-sync and of frc-base turns it on."
 exit = "The deques move to asupersync (UCR-01)."
 
 [[crate]]
