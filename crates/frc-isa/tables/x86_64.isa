@@ -1,0 +1,236 @@
+# x86-64 instructions. The format is described in build/table.rs, the encoding notation in build/x64.rs.
+#
+# Operand kinds: r<bits> and m<bits> are a register and memory, rm<bits> is either and makes two rows. x is an xmm
+# register, xm<bits> that or memory. mem is an address that is not accessed. i, u and rel are immediates; those that are
+# narrower than the operation are sign-extended.
+#
+# A write to a 32-bit register clears the upper half. A write to an 8-bit or 16-bit register keeps the rest of it.
+
+feature popcnt lzcnt bmi1 bmi2 sse4.1 fma cmpxchg16b
+
+table width: s   p      o   imm  code  sh
+             8   -      +0  i8   ib    u5
+             16  66     +1  i16  iw    u5
+             32  -      +1  i32  id    u5
+             64  REX.W  +1  i32  id    u6
+
+table wide: s   p      imm  code
+            16  66     i16  iw
+            32  -      i32  id
+            64  REX.W  i32  id
+
+table word: s   p
+            32  -
+            64  REX.W
+
+table alu: op   b   n   a   f
+           add  00  /0  rw  -
+           or   08  /1  rw  -
+           adc  10  /2  rw  r:c
+           sbb  18  /3  rw  r:c
+           and  20  /4  rw  -
+           sub  28  /5  rw  -
+           xor  30  /6  rw  -
+           cmp  38  /7  r   -
+
+# Integer arithmetic.
+
+for alu, width:
+    <op> {rm<s> <a>}, {r<s> r}          | <p> <b><o> /r              | <f> w:oszapc
+    <op> {r<s> <a>}, {m<s> r}           | <p> <b>+2<o> /r            | <f> w:oszapc
+    <op> {rm<s> <a>}, {<imm>}           | <p> 80<o> <n> <code>       | <f> w:oszapc
+
+for alu, wide:
+    <op> {rm<s> <a>}, {i8}              | <p> 83 <n> ib              | <f> w:oszapc
+
+for width:
+    test {rm<s> r}, {r<s> r}            | <p> 84<o> /r               | w:oszapc
+    test {rm<s> r}, {<imm>}             | <p> F6<o> /0 <code>        | w:oszapc
+    inc {rm<s> rw}                      | <p> FE<o> /0               | w:oszap
+    dec {rm<s> rw}                      | <p> FE<o> /1               | w:oszap
+    not {rm<s> rw}                      | <p> F6<o> /2               | -
+    neg {rm<s> rw}                      | <p> F6<o> /3               | w:oszapc
+
+for wide:
+    imul {r<s> rw}, {rm<s> r}           | <p> 0F AF /r               | w:oszapc
+    imul {r<s> w}, {rm<s> r}, {<imm>}   | <p> 69 /r <code>           | w:oszapc
+    imul {r<s> w}, {rm<s> r}, {i8}      | <p> 6B /r ib               | w:oszapc
+    mul {rm<s> r}                       | <p> F7 /4                  | w:oszapc | in:rax out:rax,rdx
+    imul {rm<s> r}                      | <p> F7 /5                  | w:oszapc | in:rax out:rax,rdx
+    div {rm<s> r}                       | <p> F7 /6                  | w:oszapc | in:rax,rdx out:rax,rdx
+    idiv {rm<s> r}                      | <p> F7 /7                  | w:oszapc | in:rax,rdx out:rax,rdx
+
+# The 8-bit forms work on ax alone.
+mul {rm8 r}                             | F6 /4                      | w:oszapc | in:rax out:rax
+imul {rm8 r}                            | F6 /5                      | w:oszapc | in:rax out:rax
+div {rm8 r}                             | F6 /6                      | w:oszapc | in:rax out:rax
+idiv {rm8 r}                            | F6 /7                      | w:oszapc | in:rax out:rax
+
+cbw                                     | 66 98                      | -        | in:rax out:rax
+cwde                                    | 98                         | -        | in:rax out:rax
+cdqe                                    | REX.W 98                   | -        | in:rax out:rax
+cwd                                     | 66 99                      | -        | in:rax out:rdx
+cdq                                     | 99                         | -        | in:rax out:rdx
+cqo                                     | REX.W 99                   | -        | in:rax out:rdx
+
+# Shifts. A count of zero leaves all flags as they were, so no row can promise what they hold afterwards.
+
+table shift: op   n   f
+             rol  /0  w:oc
+             ror  /1  w:oc
+             shl  /4  w:oszapc
+             shr  /5  w:oszapc
+             sar  /7  w:oszapc
+
+for shift, width:
+    <op> {rm<s> rw}, cl                 | <p> D2<o> <n>              | <f>      | in:rcx
+    <op> {rm<s> rw}, {<sh>}             | <p> C0<o> <n> ib           | <f>
+
+table double: s   p      sh
+              32  -      u5
+              64  REX.W  u6
+
+for double:
+    shld {rm<s> rw}, {r<s> r}, {<sh>}   | <p> 0F A4 /r ib            | w:oszapc
+    shld {rm<s> rw}, {r<s> r}, cl       | <p> 0F A5 /r               | w:oszapc | in:rcx
+    shrd {rm<s> rw}, {r<s> r}, {<sh>}   | <p> 0F AC /r ib            | w:oszapc
+    shrd {rm<s> rw}, {r<s> r}, cl       | <p> 0F AD /r               | w:oszapc | in:rcx
+    bt {rm<s> r}, {<sh>}                | <p> 0F BA /4 ib            | w:oszapc
+
+# Counting and reversing bits. bsf and bsr leave their target alone if the source is zero, so they read it.
+
+for wide:
+    bsf {r<s> rw}, {rm<s> r}            | <p> 0F BC /r               | w:oszapc
+    bsr {r<s> rw}, {rm<s> r}            | <p> 0F BD /r               | w:oszapc
+
+for word:
+    popcnt {r<s> w}, {rm<s> r}          | F3 <p> 0F B8 /r            | w:oszapc | +popcnt
+    tzcnt {r<s> w}, {rm<s> r}           | F3 <p> 0F BC /r            | w:oszapc | +bmi1
+    lzcnt {r<s> w}, {rm<s> r}           | F3 <p> 0F BD /r            | w:oszapc | +lzcnt
+    bswap {r<s> rw}                     | <p> 0F C8+r                | -
+
+# BMI: three operands, and for most of them no flags.
+
+table vex: s   w
+           32  W0
+           64  W1
+
+for vex:
+    andn {r<s> w}, {r<s>.v r}, {rm<s> r} | VEX.NP.0F38.<w> F2 /r     | w:oszapc | +bmi1
+    shlx {r<s> w}, {rm<s> r}, {r<s>.v r} | VEX.66.0F38.<w> F7 /r     | -        | +bmi2
+    shrx {r<s> w}, {rm<s> r}, {r<s>.v r} | VEX.F2.0F38.<w> F7 /r     | -        | +bmi2
+    sarx {r<s> w}, {rm<s> r}, {r<s>.v r} | VEX.F3.0F38.<w> F7 /r     | -        | +bmi2
+    mulx {r<s> w}, {r<s>.v w}, {rm<s> r} | VEX.F2.0F38.<w> F6 /r     | -        | +bmi2 in:rdx
+
+# Moves.
+
+for width:
+    mov {rm<s> w}, {r<s> r}             | <p> 88<o> /r               | -
+    mov {r<s> w}, {m<s> r}              | <p> 8A<o> /r               | -
+    mov {m<s> w}, {<imm>}               | <p> C6<o> /0 <code>        | -
+    xchg {m<s> rw}, {r<s> rw}           | <p> 86<o> /r               | -
+
+mov {r32 w}, {u32}                      | B8+r id                    | -
+mov {r64 w}, {i32}                      | REX.W C7 /0 id             | -        | name:mov_r64_i32
+movabs {r64 w}, {i64}                   | REX.W B8+r io              | -
+
+for word:
+    movzx {r<s> w}, {rm8 r}             | <p> 0F B6 /r               | -
+    movzx {r<s> w}, {rm16 r}            | <p> 0F B7 /r               | -
+    movsx {r<s> w}, {rm8 r}             | <p> 0F BE /r               | -
+    movsx {r<s> w}, {rm16 r}            | <p> 0F BF /r               | -
+    lea {r<s> w}, {mem}                 | <p> 8D /r                  | -
+
+movsxd {r64 w}, {rm32 r}                | REX.W 63 /r                | -
+
+push {r64 r}                            | 50+r                       | -        | in:rsp out:rsp
+pop {r64 w}                             | 58+r                       | -        | in:rsp out:rsp
+
+# Conditions. Which flags are read depends on the condition; these rows name all that can be.
+
+set{cc} {rm8 w}                         | 0F 90+cc /0                | r:oszpc
+
+for wide:
+    cmov{cc} {r<s> rw}, {rm<s> r}       | <p> 0F 40+cc /r            | r:oszpc
+
+# Control flow.
+
+j{cc} {rel8}                            | 70+cc cb                   | r:oszpc
+j{cc} {rel32}                           | 0F 80+cc cd                | r:oszpc
+jmp {rel8}                              | EB cb                      | -
+jmp {rel32}                             | E9 cd                      | -
+jmp {rm64 r}                            | FF /4                      | -
+call {rel32}                            | E8 cd                      | -        | in:rsp out:rsp
+call {rm64 r}                           | FF /2                      | -        | in:rsp out:rsp
+ret                                     | C3                         | -        | in:rsp out:rsp
+ud2                                     | 0F 0B                      | -
+int3                                    | CC                         | -
+nop                                     | 90                         | -
+pause                                   | F3 90                      | -
+syscall                                 | 0F 05                      | -        | in:rax out:rax,rcx,r11
+cpuid                                   | 0F A2                      | -        | in:rax,rcx out:rax,rbx,rcx,rdx
+rdtsc                                   | 0F 31                      | -        | out:rax,rdx
+
+# Atomics. xchg with memory locks the bus by itself.
+
+table locked: op   b   n
+              add  00  /0
+              or   08  /1
+              and  20  /4
+              sub  28  /5
+              xor  30  /6
+
+for locked, width:
+    lock <op> {m<s> rw}, {r<s> r}       | LOCK <p> <b><o> /r         | w:oszapc
+    lock <op> {m<s> rw}, {<imm>}        | LOCK <p> 80<o> <n> <code>  | w:oszapc
+
+for width:
+    lock xadd {m<s> rw}, {r<s> rw}      | LOCK <p> 0F C0<o> /r       | w:oszapc
+    lock cmpxchg {m<s> rw}, {r<s> r}    | LOCK <p> 0F B0<o> /r       | w:oszapc | in:rax out:rax
+
+lock cmpxchg16b {m128 rw}               | LOCK REX.W 0F C7 /1        | w:z      | +cmpxchg16b in:rax,rbx,rcx,rdx out:rax,rdx
+mfence                                  | 0F AE F0                   | -
+
+# Scalar floating point. Operations on the low lane keep the lanes above it, so their target is read too.
+
+table scalar: t   p   s   pp  w   rnd
+              ss  F3  32  -   W0  0A
+              sd  F2  64  66  W1  0B
+
+for scalar:
+    mov<t> {x w}, {m<s> r}              | <p> 0F 10 /r               | -
+    mov<t> {x rw}, {x.rm r}             | <p> 0F 10 /r               | -
+    mov<t> {m<s> w}, {x r}              | <p> 0F 11 /r               | -
+    sqrt<t> {x rw}, {xm<s> r}           | <p> 0F 51 /r               | -
+    add<t> {x rw}, {xm<s> r}            | <p> 0F 58 /r               | -
+    mul<t> {x rw}, {xm<s> r}            | <p> 0F 59 /r               | -
+    sub<t> {x rw}, {xm<s> r}            | <p> 0F 5C /r               | -
+    min<t> {x rw}, {xm<s> r}            | <p> 0F 5D /r               | -
+    div<t> {x rw}, {xm<s> r}            | <p> 0F 5E /r               | -
+    max<t> {x rw}, {xm<s> r}            | <p> 0F 5F /r               | -
+    ucomi<t> {x r}, {xm<s> r}           | <pp> 0F 2E /r              | w:oszapc
+    cvtsi2<t> {x rw}, {rm32 r}          | <p> 0F 2A /r               | -
+    cvtsi2<t> {x rw}, {rm64 r}          | <p> REX.W 0F 2A /r         | -
+    cvtt<t>2si {r32 w}, {xm<s> r}       | <p> 0F 2C /r               | -
+    cvtt<t>2si {r64 w}, {xm<s> r}       | <p> REX.W 0F 2C /r         | -
+    round<t> {x rw}, {xm<s> r}, {u8}    | 66 0F 3A <rnd> /r ib       | -        | +sse4.1
+    vfmadd231<t> {x rw}, {x.v r}, {xm<s> r} | VEX.66.0F38.<w> B9 /r  | -        | +fma
+
+cvtss2sd {x rw}, {xm32 r}               | F3 0F 5A /r                | -
+cvtsd2ss {x rw}, {xm64 r}               | F2 0F 5A /r                | -
+
+movd {x w}, {r32.rm r}                  | 66 0F 6E /r                | -
+movq {x w}, {r64.rm r}                  | 66 REX.W 0F 6E /r          | -
+movd {r32.rm w}, {x r}                  | 66 0F 7E /r                | -
+movq {r64.rm w}, {x r}                  | 66 REX.W 0F 7E /r          | -
+
+# Whole registers. The forms named "a" need memory that is aligned to 16 bytes, as do the logical operations.
+
+movaps {x w}, {xm128 r}                 | 0F 28 /r                   | -
+movaps {m128 w}, {x r}                  | 0F 29 /r                   | -
+movups {x w}, {m128 r}                  | 0F 10 /r                   | -
+movups {m128 w}, {x r}                  | 0F 11 /r                   | -
+andps {x rw}, {xm128 r}                 | 0F 54 /r                   | -
+andnps {x rw}, {xm128 r}                | 0F 55 /r                   | -
+orps {x rw}, {xm128 r}                  | 0F 56 /r                   | -
+xorps {x rw}, {xm128 r}                 | 0F 57 /r                   | -

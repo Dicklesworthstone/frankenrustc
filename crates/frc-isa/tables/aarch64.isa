@@ -1,0 +1,322 @@
+# AArch64 instructions. The format is described in build/table.rs, the encoding notation in build/a64.rs.
+#
+# Operand kinds: x and w are registers where number 31 is zero, xsp and wsp are registers where it is the stack pointer.
+# b, s, d and q are the scalar views of a vector register, v8b its low eight bytes. The rest are immediates.
+#
+# A write to a 32-bit register clears the upper half. A write to a scalar view clears the rest of the vector register.
+
+feature lse
+
+# r and p: the register kinds. f: the size bit. sh, z and i: a shift distance and its place in a field of six bits.
+# e: the last bit position. hw, y and j: the position of a 16-bit piece.
+table size: r  p    f  sh  z  i       e       log    lsl    hw     y  j
+            x  xsp  1  u6  -  i[5:0]  111111  log64  lsl64  u2x16  -  j[1:0]
+            w  wsp  0  u5  0  i[4:0]  011111  log32  lsl32  u1x16  0  j[0:0]
+
+# Addition and subtraction.
+
+table sum: op    o   fl
+           add   00  -
+           adds  01  w:nzcv
+           sub   10  -
+           subs  11  w:nzcv
+
+for sum, size:
+    <op> {<r>.d w}, {<r>.n r}, {<r>.m r}                  | <f> <o> 01011 00 0 m 000000 n d         | - <fl>
+    <op> {<r>.d w}, {<r>.n r}, {<r>.m r}, lsl #{<sh>.i}   | <f> <o> 01011 00 0 m <z> <i> n d        | - <fl>
+
+table plain: op   o
+             add  00
+             sub  10
+
+table flagged: op    o
+               adds  01
+               subs  11
+
+for plain, size:
+    <op> {<p>.d w}, {<p>.n r}, #{u12.i}                   | <f> <o> 100010 0 i[11:0] n d            | -
+    <op> {<p>.d w}, {<p>.n r}, #{u12.i}, lsl #12          | <f> <o> 100010 1 i[11:0] n d            | -
+
+for flagged, size:
+    <op> {<r>.d w}, {<p>.n r}, #{u12.i}                   | <f> <o> 100010 0 i[11:0] n d            | w:nzcv
+    <op> {<r>.d w}, {<p>.n r}, #{u12.i}, lsl #12          | <f> <o> 100010 1 i[11:0] n d            | w:nzcv
+
+# The form that can move the stack pointer by a register.
+for plain:
+    <op> {xsp.d w}, {xsp.n r}, {x.m r}, uxtx              | 1 <o> 01011 00 1 m 011 000 n d          | -
+
+for size:
+    adc {<r>.d w}, {<r>.n r}, {<r>.m r}                   | <f> 00 11010000 m 000000 n d            | r:c
+    adcs {<r>.d w}, {<r>.n r}, {<r>.m r}                  | <f> 01 11010000 m 000000 n d            | r:c w:nzcv
+    sbc {<r>.d w}, {<r>.n r}, {<r>.m r}                   | <f> 10 11010000 m 000000 n d            | r:c
+    sbcs {<r>.d w}, {<r>.n r}, {<r>.m r}                  | <f> 11 11010000 m 000000 n d            | r:c w:nzcv
+
+# Multiplication and division.
+
+    madd {<r>.d w}, {<r>.n r}, {<r>.m r}, {<r>.a r}       | <f> 00 11011 000 m 0 a n d              | -
+    msub {<r>.d w}, {<r>.n r}, {<r>.m r}, {<r>.a r}       | <f> 00 11011 000 m 1 a n d              | -
+    sdiv {<r>.d w}, {<r>.n r}, {<r>.m r}                  | <f> 00 11010110 m 000011 n d            | -
+    udiv {<r>.d w}, {<r>.n r}, {<r>.m r}                  | <f> 00 11010110 m 000010 n d            | -
+
+smaddl {x.d w}, {w.n r}, {w.m r}, {x.a r}                 | 1 00 11011 001 m 0 a n d                | -
+umaddl {x.d w}, {w.n r}, {w.m r}, {x.a r}                 | 1 00 11011 101 m 0 a n d                | -
+smulh {x.d w}, {x.n r}, {x.m r}                           | 1 00 11011 010 m 0 11111 n d            | -
+umulh {x.d w}, {x.n r}, {x.m r}                           | 1 00 11011 110 m 0 11111 n d            | -
+
+# Logic.
+
+table logic: op    o   v  fl
+             and   00  0  -
+             bic   00  1  -
+             orr   01  0  -
+             orn   01  1  -
+             eor   10  0  -
+             eon   10  1  -
+             ands  11  0  w:nzcv
+             bics  11  1  w:nzcv
+
+for logic, size:
+    <op> {<r>.d w}, {<r>.n r}, {<r>.m r}                  | <f> <o> 01010 00 <v> m 000000 n d       | - <fl>
+
+table mask: op   o
+            and  00
+            orr  01
+            eor  10
+
+for mask, size:
+    <op> {<p>.d w}, {<r>.n r}, #{<log>.i}                 | <f> <o> 100100 i[12:0] n d              | -
+
+for size:
+    ands {<r>.d w}, {<r>.n r}, #{<log>.i}                 | <f> 11 100100 i[12:0] n d               | w:nzcv
+
+# Constants, 16 bits at a time.
+
+    movn {<r>.d w}, #{u16.i}, lsl #{<hw>.j}               | <f> 00 100101 <y> <j> i[15:0] d         | -
+    movz {<r>.d w}, #{u16.i}, lsl #{<hw>.j}               | <f> 10 100101 <y> <j> i[15:0] d         | -
+    movk {<r>.d rw}, #{u16.i}, lsl #{<hw>.j}              | <f> 11 100101 <y> <j> i[15:0] d         | -
+
+# Shifts and extensions. By register, only the low five or six bits of the distance count.
+
+    lsl {<r>.d w}, {<r>.n r}, {<r>.m r}                   | <f> 00 11010110 m 0010 00 n d           | -
+    lsr {<r>.d w}, {<r>.n r}, {<r>.m r}                   | <f> 00 11010110 m 0010 01 n d           | -
+    asr {<r>.d w}, {<r>.n r}, {<r>.m r}                   | <f> 00 11010110 m 0010 10 n d           | -
+    ror {<r>.d w}, {<r>.n r}, {<r>.m r}                   | <f> 00 11010110 m 0010 11 n d           | -
+    lsl {<r>.d w}, {<r>.n r}, #{<lsl>.i}                  | <f> 10 100110 <f> i[11:0] n d           | -
+    lsr {<r>.d w}, {<r>.n r}, #{<sh>.i}                   | <f> 10 100110 <f> <z> <i> <e> n d       | -
+    asr {<r>.d w}, {<r>.n r}, #{<sh>.i}                   | <f> 00 100110 <f> <z> <i> <e> n d       | -
+    extr {<r>.d w}, {<r>.n r}, {<r>.m r}, #{<sh>.i}       | <f> 00 100111 <f> 0 m <z> <i> n d       | -
+    sxtb {<r>.d w}, {w.n r}                               | <f> 00 100110 <f> 000000 000111 n d     | -
+    sxth {<r>.d w}, {w.n r}                               | <f> 00 100110 <f> 000000 001111 n d     | -
+
+sxtw {x.d w}, {w.n r}                                     | 1 00 100110 1 000000 011111 n d         | -
+uxtb {w.d w}, {w.n r}                                     | 0 10 100110 0 000000 000111 n d         | -
+uxth {w.d w}, {w.n r}                                     | 0 10 100110 0 000000 001111 n d         | -
+
+# Counting and reversing bits.
+
+for size:
+    rbit {<r>.d w}, {<r>.n r}                             | <f> 10 11010110 00000 000000 n d        | -
+    rev16 {<r>.d w}, {<r>.n r}                            | <f> 10 11010110 00000 000001 n d        | -
+    clz {<r>.d w}, {<r>.n r}                              | <f> 10 11010110 00000 000100 n d        | -
+    cls {<r>.d w}, {<r>.n r}                              | <f> 10 11010110 00000 000101 n d        | -
+
+rev {w.d w}, {w.n r}                                      | 0 10 11010110 00000 000010 n d          | -
+rev32 {x.d w}, {x.n r}                                    | 1 10 11010110 00000 000010 n d          | -
+rev {x.d w}, {x.n r}                                      | 1 10 11010110 00000 000011 n d          | -
+
+# Conditions. Which flags are read depends on the condition; these rows name all that can be.
+
+for size:
+    csel {<r>.d w}, {<r>.n r}, {<r>.m r}, {cc}            | <f> 00 11010100 m cc 00 n d             | r:nzcv
+    csinc {<r>.d w}, {<r>.n r}, {<r>.m r}, {cc}           | <f> 00 11010100 m cc 01 n d             | r:nzcv
+    csinv {<r>.d w}, {<r>.n r}, {<r>.m r}, {cc}           | <f> 10 11010100 m cc 00 n d             | r:nzcv
+    csneg {<r>.d w}, {<r>.n r}, {<r>.m r}, {cc}           | <f> 10 11010100 m cc 01 n d             | r:nzcv
+    ccmp {<r>.n r}, {<r>.m r}, #{u4.j}, {cc}              | <f> 11 11010010 m cc 00 n 0 j[3:0]      | r:nzcv w:nzcv
+    ccmp {<r>.n r}, #{u5.i}, #{u4.j}, {cc}                | <f> 11 11010010 i[4:0] cc 10 n 0 j[3:0] | r:nzcv w:nzcv
+
+# Control flow and addresses of code.
+
+adr {x.d w}, {rel21.i}                                    | 0 i[1:0] 10000 i[20:2] d                | -
+adrp {x.d w}, {page21.i}                                  | 1 i[1:0] 10000 i[20:2] d                | -
+b {rel26x4.i}                                             | 000101 i[25:0]                          | -
+bl {rel26x4.i}                                            | 100101 i[25:0]                          | - | out:x30
+b.{cc} {rel19x4.i}                                        | 0101010 0 i[18:0] 0 cc                  | r:nzcv
+br {x.n r}                                                | 1101011 0000 11111 000000 n 00000       | -
+blr {x.n r}                                               | 1101011 0001 11111 000000 n 00000       | - | out:x30
+ret x30                                                   | 1101011 0010 11111 000000 11110 00000   | - | in:x30
+
+for size:
+    cbz {<r>.t r}, {rel19x4.i}                            | <f> 011010 0 i[18:0] t                  | -
+    cbnz {<r>.t r}, {rel19x4.i}                           | <f> 011010 1 i[18:0] t                  | -
+
+tbz {w.t r}, #{u5.i}, {rel14x4.j}                         | 0 011011 0 i[4:0] j[13:0] t             | -
+tbnz {w.t r}, #{u5.i}, {rel14x4.j}                        | 0 011011 1 i[4:0] j[13:0] t             | -
+tbz {x.t r}, #{u6.i}, {rel14x4.j}                         | i[5:5] 011011 0 i[4:0] j[13:0] t        | -
+tbnz {x.t r}, #{u6.i}, {rel14x4.j}                        | i[5:5] 011011 1 i[4:0] j[13:0] t        | -
+
+nop                                                       | 1101010100 0 00 011 0010 0000 000 11111 | -
+hint #0x1                                                 | 1101010100 0 00 011 0010 0000 001 11111 | - | name:hint_yield
+udf #{u16.i}                                              | 0000000000000000 i[15:0]                | -
+brk #{u16.i}                                              | 11010100 001 i[15:0] 000 00             | -
+svc #{u16.i}                                              | 11010100 000 i[15:0] 000 01             | -
+mrs {x.t w}, TPIDR_EL0                                    | 1101010100 1 11 011 1101 0000 010 t     | -
+mrs {x.t w}, TPIDRRO_EL0                                  | 1101010100 1 11 011 1101 0000 011 t     | -
+
+# Loads and stores. k: the shift that turns an index into bytes. A narrow load clears or sign-extends the whole register.
+
+table mem: op     near    t  a  q   v  o   off     k
+           strb   sturb   w  r  00  0  00  u12     0
+           ldrb   ldurb   w  w  00  0  01  u12     0
+           ldrsb  ldursb  x  w  00  0  10  u12     0
+           ldrsb  ldursb  w  w  00  0  11  u12     0
+           strh   sturh   w  r  01  0  00  u12x2   1
+           ldrh   ldurh   w  w  01  0  01  u12x2   1
+           ldrsh  ldursh  x  w  01  0  10  u12x2   1
+           ldrsh  ldursh  w  w  01  0  11  u12x2   1
+           str    stur    w  r  10  0  00  u12x4   2
+           ldr    ldur    w  w  10  0  01  u12x4   2
+           ldrsw  ldursw  x  w  10  0  10  u12x4   2
+           str    stur    x  r  11  0  00  u12x8   3
+           ldr    ldur    x  w  11  0  01  u12x8   3
+           str    stur    s  r  10  1  00  u12x4   2
+           ldr    ldur    s  w  10  1  01  u12x4   2
+           str    stur    d  r  11  1  00  u12x8   3
+           ldr    ldur    d  w  11  1  01  u12x8   3
+           str    stur    q  r  00  1  10  u12x16  4
+           ldr    ldur    q  w  00  1  11  u12x16  4
+
+for mem:
+    <op> {<t>.t <a>}, [{xsp.n r}, #{<off>.i}]             | <q> 111 <v> 01 <o> i[11:0] n t          | -
+    <op> {<t>.t <a>}, [{xsp.n r}, {x.m r}]                | <q> 111 <v> 00 <o> 1 m 011 0 10 n t    | -
+    <op> {<t>.t <a>}, [{xsp.n r}, {x.m r}, lsl #<k>]      | <q> 111 <v> 00 <o> 1 m 011 1 10 n t    | -
+    <near> {<t>.t <a>}, [{xsp.n r}, #{s9.i}]              | <q> 111 <v> 00 <o> 0 i[8:0] 00 n t     | -
+
+str {x.t r}, [{xsp.n rw}, #{s9.i}]!                       | 11 111 0 00 00 0 i[8:0] 11 n t          | - | name:str_x_pre
+ldr {x.t w}, [{xsp.n rw}, #{s9.i}]!                       | 11 111 0 00 01 0 i[8:0] 11 n t          | - | name:ldr_x_pre
+str {x.t r}, [{xsp.n rw}], #{s9.i}                        | 11 111 0 00 00 0 i[8:0] 01 n t          | - | name:str_x_post
+ldr {x.t w}, [{xsp.n rw}], #{s9.i}                        | 11 111 0 00 01 0 i[8:0] 01 n t          | - | name:ldr_x_post
+
+table pair: t  q   v  off
+            w  00  0  s7x4
+            x  10  0  s7x8
+            s  00  1  s7x4
+            d  01  1  s7x8
+            q  10  1  s7x16
+
+for pair:
+    stp {<t>.t r}, {<t>.u r}, [{xsp.n r}, #{<off>.i}]     | <q> 101 <v> 0 10 0 i[6:0] u n t         | -
+    ldp {<t>.t w}, {<t>.u w}, [{xsp.n r}, #{<off>.i}]     | <q> 101 <v> 0 10 1 i[6:0] u n t         | -
+    stp {<t>.t r}, {<t>.u r}, [{xsp.n rw}, #{<off>.i}]!   | <q> 101 <v> 0 11 0 i[6:0] u n t         | - | name:stp_<t>_pre
+    ldp {<t>.t w}, {<t>.u w}, [{xsp.n rw}, #{<off>.i}]!   | <q> 101 <v> 0 11 1 i[6:0] u n t         | - | name:ldp_<t>_pre
+    stp {<t>.t r}, {<t>.u r}, [{xsp.n rw}], #{<off>.i}    | <q> 101 <v> 0 01 0 i[6:0] u n t         | - | name:stp_<t>_post
+    ldp {<t>.t w}, {<t>.u w}, [{xsp.n rw}], #{<off>.i}    | <q> 101 <v> 0 01 1 i[6:0] u n t         | - | name:ldp_<t>_post
+
+# Atomics.
+
+table atom: b  t  q
+            b  w  00
+            h  w  01
+            -  w  10
+            -  x  11
+
+for atom:
+    ldxr<b> {<t>.t w}, [{xsp.n r}]                        | <q> 001000 0 1 0 11111 0 11111 n t      | -
+    ldaxr<b> {<t>.t w}, [{xsp.n r}]                       | <q> 001000 0 1 0 11111 1 11111 n t      | -
+    stxr<b> {w.s w}, {<t>.t r}, [{xsp.n r}]               | <q> 001000 0 0 0 s 0 11111 n t          | -
+    stlxr<b> {w.s w}, {<t>.t r}, [{xsp.n r}]              | <q> 001000 0 0 0 s 1 11111 n t          | -
+    ldar<b> {<t>.t w}, [{xsp.n r}]                        | <q> 001000 1 1 0 11111 1 11111 n t      | -
+    stlr<b> {<t>.t r}, [{xsp.n r}]                        | <q> 001000 1 0 0 11111 1 11111 n t      | -
+
+ldaxp {x.t w}, {x.u w}, [{xsp.n r}]                       | 11 001000 0 1 1 11111 1 u n t           | -
+stlxp {w.s w}, {x.t r}, {x.u r}, [{xsp.n r}]              | 11 001000 0 0 1 s 1 u n t               | -
+
+table order: o   ac  re
+             -   0   0
+             a   1   0
+             l   0   1
+             al  1   1
+
+for order, atom:
+    cas<o><b> {<t>.s rw}, {<t>.t r}, [{xsp.n r}]          | <q> 0010001 <ac> 1 s <re> 11111 n t     | - | +lse
+    swp<o><b> {<t>.s r}, {<t>.t w}, [{xsp.n r}]           | <q> 111 0 00 <ac> <re> 1 s 1 000 00 n t | - | +lse
+
+table fetch: op      c
+             ldadd   000
+             ldclr   001
+             ldeor   010
+             ldset   011
+             ldsmax  100
+             ldsmin  101
+             ldumax  110
+             ldumin  111
+
+for fetch, order, atom:
+    <op><o><b> {<t>.s r}, {<t>.t w}, [{xsp.n r}]          | <q> 111 0 00 <ac> <re> 1 s 0 <c> 00 n t | - | +lse
+
+dmb ish                                                   | 1101010100 0 00 011 0011 1011 1 01 11111 | -
+dmb ishld                                                 | 1101010100 0 00 011 0011 1001 1 01 11111 | -
+isb sy                                                    | 1101010100 0 00 011 0011 1111 1 10 11111 | -
+
+# Scalar floating point.
+
+table float: v  y
+             s  00
+             d  01
+
+table two: op      c
+           fmul    0000
+           fdiv    0001
+           fadd    0010
+           fsub    0011
+           fmax    0100
+           fmin    0101
+           fmaxnm  0110
+           fminnm  0111
+           fnmul   1000
+
+for two, float:
+    <op> {<v>.d w}, {<v>.n r}, {<v>.m r}                  | 00011110 <y> 1 m <c> 10 n d             | -
+
+table one: op      c
+           fmov    000000
+           fabs    000001
+           fneg    000010
+           fsqrt   000011
+           frintn  001000
+           frintp  001001
+           frintm  001010
+           frintz  001011
+           frinta  001100
+
+for one, float:
+    <op> {<v>.d w}, {<v>.n r}                             | 00011110 <y> 1 <c> 10000 n d            | -
+
+for float:
+    fcmp {<v>.n r}, {<v>.m r}                             | 00011110 <y> 1 m 001000 n 00000         | w:nzcv
+    fcmp {<v>.n r}, #0.0                                  | 00011110 <y> 1 00000 001000 n 01000     | w:nzcv
+    fcsel {<v>.d w}, {<v>.n r}, {<v>.m r}, {cc}           | 00011110 <y> 1 m cc 11 n d              | r:nzcv
+    fmadd {<v>.d w}, {<v>.n r}, {<v>.m r}, {<v>.a r}      | 00011111 <y> 0 m 0 a n d               | -
+    fmsub {<v>.d w}, {<v>.n r}, {<v>.m r}, {<v>.a r}      | 00011111 <y> 0 m 1 a n d               | -
+
+fcvt {d.d w}, {s.n r}                                     | 00011110 00 1 000101 10000 n d          | -
+fcvt {s.d w}, {d.n r}                                     | 00011110 01 1 000100 10000 n d          | -
+
+table whole: r  f
+             w  0
+             x  1
+
+# fcvtz rounds toward zero, clamps to the range of the target and turns NaN into 0, as `as` does in Rust.
+for whole, float:
+    fcvtzs {<r>.d w}, {<v>.n r}                           | <f> 00 11110 <y> 1 11 000 000000 n d    | -
+    fcvtzu {<r>.d w}, {<v>.n r}                           | <f> 00 11110 <y> 1 11 001 000000 n d    | -
+    scvtf {<v>.d w}, {<r>.n r}                            | <f> 00 11110 <y> 1 00 010 000000 n d    | -
+    ucvtf {<v>.d w}, {<r>.n r}                            | <f> 00 11110 <y> 1 00 011 000000 n d    | -
+
+fmov {w.d w}, {s.n r}                                     | 0 00 11110 00 1 00 110 000000 n d       | -
+fmov {s.d w}, {w.n r}                                     | 0 00 11110 00 1 00 111 000000 n d       | -
+fmov {x.d w}, {d.n r}                                     | 1 00 11110 01 1 00 110 000000 n d       | -
+fmov {d.d w}, {x.n r}                                     | 1 00 11110 01 1 00 111 000000 n d       | -
+
+# Population count: per byte, then added up.
+cnt {v8b.d w}, {v8b.n r}                                  | 0 0 0 01110 00 10000 00101 10 n d       | -
+addv {b.d w}, {v8b.n r}                                   | 0 0 0 01110 00 11000 11011 10 n d       | -

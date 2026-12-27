@@ -1,0 +1,16 @@
+[package]
+name = "frc-isa"
+description = "Instruction tables and encoders for x86-64 and AArch64, generated from one text description per target"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build/main.rs"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "encode"
+harness = false
