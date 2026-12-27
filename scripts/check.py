@@ -12,6 +12,7 @@ The folder stays: it holds the output of each lane. Cargo's own builds need a fo
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import os
 import re
 import shutil
@@ -33,8 +34,8 @@ LANES = [
     Lane("measurements", PYTHON + ["-m", "unittest", "discover", "-s", "scripts/baseline"], r"^Ran (\d+) test"),
 ]
 REFUSED = re.compile(r"^\[RCH\] remote required; refusing|RCH-E\d+", re.M)
-# rch refused the build, or could not bring the results back.
-RCH = (102, 103)
+# rch could not bring the results back (102), or refused the build: no worker (103), or none with room for it (120).
+RCH = (102, 103, 120)
 
 
 def verdict(lane, code, output):
@@ -47,6 +48,13 @@ def verdict(lane, code, output):
     if not count:
         return "did not run", 0, "it made no check"
     return "passed", count, ""
+
+
+def stop(child):
+    """Stops a lane and what it started, such as a request that waits in rch's queue."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):  # it has just ended by itself; macOS says "not permitted"
+        os.killpg(child.pid, signal.SIGTERM)
+    child.wait()
 
 
 def run(lane, root, limit, keep_free):
@@ -63,8 +71,7 @@ def run(lane, root, limit, keep_free):
         try:
             code = child.wait(limit * 60)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGTERM)  # the lane and what it started, such as a request that waits in rch's queue
-            child.wait()
+            stop(child)
             return "did not run", 0, f"not done after {limit:g} minutes"
     with open(log, errors="replace") as f:
         return verdict(lane, code, f.read())
@@ -76,11 +83,10 @@ def export(repository, commit, root):
     name = ["write-tree"] if commit is None else ["rev-parse", "--verify", "--end-of-options", commit + "^{tree}"]
     tree = subprocess.run(git + name, check=True, capture_output=True, text=True).stdout.strip()
     os.mkdir(os.path.join(root, "tree"))
-    archive = subprocess.Popen(git + ["archive", tree], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", os.path.join(root, "tree")], stdin=archive.stdout, check=True)
-    archive.stdout.close()
-    if archive.wait():
-        sys.exit("git archive failed")
+    # Not through a pipe: tar stops reading at the end mark, and git then sometimes dies while it writes the padding.
+    archive = os.path.join(os.path.abspath(root), "tree.tar")
+    subprocess.run(git + ["archive", "--output", archive, tree], check=True)
+    subprocess.run(["tar", "-x", "-f", archive, "-C", os.path.join(root, "tree")], check=True)
     return tree
 
 

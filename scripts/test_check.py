@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from check import LANES, Lane, check, verdict  # noqa: E402
+from check import LANES, Lane, check, stop, verdict  # noqa: E402
 
 TESTS = next(lane for lane in LANES if lane.name == "tests")
 
@@ -22,6 +22,7 @@ class Verdicts(unittest.TestCase):
         passed = "test result: ok. 20 passed; 0 failed; 0 ignored\n\ntest result: ok. 3 passed; 0 failed; 1 ignored\n"
         nothing = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out\n"
         refused = "[RCH] remote required; refusing local fallback (no worker) - retryable\n"
+        busy = "[RCH] remote worker did not start: remote worker CPU admission refused: capacity_busy\n"
         for code, output, expected in [
             (0, passed, ("passed", 23, "")),
             (0, nothing, ("did not run", 0, "it made no check")),
@@ -30,6 +31,7 @@ class Verdicts(unittest.TestCase):
             (103, refused, ("did not run", 0, "refused with exit code 103")),
             (1, refused, ("did not run", 0, "refused with exit code 1")),
             (102, passed, ("did not run", 0, "refused with exit code 102")),
+            (120, busy, ("did not run", 0, "refused with exit code 120")),
         ]:
             with self.subTest(code=code, output=output):
                 self.assertEqual(verdict(TESTS, code, output), expected)
@@ -78,6 +80,13 @@ class Runs(unittest.TestCase):
             "missing did not run 0 checks no-such-tool is missing",
             "slow did not run 0 checks not done after 0.02 minutes",
             "local did not run 0 checks it builds here, and less than 1e+09 GB are free"]))
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "needs os.waitid")
+    def test_the_time_is_up_when_the_lane_ends(self):
+        child = subprocess.Popen(["true"], start_new_session=True)
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        stop(child)
+        self.assertEqual(child.returncode, 0)
 
     def test_a_failure_weighs_more(self):
         self.assertEqual(self.check(shell("bad", "echo 5 checks; exit 1"), shell("silent", "true")), (1, [
