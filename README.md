@@ -94,7 +94,7 @@ A fast compiler that is sometimes wrong is worth nothing, so `rustc` stays in th
 
 | Rung | Front end | Back end | When |
 |---|---|---|---|
-| **R0** | `rustc` | LLVM | The target or flags are outside frc's scope |
+| **R0** | `rustc` | LLVM | The target or flags are outside frc's scope. Until gate G3, also every `--release` build. R0 applies to the whole build. |
 | **R1** | `rustc` | frc | The crate uses a feature that frc's front end lacks |
 | **R2** | `rustc`, with frc's beside it for comparison | frc | The features work but are still on probation |
 | **R3** | frc | frc | Every feature the crate uses has passed qualification |
