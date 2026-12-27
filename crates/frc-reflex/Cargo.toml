@@ -1,0 +1,15 @@
+[package]
+name = "frc-reflex"
+description = "One-pass code generator for dev builds: from the bodies of an export to machine code for x86-64 and AArch64"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+frc-export = { path = "../frc-export" }
+frc-isa = { path = "../frc-isa" }
+
+[lints]
+workspace = true

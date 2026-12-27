@@ -1,0 +1,116 @@
+//! The code generator for dev builds: one pass from the bodies of an export to machine code.
+//!
+//! [`lower`] walks a body once and asks a [`machine::Machine`] for instructions, so both targets share all decisions about
+//! Rust and only differ in how an addition or a call looks. There is no intermediate representation, no register
+//! allocation and no scheduling. Every local lives in the frame.
+//!
+//! Functions that contain something without code here are left out as a whole and reported with the reason.
+
+pub mod convention;
+pub mod intrinsics;
+pub mod lower;
+pub mod machine;
+pub mod object;
+pub mod program;
+pub mod simd;
+pub mod x64;
+
+use convention::{Convention, Rules};
+use frc_export::InstId;
+use lower::Buffers;
+use machine::{Distance, Machine, Relocation, Skip, Symbol};
+use object::Extra;
+use program::Program;
+
+/// The code of all functions of a crate.
+#[derive(Default)]
+pub struct Text {
+    pub code: Vec<u8>,
+    /// Their places count from the start of `code`.
+    pub relocations: Vec<Relocation>,
+    pub functions: Vec<Function>,
+    pub skipped: Vec<(InstId, Skip)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Function {
+    pub inst: InstId,
+    pub start: u32,
+    pub size: u32,
+}
+
+/// The conventions of all calls in a program, in the order of its table.
+pub fn conventions<M: Machine>(p: &Program<'_>) -> Vec<Convention> {
+    let rules = Rules {
+        ints: M::ARGS.len() as u8,
+        floats: M::FLOAT_ARGS.len() as u8,
+        result_address_is_argument: M::RESULT_ADDRESS.is_none(),
+        even_pairs: M::RESULT_ADDRESS.is_some(),
+    };
+    p.abis.iter().map(|abi| Convention::of(p, abi, rules)).collect()
+}
+
+/// The functions that rustc adds to a program: `main`, which starts the Rust runtime, and those that lead to the
+/// allocator.
+pub fn extra<M: Machine>(p: &Program<'_>, machine: &mut M) -> machine::Result<Vec<Extra>> {
+    let mut all = Vec::new();
+    if let Some(entry) = &p.meta.entry {
+        machine.start(0);
+        machine.prologue()?;
+        match entry.start {
+            Some(start) => {
+                machine.copy(M::ARGS[2], M::ARGS[1])?;
+                machine.copy(M::ARGS[1], M::ARGS[0])?;
+                machine.extend(M::ARGS[1], 4, true)?;
+                machine.symbol(M::ARGS[0], Symbol::Function(entry.main), 0, Distance::Here)?;
+                machine.constant(M::ARGS[3], entry.sigpipe.into())?;
+                machine.call(Symbol::Function(start), None)?;
+            }
+            None => machine.call(Symbol::Function(entry.main), None)?,
+        }
+        machine.epilogue()?;
+        machine.finish()?;
+        all.push(added("main", machine));
+    }
+    for shim in &p.meta.shims {
+        machine.start(0);
+        machine.prologue()?;
+        if let Some(to) = shim.to {
+            machine.call(Symbol::Named(to), None)?;
+        }
+        machine.epilogue()?;
+        machine.finish()?;
+        all.push(added(p.str(shim.symbol), machine));
+    }
+    Ok(all)
+}
+
+fn added<M: Machine>(symbol: &str, machine: &M) -> Extra {
+    Extra { symbol: symbol.to_string(), code: machine.code().to_vec(), relocations: machine.relocations().to_vec() }
+}
+
+/// Generates the code of the given instances.
+pub fn generate<'p, M: Machine>(
+    p: &'p Program<'p>,
+    conventions: &'p [Convention],
+    machine: &mut M,
+    instances: impl IntoIterator<Item = InstId>,
+) -> Text {
+    let mut text = Text::default();
+    let mut buffers = Buffers::default();
+    for inst in instances {
+        match lower::function(p, machine, conventions, &mut buffers, inst) {
+            Ok(()) => {
+                let start = text.code.len().next_multiple_of(16);
+                text.code.resize(start, M::FILLER);
+                text.code.extend_from_slice(machine.code());
+                let start = start as u32;
+                let moved = machine.relocations().iter().map(|one| Relocation { at: one.at + start, ..*one });
+                text.relocations.extend(moved);
+                text.functions.push(Function { inst, start, size: machine.code().len() as u32 });
+            }
+            Err(why) => text.skipped.push((inst, why)),
+        }
+    }
+    text
+}

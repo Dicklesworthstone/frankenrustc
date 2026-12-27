@@ -1,0 +1,404 @@
+//! Object files in the ELF format, with the functions, statics and constants of one crate.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use frc_export::*;
+
+use crate::Text;
+use crate::machine::{Relocation, RelocationKind, Symbol};
+use crate::program::Program;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    X64,
+    A64,
+}
+
+impl Target {
+    pub fn of(triple: &str) -> Option<Target> {
+        match triple.split('-').next()? {
+            "x86_64" => Some(Target::X64),
+            "aarch64" => Some(Target::A64),
+            _ => None,
+        }
+    }
+
+    fn machine(self) -> u16 {
+        match self {
+            Target::X64 => 62,
+            Target::A64 => 183,
+        }
+    }
+
+    /// The relocation for the address itself, in eight bytes.
+    fn absolute(self) -> u32 {
+        match self {
+            Target::X64 => 1,
+            Target::A64 => 257,
+        }
+    }
+}
+
+fn number(kind: RelocationKind) -> u32 {
+    match kind {
+        RelocationKind::X64Call => 4,
+        RelocationKind::X64Relative => 2,
+        RelocationKind::X64Table => 42,
+        RelocationKind::X64ThreadLocal => 23,
+        RelocationKind::X64ThreadLocalTable => 22,
+        RelocationKind::A64Call => 283,
+        RelocationKind::A64Page => 275,
+        RelocationKind::A64PageOffset => 277,
+        RelocationKind::A64TablePage => 311,
+        RelocationKind::A64TablePageOffset => 312,
+        RelocationKind::A64ThreadLocalHigh => 549,
+        RelocationKind::A64ThreadLocalLow => 551,
+        RelocationKind::A64ThreadLocalTablePage => 541,
+        RelocationKind::A64ThreadLocalTableOffset => 542,
+    }
+}
+
+const PROGBITS: u32 = 1;
+const SYMTAB: u32 = 2;
+const STRTAB: u32 = 3;
+const RELA: u32 = 4;
+const WRITE: u64 = 1;
+const ALLOC: u64 = 2;
+const EXECUTE: u64 = 4;
+const TLS: u64 = 0x400;
+
+struct Section {
+    name: String,
+    flags: u64,
+    align: u64,
+    data: Vec<u8>,
+    /// Place, type, symbol and addend.
+    relocations: Vec<(u64, u32, u32, i64)>,
+}
+
+#[derive(Default)]
+struct Name {
+    name: String,
+    /// The section and place where it is defined, if here.
+    at: Option<(u16, u64)>,
+    size: u64,
+    global: bool,
+    function: bool,
+    thread_local: bool,
+}
+
+struct Writer<'p> {
+    p: &'p Program<'p>,
+    target: Target,
+    sections: Vec<Section>,
+    by_name: HashMap<(String, u64), u16>,
+    names: Vec<Name>,
+    symbols: HashMap<Symbol, u32>,
+    /// Memory that something points to and that has no place yet.
+    waiting: Vec<(Symbol, u32)>,
+}
+
+impl<'p> Writer<'p> {
+    fn section(&mut self, name: &str, flags: u64) -> u16 {
+        match self.by_name.entry((name.to_string(), flags)) {
+            Entry::Occupied(found) => *found.get(),
+            Entry::Vacant(free) => {
+                let (data, relocations) = (Vec::new(), Vec::new());
+                self.sections.push(Section { name: name.to_string(), flags, align: 16, data, relocations });
+                *free.insert(self.sections.len() as u16 - 1)
+            }
+        }
+    }
+
+    fn symbol(&mut self, symbol: Symbol) -> u32 {
+        if let Some(found) = self.symbols.get(&symbol) {
+            return *found;
+        }
+        let id = self.names.len() as u32;
+        let mut new = Name { global: true, ..Name::default() };
+        match symbol {
+            Symbol::Function(inst) => {
+                new.name = self.p.instances[inst.index()].symbol.map_or("", |name| self.p.str(name)).to_string();
+            }
+            Symbol::Static(def) => {
+                if let Some(found) = self.p.statics.get(&def) {
+                    new.name = self.p.str(found.symbol).to_string();
+                    new.thread_local = found.thread_local;
+                }
+            }
+            Symbol::Named(name) => new.name = self.p.str(name).to_string(),
+            Symbol::Runtime(name) => new.name = name.to_string(),
+            Symbol::Memory(_) | Symbol::Caller(_) => {
+                new.global = false;
+                self.waiting.push((symbol, id));
+            }
+        }
+        self.names.push(new);
+        self.symbols.insert(symbol, id);
+        id
+    }
+
+    fn define(&mut self, id: u32, section: u16, at: u64, size: u64) {
+        let name = &mut self.names[id as usize];
+        (name.at, name.size) = (Some((section, at)), size);
+    }
+
+    /// Appends the bytes of an allocation to a section. Returns where they start and how many there are.
+    fn memory(&mut self, alloc: &'p Alloc, section: u16) -> (u64, u64) {
+        let Alloc::Memory { data, align, pointers, .. } = alloc else { return (0, 0) };
+        let bytes = self.p.export.bytes(*data).unwrap_or(&[]);
+        let target = &mut self.sections[usize::from(section)];
+        target.align = target.align.max(*align);
+        let start = target.data.len().next_multiple_of(*align as usize);
+        target.data.resize(start, 0);
+        target.data.extend_from_slice(bytes);
+        for Pointer { at, to } in pointers {
+            let mut offset = [0; 8];
+            offset.copy_from_slice(&bytes[*at as usize..][..8]);
+            let symbol = match self.p.allocs[to.index()] {
+                Alloc::Memory { .. } => Symbol::Memory(*to),
+                Alloc::Vtable { memory, .. } => Symbol::Memory(memory),
+                Alloc::Function { inst } => Symbol::Function(inst),
+                Alloc::Static { def } => Symbol::Static(def),
+                // Only its number counts, and that is there already.
+                Alloc::TypeId { .. } => continue,
+            };
+            let id = self.symbol(symbol);
+            let one = (start as u64 + at, self.target.absolute(), id, i64::from_le_bytes(offset));
+            self.sections[usize::from(section)].relocations.push(one);
+        }
+        (start as u64, bytes.len() as u64)
+    }
+
+    fn statics(&mut self) {
+        let p = self.p;
+        let mut all: Vec<&Static> = p.statics.values().filter(|one| one.memory.is_some()).collect();
+        all.sort_by_key(|one| one.def);
+        for one in all {
+            let Some(alloc) = one.memory.map(|id| &p.allocs[id.index()]) else { continue };
+            let changes = one.mutable || matches!(alloc, Alloc::Memory { mutable: true, .. });
+            let section = match one.section {
+                Some(name) => self.section(p.str(name), ALLOC | WRITE),
+                None if one.thread_local => self.section(".tdata", ALLOC | WRITE | TLS),
+                None if changes => self.section(".data", ALLOC | WRITE),
+                None => self.section(".data.rel.ro", ALLOC | WRITE),
+            };
+            let (at, size) = self.memory(alloc, section);
+            let id = self.symbol(Symbol::Static(one.def));
+            self.define(id, section, at, size);
+        }
+    }
+
+    /// The `Location` of a call: name of the file, line and column.
+    fn caller(&mut self, span: SpanId, id: u32) {
+        let (Some(at), Some(ty)) = (self.p.callers.get(&span), self.p.meta.location) else { return };
+        let Some(Layout { size, shape: Shape::Struct { fields }, .. }) = self.p.layout(ty) else { return };
+        let [file, line, column, ..] = fields[..] else { return };
+        let name = self.p.str(at.file);
+        let texts = self.section(".rodata", ALLOC);
+        let start = self.sections[usize::from(texts)].data.len() as u64;
+        // `Location::file_as_c_str` counts on the zero.
+        self.sections[usize::from(texts)].data.extend(name.bytes().chain([0]));
+        let text = self.names.len() as u32;
+        self.names.push(Name { at: Some((texts, start)), size: name.len() as u64, ..Name::default() });
+        let section = self.section(".data.rel.ro", ALLOC | WRITE);
+        let kind = self.target.absolute();
+        let target = &mut self.sections[usize::from(section)];
+        let start = target.data.len().next_multiple_of(8);
+        target.data.resize(start + *size as usize, 0);
+        let mut put = |offset: u64, bytes: &[u8]| {
+            target.data[start + offset as usize..][..bytes.len()].copy_from_slice(bytes);
+        };
+        put(file.offset + 8, &(name.len() as u64).to_le_bytes());
+        put(line.offset, &at.line.to_le_bytes());
+        put(column.offset, &at.column.to_le_bytes());
+        target.relocations.push((start as u64 + file.offset, kind, text, 0));
+        self.define(id, section, start as u64, *size);
+    }
+
+    /// Gives every constant a place that something points to.
+    fn constants(&mut self) {
+        while let Some((symbol, id)) = self.waiting.pop() {
+            match symbol {
+                Symbol::Memory(alloc) => {
+                    let alloc = &self.p.allocs[alloc.index()];
+                    let plain = matches!(alloc, Alloc::Memory { pointers, .. } if pointers.is_empty());
+                    let changes = matches!(alloc, Alloc::Memory { mutable: true, .. });
+                    let section = match (changes, plain) {
+                        (true, _) => self.section(".data", ALLOC | WRITE),
+                        (_, true) => self.section(".rodata", ALLOC),
+                        _ => self.section(".data.rel.ro", ALLOC | WRITE),
+                    };
+                    let (at, size) = self.memory(alloc, section);
+                    self.define(id, section, at, size);
+                }
+                Symbol::Caller(span) => self.caller(span, id),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Machine code beside the instances: what rustc adds to a program.
+pub struct Extra {
+    pub symbol: String,
+    pub code: Vec<u8>,
+    pub relocations: Vec<Relocation>,
+}
+
+/// Writes a relocatable object file.
+pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra]) -> Vec<u8> {
+    let (sections, by_name, names) = (Vec::new(), HashMap::new(), Vec::new());
+    let mut w = Writer { p, target, sections, by_name, names, symbols: HashMap::new(), waiting: Vec::new() };
+    let code = w.section(".text", ALLOC | EXECUTE);
+    w.sections[usize::from(code)].data = text.code.clone();
+    for function in &text.functions {
+        let id = w.symbol(Symbol::Function(function.inst));
+        w.define(id, code, function.start.into(), function.size.into());
+        w.names[id as usize].function = true;
+    }
+    for one in &text.relocations {
+        let id = w.symbol(one.to);
+        w.sections[usize::from(code)].relocations.push((one.at.into(), number(one.kind), id, one.addend));
+    }
+    for one in extra {
+        let data = &mut w.sections[usize::from(code)].data;
+        let start = data.len().next_multiple_of(16);
+        data.resize(start, 0);
+        data.extend_from_slice(&one.code);
+        w.names.push(Name {
+            name: one.symbol.clone(),
+            at: Some((code, start as u64)),
+            size: one.code.len() as u64,
+            global: true,
+            function: true,
+            thread_local: false,
+        });
+        for relocation in &one.relocations {
+            let id = w.symbol(relocation.to);
+            let place = start as u64 + u64::from(relocation.at);
+            w.sections[usize::from(code)].relocations.push((place, number(relocation.kind), id, relocation.addend));
+        }
+    }
+    w.statics();
+    w.constants();
+    // Says that the stack needs no permission to execute.
+    w.section(".note.GNU-stack", 0);
+    file(&w)
+}
+
+/// A table of strings, each with a zero at its end.
+struct Strings(Vec<u8>);
+
+impl Strings {
+    fn add(&mut self, text: &str) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let at = self.0.len() as u32;
+        self.0.extend(text.bytes().chain([0]));
+        at
+    }
+}
+
+#[derive(Default)]
+struct Header {
+    name: u32,
+    kind: u32,
+    flags: u64,
+    at: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    align: u64,
+    each: u64,
+}
+
+fn file(w: &Writer<'_>) -> Vec<u8> {
+    let mut out = vec![0; 64];
+    let (mut titles, mut strings) = (Strings(vec![0]), Strings(vec![0]));
+    let mut headers = vec![Header::default()];
+    let mut append = |mut header: Header, bytes: &[u8]| {
+        out.resize(out.len().next_multiple_of(header.align as usize), 0);
+        (header.at, header.size) = (out.len() as u64, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+        headers.push(header);
+    };
+    for section in &w.sections {
+        let align = if section.data.is_empty() { 1 } else { section.align };
+        let name = titles.add(&section.name);
+        append(Header { name, kind: PROGBITS, flags: section.flags, align, ..Header::default() }, &section.data);
+    }
+    // Local symbols come first, so all symbols get new numbers.
+    let mut order: Vec<usize> = (0..w.names.len()).collect();
+    order.sort_by_key(|id| w.names[*id].global);
+    let mut place = vec![0u32; w.names.len()];
+    let mut symbols = vec![0u8; 24];
+    for (position, id) in (1..).zip(order) {
+        place[id] = position;
+        let name = &w.names[id];
+        let kind = match name {
+            Name { thread_local: true, .. } => 6,
+            Name { function: true, .. } => 2,
+            Name { at: Some(_), .. } => 1,
+            _ => 0,
+        };
+        let (section, value) = name.at.map_or((0, 0), |(section, at)| (section + 1, at));
+        symbols.extend(strings.add(&name.name).to_le_bytes());
+        symbols.extend([u8::from(name.global) << 4 | kind, 0]);
+        symbols.extend(section.to_le_bytes());
+        symbols.extend(value.to_le_bytes());
+        symbols.extend(name.size.to_le_bytes());
+    }
+    let locals = 1 + w.names.iter().filter(|name| !name.global).count() as u32;
+    let tables = w.sections.iter().filter(|section| !section.relocations.is_empty()).count();
+    let table = (1 + w.sections.len() + tables) as u32;
+    for (index, section) in (1..).zip(&w.sections).filter(|(_, section)| !section.relocations.is_empty()) {
+        let mut bytes = Vec::with_capacity(24 * section.relocations.len());
+        for (at, kind, symbol, addend) in &section.relocations {
+            bytes.extend(at.to_le_bytes());
+            bytes.extend((u64::from(place[*symbol as usize]) << 32 | u64::from(*kind)).to_le_bytes());
+            bytes.extend(addend.to_le_bytes());
+        }
+        let name = titles.add(&format!(".rela{}", section.name));
+        // The flag says that `info` names a section.
+        let header = Header { name, kind: RELA, flags: 0x40, link: table, info: index, align: 8, each: 24, ..Header::default() };
+        append(header, &bytes);
+    }
+    let name = titles.add(".symtab");
+    let header = Header { name, kind: SYMTAB, link: table + 1, info: locals, align: 8, each: 24, ..Header::default() };
+    append(header, &symbols);
+    let (strtab, shstrtab) = (titles.add(".strtab"), titles.add(".shstrtab"));
+    append(Header { name: strtab, kind: STRTAB, align: 1, ..Header::default() }, &strings.0);
+    append(Header { name: shstrtab, kind: STRTAB, align: 1, ..Header::default() }, &titles.0);
+
+    out.resize(out.len().next_multiple_of(8), 0);
+    let start = out.len() as u64;
+    for header in &headers {
+        out.extend(header.name.to_le_bytes());
+        out.extend(header.kind.to_le_bytes());
+        out.extend(header.flags.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend(header.at.to_le_bytes());
+        out.extend(header.size.to_le_bytes());
+        out.extend(header.link.to_le_bytes());
+        out.extend(header.info.to_le_bytes());
+        out.extend(header.align.to_le_bytes());
+        out.extend(header.each.to_le_bytes());
+    }
+    let mut head = Vec::with_capacity(64);
+    head.extend(*b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    head.extend(1u16.to_le_bytes());
+    head.extend(w.target.machine().to_le_bytes());
+    head.extend(1u32.to_le_bytes());
+    // Neither an entry point nor segments.
+    head.extend([0; 16]);
+    head.extend(start.to_le_bytes());
+    head.extend(0u32.to_le_bytes());
+    for half in [64, 0, 0, 64, headers.len() as u16, headers.len() as u16 - 1] {
+        head.extend(half.to_le_bytes());
+    }
+    out[..64].copy_from_slice(&head);
+    out
+}

@@ -1,0 +1,200 @@
+//! One crate's export, decoded, with the answers that code generation asks for all the time in dense tables.
+
+use std::collections::HashMap;
+
+use frc_export::*;
+
+use crate::intrinsics::Known;
+
+/// A value that fits into one register, or into two if it has 16 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Prim {
+    pub bytes: u8,
+    pub kind: PrimKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PrimKind {
+    /// Pointers, `bool` and `char` as well.
+    Unsigned,
+    Signed,
+    Float,
+    /// A vector of 16 bytes. It only travels in a register between functions.
+    Vector,
+}
+
+impl Prim {
+    pub const WORD: Prim = Prim { bytes: 8, kind: PrimKind::Unsigned };
+    pub const BOOL: Prim = Prim { bytes: 1, kind: PrimKind::Unsigned };
+
+    pub fn signed(self) -> bool {
+        self.kind == PrimKind::Signed
+    }
+
+    /// Whether it goes into a float register.
+    pub fn float(self) -> bool {
+        matches!(self.kind, PrimKind::Float | PrimKind::Vector)
+    }
+
+    pub fn of(kind: ScalarKind) -> Prim {
+        match kind {
+            ScalarKind::Bool => Prim::BOOL,
+            ScalarKind::Int { bytes, signed: true } => Prim { bytes: bytes as u8, kind: PrimKind::Signed },
+            ScalarKind::Int { bytes, signed: false } => Prim { bytes: bytes as u8, kind: PrimKind::Unsigned },
+            ScalarKind::Float { bytes } => Prim { bytes: bytes as u8, kind: PrimKind::Float },
+            ScalarKind::Pointer { .. } => Prim::WORD,
+        }
+    }
+}
+
+/// How a value is held while it is worked on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Value {
+    /// It has no bytes.
+    Nothing,
+    One(Prim),
+    /// The second part starts at this offset.
+    Two(Prim, Prim, i32),
+    /// It stays in memory.
+    Memory,
+}
+
+/// What code generation needs to know of nearly every type.
+#[derive(Clone, Copy, Debug)]
+pub struct Class {
+    pub size: u64,
+    pub align: u64,
+    pub sized: bool,
+    pub uninhabited: bool,
+    pub value: Value,
+}
+
+/// What a call to an instance turns into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Callee {
+    Function,
+    /// Through this entry of the vtable that the first argument carries.
+    Virtual(u32),
+    Intrinsic(Known),
+    /// An intrinsic that this crate does not know.
+    Unknown,
+}
+
+pub struct Program<'a> {
+    pub export: Export<'a>,
+    pub meta: Meta,
+    pub types: Vec<Type>,
+    classes: Vec<Option<Class>>,
+    layouts: Vec<Option<Layout>>,
+    adts: HashMap<DefId, Adt>,
+    pub consts: Vec<Const>,
+    pub allocs: Vec<Alloc>,
+    pub abis: Vec<Abi>,
+    /// Only bodies in their final form. The others leave a gap.
+    bodies: Vec<Option<Body>>,
+    pub instances: Vec<Instance>,
+    pub callees: Vec<Callee>,
+    pub statics: HashMap<DefId, Static>,
+    pub callers: HashMap<SpanId, Point>,
+}
+
+fn all<T: Record>(x: &Export<'_>) -> Result<Vec<T>, Fault> {
+    x.table::<T>().iter().collect()
+}
+
+impl<'a> Program<'a> {
+    pub fn new(export: Export<'a>) -> Result<Self, Fault> {
+        let types = all::<Type>(&export)?;
+        let mut layouts = Vec::new();
+        layouts.resize_with(types.len(), || None);
+        for layout in all::<Layout>(&export)? {
+            let at = layout.ty.index();
+            layouts[at] = Some(layout);
+        }
+        let instances = all::<Instance>(&export)?;
+        let callees = instances.iter().map(|instance| callee(&export, instance)).collect::<Result<_, _>>()?;
+        let bodies = all::<Body>(&export)?.into_iter().map(|body| (body.phase == Phase::Runtime).then_some(body));
+        Ok(Program {
+            meta: export.meta()?,
+            classes: layouts.iter().map(|layout| layout.as_ref().map(class)).collect(),
+            layouts,
+            adts: all::<Adt>(&export)?.into_iter().map(|adt| (adt.def, adt)).collect(),
+            consts: all(&export)?,
+            allocs: all(&export)?,
+            abis: all(&export)?,
+            bodies: bodies.collect(),
+            callees,
+            statics: all::<Static>(&export)?.into_iter().map(|one| (one.def, one)).collect(),
+            callers: all::<Caller>(&export)?.into_iter().map(|caller| (caller.span, caller.at)).collect(),
+            types,
+            instances,
+            export,
+        })
+    }
+
+    pub fn body(&self, id: BodyId) -> Option<&Body> {
+        self.bodies.get(id.index())?.as_ref()
+    }
+
+    pub fn class(&self, ty: TyId) -> Option<Class> {
+        self.classes[ty.index()]
+    }
+
+    pub fn layout(&self, ty: TyId) -> Option<&Layout> {
+        self.layouts[ty.index()].as_ref()
+    }
+
+    /// What a reference or raw pointer points to.
+    pub fn pointee(&self, ty: TyId) -> Option<TyId> {
+        match self.types[ty.index()] {
+            Type::Ref { to, .. } | Type::RawPtr { to, .. } => Some(to),
+            _ => None,
+        }
+    }
+
+    /// The discriminant that the only possible variant of a type has.
+    pub fn only_discriminant(&self, ty: TyId, variant: u32) -> u128 {
+        match &self.types[ty.index()] {
+            Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.variants.get(variant as usize)),
+            _ => None,
+        }
+        .map_or(0, |variant| variant.discriminant)
+    }
+
+    /// The name of an instance's or static's symbol.
+    pub fn str(&self, id: StrId) -> &'a str {
+        self.export.str(id).unwrap_or("")
+    }
+
+    /// The instances that this crate generates code for.
+    pub fn here(&self) -> impl Iterator<Item = InstId> {
+        (0..).map(InstId).zip(&self.instances).filter(|(_, instance)| instance.filled.is_some()).map(|(id, _)| id)
+    }
+}
+
+fn callee(x: &Export<'_>, instance: &Instance) -> Result<Callee, Fault> {
+    Ok(match &instance.code {
+        Code::Virtual { index, .. } => Callee::Virtual(*index),
+        Code::Intrinsic { def } | Code::LlvmIntrinsic { def } => {
+            let path = x.str(x.table::<Def>().get(def.0)?.path)?;
+            let name = path.rsplit("::").next().unwrap_or(path);
+            Known::named(name).map_or(Callee::Unknown, Callee::Intrinsic)
+        }
+        _ => Callee::Function,
+    })
+}
+
+fn class(layout: &Layout) -> Class {
+    let value = match layout.repr {
+        _ if layout.size == 0 => Value::Nothing,
+        AbiRepr::Scalar { value } => Value::One(Prim::of(value.kind)),
+        AbiRepr::Pair { a, b, b_offset } => match (Prim::of(a.kind), Prim::of(b.kind)) {
+            // There are not enough registers for three words.
+            (Prim { bytes: 16, .. }, _) | (_, Prim { bytes: 16, .. }) => Value::Memory,
+            (a, b) => Value::Two(a, b, b_offset as i32),
+        },
+        AbiRepr::Memory | AbiRepr::Vector { .. } | AbiRepr::ScalableVector { .. } => Value::Memory,
+    };
+    let Layout { size, align, sized, uninhabited, .. } = *layout;
+    Class { size, align, sized, uninhabited, value }
+}
