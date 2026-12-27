@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "frc-igor"
+description = "The bridge to the pinned rustc: exports what rustc decided about a crate"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/frankenrustc"
+publish = false
+
+[dependencies]
+frc-export = { path = "../frc-export" }
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+debug = "line-tables-only"

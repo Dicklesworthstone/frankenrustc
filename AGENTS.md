@@ -65,7 +65,7 @@ Read the `asupersync-mega-skill` before you design anything concurrent.
 
 ## Current Status and Priority
 
-**This repository is at the design stage. There is no compiler yet.** Commands, crates, registries and checks named below describe what the project **will** contain. Each belongs to a task in the plan. Until that task lands, say that the thing does not exist. Never report a check as passed when it did not run.
+**There is no compiler yet.** What exists is Igor, the bridge to `rustc` (`crates/frc-igor`), and the format of its exports (`crates/frc-export`). Other commands, crates, registries and checks named below describe what the project **will** contain. Each belongs to a task in the plan. Until that task lands, say that the thing does not exist. Never report a check as passed when it did not run.
 
 **Gate G0, Numbers, comes first.** The plan rests on assumptions about how `rustc` spends its time and how independent Rust function bodies are. Seven spikes (plan §26.3) test them before the compiler is built. Take ready G0 work first: `br ready --json`, filtered by the label `G0`. If you take a later gate's task, say why on that task.
 
@@ -138,6 +138,7 @@ Reading `rustc` is allowed and expected. It is available under MIT or Apache-2.0
 
 - Rust 2024 edition, one dated nightly in `rust-toolchain.toml`. That exact `rustc` is also the oracle and the fallback, so moving the pin is its own task (`GOV.05`).
 - Cargo only. Cargo builds go through `rch` automatically. Do not call cargo by absolute path to get around it.
+- **Igor is a workspace of its own.** It is built inside `crates/frc-igor` on the local machine, because it links the installed compiler. Test it and the format there with `cargo test --release -p frc-igor -p frc-export`. To compare a whole project with plain `rustc`, set `FRC_CORPUS` to its folder and add `-- --include-ignored --nocapture`.
 - A refused or lost remote build **did not run**. It is neither a pass nor a failure of the code.
 - Large scratch output goes to `${BIG_SCRATCH:-${TMPDIR:-/tmp}}`, never into the repository. Never write a machine-specific path into committed files.
 

@@ -1427,16 +1427,17 @@ At R1 the `rustc` front end still runs, crate by crate. If the front end is a sh
 
 ### 14.8 The export
 
-- **Generic, not instantiated.** Igor exports each body once, polymorphic, in the phase after borrow checking and before drop elaboration, plus the same body after elaboration for comparison. Instantiation is our job, or we would inherit `rustc`'s duplicates.
+- **Generic, not instantiated.** Igor exports each body once, polymorphic, in the phase after borrow checking and before drop elaboration, plus the body that `rustc` generates code from. Instantiation is our job, or we would inherit `rustc`'s duplicates. A body refers to its types, constants and callees through numbered slots, and each instance lists what fills them.
 - **Bodies alone are not enough.** Turning `T::method` into a function needs trait selection, which frc does not have at G1. So the export also holds what `rustc`'s collector resolved for each crate: the callee of every call per instance, vtables, shims, drop glue, constant allocations with provenance, symbol names and argument conventions.
 - **The oracle stays independent.** `rustc`'s runs use macros and build scripts that `rustc` compiled. If they consumed tokens or files produced by frc's own code, both sides could agree on the same mistake.
-- **Two interfaces.** `rustc_public` (10,900 lines at the pin) is the more stable route and covers bodies, types and layouts. Where it does not expose something, such as region constraints or adjustments, the bridge uses `rustc_middle` directly. Every such use is listed in one module, so that a pin move knows where to look.
+- **One interface.** The bridge uses `rustc_middle` directly, and its matches name every case. When a pin move adds a construct, the bridge no longer compiles, and the error says where. The first plan was to use `rustc_public` where it suffices. It was dropped, because at the pin it stops the program with `unimplemented!` on async closures, unsafe binders and view types, and reduces projections in debug information to text.
+- **Cost.** The export adds 4.5% to 5.0% to the instructions `rustc` executes for a dev build of ripgrep, fd or hyperfine, and at most 11% for a single crate `[OBSERVED]`. Cycles on a busy host say 5% to 11%, which is indicative only.
 - **Format.** The same section layout as Morgue objects, with relative offsets, so an import is a mapping plus validation. The validator checks index ranges, dominance, types of operands and that every referenced item exists. It treats the file as untrusted.
 - **One rustc run per crate,** with `-Zno-codegen` where possible, `metadata` output for dependents, and Cargo's own flags. Results are stored under the crate's content key, so an unchanged dependency is exported once per machine and pin.
 
 ### 14.9 What this section does not claim
 
-`rustc_public` and `rustc_driver` are not stable interfaces. A pin move can break the bridge, and the cost of repair is unknown until the first move (`GOV.05`).
+`rustc_middle` and `rustc_driver` are not stable interfaces. A pin move can break the bridge, and the cost of repair is unknown until the first move (`GOV.05`).
 
 **Work items**
 
@@ -2262,9 +2263,10 @@ Drawn from the graveyard corpus and the artifact catalogue. The score is (impact
 | `frc-cargo` | Manifests, unit graph, `rustc` command line |
 | `frc-cli` | The `frc` executable |
 | `frc-igor` | The rustc bridge, built separately with `rustc-dev` |
+| `frc-export` | The format of Igor's exports: records, reader, writer, checks and a text form |
 | `frc-inquest` | Oracles, generators, benchmark harness |
 
-No ordinary crate may depend on `frc-igor`. They share only a data format.
+No ordinary crate may depend on `frc-igor`. They share only the data format that `frc-export` declares.
 
 ### 25.2 Boundary crates
 

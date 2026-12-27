@@ -1,0 +1,4 @@
+# Igor links the compiler installed on this host and runs beside it, so it is built here. It is one small crate.
+# The rest of the workspace goes to the build workers as usual.
+[general]
+force_local = true

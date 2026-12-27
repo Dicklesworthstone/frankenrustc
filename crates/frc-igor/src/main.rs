@@ -1,0 +1,373 @@
+//! Igor, the bridge to the pinned rustc.
+//!
+//! `frc-igor` takes rustc's place: `RUSTC=frc-igor cargo check` or `cargo build` works as before, and each crate leaves
+//! an export beside its other outputs, named like them and ending in `.frcx`. The format is declared in `frc-export`.
+//!
+//! What a file holds:
+//!
+//! - Every body rustc built for the crate, as it is after borrow checking, before drops are elaborated.
+//! - When rustc would generate code (`cargo build`), also what its collector decided: every instance with the callee of
+//!   every call, vtables, shims, drop glue, layouts, constant memory, symbol names and calling conventions.
+//! - For a rejected crate, the errors with code and place, and no bodies.
+//!
+//! Environment:
+//!
+//! - `FRC_IGOR_PHASES`: which bodies to export, from `checked`, `elaborated` and `runtime`, separated by commas. The
+//!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
+//! - `FRC_IGOR_TIME`: set to print the time spent on the export.
+
+#![feature(rustc_private)]
+
+extern crate rustc_abi;
+extern crate rustc_ast;
+extern crate rustc_attr_ir;
+extern crate rustc_data_structures;
+extern crate rustc_driver;
+extern crate rustc_errors;
+extern crate rustc_hir;
+extern crate rustc_index;
+extern crate rustc_interface;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+extern crate rustc_target;
+
+mod collect;
+mod lower;
+
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use frc_export as x;
+use rustc_data_structures::steal::Steal;
+use rustc_driver::Compilation;
+use rustc_errors::DiagInner;
+use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
+use rustc_interface::interface;
+use rustc_middle::mir;
+use rustc_middle::ty::print::with_no_trimmed_paths;
+use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::util::Providers;
+use rustc_session::Session;
+use rustc_session::config::Input;
+use rustc_span::ErrorGuaranteed;
+
+use crate::collect::Collect;
+use crate::lower::Tables;
+
+/// The compiler this source is written for.
+const PIN: &str = "1.103.0-nightly (6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf)";
+/// The compiler it was built against.
+const BUILT_AGAINST: &str = env!("IGOR_BUILT_AGAINST");
+
+fn main() -> ExitCode {
+    if let Err(why) = check_pin(PIN, BUILT_AGAINST) {
+        eprintln!("{why}");
+        return ExitCode::from(101);
+    }
+    let early = rustc_session::EarlyDiagCtxt::new(rustc_session::output::ErrorOutputType::default());
+    rustc_driver::init_rustc_env_logger(&early);
+    rustc_driver::install_ice_hook("https://github.com/Dicklesworthstone/frankenrustc/issues", |_| ());
+    let args = rustc_driver::args::raw_args(&early);
+    if args.get(1..) == Some(&["-vV".to_owned()]) {
+        // Cargo rebuilds when this text changes. Without a line of our own it would keep the exports of an older Igor.
+        println!("igor: export format {}, program {:016x}", x::file::VERSION, own_hash());
+    }
+    let mut igor = Igor::default();
+    let exit = rustc_driver::catch_with_exit_code(|| rustc_driver::compiler_entrypoint(&args, &mut igor));
+    if let Some(path) = igor.path.filter(|_| exit != ExitCode::SUCCESS) {
+        write_rejection(&path, &igor.crate_name);
+    }
+    exit
+}
+
+fn own_hash() -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    if let Ok(program) = std::env::current_exe().and_then(std::fs::read) {
+        program.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Decisions of another compiler version would be wrong in ways nobody sees, so a mismatch ends the program.
+fn check_pin(pin: &str, built_against: &str) -> Result<(), String> {
+    if pin == built_against {
+        return Ok(());
+    }
+    Err(format!(
+        "frc-igor is written for rustc {pin} but was built against rustc {built_against}. Rebuild it with the toolchain \
+         that rust-toolchain.toml names."
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct Phases {
+    checked: bool,
+    elaborated: bool,
+    runtime: bool,
+}
+
+fn phases() -> Phases {
+    static PHASES: OnceLock<Phases> = OnceLock::new();
+    *PHASES.get_or_init(|| {
+        let wanted = std::env::var("FRC_IGOR_PHASES").unwrap_or_else(|_| "checked,runtime".into());
+        let has = |name| wanted.split(',').any(|part| part.trim() == name);
+        Phases { checked: has("checked"), elaborated: has("elaborated"), runtime: has("runtime") }
+    })
+}
+
+/// Bodies converted while rustc still had them. Later passes consume the originals.
+static EARLY: Mutex<Option<Early>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Early {
+    tables: Tables,
+    checked: rustc_data_structures::fx::FxHashSet<LocalDefId>,
+    promoted: u32,
+}
+
+impl Early {
+    fn checked<'tcx>(&mut self, tcx: TyCtxt<'tcx>, def: LocalDefId, bodies: Bodies<'tcx>) {
+        if self.checked.insert(def) {
+            for body in std::iter::once(&*bodies.0.borrow()).chain(bodies.1.borrow().iter()) {
+                let (record, _) = lower::body(tcx, &mut self.tables, body);
+                self.promoted += u32::from(record.promoted.is_some());
+                self.tables.out.push(&record);
+            }
+        }
+    }
+}
+
+type Bodies<'tcx> = (&'tcx Steal<mir::Body<'tcx>>, &'tcx Steal<rustc_index::IndexVec<mir::Promoted, mir::Body<'tcx>>>);
+
+type Elaborate = for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> &'tcx Steal<mir::Body<'tcx>>;
+static ELABORATE: OnceLock<Elaborate> = OnceLock::new();
+
+/// Stands in for rustc's drop elaboration, which consumes the checked body: converts the body first.
+fn elaborate(tcx: TyCtxt<'_>, def: LocalDefId) -> &Steal<mir::Body<'_>> {
+    let with = |convert: &dyn Fn(&mut Early)| {
+        convert(EARLY.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default());
+    };
+    if phases().checked {
+        let bodies = tcx.mir_promoted(def);
+        with(&|early| with_no_trimmed_paths!(early.checked(tcx, def, bodies)));
+    }
+    let original = ELABORATE.get().expect("set together with this function");
+    let elaborated = original(tcx, def);
+    if phases().elaborated {
+        with(&|early| {
+            let (record, _) = with_no_trimmed_paths!(lower::body(tcx, &mut early.tables, &elaborated.borrow()));
+            early.tables.out.push(&record);
+        });
+    }
+    elaborated
+}
+
+fn override_queries(_: &Session, providers: &mut Providers) {
+    let original = providers.queries.mir_drops_elaborated_and_const_checked;
+    ELABORATE.get_or_init(|| original);
+    providers.queries.mir_drops_elaborated_and_const_checked = elaborate;
+}
+
+#[derive(Default)]
+struct Igor {
+    /// Where the export goes. Absent for runs that only print something.
+    path: Option<PathBuf>,
+    crate_name: String,
+}
+
+impl rustc_driver::Callbacks for Igor {
+    fn config(&mut self, config: &mut interface::Config) {
+        // rustc's own `main` sets this as well. Without it, messages would name every item by its full path.
+        config.opts.trimmed_def_paths = true;
+        let from_file = matches!(config.input, Input::File(_));
+        let Phases { checked, elaborated, runtime } = phases();
+        if !config.opts.prints.is_empty() || !from_file || !(checked || elaborated || runtime) {
+            return;
+        }
+        self.crate_name = match &config.opts.crate_name {
+            Some(name) => name.clone(),
+            None => config.input.filestem().replace('-', "_"),
+        };
+        let extra = &config.opts.cg.extra_filename;
+        let directory = match (&config.output_dir, &config.output_file) {
+            (Some(directory), _) => directory.clone(),
+            (None, Some(file)) => file.parent().map(Path::to_owned).unwrap_or_default(),
+            (None, None) => PathBuf::new(),
+        };
+        self.path = Some(directory.join(format!("{}{extra}.frcx", self.crate_name)));
+        // A query that is answered from an earlier session runs no code, so its body would be missing here.
+        config.opts.incremental = None;
+        config.override_queries = Some(override_queries);
+        config.psess_created = Some(Box::new(|_| watch_errors()));
+    }
+
+    fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if let Some(path) = &self.path
+            && tcx.dcx().has_errors().is_none()
+        {
+            let start = Instant::now();
+            // Short paths are for messages only: rustc stops with an internal error if one is made and none follows.
+            let file = with_no_trimmed_paths!(export(tcx));
+            let len = file.len();
+            write(path, &file);
+            if std::env::var_os("FRC_IGOR_TIME").is_some() {
+                eprintln!("igor: {} {} bytes {} us", self.crate_name, len, start.elapsed().as_micros());
+            }
+        }
+        Compilation::Continue
+    }
+}
+
+fn export(tcx: TyCtxt<'_>) -> Vec<u8> {
+    let mut early = EARLY.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
+    let (mut built, mut constructors) = (0, Vec::new());
+    for def in Collect::local_bodies(tcx) {
+        built += 1;
+        if !phases().checked || early.checked.contains(&def) {
+            continue;
+        }
+        if Collect::is_constructor(tcx, def) {
+            constructors.push(def);
+        } else if tcx.is_trivial_const(def) {
+            // Such as the length of an array. rustc keeps only the value and has no later form of the body.
+            let (record, _) = lower::body(tcx, &mut early.tables, &tcx.mir_built(def).borrow());
+            early.tables.out.push(&record);
+        } else if tcx.mir_promoted(def).0.is_stolen() {
+            early.tables.omit("checked bodies that rustc consumed first", 1);
+        } else {
+            early.checked(tcx, def, tcx.mir_promoted(def));
+        }
+    }
+    let promoted = early.promoted;
+    let mut collect = Collect::new(tcx, early.tables);
+    for def in constructors {
+        // rustc makes these up when needed, in their final form. There is nothing to borrow-check.
+        collect.body(ty::InstanceKind::Item(def.to_def_id()));
+    }
+    let entry =
+        if phases().runtime && tcx.sess.opts.output_types.should_codegen() { collect.instances() } else { None };
+    let externs = collect.externs();
+    let (mut tables, location) = collect.finish();
+
+    let session = tcx.sess;
+    let omitted = std::mem::take(&mut tables.omitted);
+    let omitted = omitted.iter().map(|(what, places)| x::Omitted { what: tables.str(what), places: *places }).collect();
+    let (rustc, commit) = PIN.split_once(' ').expect("the pin names version and commit");
+    let meta = x::Meta {
+        rustc: tables.str(rustc),
+        commit: tables.str(commit.trim_matches(['(', ')'])),
+        crate_name: tables.symbol(tcx.crate_name(LOCAL_CRATE)),
+        crate_types: tcx.crate_types().iter().map(|kind| tables.str(&kind.to_string())).collect(),
+        target: tables.str(session.opts.target_triple.tuple()),
+        pointer_bytes: u32::from(session.target.pointer_width) / 8,
+        opt_level: tables.str(&format!("{:?}", session.opts.optimize)),
+        panic: tables.str(session.panic_strategy().desc()),
+        debug_assertions: session.opts.debug_assertions,
+        overflow_checks: session.overflow_checks(),
+        verdict: x::Verdict::Accepted,
+        built,
+        promoted,
+        externs,
+        entry,
+        location,
+        omitted,
+    };
+    tables.out.push(&meta);
+    let id = tcx.stable_crate_id(LOCAL_CRATE).as_u64();
+    tables.out.finish(id)
+}
+
+/// Writes to a neighbouring name first, so that no reader sees half a file.
+fn write(path: &Path, bytes: &[u8]) {
+    let partial = path.with_extension(format!("frcx-{}", std::process::id()));
+    let result = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+    if let Err(why) = result {
+        eprintln!("frc-igor: cannot write {}: {why}", path.display());
+        std::process::exit(101);
+    }
+}
+
+struct Error {
+    code: Option<String>,
+    message: String,
+    place: Option<(String, u32, u32)>,
+}
+
+static ERRORS: Mutex<Vec<Error>> = Mutex::new(Vec::new());
+
+type Track = fn(DiagInner, &mut dyn FnMut(DiagInner) -> Option<ErrorGuaranteed>) -> Option<ErrorGuaranteed>;
+static TRACK: OnceLock<&'static Track> = OnceLock::new();
+
+/// Records errors on their way to rustc's own output.
+fn watch_errors() {
+    static OURS: Track = |diagnostic, emit| {
+        if diagnostic.is_error() && !matches!(diagnostic.level(), rustc_errors::Level::DelayedBug) {
+            let place = diagnostic.span.primary_span().filter(|span| !span.is_dummy()).and_then(|span| {
+                let map = rustc_span::source_map::get_source_map()?;
+                let at = map.lookup_char_pos(span.lo());
+                Some((at.file.name.prefer_local_unconditionally().to_string(), at.line as u32, at.col.0 as u32 + 1))
+            });
+            let message = diagnostic.messages.iter().map(|(message, _)| match message {
+                rustc_errors::DiagMessage::Str(text) | rustc_errors::DiagMessage::Inline(text) => text.as_ref(),
+            });
+            let error = Error { code: diagnostic.code.map(|code| code.to_string()), message: message.collect(), place };
+            ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push(error);
+        }
+        match TRACK.get() {
+            Some(theirs) => theirs(diagnostic, emit),
+            None => emit(diagnostic),
+        }
+    };
+    TRACK.get_or_init(|| rustc_errors::TRACK_DIAGNOSTIC.swap(&OURS));
+}
+
+fn write_rejection(path: &Path, crate_name: &str) {
+    let mut tables = Tables::default();
+    for error in std::mem::take(&mut *ERRORS.lock().unwrap_or_else(PoisonError::into_inner)) {
+        let record = x::Rejection {
+            code: error.code.map(|code| tables.str(&code)),
+            message: tables.str(&error.message),
+            place: error.place.map(|(file, line, column)| x::Point { file: tables.str(&file), line, column }),
+        };
+        tables.out.push(&record);
+    }
+    let (rustc, commit) = PIN.split_once(' ').expect("the pin names version and commit");
+    let empty = tables.str("");
+    let meta = x::Meta {
+        rustc: tables.str(rustc),
+        commit: tables.str(commit.trim_matches(['(', ')'])),
+        crate_name: tables.str(crate_name),
+        crate_types: Vec::new(),
+        target: empty,
+        pointer_bytes: 0,
+        opt_level: empty,
+        panic: empty,
+        debug_assertions: false,
+        overflow_checks: false,
+        verdict: x::Verdict::Rejected,
+        built: 0,
+        promoted: 0,
+        externs: Vec::new(),
+        entry: None,
+        location: None,
+        omitted: Vec::new(),
+    };
+    tables.out.push(&meta);
+    write(path, &tables.out.finish(0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_compiler_is_refused_by_name() {
+        assert_eq!(check_pin(PIN, PIN), Ok(()));
+        let why = check_pin(PIN, "1.104.0-nightly (0123456789abcdef)").unwrap_err();
+        assert!(why.contains(PIN) && why.contains("1.104.0-nightly (0123456789abcdef)"), "{why}");
+    }
+}

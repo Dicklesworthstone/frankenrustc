@@ -10,7 +10,7 @@
 
 </div>
 
-> **Status: design stage. There is no compiler here yet.** This repository holds the [plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md), the task graph and the [rules for contributors](./AGENTS.md). Every speed below is a target. None has been measured.
+> **Status: there is no compiler here yet.** This repository holds the [plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md), the task graph, the [rules for contributors](./AGENTS.md) and the first working part: Igor, the bridge to `rustc`. Every speed below is a target. None has been measured.
 
 ## The goal
 
@@ -105,7 +105,7 @@ The rung changes how fast a build is, never whether it is right. Every fallback 
 
 | Gate | What you get | State |
 |---|---|---|
-| **G0 Numbers** | Baselines, and seven experiments that could prove the idea wrong cheaply | not started |
+| **G0 Numbers** | Baselines, and seven experiments that could prove the idea wrong cheaply | started: Igor works, the experiments come next |
 | **G1 Complete** | Any Cargo project builds with `frc`. Dev builds use `rustc`'s front end and our back end. Release builds still come from `rustc`. | not started |
 | **G2 Own front end** | frc checks real crates itself, with `rustc` as referee | not started |
 | **G3 Trusted** | The common language is qualified, dev builds and edits meet their targets, and release builds use our optimizer | not started |
@@ -137,6 +137,8 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md`](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md) | The whole design: goals, architecture, verification, gates, risks and what would make us stop |
 | [`AGENTS.md`](./AGENTS.md) | Rules for people and AI agents working here |
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed |
+| [`crates/frc-igor/`](./crates/frc-igor/) | Igor takes `rustc`'s place in a Cargo build and writes down what `rustc` decided about each crate: checked and final bodies, layouts, every function instance and what it calls |
+| [`crates/frc-export/`](./crates/frc-export/) | The format of those files, with a reader that has no dependencies and a program that prints them |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
 | `.beads/` | The task graph, for [beads_rust](https://github.com/Dicklesworthstone/beads_rust) |
 

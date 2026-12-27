@@ -6,10 +6,12 @@ Speed claims appear here only when they were measured against `cargo` with the t
 
 ## [Unreleased]
 
-The project is at the design stage. There is no compiler yet.
+There is no compiler yet.
 
 ### Added
 
+- **Igor**, the bridge to the pinned `rustc` (`crates/frc-igor`). `RUSTC=frc-igor cargo build` works as before and leaves one export per crate: every body as checked and as compiled, types, layouts, constant memory, and each function instance with its symbol, calling convention and resolved callees. For all crates of ripgrep 15.1.0, fd 10.3.0 and hyperfine 1.20.0, bodies, instances, symbols and panic locations agree with what plain `rustc` says. The export adds 4.5% to 5.0% to the instructions `rustc` executes.
+- The export format, its reader, its checks and a program that prints it (`crates/frc-export`).
 - The [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md): goals, architecture, verification, performance rules, gates, risks and open questions.
 - The task graph in `.beads/`, derived from the plan.
 - [Rules for contributors and agents](./AGENTS.md), including the rule to use asupersync wherever it is a logical choice.

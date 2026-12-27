@@ -1,0 +1,1260 @@
+//! Compares exports with what the same rustc says about the same source when it runs without Igor.
+//!
+//! rustc's side comes from its object files, its list of instances (`-Zprint-mono-items`), its MIR text (`--emit=mir`)
+//! and its dump of the bodies the borrow checker reads. None of that passes through Igor.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use frc_export as x;
+use frc_export::Wire;
+use frc_export::text::Printer;
+
+struct Case {
+    name: &'static str,
+    program: &'static str,
+    edition: &'static str,
+    flags: &'static [&'static str],
+    /// For `FRC_IGOR_PHASES`.
+    phases: &'static str,
+    /// Without optimization, LLVM keeps every function it is given.
+    keeps_all: bool,
+}
+
+const DEFAULT: Case =
+    Case { name: "", program: "", edition: "2024", flags: &[], phases: "checked,runtime", keeps_all: true };
+const CASES: [Case; 5] = [
+    Case { name: "shapes", program: "shapes", flags: &["-Cpanic=abort"], ..DEFAULT },
+    Case { name: "constructs", program: "constructs", flags: &["-Cdebug-assertions=on"], ..DEFAULT },
+    Case { name: "optimized", program: "constructs", flags: &["-Copt-level=3"], keeps_all: false, ..DEFAULT },
+    Case { name: "older", program: "older", edition: "2021", phases: "checked,elaborated,runtime", ..DEFAULT },
+    Case { name: "lonely", program: "lonely", ..DEFAULT },
+];
+
+/// The outputs of both compilers for one crate.
+struct Compiled {
+    name: String,
+    /// The folder with rustc's outputs.
+    rustc: PathBuf,
+    /// The name of rustc's outputs without `lib` and ending.
+    file: String,
+    keeps_all: bool,
+    /// Whether this is a crate of a whole project.
+    project: bool,
+    /// What rustc printed with `-Zprint-mono-items`.
+    items: String,
+    export: Vec<u8>,
+}
+
+fn compiled(number: usize) -> &'static Compiled {
+    static DONE: [OnceLock<Compiled>; CASES.len()] = [const { OnceLock::new() }; CASES.len()];
+    DONE[number].get_or_init(|| {
+        let case = &CASES[number];
+        let [rustc, igor] = ["rustc", "igor"].map(|by| scratch(&format!("{}/{by}", case.name)));
+        let args = |out: &Path| {
+            let mut args = vec!["--emit=obj,mir,metadata,llvm-ir".into(), "-Zmir-include-spans=off".into()];
+            args.extend(case.flags.iter().map(|flag| flag.to_string()));
+            args.extend(["--out-dir".into(), out.display().to_string()]);
+            args
+        };
+        let dumps = format!("-Zdump-mir-dir={}", rustc.join("dumps").display());
+        let mut theirs = args(&rustc);
+        theirs.extend(["-Zprint-mono-items".into(), "-Zdump-mir=RemoveUnreferencedLocals".into(), dumps]);
+        let plain = compile(plain_rustc(), case, &theirs);
+        assert!(plain.status.success(), "rustc: {}", String::from_utf8_lossy(&plain.stderr));
+        let items = String::from_utf8(plain.stdout).unwrap();
+        let ours = compile(igor_program(), case, &args(&igor));
+        assert!(ours.status.success(), "igor: {}", String::from_utf8_lossy(&ours.stderr));
+        // Igor must not change what rustc does.
+        for name in [format!("{}.o", case.program), format!("lib{}.rmeta", case.program)] {
+            let same = std::fs::read(rustc.join(&name)).unwrap() == std::fs::read(igor.join(&name)).unwrap();
+            assert!(same, "{}: {name} differs", case.name);
+        }
+        assert_eq!(same_messages(&[plain.stderr, ours.stderr]), Ok(()));
+        let export = std::fs::read(igor.join(format!("{}.frcx", case.program))).unwrap();
+        let (name, file) = (case.name.into(), case.program.into());
+        Compiled { name, rustc, file, keeps_all: case.keeps_all, project: false, items, export }
+    })
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn igor_program() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_frc-igor"))
+}
+
+fn plain_rustc() -> Command {
+    Command::new(std::env::var_os("RUSTC").unwrap_or("rustc".into())) // ubs:ignore - Cargo's own variable
+}
+
+fn compile(mut compiler: Command, case: &Case, args: &[String]) -> Output {
+    compiler.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", case.phases);
+    compiler.arg(format!("tests/programs/{}.rs", case.program)).arg(format!("--edition={}", case.edition));
+    compiler.arg("--crate-type=rlib").args(args).output().unwrap()
+}
+
+impl Compiled {
+    fn export(&self) -> x::Export<'_> {
+        x::Export::open(&self.export).unwrap()
+    }
+
+    /// rustc's text of the final bodies.
+    fn mir(&self) -> String {
+        std::fs::read_to_string(self.rustc.join(format!("{}.mir", self.file))).unwrap()
+    }
+}
+
+type Check = fn(&Compiled) -> Result<String, String>;
+
+/// Runs a check on every case and names the case that fails.
+fn all(check: Check) {
+    for number in 0..CASES.len() {
+        let of = compiled(number);
+        match check(of) {
+            Ok(found) => println!("{}: {found}", of.name),
+            Err(why) => panic!("{}: {why}", of.name),
+        }
+    }
+}
+
+/// The checks themselves are in [`compiled`], so that no other test looks at a case that fails them.
+#[test]
+fn rustc_does_the_same_work_under_igor() {
+    (0..CASES.len()).for_each(|number| _ = compiled(number));
+}
+
+fn same_messages([rustc, igor]: &[Vec<u8>; 2]) -> Result<(), String> {
+    let [rustc, igor] = [rustc, igor].map(|text| String::from_utf8_lossy(text));
+    if rustc == igor { Ok(()) } else { Err(format!("messages differ\nrustc:\n{rustc}\nigor:\n{igor}")) }
+}
+
+#[test]
+fn exports_are_valid_and_complete() {
+    all(complete);
+}
+
+fn complete(of: &Compiled) -> Result<String, String> {
+    let export = of.export();
+    export.check().map_err(|fault| fault.to_string())?;
+    let meta = export.meta().unwrap();
+    let version = String::from_utf8(plain_rustc().arg("-vV").output().unwrap().stdout).unwrap();
+    let commit = export.str(meta.commit).unwrap();
+    if !version.contains(&format!("commit-hash: {commit}")) {
+        return Err(format!("the export names commit {commit}, but this is {version}"));
+    }
+    let expected = ["user type annotations", "debug information of removed statements"];
+    let omitted = meta.omitted.iter().map(|omitted| export.str(omitted.what).unwrap());
+    let surprises: Vec<_> = omitted.filter(|what| !expected.contains(what)).collect();
+    if !surprises.is_empty() {
+        return Err(format!("not exported: {surprises:?}"));
+    }
+
+    // As many bodies as rustc writes. It lists the version of a `const fn` for constant evaluation separately.
+    let (mut plain, mut promoted, mut skip) = (0, 0, false);
+    for line in of.mir().lines() {
+        if line == "// MIR FOR CTFE" {
+            skip = true;
+        } else if let Some(name) = body_name(line) {
+            match name.contains("promoted[") {
+                true => promoted += 1,
+                false if skip => skip = false,
+                false => plain += 1,
+            }
+        }
+    }
+    let mut checked = [0, 0];
+    for body in export.table::<x::Body>().iter().map(Result::unwrap) {
+        // rustc checks the body of a `global_asm!` item but does not count it.
+        let counted = !x::text::code(&export, &body.code).unwrap().contains("{global_asm#");
+        if counted && body.phase == x::Phase::Checked || constructs(&export, &body) {
+            checked[usize::from(body.promoted.is_some())] += 1;
+        }
+    }
+    let found = [meta.built, meta.promoted];
+    if [plain, promoted] != checked || checked != found {
+        return Err(format!("rustc built {plain} + {promoted} bodies, the file has {checked:?} and says {found:?}"));
+    }
+    Ok(format!("{plain} bodies and {promoted} promoted constants"))
+}
+
+#[test]
+fn instances_are_those_of_rustc() {
+    all(instances);
+}
+
+fn instances(of: &Compiled) -> Result<String, String> {
+    let export = of.export();
+    // Codegen unit, kind of item and linkage, with the number of items.
+    let mut theirs = BTreeMap::new();
+    for line in of.items.lines() {
+        let item = line.strip_prefix("MONO_ITEM ").ok_or(format!("unexpected line {line}"))?;
+        let (name, units) = item.rsplit_once(" @@").ok_or(format!("unexpected line {line}"))?;
+        let kind = name.split(' ').next().unwrap();
+        for unit in units.split_whitespace() {
+            *theirs.entry(format!("{kind} {unit}")).or_insert(0) += 1;
+        }
+    }
+    let mut ours = BTreeMap::new();
+    let (mut functions, mut statics, mut vanishing) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for unit in export.table::<x::Unit>().iter().map(Result::unwrap) {
+        for item in &unit.items {
+            let kind = match item.item {
+                x::Item::Fn { inst } => {
+                    let instance = export.table::<x::Instance>().get(inst.0).unwrap();
+                    let symbol = export.str(instance.symbol.unwrap()).unwrap().to_owned();
+                    if instance.attributes.inline == x::Inline::Always && item.linkage == x::Linkage::Internal {
+                        // LLVM inlines and drops these even without optimization.
+                        vanishing.insert(symbol.clone());
+                    }
+                    functions.insert(symbol);
+                    "fn"
+                }
+                x::Item::Static { def } => {
+                    let mut all = export.table::<x::Static>().iter().map(Result::unwrap);
+                    let found = all.find(|found| found.def == def).ok_or("a static has no record")?;
+                    statics.insert(export.str(found.symbol).unwrap().to_owned());
+                    "static"
+                }
+                x::Item::Asm { .. } => "global_asm",
+            };
+            let linkage = match item.linkage {
+                x::Linkage::External => "External",
+                x::Linkage::AvailableExternally => "Available",
+                x::Linkage::LinkOnceAny => "OnceAny",
+                x::Linkage::LinkOnceOdr => "OnceODR",
+                x::Linkage::WeakAny => "WeakAny",
+                x::Linkage::WeakOdr => "WeakODR",
+                x::Linkage::Internal => "Internal",
+                x::Linkage::ExternalWeak => "ExternalWeak",
+            };
+            let unit = export.str(unit.name).unwrap();
+            *ours.entry(format!("{kind} {unit}[{linkage}]")).or_insert(0) += 1;
+        }
+    }
+    if ours != theirs {
+        return Err(format!("units differ\n  rustc: {theirs:?}\n  export: {ours:?}"));
+    }
+    let here = export.table::<x::Instance>().iter().filter(|one| one.as_ref().unwrap().here).count();
+    if here != functions.len() {
+        return Err(format!("{here} instances are marked as generated here, {} are in units", functions.len()));
+    }
+
+    let found = format!("{} functions and {} statics", functions.len(), statics.len());
+    let objects = [format!("{}.o", of.file), format!("lib{}.rlib", of.file)].map(|name| of.rustc.join(name));
+    let Some(object) = objects.iter().find(|path| path.exists()) else {
+        return Ok(format!("{found}, only counted: a linked file does not say which objects it was made of"));
+    };
+    let (mut code, data) = symbols(object);
+    // LLVM's back end writes a function for this intrinsic. rustc does not list it either.
+    let catches = |one: &x::Instance| x::text::code(&export, &one.code).unwrap().ends_with("intrinsics::catch_unwind");
+    if export.table::<x::Instance>().iter().any(|one| catches(&one.unwrap())) {
+        code.remove("__rust_try");
+    }
+    let missing: Vec<_> = code.difference(&functions).collect();
+    if !missing.is_empty() {
+        return Err(format!("functions in the object file but not in the export: {missing:?}"));
+    }
+    if of.keeps_all {
+        let extra = functions.difference(&code).filter(|name| !vanishing.contains(*name));
+        let extra: Vec<_> = extra.chain(statics.difference(&data)).collect();
+        if !extra.is_empty() {
+            return Err(format!("in the export but not in the object file: {extra:?}"));
+        }
+    }
+    Ok(format!("{found}, {} functions in the object file", code.len()))
+}
+
+/// The names of functions and of data that an object file or library defines, without the assembler's own labels.
+fn symbols(object: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let ask = |args: &[&str]| String::from_utf8(plain_rustc().args(args).output().unwrap().stdout).unwrap();
+    let version = ask(&["-vV"]);
+    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+    let nm = PathBuf::from(ask(&["--print=sysroot"]).trim()).join(format!("lib/rustlib/{host}/bin/llvm-nm"));
+    let output = Command::new(nm).args(["--defined-only", "--format=posix"]).arg(object).output().unwrap();
+    assert!(output.status.success(), "llvm-nm: {}", String::from_utf8_lossy(&output.stderr));
+    let (mut code, mut data) = (BTreeSet::new(), BTreeSet::new());
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        // A line without a kind names the next member of a library.
+        let mut fields = line.split(' ');
+        let (Some(name), Some(kind)) = (fields.next(), fields.next()) else { continue };
+        let name = if cfg!(target_os = "macos") { name.strip_prefix('_').unwrap_or("") } else { name };
+        if !name.is_empty() {
+            if matches!(kind, "T" | "t" | "W") { &mut code } else { &mut data }.insert(name.to_owned());
+        }
+    }
+    (code, data)
+}
+
+/// An instance made for concrete types, or by the compiler, exists because something refers to it. If a link led to the
+/// wrong function, the right one would be left without a reason.
+#[test]
+fn every_instance_has_a_reason() {
+    all(reasons);
+}
+
+fn reasons(of: &Compiled) -> Result<String, String> {
+    let export = of.export();
+    let instances: Vec<_> = export.table::<x::Instance>().iter().map(Result::unwrap).collect();
+    let mut reasons = HashSet::new();
+    let mut note = |space, id| {
+        if space == x::Space::Inst {
+            reasons.insert(id);
+        }
+    };
+    for instance in &instances {
+        instance.filled.walk(&mut note);
+        instance.behind.walk(&mut note);
+    }
+    export.table::<x::Alloc>().iter().for_each(|alloc| alloc.unwrap().walk(&mut note));
+    export.meta().unwrap().entry.walk(&mut note);
+    // rustc makes drop glue for these although nothing calls it.
+    let statics: HashSet<_> = export.table::<x::Static>().iter().filter_map(|of| of.unwrap().ty).collect();
+    let object = |ty: x::TyId| matches!(export.table::<x::Type>().get(ty.0), Ok(x::Type::Dyn { .. }));
+    let (mut found, mut idle, mut wrong) = (0, 0, Vec::new());
+    for (id, instance) in (0..).zip(&instances) {
+        let made = !matches!(instance.code, x::Code::Item { .. })
+            || instance.args.iter().any(|arg| !matches!(arg, x::Arg::Region { .. }));
+        if !instance.here || !made {
+            continue;
+        }
+        match instance.code {
+            _ if reasons.contains(&id) => found += 1,
+            x::Code::DropGlue { ty: Some(ty), .. } if statics.contains(&ty) || object(ty) => idle += 1,
+            _ => wrong.push(x::text::instance(&export, x::InstId(id)).unwrap()),
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(format!("nothing refers to {} instances: {wrong:?}", wrong.len()));
+    }
+    Ok(format!("{found} instances have a reason, {idle} are glue that nothing calls"))
+}
+
+#[test]
+fn every_field_has_an_offset() {
+    all(places);
+}
+
+fn places(of: &Compiled) -> Result<String, String> {
+    x::places::check(&of.export()).map(|places| format!("{places} places"))
+}
+
+#[test]
+fn calls_come_from_the_same_places() {
+    all(locations);
+}
+
+/// Compares what panics report as their place with the constants in the code that rustc gives to LLVM.
+fn locations(of: &Compiled) -> Result<String, String> {
+    let Ok(code) = std::fs::read(of.rustc.join(format!("{}.ll", of.file))) else { return Ok("no LLVM code".into()) };
+    let (mut strings, mut constants) = (HashMap::new(), Vec::new());
+    for line in String::from_utf8_lossy(&code).lines().filter(|line| line.starts_with('@')) {
+        let Some((name, value)) = line.split_once(" = ") else { continue };
+        if let Some((_, value)) = value.split_once("<{ ptr, [16 x i8] }> <{ ptr ") {
+            let (file, rest) = value.split_once(", [16 x i8] c\"").ok_or_else(|| format!("unexpected: {line}"))?;
+            constants.push((file.to_owned(), unescape(rest)));
+        } else if let Some((_, value)) = value.split_once(" x i8] c\"") {
+            strings.insert(name.to_owned(), unescape(value));
+        }
+    }
+    let number = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+    // The name of the file ends with a zero that its length does not count. That tells these from other constants.
+    let location = |name: &[u8], rest: &[u8]| {
+        let name = name.strip_suffix(&[0])?;
+        let counted = rest[..8] == (name.len() as u64).to_le_bytes();
+        counted.then(|| (String::from_utf8_lossy(name).into_owned(), number(&rest[8..12]), number(&rest[12..])))
+    };
+    let known = constants.iter().filter_map(|(file, rest)| location(strings.get(file)?, rest));
+    let theirs: BTreeSet<_> = known.collect();
+
+    let export = of.export();
+    // rustc leaves out an assertion that it sees cannot fail, such as that 2 is not 0 in a division by 2.
+    let mut asserted = HashSet::new();
+    for body in export.table::<x::Body>().iter().map(Result::unwrap) {
+        let ends = body.blocks.iter().map(|block| &block.end);
+        asserted.extend(ends.filter(|end| matches!(end.kind, x::TerminatorKind::Assert { .. })).map(|end| end.span));
+    }
+    let (mut ours, mut optional) = (BTreeSet::new(), BTreeSet::new());
+    for caller in export.table::<x::Caller>().iter().map(Result::unwrap) {
+        let place = (export.str(caller.at.file).unwrap().to_owned(), caller.at.line, caller.at.column);
+        if asserted.contains(&caller.span) {
+            optional.insert(place.clone());
+        }
+        ours.insert(place);
+    }
+    // While rustc generates code, it also skips what follows a condition that turns out to be constant. The programs here
+    // have no such code, whole projects do.
+    let extra: Vec<_> = ours.difference(&theirs).filter(|place| !optional.contains(place)).collect();
+    if of.keeps_all && !of.project && !extra.is_empty() {
+        return Err(format!("only the export has calls from {extra:?}"));
+    }
+    let calls = ours.len();
+    // Constants can hold locations as well.
+    let allocs: Vec<_> = export.table::<x::Alloc>().iter().map(Result::unwrap).collect();
+    for alloc in &allocs {
+        if let x::Alloc::Memory { data, pointers, .. } = alloc
+            && let ([pointer], bytes) = (&pointers[..], export.bytes(*data).unwrap())
+            && let (0, 24, Some(x::Alloc::Memory { data: name, .. })) =
+                (pointer.at, bytes.len(), allocs.get(pointer.to.index()))
+        {
+            ours.extend(location(export.bytes(*name).unwrap(), &bytes[8..]));
+        }
+    }
+    let missing: Vec<_> = theirs.difference(&ours).collect();
+    if !missing.is_empty() {
+        return Err(format!("the export lacks calls from {missing:?}"));
+    }
+    Ok(format!("{calls} places of calls, {} in rustc's code", theirs.len()))
+}
+
+/// The bytes of a string in LLVM's notation, up to the closing quote.
+fn unescape(text: &str) -> Vec<u8> {
+    let (mut out, mut rest) = (Vec::new(), text.as_bytes());
+    while let [first, tail @ ..] = rest {
+        rest = match (first, tail) {
+            (b'"', _) => break,
+            (b'\\', [b'\\', tail @ ..]) => {
+                out.push(b'\\');
+                tail
+            }
+            (b'\\', [high, low, tail @ ..]) => {
+                let digits = [*high, *low];
+                out.push(u8::from_str_radix(std::str::from_utf8(&digits).unwrap(), 16).unwrap());
+                tail
+            }
+            _ => {
+                out.push(*first);
+                tail
+            }
+        };
+    }
+    out
+}
+
+#[test]
+fn bodies_say_the_same() {
+    all(bodies);
+}
+
+fn bodies(of: &Compiled) -> Result<String, String> {
+    let mut found = Vec::new();
+    let generates = of.export().table::<x::Instance>().iter().any(|instance| instance.unwrap().here);
+    for (phase, ours, theirs) in texts(of) {
+        if ours.is_empty() && (generates || phase == x::Phase::Checked) {
+            return Err(format!("no body of phase {phase:?}"));
+        }
+        compare(&ours, &theirs).map_err(|why| format!("{phase:?}: {why}"))?;
+        found.push(format!("{} {phase:?}", ours.len()));
+    }
+    Ok(format!("bodies with the same text: {}", found.join(", ")))
+}
+
+/// For each phase that rustc printed: our text of each body, and rustc's text of all of them.
+fn texts(of: &Compiled) -> Vec<(x::Phase, Vec<String>, String)> {
+    let last = of.mir();
+    let mut out = Vec::new();
+    if let Ok(dumps) = std::fs::read_dir(of.rustc.join("dumps")) {
+        // Constants that are only a number have no dump. The final text gives their value.
+        let numbers = last.lines().filter(|line| line.starts_with("const ") && line.ends_with(';'));
+        let mut early: String = numbers.map(|line| format!("{line}\n")).collect();
+        for file in dumps {
+            let path = file.unwrap().path();
+            let name = path.to_string_lossy();
+            // The same pass runs again later. This is the run after which the borrow checker reads the body.
+            if name.contains(".1-1-") && name.ends_with(".RemoveUnreferencedLocals.after.mir") {
+                early += &std::fs::read_to_string(&path).unwrap();
+            }
+        }
+        out.push((x::Phase::Checked, printed(&of.export(), x::Phase::Checked), early));
+    }
+    out.push((x::Phase::Runtime, printed(&of.export(), x::Phase::Runtime), last));
+    out
+}
+
+/// Whether this is the constructor of a struct or variant of this crate. rustc has only the final form of these.
+fn constructs(export: &x::Export<'_>, body: &x::Body) -> bool {
+    let x::Code::Item { def } = body.code else { return false };
+    let def = export.table::<x::Def>().get(def.0).unwrap();
+    def.local && export.str(def.kind).unwrap().starts_with("tuple ")
+}
+
+/// The bodies of this crate's own functions in one phase, as text.
+fn printed(export: &x::Export<'_>, phase: x::Phase) -> Vec<String> {
+    let mut out = Vec::new();
+    for (id, body) in (0..).zip(export.table::<x::Body>().iter().map(Result::unwrap)) {
+        let x::Code::Item { def } = body.code else { continue };
+        let def = export.table::<x::Def>().get(def.0).unwrap();
+        // rustc lists promoted constants after optimization only.
+        if def.local && body.phase == phase && body.promoted.is_none() {
+            out.push(Printer::generic(*export, x::BodyId(id)).unwrap().print().unwrap());
+        }
+    }
+    out
+}
+
+/// Fails unless rustc's text has a body with the same name and contents for each of ours.
+fn compare(ours: &[String], theirs: &str) -> Result<(), String> {
+    let theirs = parse(theirs);
+    for text in ours {
+        let [body] = &parse(text)[..] else { return Err(format!("not one body:\n{text}")) };
+        let named: Vec<_> = theirs.iter().filter(|other| other.name == body.name).collect();
+        let same = |other: &&Parsed| other.lines.iter().zip(&body.lines).take_while(|(a, b)| a.0 == b.0).count();
+        if named.iter().any(|other| other.lines.len() == body.lines.len() && same(other) == body.lines.len()) {
+            continue;
+        }
+        let Some(nearest) = named.iter().copied().max_by_key(same) else {
+            return Err(format!("rustc has no body named {}", body.name));
+        };
+        let at = same(&nearest);
+        return Err(format!(
+            "{} differs in line {at}\n  rustc:  {:?}\n  export: {:?}",
+            body.name,
+            nearest.lines.get(at),
+            body.lines.get(at)
+        ));
+    }
+    Ok(())
+}
+
+struct Parsed {
+    name: String,
+    /// Declarations and variables, sorted, then the blocks in order.
+    lines: Vec<Line>,
+}
+
+/// What [`tokens`] keeps of a line, which is what counts, and the line itself for messages.
+type Line = (Vec<String>, String);
+
+fn parse(text: &str) -> Vec<Parsed> {
+    let mut out: Vec<Parsed> = Vec::new();
+    let (mut inside, mut comment, mut layout) = (false, false, false);
+    let mut declared = Vec::new();
+    let mut blocks = Vec::new();
+    let finish = |declared: &mut Vec<Line>, blocks: &mut Vec<Line>, out: &mut Vec<Parsed>| {
+        if let Some(last) = out.last_mut()
+            && last.lines.is_empty()
+        {
+            declared.sort();
+            last.lines.append(declared);
+            last.lines.append(blocks);
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // rustc prints the layout of a coroutine inside its body. `every_field_has_an_offset` looks at ours.
+        if comment || trimmed.starts_with("/*") {
+            comment = !trimmed.ends_with("*/");
+        } else if layout || trimmed == "coroutine layout {" {
+            layout = line != "    }";
+        } else if trimmed.starts_with("coroutine debug ") {
+            // The same variable follows as a field of the coroutine.
+        } else if line.starts_with("yields ") || trimmed == "{" {
+            // The first line of a coroutine's body goes on here.
+        } else if !line.starts_with(' ') && !line.is_empty() {
+            if let Some(name) = body_name(line) {
+                finish(&mut declared, &mut blocks, &mut out);
+                out.push(Parsed { name, lines: Vec::new() });
+                inside = true;
+                // rustc declares arguments here, an export on lines of their own.
+                let arguments = (1..).map(|n| format!("_{n}")).take_while(|n| line.contains(&format!("{n}: ")));
+                declared.extend(arguments.map(|n| (vec![format!("let {n}")], line.into())));
+                if let Some((_, value)) = line.split_once(" = const ") {
+                    // A constant that is only a number. Its body assigns the number and returns.
+                    declared.push((vec!["let mut _0".into()], line.into()));
+                    let assign = format!("_0 = const {value}");
+                    blocks.extend(["bb0", "return"].map(|text| (vec![text.into()], line.into())));
+                    blocks.insert(1, (tokens(&assign), line.into()));
+                }
+            } else if line != "}" {
+                // The contents of constant memory follow the bodies that use it.
+                inside = false;
+            }
+        } else if !inside || trimmed.is_empty() || trimmed == "}" || trimmed.starts_with("scope ") {
+        } else if trimmed.starts_with("let ") {
+            let mut name = trimmed.split(':').next().unwrap().to_owned();
+            if trimmed.ends_with("// argument") {
+                name = name.replace("let mut ", "let ");
+            }
+            declared.push((vec![name], trimmed.into()));
+        } else if let Some(variable) = trimmed.strip_prefix("debug ") {
+            let (name, value) = variable.split_once(" => ").unwrap_or((variable, ""));
+            let mut kept = vec![format!("debug {}", name.split(':').next().unwrap())];
+            kept.extend(tokens(value));
+            declared.push((kept, trimmed.into()));
+        } else if trimmed.starts_with("bb") && !trimmed.contains(" = ") {
+            blocks.push((vec![trimmed.split(':').next().unwrap().to_owned()], trimmed.into()));
+        } else if let Some((target, name, arguments)) = call(trimmed) {
+            let mut kept = tokens(target);
+            // rustc prefers the name of a public re-export: `pub use intrinsics::ub_checks as check_library_ub`.
+            kept.push(format!("call {}", if name == "check_library_ub" { "ub_checks" } else { name }));
+            kept.extend(tokens(arguments));
+            blocks.push((kept, trimmed.into()));
+        } else {
+            blocks.push((tokens(trimmed), trimmed.into()));
+        }
+    }
+    finish(&mut declared, &mut blocks, &mut out);
+    out
+}
+
+/// The last part of the path in the first line of a body, or nothing if the line does not start one.
+fn body_name(line: &str) -> Option<String> {
+    let kinds = ["fn ", "const ", "static mut ", "static "];
+    // Constants inside functions come without a word in front.
+    let bare = !line.starts_with(' ') && line.ends_with(" = {");
+    let path = kinds.iter().find_map(|kind| line.strip_prefix(kind)).or(bare.then_some(line))?;
+    Some(last_name(path).0.to_owned())
+}
+
+/// Splits the call of a function that is known by name: what stands before it, the name, and what follows it.
+fn call(line: &str) -> Option<(&str, &str, &str)> {
+    // An arrow can also belong to a type, as in `dyn Fn() -> u8`.
+    let continues = |(_, to): (&str, &str)| ["[", "bb", "unwind "].iter().any(|start| to.starts_with(start));
+    let start = match line.strip_prefix("tailcall ") {
+        Some(_) => "tailcall ".len(),
+        None if line.rsplit_once(" -> ").is_some_and(continues) => line.find(" = ")? + " = ".len(),
+        None => return None,
+    };
+    let path = line[start..].strip_prefix("const fn ").unwrap_or(&line[start..]);
+    let (name, rest) = last_name(path);
+    let named = rest.starts_with('(') && !["", "yield"].contains(&name);
+    named.then_some((&line[..start], name, rest))
+}
+
+/// The last name in the path at the start of a text, without generic arguments, and what follows the path.
+fn last_name(path: &str) -> (&str, &str) {
+    let bytes = path.as_bytes();
+    let (mut depth, mut starts, mut end) = (0, vec![0], path.len());
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' | b'{' | b'[' => depth += 1,
+            b'>' if at > 0 && bytes[at - 1] == b'-' => {}
+            b'>' | b'}' | b']' => depth -= 1,
+            b':' if depth == 0 && bytes.get(at + 1) == Some(&b':') => starts.push(at + 2),
+            b':' if depth == 0 && at > 0 && bytes[at - 1] == b':' => {}
+            b'(' | b':' | b' ' if depth == 0 => {
+                end = at;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let rest = &path[end..];
+    // The generic arguments of a function stand after its name, like a name of their own: `next::<u8>`.
+    while starts.len() > 1 && path[starts[starts.len() - 1]..].starts_with('<') {
+        end = starts.pop().unwrap() - 2;
+    }
+    let last = starts.pop().unwrap();
+    // A promoted constant goes by the name of its function as well.
+    let start = if path[last..].starts_with("promoted[") { starts.pop().unwrap_or(last) } else { last };
+    (&path[start..end], rest)
+}
+
+const WORDS: &[&str] = &[
+    // Statements and values.
+    "FakeRead",
+    "ForMatchGuard",
+    "ForMatchedPlace",
+    "ForGuardBinding",
+    "ForLet",
+    "ForIndex",
+    "StorageLive",
+    "StorageDead",
+    "StorageAlloc",
+    "PlaceMention",
+    "AscribeUserType",
+    "assume",
+    "copy_nonoverlapping",
+    "ConstEvalCounter",
+    "nop",
+    "BackwardIncompatibleDropHint",
+    "discriminant",
+    "deref_copy",
+    "copy",
+    "move",
+    "no_retag",
+    "UbChecks",
+    "ContractChecks",
+    "OverflowChecks",
+    "shallow",
+    "reborrow",
+    "coerce",
+    "wrap_binder",
+    "unwrap_binder",
+    "maybe_dangling",
+    "view",
+    // Casts.
+    "PointerExposeProvenance",
+    "PointerWithExposedProvenance",
+    "ReifyFnPointer",
+    "UnsafeFnPointer",
+    "ClosureFnPointer",
+    "MutToConstPointer",
+    "ArrayToPointer",
+    "Unsize",
+    "IntToInt",
+    "FloatToInt",
+    "FloatToFloat",
+    "IntToFloat",
+    "PtrToPtr",
+    "FnPtrToPtr",
+    "Transmute",
+    "BoxDerefTransmute",
+    "Subtype",
+    // Operators.
+    "Add",
+    "AddUnchecked",
+    "AddWithOverflow",
+    "Sub",
+    "SubUnchecked",
+    "SubWithOverflow",
+    "Mul",
+    "MulUnchecked",
+    "MulWithOverflow",
+    "Div",
+    "Rem",
+    "BitXor",
+    "BitAnd",
+    "BitOr",
+    "Shl",
+    "ShlUnchecked",
+    "Shr",
+    "ShrUnchecked",
+    "Eq",
+    "Lt",
+    "Le",
+    "Ne",
+    "Ge",
+    "Gt",
+    "Cmp",
+    "Offset",
+    "Not",
+    "Neg",
+    "PtrMetadata",
+    // Terminators.
+    "goto",
+    "switchInt",
+    "resume",
+    "terminate",
+    "abi",
+    "cleanup",
+    "return",
+    "unreachable",
+    "drop",
+    "tailcall",
+    "assert",
+    "yield",
+    "coroutine_drop",
+    "falseEdge",
+    "falseUnwind",
+    "unwind",
+    "continue",
+    "asm",
+    "in",
+    "out",
+    "lateout",
+    "inout",
+    "inlateout",
+    "sym_fn",
+    "sym_static",
+    "label",
+];
+
+const INTEGERS: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+
+/// The number that rustc writes as `i32::MIN` or `u8::MAX`.
+fn limit(ty: &str, which: &str) -> Option<String> {
+    let bits = match ty.get(1..)? {
+        "size" => usize::BITS,
+        digits => digits.parse().ok()?,
+    };
+    let half = 1u128 << (bits - 1);
+    let value = match (&ty[..1], which) {
+        ("u", "MAX") => (half - 1 + half).to_string(),
+        ("i", "MAX") => (half - 1).to_string(),
+        ("i", "MIN") => format!("-{half}"),
+        _ => return None,
+    };
+    Some(format!("{value}_{ty}"))
+}
+
+/// Reduces a line of MIR to what both printers spell alike: locals, fields, indices, blocks with the names of their
+/// edges, operators, kinds of operands and borrows, and whole numbers. Types, paths and quoted text are left out.
+fn tokens(line: &str) -> Vec<String> {
+    let text: Vec<char> = line.chars().collect();
+    let at = |index: usize| text.get(index).copied().unwrap_or(' ');
+    let before = |index: usize, what: &str| {
+        let what: Vec<char> = what.chars().collect();
+        text[..index].ends_with(&what)
+    };
+    let word_from = |start: usize| -> String {
+        text[start.min(text.len())..].iter().take_while(|c| c.is_alphanumeric() || **c == '_').collect()
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut after_place = false;
+    while i < text.len() {
+        let (c, next) = (text[i], at(i + 1));
+        let place = std::mem::replace(&mut after_place, false);
+        if c == '/' && next == '/' {
+            break;
+        } else if c == '/' && next == '*' {
+            while i < text.len() && !(at(i) == '*' && at(i + 1) == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '"' {
+            i += 1;
+            while i < text.len() && text[i] != '"' {
+                i += if text[i] == '\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if c == '\'' && (next == '\\' || at(i + 2) == '\'') {
+            i += 2;
+            while i < text.len() && text[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_alphabetic() || c == '_' {
+            let word = word_from(i);
+            let end = i + word.chars().count();
+            let digits = |prefix: &str| {
+                word.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            };
+            let previous = if i == 0 { ' ' } else { text[i - 1] };
+            if digits("_") {
+                out.push(word);
+                after_place = true;
+            } else if digits("bb") {
+                // The name of the edge stands before the block.
+                let mut start = i;
+                if before(i, ": ") {
+                    start = i - 2;
+                    while start > 0 && (text[start - 1].is_alphanumeric() || text[start - 1] == '_') {
+                        start -= 1;
+                    }
+                }
+                out.push(text[start..end].iter().collect());
+            } else if before(i, " = &") && line.find(" = ") == Some(i - 4) {
+                out.push(format!("&{word}"));
+                if word == "raw" {
+                    out.push(word_from(end + 1));
+                }
+            } else if word == "const" && ["true", "false"].contains(&word_from(end + 1).as_str()) {
+                out.push(word_from(end + 1));
+            } else if before(i, "const ") && (at(end), at(end + 1)) == (':', ':') {
+                out.extend(limit(&word, &word_from(end + 2)));
+            } else if WORDS.contains(&word.as_str())
+                && !matches!(previous, ':' | '.' | '<' | '@' | '#' | '&')
+                && !before(i, "as ")
+                && !matches!(at(end), ':' | '<' | '>')
+                // A type with the name of an operator: `Gt { spans: move _2 }`, here `Gt variant#0 { move _2 }`.
+                && !(at(end) == ' ' && (at(end + 1) == '{' || word_from(end + 1) == "variant"))
+            {
+                out.push(word);
+            }
+            i = end;
+        } else if c.is_ascii_digit() {
+            let number = word_from(i);
+            let end = i + number.chars().count();
+            let whole = number.split_once('_').is_some_and(|(_, suffix)| INTEGERS.contains(&suffix));
+            if whole && (before(i, "const ") || before(i, "const -")) {
+                out.push(if before(i, "-") { format!("-{number}") } else { number });
+            }
+            i = end;
+        } else if c == '.' && next.is_ascii_digit() && (place || matches!(at(i.wrapping_sub(1)), ')' | ']')) {
+            let field = word_from(i + 1);
+            i += 1 + field.chars().count();
+            out.push(format!(".{field}"));
+        } else if c == '[' && next != '_' && (place || matches!(at(i.wrapping_sub(1)), ')' | ']')) {
+            let index: String = text[i..].iter().take_while(|c| **c != ']').collect();
+            i += index.chars().count();
+            out.push(index);
+        } else {
+            if c == '!' && ["copy", "move", "const"].contains(&word_from(i + 1).as_str()) {
+                out.push("!".into());
+            }
+            after_place = place && c == ']';
+            i += 1;
+        }
+    }
+    if line.starts_with("discriminant(") {
+        out.extend(line.rsplit(' ').next().map(|variant| variant.trim_end_matches(';').to_owned()));
+    }
+    out
+}
+
+/// The comparison of bodies is worth something only if it notices small mistakes.
+#[test]
+fn the_comparison_notices_mistakes() {
+    let texts = texts(compiled(1));
+    let edits = [
+        ("move _", "copy _"),
+        ("_2", "_1"),
+        ("AddWithOverflow", "SubWithOverflow"),
+        ("= BitAnd(", "= BitOr("),
+        ("[_", "[_9"),
+        ("return: bb1", "return: bb2"),
+        ("unwind continue", "unwind unreachable"),
+        ("0: bb", "1: bb"),
+        (".0: ", ".1: "),
+        ("[0 of 2]", "[1 of 2]"),
+        ("= &mut ", "= &"),
+        ("&raw const", "&raw mut"),
+        ("Transmute", "PtrToPtr"),
+        ("assert(!", "assert("),
+        ("const 3_u32", "const 4_u32"),
+        ("const true", "const false"),
+        ("return;", "unreachable;"),
+        ("let mut _0", "let _0"),
+        ("StorageDead(", "StorageLive("),
+        ("FakeRead(ForLet", "FakeRead(ForIndex"),
+        ("= &fake ", "= &"),
+        ("real: bb", "imaginary: bb"),
+        ("maybe_panics(", "stops_unwinding("),
+        ("::unchecked_add::<", "::unchecked_sub::<"),
+    ];
+    let mut wrong = Vec::new();
+    for (from, to) in edits {
+        let mut all = texts.iter().flat_map(|(_, ours, theirs)| ours.iter().map(move |text| (text, theirs)));
+        let Some((text, theirs)) = all.find(|(text, _)| text.contains(from)) else {
+            wrong.push(format!("no body contains {from:?}"));
+            continue;
+        };
+        if let Err(why) = compare(std::slice::from_ref(text), theirs) {
+            wrong.push(format!("differs before {from:?} is changed: {why}"));
+        } else if compare(&[text.replacen(from, to, 1)], theirs).is_ok() {
+            wrong.push(format!("nobody noticed {from:?} become {to:?} in\n{text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Constructs that no program here brings about, with the reason. The test also fails if one of them does occur.
+#[rustfmt::skip]
+const ABSENT: &[(&str, &str, &str)] = &[
+    ("StatementKind", "Coverage", "needs instrumentation, and its data is reported as not exported"),
+    ("StatementKind", "ConstEvalCounter", "only in bodies for constant evaluation, which are not exported"),
+    ("StatementKind", "Nop", "rustc removes these before the end of each phase"),
+    ("Projection", "OpaqueCast", "matches on a hidden type where it is defined, which is unstable"),
+    ("Projection", "PhantomDeref", "types that need it crash the borrow checker of the pin"),
+    ("Projection", "MaybeDangling", "no pass of the pin creates it"),
+    ("Projection", "View", "rustc does not finish compiling view types yet"),
+    ("Rvalue", "CopyForDeref", "rustc creates and removes these within one query, so no driver sees them"),
+    ("RuntimeCheck", "Contracts", "the library of the pin has no function that asks for it"),
+    ("Assertion", "ResumedAfterDrop", "needs asynchronous drop, which is unstable"),
+];
+
+/// The tests of `frc-export` damage every word of a small file. This damages some words of a real one.
+#[test]
+fn a_damaged_export_is_refused_or_read() {
+    let of = compiled(1);
+    let words = of.export.len() / 4;
+    let refused = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let refused = &refused;
+            scope.spawn(move || {
+                let mut file = of.export.clone();
+                for sample in (worker..1200).step_by(4) {
+                    let at = sample * words / 1200 * 4;
+                    let old: [u8; 4] = file[at..at + 4].try_into().unwrap();
+                    let new = [0, 1, 0x7fff_ffff, u32::MAX][sample / 4 % 4];
+                    file[at..at + 4].copy_from_slice(&u32::to_le_bytes(new));
+                    let accepted = x::Export::open(&file).is_ok_and(|export| {
+                        for id in 0..export.table::<x::Body>().len() {
+                            _ = Printer::generic(export, x::BodyId(id)).and_then(|body| body.print());
+                        }
+                        export.check().is_ok() && x::places::check(&export).is_ok()
+                    });
+                    refused.fetch_add(usize::from(!accepted), Ordering::Relaxed);
+                    file[at..at + 4].copy_from_slice(&old);
+                }
+            });
+        }
+    });
+    // Many words are free, such as positions in the source.
+    assert!(refused.into_inner() > 200);
+}
+
+#[test]
+fn programs_use_every_construct() {
+    let mut used = BTreeSet::new();
+    for number in 0..CASES.len() {
+        let export = compiled(number).export();
+        let mut note = |part: &dyn x::Part| {
+            used.insert(part.name());
+        };
+        export.table::<x::Body>().iter().for_each(|body| body.unwrap().visit(&mut note));
+        export.table::<x::Instance>().iter().for_each(|instance| instance.unwrap().filled.visit(&mut note));
+    }
+    macro_rules! variants {
+        ($($name:ident),*) => { [$((stringify!($name), x::$name::VARIANTS)),*] };
+    }
+    let all = variants![
+        Phase,
+        StatementKind,
+        FakeRead,
+        Projection,
+        Operand,
+        RuntimeCheck,
+        Rvalue,
+        Borrow,
+        Cast,
+        Binary,
+        Unary,
+        Aggregate,
+        TerminatorKind,
+        Unwind,
+        Terminate,
+        Assertion,
+        AsmPiece,
+        AsmOperand,
+        AsmReg,
+        Link,
+        LinkKind
+    ];
+    let mut wrong = Vec::new();
+    for (of, variants) in all {
+        for variant in variants {
+            let excused = ABSENT.iter().any(|(a, b, _)| (a, b) == (&of, variant));
+            if used.contains(&(of, *variant)) == excused {
+                wrong.push(format!("{of}::{variant} {}", if excused { "occurs after all" } else { "never occurs" }));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Builds the project in `FRC_CORPUS` with Igor. Returns its folder, one for outputs, and the commands Cargo ran.
+fn project() -> (PathBuf, PathBuf, Vec<String>) {
+    let project = PathBuf::from(std::env::var_os("FRC_CORPUS").expect("FRC_CORPUS names the folder of a project"));
+    let target = scratch(&format!("project/{}", project.file_name().unwrap().display()));
+    let mut cargo = Command::new("cargo");
+    cargo
+        .args(["build", "-vv", "--message-format=json"])
+        .current_dir(&project)
+        .env("RUSTC", env!("CARGO_BIN_EXE_frc-igor"));
+    cargo.env("CARGO_TARGET_DIR", target.join("igor")).env("CARGO_INCREMENTAL", "0");
+    let output = cargo.output().unwrap();
+    let mut log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    // Cargo shows only the commands it runs. If everything is fresh, those of the last time still hold.
+    let saved = target.join("commands");
+    if log.contains(" --crate-name ") {
+        std::fs::write(&saved, &log).unwrap();
+    } else {
+        log = std::fs::read_to_string(&saved).unwrap();
+    }
+    let commands: Vec<_> = log.split("Running `").skip(1).filter_map(whole_command).map(str::to_owned).collect();
+    // Cargo reports every compilation, also those it did not have to repeat. None may go missing here.
+    let compiled = String::from_utf8(output.stdout).unwrap().matches(r#""reason":"compiler-artifact""#).count();
+    assert!(compiled > 0 && compiled == commands.len(), "{compiled} compilations, {} commands", commands.len());
+    (project, target, commands)
+}
+
+/// The command at the start of a text, if it compiles a crate. A backtick ends it, but not one between quotes, such as in
+/// the description of a package.
+fn whole_command(text: &str) -> Option<&str> {
+    let mut ends = text.match_indices("`\n").map(|(end, _)| &text[..end]);
+    let command = ends.find(|command| command.replace(r"\'", "").matches('\'').count() % 2 == 0)?;
+    command.contains(" --crate-name ").then_some(command)
+}
+
+#[test]
+fn commands_are_read_to_their_end() {
+    let lib = "D='files such as `.gitignore`\n It'\\''s fast' rustc --crate-name a a.rs";
+    let log = format!("Running `{lib}`\nRunning `build-script-build`\nRunning `rustc --crate-name b b.rs`\n");
+    let found: Vec<_> = log.split("Running `").skip(1).filter_map(whole_command).collect();
+    assert_eq!(found, [lib, "rustc --crate-name b b.rs"]);
+}
+
+/// The same checks on a whole project: `FRC_CORPUS=<its folder> cargo test --test agree -- --ignored --nocapture`.
+///
+/// Cargo builds it with Igor. Then plain rustc compiles each crate again, with the same command, for its own account.
+#[test]
+#[ignore = "builds the project in FRC_CORPUS twice"]
+fn a_project_agrees() {
+    let (project, target, commands) = project();
+    let checks: [(&str, Check); 6] = [
+        ("complete", complete),
+        ("instances", instances),
+        ("reasons", reasons),
+        ("places", places),
+        ("bodies", bodies),
+        ("locations", locations),
+    ];
+    let wrong = Mutex::new(Vec::new());
+    for_each(&commands, 6, |_, command| {
+        let of = again(command, &project, &target.join("rustc"));
+        for (what, check) in checks {
+            match check(&of) {
+                Ok(found) => println!("{}: {found}", of.name),
+                Err(why) => wrong.lock().unwrap().push(format!("{} {what}: {why}", of.name)),
+            }
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} of {} crates, {}", wrong.len(), commands.len(), wrong.join("\n"));
+    println!("{} crates agree", commands.len());
+}
+
+/// Does something for every command, a few at a time.
+fn for_each(commands: &[String], workers: usize, work: impl Fn(usize, &str) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(command) = commands.get(at) else { break };
+                    work(at, command);
+                }
+            });
+        }
+    });
+}
+
+/// What the export adds to the work of rustc, for a debug build and for `cargo check`.
+///
+/// The other side is Igor without an export. The `rustc` program would be the wrong one: it has an allocator of its own,
+/// which hides the cost. The limit is for instructions, because they hardly depend on what else the computer does. Cycles
+/// come closer to time and vary more. Only macOS tells both for a process without further tools. The linker is not
+/// included.
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "compiles the crates in FRC_CORPUS four times"]
+fn a_project_costs_little() {
+    let (project, _, commands) = project();
+    let out = scratch(&format!("costs/{}", project.file_name().unwrap().display()));
+    let total = Mutex::new([[0; 4]; 2]);
+    println!("million instructions without an export and per cent added by it, for a build and a check");
+    for_each(&commands, 3, |at, command| {
+        // Build scripts share a name, so each crate needs its own folder.
+        let out = out.join(at.to_string());
+        std::fs::create_dir_all(&out).unwrap();
+        let to = format!(" --out-dir {}", after(command, " --out-dir "));
+        let command = command.replacen(&to, &format!(" --out-dir '{}'", out.display()), 1);
+        let emit = format!(" --emit={}", after(&command, " --emit="));
+        let check = command.replacen(&emit, " --emit=metadata", 1);
+        let cost = |command: &str, phases: &str| {
+            let command = format!("exec env FRC_IGOR_PHASES={phases} {command}");
+            let mut time = Command::new("/usr/bin/time");
+            let output = time.args(["-l", "sh", "-c", &command]).current_dir(&project).output().unwrap();
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{command}\n{text}");
+            ["instructions retired", "cycles elapsed"].map(|what| {
+                let line = text.lines().find_map(|line| line.trim().strip_suffix(what)).unwrap();
+                line.trim().parse::<u64>().unwrap() / 1_000_000
+            })
+        };
+        let (without, with) = ("none", "checked,runtime");
+        let found = [cost(&command, without), cost(&command, with), cost(&check, without), cost(&check, with)];
+        let [instructions, cycles] = [0, 1].map(|what| found.map(|run| run[what]));
+        for (total, found) in total.lock().unwrap().iter_mut().zip([instructions, cycles]) {
+            (0..4).for_each(|run| total[run] += found[run]);
+        }
+        println!("{}", shares(after(&command, " --crate-name "), instructions));
+    });
+    let [total, cycles] = total.into_inner().unwrap();
+    println!("{}\n{}", shares("all", total), shares("all, in cycles", cycles));
+    assert!(total[1] * 100 < total[0] * 115, "the export adds 15 per cent or more to a build");
+    assert!(total[3] * 100 < total[2] * 115, "the export adds 15 per cent or more to a check");
+}
+
+#[cfg(target_os = "macos")]
+fn shares(name: &str, [build, build_with, check, check_with]: [u64; 4]) -> String {
+    let added = |with: u64, without: u64| (with as f64 / without as f64 - 1.0) * 100.0;
+    let (built, checked) = (added(build_with, build), added(check_with, check));
+    format!("{name:24} {build:8} {built:+6.1} % {check:8} {checked:+6.1} %")
+}
+
+/// The value of an argument in a command.
+fn after<'a>(command: &'a str, what: &str) -> &'a str {
+    command.split_once(what).map_or("", |(_, rest)| rest.split(' ').next().unwrap())
+}
+
+/// Runs a command that Cargo gave to Igor with plain rustc, for its MIR and list of instances.
+fn again(command: &str, project: &Path, out: &Path) -> Compiled {
+    let after = |what: &str| after(command, what);
+    let theirs = after(" --out-dir ");
+    // Build scripts and programs have no extra file name. All of them have a folder of their own.
+    let file = format!("{}{}", after(" --crate-name "), after("extra-filename="));
+    let [.., package, hash, _] = &theirs.split('/').collect::<Vec<_>>()[..] else { panic!("no folder in {command}") };
+    let name = format!("{package}-{hash} {}", after(" --crate-name "));
+    let out = out.join(format!("{package}-{hash}"));
+    std::fs::create_dir_all(&out).unwrap();
+    let rustc = plain_rustc().get_program().to_string_lossy().into_owned();
+    let command = command.replacen(env!("CARGO_BIN_EXE_frc-igor"), &rustc, 1).replacen(
+        &format!(" --out-dir {theirs}"),
+        &format!(" --out-dir '{}'", out.display()),
+        1,
+    );
+    let run = |command: String| {
+        // Cargo prints its commands quoted for a shell.
+        let output = Command::new("sh").args(["-c", &command]).current_dir(project).output().unwrap(); // ubs:ignore
+        assert!(output.status.success(), "{command}\n{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let items = run(format!("{command} -Zprint-mono-items"));
+    // On its own, because rustc divides a crate into other codegen units if it also writes MIR.
+    let mir = command.replacen(&format!(" --emit={}", after(" --emit=")), " --emit=mir,llvm-ir", 1);
+    run(format!("{mir} -Zmir-include-spans=off"));
+    let export = std::fs::read(Path::new(theirs).join(format!("{file}.frcx"))).unwrap();
+    let keeps_all = !command.contains(" opt-level=");
+    Compiled { name, rustc: out, file, keeps_all, project: true, items, export }
+}
+
+#[test]
+fn checking_alone_exports_checked_bodies() {
+    let out = scratch("check");
+    let args = ["--emit=metadata".into(), format!("--out-dir={}", out.display())];
+    let output = compile(igor_program(), &CASES[1], &args);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let file = std::fs::read(out.join("constructs.frcx")).unwrap();
+    let export = x::Export::open(&file).unwrap();
+    assert_eq!(export.check(), Ok(()));
+    let bodies = export.table::<x::Body>();
+    assert!(
+        bodies.iter().map(Result::unwrap).all(|body| {
+            body.phase == if constructs(&export, &body) { x::Phase::Runtime } else { x::Phase::Checked }
+        })
+    );
+    let meta = export.meta().unwrap();
+    assert_eq!(bodies.len(), meta.built + meta.promoted);
+    assert_eq!(meta.built, compiled(1).export().meta().unwrap().built);
+    assert_eq!(export.table::<x::Instance>().iter().filter(|one| one.as_ref().unwrap().here).count(), 0);
+}
+
+#[test]
+fn a_rejected_crate_leaves_its_errors_and_no_bodies() {
+    let out = scratch("rejected");
+    let args = ["--emit=metadata".into(), format!("--out-dir={}", out.display())];
+    let case = Case { program: "rejected", ..DEFAULT };
+    let output = compile(igor_program(), &case, &args);
+    let plain = compile(plain_rustc(), &case, &args);
+    assert_eq!(output.status.code(), plain.status.code());
+    assert_eq!(same_messages(&[plain.stderr, output.stderr]), Ok(()));
+    let file = std::fs::read(out.join("rejected.frcx")).unwrap();
+    let export = x::Export::open(&file).unwrap();
+    assert_eq!(export.check(), Ok(()));
+    assert_eq!(export.meta().unwrap().verdict, x::Verdict::Rejected);
+    assert_eq!((export.table::<x::Body>().len(), export.table::<x::Instance>().len()), (0, 0));
+    let errors: Vec<_> = export
+        .table::<x::Rejection>()
+        .iter()
+        .map(|error| {
+            let error = error.unwrap();
+            let place = error.place.map(|at| (export.str(at.file).unwrap(), at.line, at.column));
+            (error.code.map(|code| export.str(code).unwrap()), place)
+        })
+        .collect();
+    let file = "tests/programs/rejected.rs";
+    assert_eq!(errors[..2], [(Some("E0308"), Some((file, 5, 5))), (Some("E0505"), Some((file, 11, 10)))]);
+}
