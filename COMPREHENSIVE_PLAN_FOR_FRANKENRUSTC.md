@@ -590,6 +590,12 @@ A cycle between crates is impossible, since Cargo forbids it. Cycles inside a cr
 
 A task that needs a missing fact suspends by returning a small continuation: the body identifier plus the fact it awaits. It is restarted from the beginning of its current *step*, and steps are kept short. There are no stackful coroutines and no thread that sleeps while holding a core. If a wait would occur inside the trait solver, the goal is reported as *not ready*, and the body retries after the seal. The lab counts retries, and more than 2% of bodies retrying is a defect.
 
+**No worker waits for a cheap fact.** Signatures, field types and bounds have no seal (§5.3), and every body asks for them. Nobody claims such a fact. A worker that does not find it computes it and publishes it. If another worker was faster, the second result is equal and is dropped. So each worker computes a fact at most once. The critical-chain report counts the double work. In return nobody waits, and a real cycle always lies on the stack of the worker that asks, where it is found and reported as in a compiler with one thread. Errors belong to the fact and not to the worker, so they are reported once.
+
+**No worker waits on its stack for a fact.** While a worker waits for its own `join`, it runs other tasks. If one of them needed a fact that is half computed further down on the same stack, neither could go on: a deadlock without a cycle. So only the lane's primitives wait on the stack, and only for tasks they have started. A fact that is too expensive to compute twice, such as a constant or a hidden type, is claimed, and a task that finds it claimed parks with a continuation.
+
+*Rejected:* one claim per fact, with the other workers blocked until it is there. The parallel front end of `rustc` works like that and needs a deadlock handler, which has to find and break the cycles between threads (`rustc_interface/src/util.rs`) `[OBSERVED]`.
+
 ### 6.5 Cancellation
 
 Each task boundary polls one flag. In `frc watch`, a file change cancels the current session and starts another. Finished results are already in the Morgue, so the new session reuses them. Time from cancellation to quiescence: under 5 ms, excluding child processes, which get a bounded grace period `[TARGET]`.
@@ -628,7 +634,7 @@ Two primitives and one container, and nothing else on hot paths:
 fn join<A: Send, B: Send>(w: &Worker, a: impl FnOnce(&Worker) -> A + Send, b: impl FnOnce(&Worker) -> B + Send) -> (A, B);
 
 /// Split `items` adaptively. `cost` estimates nanoseconds per item. Results land in definition order.
-fn par_map<T: Sync, R: Send>(w: &Worker, items: &[T], cost: impl Fn(&T) -> u32 + Sync, f: impl Fn(&Worker, &T) -> R + Sync) -> Slots<R>;
+fn par_map<T: Sync, R: Send>(w: &Worker, items: &[T], cost: impl Fn(&T) -> u32 + Sync, f: impl Fn(&Worker, &T) -> R + Sync) -> Vec<R>;
 
 /// Work found while running. The set ends when it is empty and no producer is left.
 struct OpenSet<K, T>;   // insert-once by key, drained by all workers, sealed by a counter
@@ -636,7 +642,7 @@ struct OpenSet<K, T>;   // insert-once by key, drained by all workers, sealed by
 
 `OpenSet` serves instance discovery, macro expansion and body checking. All three share the problem of deciding when nothing more can arrive. One audited implementation of termination detection is better than three.
 
-**Grain.** Small items are batched until a stealable unit is worth 20 to 50 µs, from the cost estimate. A million items become 10,000 to 100,000 units. At an assumed 200 ns per steal-and-run pair, scheduling then costs under 1% of the work `[MODEL]`.
+**Grain.** Small items are batched until a stealable unit is worth 20 to 50 µs, from the cost estimate. A million items become 10,000 to 100,000 units. At an assumed 200 ns per steal-and-run pair, scheduling then costs under 1% of the work `[MODEL]`. A range is split only when somebody can use the other half. After each grain a worker looks at its own queue, and if thieves have emptied it, the worker gives away half of what is left (Tzannes et al., "Lazy Binary-Splitting", PPoPP 2010). So a wrong estimate costs little, and a busy machine hardly splits at all.
 
 **Deques** follow Chase and Lev, in a small boundary crate (`frc-unsafe-sync`), with the memory orderings of the published weak-memory version, checked with loom and Miri. A mutex-guarded version with the same interface stays in the tree as the test reference and as the fallback.
 
@@ -705,7 +711,9 @@ Contention on shared tables is the known failure of parallel front ends. The des
 1. **A read-only base.** The standard library's names and types come from the image with fixed handles. Lookups there need no synchronization.
 2. **Inference types stay private.** A type that contains inference variables is interned in the body's own table. Only *ground* types reach the shared table. Most short-lived types are never shared.
 3. **A per-worker cache.** A small direct-mapped cache answers repeated lookups. ftlc answers identifiers up to 15 bytes with two loads and a compare `[OBSERVED]`.
-4. **A sharded shared table.** 256 shards by hash. Insertions take a short lock. Reads are optimistic: probe, then validate a version.
+4. **A sharded shared table.** 256 shards by hash. Insertions take a short lock, reads take none. Slots are filled once and never changed, so a hit is always right, and a miss is looked up again under the lock. When a shard grows, its old slots stay for whoever still reads them.
+
+A term takes 16 bytes, including up to two arguments. Longer argument lists lie in a second store. Both stores consist of atomic words, which costs nothing on x86-64 and AArch64, where a relaxed load is an ordinary load, and needs no unsafe code. Workers take room in blocks, so handles are dense and nobody meets at a counter. *Rejected:* one arena per shard. Two arenas for each of 256 shards with huge pages of 2 MiB would hold 1 GiB, nearly all of it empty.
 
 Each entry stores its flags once: contains parameters, contains regions, outermost binder, trivially `Sized`, needs drop. Gate: 40× throughput at 64 workers on the recorded type trace of the L corpus `[TARGET]`. This is spike K3 (§26.3), because a wrong answer here would invalidate B1.
 
@@ -2269,7 +2277,7 @@ Drawn from the graveyard corpus and the artifact catalogue. The score is (impact
 
 | Crate | Contents |
 |---|---|
-| `frc-base` | Handles, stable hashing, spans, errors |
+| `frc-base` | Handles, the interner, stable hashing, spans, errors |
 | `frc-spark` | Task pool, seals, sessions |
 | `frc-morgue` | Store, traces, audit |
 | `frc-scalpel` | Lexer, parser, expansion, names |
@@ -2371,7 +2379,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 |---|---|---|---|
 | **K1 critical chain** | From `rustc` self-profiles of corpus L: how much time is outline, bodies, back end, link, macros? What is the longest chain of outlines, as `rustc` runs them? | `rustc`'s own outline chain ≤ 1/25 of `cargo` wall time. A 50× build has 1/50 in total, so ours must then come in at ≤ 1/100 (R-01). Separately: the foreign floor of each project, the longest single body and function, and the largest call cycle | Redesign the outline split, then reconsider B1. **Missed, see below.** |
 | **K2 independence** | How many bodies keep the *may-declare* bit? How many are input to an attribute macro, and so wait on that macro before S1? How much instance work repeats exactly, and how much more could be shared? | ≤ 5% of bodies flagged, attribute macros counted separately. Sharing by observation saves ≥ 10% of instance CPU time **beyond** exact duplicates (R-04). Exact duplicates are removed in any case and do not count here. | Expand flagged bodies early, or drop sharing by observation. **Answered, see below.** |
-| **K3 interner** | Replay a recorded type trace at 1 to 64 workers | ≥ 40× at 64 | Per-crate tables with translation |
+| **K3 interner** | Replay a recorded type trace at 1 to 64 workers. `rustc` has no hook in its interner, so the trace is made from Igor's exports: all types of all recorded bodies, and all types of generic bodies again for each instance. It has no inference types, which never reach the shared table | ≥ 40× at 64 | Per-crate tables with translation |
 | **K4 writing** | Lay out, copy, hash and sign 100 MB on both systems | ≤ 50 ms on 36 cores | Smaller pages of work, `pwrite`, or in-place patching only |
 | **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned |
 | **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts |
