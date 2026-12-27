@@ -6,6 +6,7 @@
 //!
 //! Functions that contain something without code here are left out as a whole and reported with the reason.
 
+pub mod a64;
 pub mod convention;
 pub mod intrinsics;
 pub mod lower;
@@ -45,7 +46,7 @@ pub fn conventions<M: Machine>(p: &Program<'_>) -> Vec<Convention> {
         ints: M::ARGS.len() as u8,
         floats: M::FLOAT_ARGS.len() as u8,
         result_address_is_argument: M::RESULT_ADDRESS.is_none(),
-        even_pairs: M::RESULT_ADDRESS.is_some(),
+        whole_values: M::RESULT_ADDRESS.is_some(),
     };
     p.abis.iter().map(|abi| Convention::of(p, abi, rules)).collect()
 }

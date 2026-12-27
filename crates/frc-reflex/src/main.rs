@@ -3,7 +3,8 @@
 //! ```text
 //! frc-reflex object EXPORT OUT    an ELF object with everything that this crate defines
 //! frc-reflex skipped EXPORT...    what has no code yet, and how many functions are left out for it
-//! frc-reflex time EXPORT...       how long decoding and code generation take, and how much code there is
+//! frc-reflex time EXPORT...       how long decoding and code generation take, how much code there is, and how the time
+//!                                 spreads over functions of different size
 //! ```
 
 use std::collections::BTreeMap;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use frc_export::{Export, InstId, text};
+use frc_reflex::a64::A64;
 use frc_reflex::machine::Machine;
 use frc_reflex::object::{self, Target};
 use frc_reflex::program::{Callee, Program};
@@ -60,7 +62,46 @@ fn all<M: Machine + Default>(p: &Program<'_>) -> Text {
 fn text_of(p: &Program<'_>) -> Outcome<Text> {
     match target(p)? {
         Target::X64 => Ok(all::<X64>(p)),
-        Target::A64 => Err("no code for AArch64 yet".to_string()),
+        Target::A64 => Ok(all::<A64>(p)),
+    }
+}
+
+/// The time for each function on its own, the best of three, with its bytes of code.
+fn each<M: Machine + Default>(p: &Program<'_>) -> Vec<(Duration, u32, InstId)> {
+    let (conventions, mut machine) = (conventions::<M>(p), M::default());
+    let mut one = |inst| {
+        let start = Instant::now();
+        let text = generate(p, &conventions, &mut machine, [inst]);
+        (start.elapsed(), text.functions.first().map(|function| function.size))
+    };
+    let times = p.here().filter_map(|inst| {
+        let (first, size) = one(inst);
+        Some((first.min(one(inst).0).min(one(inst).0), size?, inst))
+    });
+    times.collect()
+}
+
+/// How the time spreads: by size of the code, and how much of it the slowest functions take.
+fn spread(mut times: Vec<(Duration, u32, String)>) {
+    let total = times.iter().map(|one| one.0).sum::<Duration>().as_secs_f64();
+    println!("bytes of code   functions   share of time   ns per function   ns per byte");
+    let mut from = 0;
+    for to in [64, 256, 1024, 4096, u32::MAX] {
+        let these = times.iter().filter(|one| (from..to).contains(&one.1));
+        let (count, bytes, time) =
+            these.fold((0, 0, 0.0), |sum, one| (sum.0 + 1, sum.1 + u64::from(one.1), sum.2 + one.0.as_secs_f64()));
+        if count > 0 {
+            let (each, byte) = (1e9 * time / f64::from(count), 1e9 * time / bytes.max(1) as f64);
+            println!("from {from:<10}{count:10}{:15.1}%{each:18.0}{byte:14.2}", 100.0 * time / total);
+        }
+        from = to;
+    }
+    times.sort_by_key(|one| std::cmp::Reverse(one.0));
+    let slowest = &times[..times.len().div_ceil(100)];
+    let share = slowest.iter().map(|one| one.0).sum::<Duration>().as_secs_f64() / total;
+    println!("the slowest 1% of the functions take {:.1}% of the time", 100.0 * share);
+    for (time, bytes, name) in slowest.iter().take(5) {
+        println!("  {time:?} for {bytes} bytes: {name}");
     }
 }
 
@@ -68,8 +109,13 @@ fn write_object(file: &str, out: &str) -> Outcome {
     let bytes = read(file)?;
     let p = open(file, &bytes)?;
     let text = text_of(&p)?;
-    let extra = extra(&p, &mut X64::default()).map_err(|why| why.0.to_string())?;
-    let object = object::write(&p, target(&p)?, &text, &extra).map_err(|why| why.to_string())?;
+    let target = target(&p)?;
+    let extra = match target {
+        Target::X64 => extra(&p, &mut X64::default()),
+        Target::A64 => extra(&p, &mut A64::default()),
+    };
+    let extra = extra.map_err(|why| why.0.to_string())?;
+    let object = object::write(&p, target, &text, &extra).map_err(|why| why.to_string())?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why.0);
@@ -114,6 +160,7 @@ fn skipped(files: &[&str]) -> Outcome {
 fn time(files: &[&str]) -> Outcome {
     let (mut decoding, mut generating) = (Duration::ZERO, Duration::ZERO);
     let (mut functions, mut code, mut relocations) = (0, 0, 0);
+    let mut times = Vec::new();
     for file in files {
         let bytes = read(file)?;
         let mut best = [Duration::MAX; 2];
@@ -132,10 +179,18 @@ fn time(files: &[&str]) -> Outcome {
         }
         decoding += best[0];
         generating += best[1];
+        let p = open(file, &bytes)?;
+        let each = match target(&p)? {
+            Target::X64 => each::<X64>(&p),
+            Target::A64 => each::<A64>(&p),
+        };
+        let name = |inst| p.instances[inst].symbol.map_or(String::new(), |name| p.str(name).to_string());
+        times.extend(each.into_iter().map(|(time, bytes, inst)| (time, bytes, name(inst.index()))));
     }
     println!("{functions} functions, {code} bytes of code, {relocations} relocations");
     println!("decoding {decoding:?}, generating {generating:?}");
     println!("{:.0} ns per function", generating.as_nanos() as f64 / functions.max(1) as f64);
     println!("{:.1} MB of code per second", code as f64 / generating.as_secs_f64() / 1e6);
+    spread(times);
     Ok(())
 }

@@ -237,6 +237,10 @@ impl<'p> Writer<'p> {
                 if name.at.is_none() {
                     continue; // it was left out
                 }
+                if one.linkage == Linkage::AvailableExternally {
+                    name.at = None; // a copy to inline from, which another file defines
+                    continue;
+                }
                 name.binding = match one.linkage {
                     Linkage::External | Linkage::AvailableExternally => GLOBAL,
                     Linkage::LinkOnceAny | Linkage::LinkOnceOdr => WEAK,

@@ -14,8 +14,9 @@ pub struct Rules {
     pub floats: u8,
     /// Whether the address of a result in memory takes the first argument register.
     pub result_address_is_argument: bool,
-    /// Whether a 128-bit integer starts at an even register.
-    pub even_pairs: bool,
+    /// The rules of AArch64: a value that no longer fits into registers as a whole goes to the stack as a whole, and with
+    /// it all that follow. A 128-bit integer starts at an even register.
+    pub whole_values: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,14 +108,14 @@ impl Cursor<'_> {
             let spot = self.float();
             self.pieces.push(Piece { offset, prim, spot });
         } else if prim.bytes == 16 {
-            if self.rules.even_pairs {
+            if self.rules.whole_values {
                 self.ints = self.ints.next_multiple_of(2);
             }
             // Both halves travel the same way.
             let spots = if self.ints + 2 <= self.rules.ints {
                 [self.int(), self.int()]
             } else {
-                if self.rules.even_pairs {
+                if self.rules.whole_values {
                     self.ints = self.rules.ints;
                 }
                 let at = self.stack(16, 16);
@@ -154,6 +155,16 @@ impl Cursor<'_> {
                 let mut result = Ok(());
                 if !prefix.is_empty() || rest_offset.is_some() {
                     result = Err("a C struct of mixed registers as an argument");
+                }
+                let parts = total.div_ceil(rest.bytes.max(1));
+                if rest.kind == RegKind::Integer && rest.bytes > 8 {
+                    result = Err("a C struct with the alignment of 128 bits");
+                } else if self.rules.whole_values {
+                    if rest.kind == RegKind::Integer && u64::from(self.ints) + parts > self.rules.ints.into() {
+                        self.ints = self.rules.ints;
+                    } else if rest.kind == RegKind::Float && u64::from(self.floats) + parts > self.rules.floats.into() {
+                        result = Err("a C struct of floats on the stack");
+                    }
                 }
                 while result.is_ok() && offset < *total {
                     let bytes = rest.bytes.min(total - offset);
