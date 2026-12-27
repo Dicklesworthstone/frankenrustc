@@ -1,0 +1,12 @@
+[toolchain]
+# One dated nightly for everyone. This exact rustc is also the oracle and the
+# fallback of frc (plan DEC-02 and section 14), so moving the pin is a task of
+# its own (GOV.05): the ports, the export of frc-igor and all stage comparisons
+# are redone with it.
+#
+# nightly-2026-12-26 is rustc 1.103.0-nightly (6f5af70d5 2026-12-25).
+#
+# rustc-dev and llvm-tools are needed by frc-igor, the bridge to rustc.
+# rust-src is needed to build the standard library.
+channel = "nightly-2026-12-26"
+components = ["rustfmt", "clippy", "miri", "rust-src", "rustc-dev", "llvm-tools"]

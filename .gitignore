@@ -1,0 +1,111 @@
+# Build artifacts
+/target
+/target_local
+target-*/
+target_*/
+crates/*/target/
+a.out
+
+# Loose compiled artifacts in the source tree. Build output goes to target/ or
+# outside the repository, so none of these belongs in a commit.
+*.rlib
+*.rmeta
+*.o
+*.dSYM/
+rustc-ice-*.txt
+
+# Written by frc itself: store segments, whole-crate images, relocation side
+# files, task traces.
+/store/
+*.morgue
+*.specimen
+*.frcmap
+*.trace
+*.replay
+
+# Release artifacts are built and published through dsr.
+/dist/
+
+# Corpora and test suites fetched at run time. Never vendored.
+/corpus-cache/
+/third_party_fetch/
+
+# Fuzzing and benchmark output
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/target/
+*.flamegraph
+flamegraph*.svg
+perf.data
+perf.data.old
+*.profraw
+*.mm_profdata
+/artifacts/
+
+# Golden-test sidecars. Review the difference and re-bless deliberately.
+*.actual
+*.snap.new
+
+# Cargo.lock is committed: the workspace ships executables.
+
+# Beads: issues.jsonl is the tracked source of truth. br writes its own
+# .beads/.gitignore for the database; these are recovery and per-machine files.
+.beads/*.orphan_*
+.beads/*.corrupt_*
+.beads/*.pre_recovery_*
+.beads/*.recover*.sql
+.beads/*.bad_*
+.beads/*.backup_*
+.beads/*.rebuild_*
+.beads/recovery*/
+.beads_recovery/
+.beads_recovery_*/
+.beads/*.db-wal-cert
+.beads/*.db-wal-cert-head
+.beads/.*-wal-cert*
+.beads/.br-wal-index-*/
+.beads/*.fsqlite-migration-state
+.bv/
+.doctor/
+
+# Per-machine agent and tool state
+.agent-mail-project-id
+.agent-mail.yaml
+.ee/
+.ntm/
+.rch-target/
+.rch-target-*/
+.claude/settings.local.json
+*.mcp.json
+*.mcp.json.*.bak
+
+# Secrets and local settings
+.env
+.env.*
+*.pem
+*.key
+/keys/
+
+# macOS, editors, Python
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+__pycache__/
+
+# Scratch output at the repository root
+*.log
+*.tmp
+*.bak
+nohup.out
+core
+core.*
+/*.txt
+/*.py
+/*.sh
+/*.json
+/*.jsonl
+SESSION_*.md
