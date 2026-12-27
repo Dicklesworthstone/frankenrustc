@@ -65,7 +65,7 @@ Read the `asupersync-mega-skill` before you design anything concurrent.
 
 ## Current Status and Priority
 
-**There is no compiler yet.** What exists is Igor, the bridge to `rustc` (`crates/frc-igor`), the format of its exports (`crates/frc-export`), and the list of projects frc is measured on (`registries/corpora.toml`). Other commands, crates, registries and checks named below describe what the project **will** contain. Each belongs to a task in the plan. Until that task lands, say that the thing does not exist. Never report a check as passed when it did not run.
+**There is no compiler yet.** What exists is Igor, the bridge to `rustc` (`crates/frc-igor`), the format of its exports (`crates/frc-export`), machine-code encoders (`crates/frc-isa`), a first generator that turns exports into object files (`crates/frc-reflex`), and three registries (`registries/`). Other commands, crates, registries and checks named below describe what the project **will** contain. Each belongs to a task in the plan. Until that task lands, say that the thing does not exist. Never report a check as passed when it did not run.
 
 **Gate G0, Numbers, comes first.** The plan rests on assumptions about how `rustc` spends its time and how independent Rust function bodies are. Seven spikes (plan §26.3) test them before the compiler is built. Take ready G0 work first: `br ready --json`, filtered by the label `G0`. If you take a later gate's task, say why on that task.
 
@@ -94,7 +94,7 @@ These rules come from plan §2.1.
 
 1. **rustc is the definition (C1).** frc never exits 0 for a program the pinned `rustc` rejects. This includes programs rejected only by a denied lint. A registered divergence may reject more, never less.
    - **The same verdict is not the same meaning.** Two front ends can both accept a program and pick different methods or drop orders. Nothing built from an unqualified front end is shipped, or run as a macro or build script (`FRC-INV-26`).
-2. **Memory safety is structural (C2).** `unsafe_code = "forbid"` for the workspace. `unsafe` lives only in the boundary crates of plan §25.2. Every site has a `// SAFETY:` note and a ledger row.
+2. **Memory safety is structural (C2).** `unsafe_code = "forbid"` for the workspace. `unsafe` lives only in the boundary crates of plan §25.2. Every site has a `// SAFETY:` note, and every such crate a row in `registries/unsafe.toml`.
 3. **Exit 0 means checked (C3).** Every body in the graph has a verdict, reachable or not. Never return early and report errors later.
 4. **Determinism (C4).** Output bytes and diagnostics do not depend on thread count, schedule, address layout or hash seed. In-memory handles are never written, hashed or used for ordering.
 5. **No silent slow path (C5).** Every use of `rustc`, the system linker or a full relayout is reported with its cause and cost.
@@ -148,6 +148,7 @@ Reading `rustc` is allowed and expected. It is available under MIT or Apache-2.0
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 scripts/registry_check.py   # unsafe crates, dependencies and the pin
 ubs <changed-files>          # before every commit; exit 0 = safe
 ```
 

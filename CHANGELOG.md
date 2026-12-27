@@ -20,6 +20,7 @@ There is no compiler yet.
 - The answer to spike K2 (plan §26.3), counted on seven projects. Under 2% of function bodies might declare something visible outside. In six of them, 15% to 26% of the code generated in release builds repeats exactly, and 2% in the seventh. 7% to 20% of the rest equals other code. 30% to 41% of what the front end checks is in bodies that equal an earlier one up to names.
 - The first answer to spike K1 (plan §26.3), from a busy host. Cargo waits for a chain of crates. If dependents waited for signatures and impls, that chain would be 8 to 18 times shorter, and 15 to 36 times if they waited for names. `rustc`'s split misses the threshold of the plan, so the design now computes signatures on demand and closes names module by module.
 - A [benchmark harness](./scripts/baseline/compare_builds.py) for cold builds: interleaved runs, an interval for the ratio, each arm compared with itself, and refusal when a store is not empty or both arms are the same compiler.
+- Registries of the crates that may contain `unsafe` and of outside dependencies, and [a check](./scripts/registry_check.py) that compares them with the workspace. It also refuses Tokio anywhere in the graph, and nightlies that differ from the pin.
 - [Seven projects](./registries/corpora.toml) that frc is measured on, fixed by commit and lock file. A project cannot leave the list without a recorded reason.
 - `rust-toolchain.toml`, pinned to `nightly-2026-12-26`.
 - README, licence and ignore rules.

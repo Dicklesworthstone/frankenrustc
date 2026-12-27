@@ -249,7 +249,7 @@ Each gate in §26.2 leaves something usable, so stopping early is never a total 
 ### 2.1 Constitutional constraints
 
 - **C1, rustc is the definition.** frc never exits 0 for a program the pinned `rustc` rejects. A deliberate difference requires a row in `registries/divergences.toml`, and no divergence may make frc accept more unsafe or ill-typed code. Speed never buys an exception.
-- **C2, the compiler is memory-safe.** `unsafe_code = "forbid"` for the workspace. Exceptions are the boundary crates of §25.2, each site ledgered.
+- **C2, the compiler is memory-safe.** `unsafe_code = "forbid"` for the workspace. Exceptions are the boundary crates of §25.2, each with a row in `registries/unsafe.toml` and a reason at every site.
 - **C3, exit 0 means checked.** Success means that every body in the graph, reachable or not, was accepted in this build or carries a valid verdict from the Morgue. Deferring checks past exit is forbidden.
 - **C4, determinism.** Output bytes, diagnostics and their order do not depend on thread count, schedule, address layout or hash seed. One exception is explicit: a *patched* dev executable (§18.4) depends on the build it was patched from. Its behaviour does not, and `--relayout` gives the canonical bytes.
 - **C5, no silent slow path.** Every use of Igor, the system linker or full relayout is reported in the build summary with its cause and cost.
@@ -2289,11 +2289,13 @@ No ordinary crate may depend on `frc-igor`. They share only the data format that
 
 ### 25.2 Boundary crates
 
-`unsafe` is allowed only here, one ledger row per site: `frc-unsafe-deque` (work-stealing deques, until they move to asupersync under UCR-01), `frc-unsafe-arena` (typed arenas), `frc-unsafe-map` (mapped files), `frc-unsafe-simd` (scanning kernels), `frc-unsafe-exec` (executable pages), `frc-unsafe-sys` (shared memory, sandbox set-up, core topology). Each has a safe or scalar substitute for tests, and Miri runs on every path it supports.
+`unsafe` is allowed only here. Each crate has a row in `registries/unsafe.toml`, and each site a `// SAFETY:` note next to it, which clippy demands. `frc-unsafe-sync` (work-stealing deques, until they move to asupersync under UCR-01), `frc-unsafe-arena` (typed arenas), `frc-unsafe-map` (mapped files), `frc-unsafe-simd` (scanning kernels), `frc-unsafe-exec` (executable pages), `frc-unsafe-sys` (shared memory, sandbox set-up, core topology). Each has a safe or scalar substitute for tests, and Miri runs on every path it supports.
 
 ### 25.3 Dependencies
 
 Allowed: `core`, `alloc`, `std`, suite crates at the commits in `constellation.lock`, and registered ports. Any other crate needs a row in `registries/deps.toml` with a reason and an exit plan. Tokio is never admitted.
+
+`scripts/registry_check.py` compares the manifests and lock files with these two registries, and every dated nightly with the pin. A registry exists from the day something reads it, so `divergences.toml`, `features.toml` and `provenance.toml` come with the task that needs them first.
 
 Two rows are proposed from the start. `loom` is for tests only; asupersync already uses it. `ra-ap-rustc_next_trait_solver` and its companion crates are pinned snapshots of `rustc`'s trait solver on crates.io, under MIT or Apache-2.0, for shadow mode while our port matures. Its exit is `CTX.02` reaching *qualified*.
 
@@ -2706,7 +2708,7 @@ F-48 is split per feature gate when work on it starts.
 | FRC-INV-15 | A patched executable behaves as the canonical one | edit replay | G3 |
 | FRC-INV-16 | After a crash the store holds only complete objects | TLA+ model, crash injection | G1 |
 | FRC-INV-17 | Every fallback appears in the build summary | injected fallbacks | G1 |
-| FRC-INV-18 | `unsafe` occurs only at ledgered sites | `registry-check` | G0 |
+| FRC-INV-18 | `unsafe` occurs only in registered boundary crates, with a reason at every site | compiler, clippy, `registry_check.py` | G0 |
 | FRC-INV-19 | Type layouts equal those of the pinned `rustc` | V2 over the corpora | G1 |
 | FRC-INV-20 | Entries written by one compiler build are never read by another | digest in every key | G1 |
 | FRC-INV-21 | A loan live in tier 3 is live in tier 2, and one live in tier 2 is live in tier 1 (§12.7) | live sets compared on the corpora from G2, proof in `CUS.03` | G3 |
