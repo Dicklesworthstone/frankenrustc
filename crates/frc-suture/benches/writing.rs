@@ -5,7 +5,8 @@
 //! tables show medians. `write again` is the same code as `write`: a difference smaller than the one between these two
 //! means nothing. The last program of each variant is run, and has to end with the right code.
 //!
-//! The files go to the folder in `FRC_BENCH_DIR`, or into the target folder.
+//! The files go to the folder in `FRC_BENCH_DIR`, or into the target folder. The first line says how full that disk is. For
+//! the numbers of a nearly full disk, name a folder on one.
 
 // The tests use the parts of this module that the bench does not.
 #[allow(dead_code)]
@@ -13,9 +14,13 @@
 mod chain;
 
 use chain::{Built, Program, Random, System, run, with_workers};
-use frc_suture::{Costs, Edit, Signature, Way, patch};
+use frc_spark::par_map;
+use frc_suture::{Costs, Edit, Signature, UNIT, Way, patch};
 use frc_unsafe_sys::page_faults;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 const FUNCTIONS: usize = 100_000;
@@ -102,6 +107,76 @@ fn rounds(system: System, program: &Program, folder: &Path, workers: Option<usiz
     results
 }
 
+/// How much of a disk is in use, and how many MB are free.
+fn disk(folder: &Path) -> String {
+    let output = Command::new("df").arg("-Pk").arg(folder).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let fields: Vec<&str> = text.lines().nth(1).unwrap_or_default().split_whitespace().collect();
+    // The free space comes before the share. What comes before that can contain spaces.
+    let share = fields.iter().position(|field| field.ends_with('%')).filter(|at| *at > 0);
+    share.map_or("a disk that df does not know".into(), |at| {
+        let free = fields[at - 1].parse::<u64>().map_or("?".into(), |blocks| (blocks / 1000).to_string());
+        format!("a disk that is {} full, with {free} MB free", fields[at])
+    })
+}
+
+/// How many bytes this process has read from disks so far. Only Linux says it.
+fn from_disks() -> Option<u64> {
+    let text = fs::read_to_string("/proc/self/io").ok()?;
+    text.lines().find_map(|line| line.strip_prefix("read_bytes: "))?.parse().ok()
+}
+
+/// The code of a program comes from a file once there is a store. This is what reading it adds, into new memory: from the
+/// page cache, and from the disk.
+fn reading(program: &Program, folder: &Path) {
+    let path = folder.join("code");
+    fs::write(&path, program.code.concat()).unwrap();
+    let file = File::open(&path).unwrap();
+    // Only pages that are on the disk can leave the cache.
+    file.sync_all().unwrap();
+    let len = file.metadata().unwrap().len();
+    let units: Vec<u64> = (0..len).step_by(UNIT).collect();
+    let read = || {
+        with_workers(None, |w| {
+            let (start, before) = (Instant::now(), from_disks());
+            let parts = par_map(
+                w,
+                &units,
+                |_| 100_000,
+                |_, at| {
+                    let mut part = vec![0; (len - at).min(UNIT as u64) as usize];
+                    file.read_exact_at(&mut part, *at).unwrap();
+                    part
+                },
+            );
+            let time = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(parts.iter().map(Vec::len).sum::<usize>() as u64, len);
+            (time, from_disks().zip(before).map(|(after, before)| after - before))
+        })
+    };
+    let warm = median((0..ROUNDS).map(|_| read().0));
+    println!("\nreading the code from a file of {:.1} MB\n  from the page cache: {warm:.2} ms", len as f64 / 1e6);
+    let cold: Result<Vec<f64>, String> = (0..ROUNDS)
+        .map(|_| {
+            // GNU dd asks the system to drop the pages of this file. Others do not know the flag.
+            let from = format!("if={}", path.display());
+            let dropped = Command::new("dd").args([&from, "iflag=nocache", "count=0"]).output();
+            let dropped = dropped.map_err(|error| error.to_string())?;
+            if !dropped.status.success() {
+                return Err("dd cannot drop a file from the page cache here".into());
+            }
+            match read() {
+                (time, Some(bytes)) if bytes >= len => Ok(time),
+                (_, bytes) => Err(format!("the system says that it read {bytes:?} of {len} bytes from a disk")),
+            }
+        })
+        .collect();
+    match cold {
+        Ok(times) => println!("  from the disk: {:.2} ms", median(times.into_iter())),
+        Err(why) => println!("  from the disk: NOT MEASURED, {why}"),
+    }
+}
+
 fn median(values: impl Iterator<Item = f64>) -> f64 {
     let mut values: Vec<f64> = values.collect();
     values.sort_by(f64::total_cmp);
@@ -114,10 +189,18 @@ fn main() {
     let mut program = Program::new(system, FUNCTIONS, MEAN, 1);
     let bytes: usize = program.code.iter().map(Vec::len).sum();
     println!("{FUNCTIONS} functions, {:.1} MB, {ROUNDS} rounds, in {}", bytes as f64 / 1e6, folder.display());
+    println!("on {}", disk(&folder));
     let results = rounds(system, &program, &folder, None, ROUNDS);
     let best = results.iter().map(|rounds| median(rounds.iter().map(|round| round.total.as_secs_f64() * 1e3)));
     println!("fastest way: {:.1} ms, target 50 ms", best.fold(f64::INFINITY, f64::min));
     rounds(system, &program, &folder, Some(1), 2);
+    reading(&program, &folder);
+
+    // Such as a program with large files in it. A jump on AArch64 reaches 128 MB, and these are shorter together.
+    let long = Program::new(system, 4, 15_000_000, 3);
+    let bytes: usize = long.code.iter().map(Vec::len).sum();
+    println!("\n4 functions, {:.1} MB", bytes as f64 / 1e6);
+    rounds(system, &long, &folder, None, ROUNDS);
 
     // One function changes, in the last file of the first variant.
     let path = folder.join("chain-0");
