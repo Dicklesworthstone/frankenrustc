@@ -354,18 +354,15 @@ def host():
     return facts
 
 
-def prepare(a):
-    """Checks everything that can be checked before a build, and returns the experiment."""
-    checkout, folder = os.path.realpath(a.checkout), os.path.abspath(a.folder)
-    os.mkdir(folder)
+def clean_environment(folder, checkout, toolchain, keep_free):
+    """An environment in which cargo sees only the settings of the project, and the list of these settings."""
     env = {k: os.environ[k] for k in KEPT if k in os.environ}
     env.update(CARGO_HOME=tidy_home(os.path.join(folder, "cargo-home")), CARGO_TERM_COLOR="never", CARGO_BUILD_JOBS=str(os.cpu_count()))
-    arms = [cargo_arm(name, a.lane, a.toolchain, env) for name in a.arms]
     # Where cargo is wrapped by a remote build helper, this tells it to build here.
     helper = os.path.join(checkout, ".rch", "config.toml")
     if shutil.which("rch") and not os.path.exists(helper):
         raise Refused(f"a build may run on another host. Put force_local = true under [general] into {helper}")
-    asked = subprocess.run(["cargo", "+" + a.toolchain, "-Zunstable-options", "config", "get", "--show-origin"], cwd=checkout, env=env,
+    asked = subprocess.run(["cargo", "+" + toolchain, "-Zunstable-options", "config", "get", "--show-origin"], cwd=checkout, env=env,
                            capture_output=True, text=True)
     if asked.returncode:
         raise Refused("cargo does not list its settings: " + asked.stderr.strip())
@@ -373,18 +370,27 @@ def prepare(a):
     if foreign:
         raise Refused("cargo has settings from outside the project:\n  " + "\n  ".join(foreign))
     free = shutil.disk_usage(folder).free // 10**9
-    if free < a.keep_free:
-        raise Refused(f"only {free} GB are free, and {a.keep_free} GB must stay free")
+    if free < keep_free:
+        raise Refused(f"only {free} GB are free, and {keep_free} GB must stay free")
+    subprocess.run(["cargo", "+" + toolchain, "fetch", "--locked"], cwd=checkout, env=env, check=True, capture_output=True)
+    return env, asked.stdout
+
+
+def prepare(a):
+    """Checks everything that can be checked before a build, and returns the experiment."""
+    checkout, folder = os.path.realpath(a.checkout), os.path.abspath(a.folder)
+    os.mkdir(folder)
+    env, settings = clean_environment(folder, checkout, a.toolchain, a.keep_free)
+    arms = [cargo_arm(name, a.lane, a.toolchain, env) for name in a.arms]
     experiment = Experiment(folder, checkout, a.lane, arms, a.looks, a.precision, a.control, a.busy_host)
     commit = subprocess.run(["git", "-C", checkout, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    subprocess.run(["cargo", "+" + a.toolchain, "fetch", "--locked"], cwd=checkout, env=env, check=True, capture_output=True)
     facts = host()
     if facts.get("usable_cores", facts["cores"]) != facts["cores"]:
         raise Refused(f"this process may use only {facts['usable_cores']} of {facts['cores']} cores")
     experiment.note("experiment.json", {
         "checkout": checkout, "commit": commit, "lane": a.lane, "arms": [[arm.name, arm.command, arm.env] for arm in arms], "control": a.control,
         "busy_host": a.busy_host, "looks": a.looks, "ranks": experiment.ranks, "precision": a.precision, "host": facts, "cargo": shutil.which("cargo"),
-        "settings": asked.stdout})
+        "settings": settings})
     if not a.busy_host:
         wait_for_quiet(a.wait)
     return experiment

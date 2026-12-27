@@ -348,6 +348,7 @@ class Count:
         self.why, self.why_size = collections.Counter(), collections.Counter()
         self.names, self.missed, self.made_by_macros = collections.Counter(), [], []
         self.after = self.after_size = self.repeats = self.repeats_size = 0
+        self.longest = (0, "")
         self.declare, self.declare_size = collections.Counter(), collections.Counter()
         seen, files, built = set(), set(), collections.defaultdict(set)
         for number, (crate_name, written, _, expanded, _) in enumerate(crates):
@@ -388,6 +389,7 @@ class Count:
                     continue
                 self.after += 1
                 self.after_size += size
+                self.longest = max(self.longest, (size, f"{crate_name}: {name}"))
                 self.declare[what] += 1
                 self.declare_size[what] += size
                 if form in seen:
@@ -423,6 +425,7 @@ def main():
     for what, label in (("own", "contain impls, but only for their own types"), ("outside", "declare something visible outside")):
         print(f"  {c.declare[what] / c.after:6.2%} of bodies {c.declare_size[what] / c.after_size:6.2%} of tokens  {label}")
     print(f"  {c.repeats / c.after:.1%} of bodies, {c.repeats_size / c.after_size:.1%} of tokens equal an earlier one up to names")
+    print(f"  the longest has {c.longest[0]} tokens, {c.longest[0] / c.after_size:.2%} of all: {c.longest[1]}")
     print(f"missed: {len(c.missed)}" + "".join(f"\n  {name}" for name in c.missed[:20]))
     names = collections.Counter(c.made_by_macros).most_common(10)
     print(f"not compared, because a macro makes functions of that name: {len(c.made_by_macros)}" + "".join(f"\n  {n} x {name}" for name, n in names))

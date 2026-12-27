@@ -298,8 +298,8 @@ def read(path):
 
 
 def cycles(refs):
-    """The nodes that can reach themselves (Tarjan's algorithm without recursion)."""
-    index, low, on, stack, found = {}, {}, set(), [], set()
+    """The nodes that can reach other nodes and come back, each with one that stands for its cycle (Tarjan's algorithm without recursion)."""
+    index, low, on, stack, found = {}, {}, set(), [], {}
     for root in range(len(refs)):
         if root in index:
             continue
@@ -311,7 +311,7 @@ def cycles(refs):
             node, rest = work[-1]
             for to in rest:
                 if to == node:
-                    found.add(node)
+                    found.setdefault(node, node)
                 if to not in index:
                     index[to] = low[to] = len(index)
                     stack.append(to)
@@ -330,7 +330,7 @@ def cycles(refs):
                         part.append(stack.pop())
                         on.discard(part[-1])
                     if len(part) > 1:
-                        found.update(part)
+                        found.update(dict.fromkeys(part, node))
     return found
 
 
@@ -452,6 +452,14 @@ def main():
         functions, left = c.left(*found)
         print(f"{label:<21}{functions:>9} functions {left:>10} instructions, sharing saves {1 - left / c.total:6.1%} more")
     print(f"{sum(c.weight[at] for at in c.circular) / c.total:.1%} of the instructions are in functions that can call themselves")
+    size = collections.Counter()
+    for at, cycle in c.circular.items():
+        size[cycle] += c.weight[at]
+    for cycle, instructions in size.most_common(1):
+        members = sum(other == cycle for other in c.circular.values())
+        print(f"  the largest cycle: {members} functions, {instructions} instructions, with {c.title[cycle][:110]}")
+    longest = max(c.functions, key=lambda at: c.weight[at])
+    print(f"the longest function: {c.weight[longest]} instructions, {c.title[longest][:110]}")
 
     groups = collections.defaultdict(list)
     for at in c.functions:

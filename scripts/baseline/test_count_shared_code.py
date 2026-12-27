@@ -107,6 +107,13 @@ class Sharing(unittest.TestCase):
         # Each only calls the other, so in the end there is one function that calls itself.
         self.assertEqual(self.count(circle("m") + circle("l")), [4, 4, 2, 4, 1])
 
+    def test_members_of_cycles(self):
+        # 0 calls itself, 1 and 2 call each other and 2 also itself, 3 only calls into a cycle.
+        found = shared.cycles([[0], [2], [1, 2], [1]])
+        self.assertEqual(sorted(found), [0, 1, 2])
+        self.assertEqual(found[1], found[2])
+        self.assertNotEqual(found[0], found[1])
+
     def test_one_body_for_many_layouts(self):
         def bodies(*texts):
             c = shared.Count([shared_read("".join(texts))])

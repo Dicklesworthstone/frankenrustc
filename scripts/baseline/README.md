@@ -7,6 +7,7 @@
 | `compare_builds.py` | How many times faster one compiler is than another for the same cold build, with an interval. It refuses to measure, or declares its result void, when a rule of plan §23.1 is broken. |
 | `corpus.py` | Whether the projects in [`registries/corpora.toml`](../../registries/corpora.toml) are checked out as fixed there. It also clones them. |
 | `measure_cargo.py` | Wall time, CPU time and load average for `check`, `release`, `dev` and incremental builds, and the cost of each `rustc` process |
+| `attribute_work.py` | Which share of `rustc`'s work is outlines, bodies, back end and so on, and how long the longest chain of crates is (spike K1). Also the `RUSTC_WRAPPER` that collects the self-profiles for it. |
 | `count_instances.py` | How many function copies a release build generates, and how many repeat an earlier one |
 | `count_shared_code.py` | How much of the generated code repeats for the same types, for other types, or up to names (spike K2) |
 | `count_declaring_bodies.py` | How many function bodies might add an impl, an exported macro or a linker symbol to their crate, and how many do (spike K2). Also the `RUSTC_WRAPPER` that collects the sources for it. |
