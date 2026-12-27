@@ -8,7 +8,7 @@ The rules are those that neither the compiler nor clippy can check:
   lints    A crate forbids unsafe code, or it is a boundary crate with a row in registries/unsafe.toml. Then it has to explain every
            unsafe block, and clippy sees to that.
   deps     A crate from outside the workspace has a row in registries/deps.toml with a reason and an exit. A row for tests only
-           does not cover shipped code.
+           does not cover shipped code. What these crates need in turn is in the list `indirect` there, so that nothing new comes in unseen.
   never    Tokio is not in the graph, not even below another crate.
   pin      Everything that names a dated nightly names the one in rust-toolchain.toml, and Igor expects the rustc of that nightly.
   stale    Every row belongs to something that exists.
@@ -91,8 +91,9 @@ def outside(manifest):
 
 
 def check_deps(tree, manifests):
-    rows = {row["name"]: row for row in tree.toml("registries/deps.toml").get("crate", [])}
-    used = set()
+    registry = tree.toml("registries/deps.toml")
+    rows, indirect = {row["name"]: row for row in registry.get("crate", [])}, set(registry.get("indirect", []))
+    used, locked = set(), set()
     for path, manifest in manifests.values():
         for name, tests in outside(manifest):
             used.add(name)
@@ -104,9 +105,19 @@ def check_deps(tree, manifests):
         tree.violation("stale", "registries/deps.toml", f"no crate uses {name}", f'"{name}"')
     check_rows(tree, "registries/deps.toml", rows, ("why", "exit"))
     for lock in ["Cargo.lock"] + [os.path.dirname(path) + "/Cargo.lock" for path, _ in manifests.values()]:
-        for package in tree.toml(lock).get("package", []):
+        packages = tree.toml(lock).get("package", [])
+        for package in packages:
+            name = package["name"]
+            if "source" in package and name not in locked:
+                locked.add(name)
+                if name not in rows and name not in indirect and name not in used:
+                    users = [other["name"] for other in packages if name in (one.split()[0] for one in other.get("dependencies", []))]
+                    tree.violation("deps", lock, f"{name} is new in the graph, through {' and '.join(users)}. If that is fine, add it to `indirect`",
+                                   f'name = "{name}"')
             if NEVER.fullmatch(package["name"]):
-                tree.violation("never", lock, f"{package['name']} is in the graph", f'name = "{package["name"]}"')
+                tree.violation("never", lock, f"{name} is in the graph", f'name = "{name}"')
+    for name in sorted(indirect - locked):
+        tree.violation("stale", "registries/deps.toml", f"{name} is not in the graph", f'"{name}"')
 
 
 def check_pin(tree):

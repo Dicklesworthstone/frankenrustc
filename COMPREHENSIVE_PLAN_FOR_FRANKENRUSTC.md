@@ -2470,7 +2470,7 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 | SPK.06 | Core and memory limits shared between sessions | SPK.03, CLI.02 | G2 | M |
 | SPK.07 | Offer the compute lane to asupersync (UCR-01) | SPK.04 | G2 | M |
 | SPK.08 | Speculative body checks before S2 (DEC-21) | SPK.05, MRG.03, CTX.15 | G3 | M |
-| MEM.01 | Arena boundary crate | GOV.02 | G0 | M |
+| MEM.01 | Arena boundary crate | GOV.01 | G0 | M |
 | MEM.02 | Spike K3: interner that scales | MEM.01, SPK.01 | G0 | M |
 | MEM.03 | Stable identity and span-free hashing | MEM.02 | G1 | M |
 | MEM.04 | Layered handle spaces for several mapped images | MEM.02, MRG.01 | G2 | S |

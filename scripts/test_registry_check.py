@@ -11,14 +11,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PIN = "nightly-2030-01-02"
 GOOD = {
     "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[workspace.lints.rust]\nunsafe_code = "forbid"\n',
-    "Cargo.lock": '[[package]]\nname = "asupersync"\nversion = "1.0.0"\n',
+    "Cargo.lock": '[[package]]\nname = "asupersync"\nsource = "registry"\ndependencies = [\n "bytes 1.0",\n]\n\n[[package]]\nname = "bytes"\nsource = "registry"\n\n'
+                  '[[package]]\nname = "safe"\n',
     "rust-toolchain.toml": f'# {PIN} is rustc 1.200.0-nightly (0123abcd 2030-01-01).\n[toolchain]\nchannel = "{PIN}"\n',
     "crates/safe/Cargo.toml": '[package]\nname = "safe"\n\n[dependencies]\nasupersync = "1"\nedge = { path = "../edge" }\n\n[lints]\nworkspace = true\n',
     "crates/edge/Cargo.toml": '[package]\nname = "edge"\n\n[lints.rust]\nunsafe_code = "allow"\nunsafe_op_in_unsafe_fn = "deny"\n\n'
                               '[lints.clippy]\nundocumented_unsafe_blocks = "deny"\n',
     "crates/frc-igor/src/main.rs": 'const PIN: &str = "1.200.0-nightly (0123abcd4567)";\n',
     "registries/unsafe.toml": '[[crate]]\nname = "edge"\nwhy = "pages"\nsubstitute = "a vector"\n',
-    "registries/deps.toml": '[[crate]]\nname = "asupersync"\nwhy = "sessions"\nexit = "none"\n',
+    "registries/deps.toml": 'indirect = ["bytes"]\n[[crate]]\nname = "asupersync"\nwhy = "sessions"\nexit = "none"\n',
 }
 
 
@@ -49,8 +50,11 @@ class Registries(unittest.TestCase):
             ("registries/unsafe.toml", '"a vector"', '""', ["registries/unsafe.toml:2: rows: the row of edge does not say `substitute`"]),
             ("crates/safe/Cargo.toml", 'asupersync = "1"', 'asupersync = "1"\nserde = "1"', ["crates/safe/Cargo.toml:6: deps: serde has no row in registries/deps.toml"]),
             ("registries/deps.toml", 'exit =', 'tests_only = true\nexit =', ["crates/safe/Cargo.toml:5: deps: asupersync is registered for tests only"]),
-            ("crates/safe/Cargo.toml", 'asupersync = "1"', "", ["registries/deps.toml:2: stale: no crate uses asupersync"]),
-            ("Cargo.lock", '"asupersync"', '"tokio-util"', ["Cargo.lock:2: never: tokio-util is in the graph"]),
+            ("crates/safe/Cargo.toml", 'asupersync = "1"', "", ["registries/deps.toml:3: stale: no crate uses asupersync"]),
+            ("Cargo.lock", 'name = "safe"', 'name = "tokio-util"', ["Cargo.lock:13: never: tokio-util is in the graph"]),
+            ("registries/deps.toml", '"bytes"', "", [
+                "Cargo.lock:9: deps: bytes is new in the graph, through asupersync. If that is fine, add it to `indirect`"]),
+            ("registries/deps.toml", '"bytes"', '"bytes", "gone"', ["registries/deps.toml:1: stale: gone is not in the graph"]),
             ("rust-toolchain.toml", f'"{PIN}"', '"nightly"', ["rust-toolchain.toml:3: pin: nightly is not one dated nightly"]),
             ("crates/frc-igor/src/main.rs", "0123abcd", "9999abcd", [
                 "crates/frc-igor/src/main.rs:1: pin: Igor expects 1.200.0-nightly (9999abcd4), and " + PIN + " is 1.200.0-nightly (0123abcd)"]),
