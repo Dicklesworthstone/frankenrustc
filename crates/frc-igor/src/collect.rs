@@ -562,8 +562,8 @@ impl<'tcx> Collect<'tcx> {
     /// Writes the statics found since the last call.
     fn push_statics(&mut self) {
         let tcx = self.tcx;
-        while self.tables.out.len::<x::Static>() < self.statics.len() as u32 {
-            let def = self.statics[self.tables.out.len::<x::Static>() as usize];
+        while self.tables.out.count::<x::Static>() < self.statics.len() as u32 {
+            let def = self.statics[self.tables.out.count::<x::Static>() as usize];
             let instance = Instance::mono(tcx, def);
             let attributes = tcx.codegen_fn_attrs(def);
             let here = def.is_local() && !tcx.is_foreign_item(def);

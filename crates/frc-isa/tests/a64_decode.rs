@@ -3,7 +3,7 @@
 
 mod support;
 
-use frc_isa::a64::{Code, Cond, Feature, Gpr, Kind, Operand, ROWS, Row, Vector, encode, is_logical_immediate};
+use frc_isa::a64::{Code, Cond, Feature, Gpr, Kind, Operand, ROWS, Row, RowInfo, Vector, encode, is_logical_immediate};
 use frc_isa::{CpuFeature, Why};
 use std::collections::BTreeSet;
 use support::{Case, Random, compare, decode, report};
@@ -192,23 +192,34 @@ fn case(row: Row, operands: &[Operand], address: usize) -> Case {
         // The low 32 bits are tested in the 32-bit register.
         expected = format!("tb{}", tail.replacen(" x", " w", 1));
     }
+    if let ("lsl_x_x_lsl64" | "lsl_w_w_lsl32", Operand::Imm(0)) = (info.name, operands.get(2).unwrap_or(&NONE)) {
+        // A shift by nothing is the same instruction in both directions.
+        expected = expected.replacen("lsl", "lsr", 1);
+    }
     let expected = canonical(&expected);
     Case { bytes: code.into_bytes(), expected, what: format!("{} (table line {}) {operands:?}", info.name, info.line) }
 }
 
 const NONE: Operand = Operand::Cond(Cond::AL);
 
-fn check(name: &str, cases: Vec<Case>) -> Vec<support::Mismatch> {
-    let options = ["-M", "no-aliases", "--mattr=+lse"];
-    let decoded = decode(name, "elf64-littleaarch64", &options, "//", &cases);
+/// Most rows are named after the instruction itself and not after an alias. But without aliases, the decoder prints an
+/// index register as shifted whether it is or not, so those rows would not be checked.
+fn uses_alias(info: &RowInfo) -> bool {
+    info.name == "nop" || info.template.contains("[{xsp r}, {x r}")
+}
+
+fn check(name: &str, aliases: bool, cases: Vec<Case>) -> Vec<support::Mismatch> {
+    let options = ["--mattr=+lse", "-M", "no-aliases"];
+    let decoded = decode(name, "elf64-littleaarch64", &options[..if aliases { 1 } else { 3 }], "//", &cases);
     compare(cases, decoded.iter().map(|d| canonical(d)).collect())
 }
 
 #[test]
 fn every_row_decodes_to_itself() {
     let mut random = Random(SEED);
-    let mut cases: Vec<Case> = Vec::new();
+    let (mut plain, mut aliased): (Vec<Case>, Vec<Case>) = Default::default();
     for info in &ROWS {
+        let cases = if uses_alias(info) { &mut aliased } else { &mut plain };
         let before = cases.len();
         let choices: Vec<Vec<Operand>> = info.operands.iter().enumerate().map(|(i, o)| values(o.kind, i)).collect();
         let first: Vec<Operand> = choices.iter().map(|c| c[0]).collect();
@@ -232,8 +243,9 @@ fn every_row_decodes_to_itself() {
         }
         assert!(cases.len() > before, "{} has no decode test", info.name);
     }
-    println!("seed {SEED:#x}, {} rows, {} instructions", ROWS.len(), cases.len());
-    let mismatches = check("a64_all", cases);
+    println!("seed {SEED:#x}, {} rows, {} + {} instructions", ROWS.len(), plain.len(), aliased.len());
+    let mut mismatches = check("a64_all", false, plain);
+    mismatches.extend(check("a64_aliases", true, aliased));
     assert!(mismatches.is_empty(), "{}", report(&mismatches));
 }
 
@@ -258,7 +270,7 @@ fn every_logical_immediate_decodes_to_itself() {
         }
     }
     assert!(!is_logical_immediate(0xff_0000_0000, 32), "bits above the width were ignored");
-    let mismatches = check("a64_logical", cases);
+    let mismatches = check("a64_logical", false, cases);
     assert!(mismatches.is_empty(), "{}", report(&mismatches));
 }
 
@@ -271,12 +283,15 @@ fn seeded_defects_are_reported() {
     swapped.bytes = case(Row::sub_x_x_x, &[x(0), x(2), x(1)], 0).bytes;
     let mut width = case(Row::ldr_x_xsp_u12x8, &[x(0), x(1), Operand::Imm(8)], 0);
     width.bytes[3] ^= 0x40;
-    for (name, defect, decoded) in [
-        ("a64_wrong_opcode_bit", opcode, "sub x0, x1, x2"),
-        ("a64_swapped_operands", swapped, "sub x0, x2, x1"),
-        ("a64_wrong_size_bit", width, "ldr w0, [x1, #4]"),
+    let mut shift = case(Row::ldr_x_xsp_x_lsl_3, &[x(0), x(1), x(2)], 0);
+    shift.bytes[1] ^= 0x10;
+    for (name, aliases, defect, decoded) in [
+        ("a64_wrong_opcode_bit", false, opcode, "sub x0, x1, x2"),
+        ("a64_swapped_operands", false, swapped, "sub x0, x2, x1"),
+        ("a64_wrong_size_bit", false, width, "ldr w0, [x1, #4]"),
+        ("a64_lost_shift", true, shift, "ldr x0, [x1, x2]"),
     ] {
-        let found = check(name, vec![defect]);
+        let found = check(name, aliases, vec![defect]);
         assert_eq!(found.len(), 1, "{name} was not noticed");
         assert_eq!(found[0].decoded, decoded, "{name}");
         println!("{name}: {}", report(&found));
@@ -307,8 +322,8 @@ fn values_past_a_limit_are_refused() {
                 tried += 1;
             }
             if step > 1 {
-                let why = refusal(info.row, i, Operand::Imm(step + 1));
-                assert_eq!(why, Why::NotAMultiple { value: step + 1, multiple: step }, "{}", info.name);
+                let why = refusal(info.row, i, Operand::Imm(1));
+                assert_eq!(why, Why::NotAMultiple { value: 1, multiple: step }, "{}", info.name);
             }
         }
     }

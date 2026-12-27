@@ -38,7 +38,7 @@ pub struct Tables {
 impl Default for Tables {
     fn default() -> Self {
         Tables {
-            out: x::Builder::new(),
+            out: x::Builder::default(),
             strings: Default::default(),
             symbols: Default::default(),
             spans: Default::default(),

@@ -224,7 +224,7 @@ mod field {
     pub fn shift_left<const WIDTH: u32>(value: i64) -> Result<u32, Why> {
         let max = i64::from(WIDTH) - 1;
         let n = quotient(value, 0, max, 1)? as u32;
-        Ok((WIDTH - n) % WIDTH << 6 | (WIDTH - 1 - n))
+        Ok(((WIDTH - n) % WIDTH) << 6 | (WIDTH - 1 - n))
     }
 
     /// N, immr and imms of a logical immediate.

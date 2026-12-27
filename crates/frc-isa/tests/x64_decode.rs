@@ -101,6 +101,15 @@ fn limits(kind: Kind) -> Option<(i64, i64)> {
     })
 }
 
+fn bits(kind: Kind) -> u32 {
+    match kind {
+        Kind::R8 | Kind::M8 => 8,
+        Kind::R16 | Kind::M16 => 16,
+        Kind::R32 | Kind::M32 => 32,
+        _ => 64,
+    }
+}
+
 #[derive(Clone)]
 enum Value {
     Gpr(Gpr),
@@ -121,15 +130,10 @@ impl Value {
         }
     }
 
-    fn text(&self, kind: Kind, end: usize) -> String {
-        let bits = match kind {
-            Kind::R8 => 8,
-            Kind::R16 => 16,
-            Kind::R32 => 32,
-            _ => 64,
-        };
+    /// `width` is that of the first operand, and `end` the address of the next instruction.
+    fn text(&self, kind: Kind, width: u32, end: usize) -> String {
         match self {
-            Value::Gpr(r) => register(*r, bits),
+            Value::Gpr(r) => register(*r, bits(kind)),
             Value::Xmm(n) => format!("xmm{n}"),
             Value::Mem(a) => {
                 let size = match kind {
@@ -144,6 +148,9 @@ impl Value {
             }
             // A branch is printed with its target.
             Value::Imm(i) if matches!(kind, Kind::Rel8 | Kind::Rel32) => format!("{:#x}", (end as i64 + i) as u64),
+            // An immediate as wide as the operation is printed without a sign, and one that is extended with it.
+            Value::Imm(i) if kind == Kind::I16 => format!("{:#x}", *i as u16),
+            Value::Imm(i) if kind == Kind::I32 && width == 32 => format!("{:#x}", *i as u32),
             Value::Imm(i) => number(*i),
             Value::Cond(c) => {
                 let names = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"];
@@ -185,10 +192,11 @@ fn case(row: Row, values: &[Value], start: usize) -> Case {
     let bytes = code.into_bytes();
     let mut expected = String::new();
     let mut rest = info.template;
+    let width = info.operands.first().map_or(0, |o| bits(o.kind));
     for (value, operand) in values.iter().zip(info.operands) {
         let (before, tail) = rest.split_once('{').expect("the template has a brace for each operand");
         expected.push_str(before);
-        expected.push_str(&value.text(operand.kind, start + bytes.len()));
+        expected.push_str(&value.text(operand.kind, width, start + bytes.len()));
         rest = tail.split_once('}').expect("braces are closed").1;
     }
     expected.push_str(rest);

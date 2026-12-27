@@ -131,7 +131,7 @@ for width:
     xchg {m<s> rw}, {r<s> rw}           | <p> 86<o> /r               | -
 
 mov {r32 w}, {u32}                      | B8+r id                    | -
-mov {r64 w}, {i32}                      | REX.W C7 /0 id             | -        | name:mov_r64_i32
+mov {r64.rm w}, {i32}                   | REX.W C7 /0 id             | -        | name:mov_r64_i32
 movabs {r64 w}, {i64}                   | REX.W B8+r io              | -
 
 for word:

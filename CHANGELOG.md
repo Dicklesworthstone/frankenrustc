@@ -11,6 +11,7 @@ There is no compiler yet.
 ### Added
 
 - **Igor**, the bridge to the pinned `rustc` (`crates/frc-igor`). `RUSTC=frc-igor cargo build` works as before and leaves one export per crate: every body as checked and as compiled, types, layouts, constant memory, and each function instance with its symbol, calling convention and resolved callees. For all crates of ripgrep, fd, hyperfine, eza and just (439 compilations), bodies, instances, symbols and panic locations agree with what plain `rustc` says. The export adds 4.5% to 5.0% to the instructions `rustc` executes.
+- Machine-code encoders for x86-64 and AArch64 (`crates/frc-isa`), generated from one table per target. Tests encode every row with all registers and at the limits of every immediate, and the `llvm-objdump` of the pinned toolchain has to read the same instruction back.
 - The export format, its reader, its checks and a program that prints it (`crates/frc-export`).
 - The [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md): goals, architecture, verification, performance rules, gates, risks and open questions.
 - The task graph in `.beads/`, derived from the plan.

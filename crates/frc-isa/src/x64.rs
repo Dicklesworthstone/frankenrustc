@@ -296,13 +296,13 @@ impl Encoded {
     #[inline]
     fn start(op: &Op, segment: Option<Segment>, r: u8, x: u8, b: u8, vex: u8, rex: bool) -> Encoded {
         let mut e = Encoded { bytes: [0; 16], len: 0 };
+        if op.lock {
+            e.put(&[0xF0]);
+        }
         match segment {
             None => {}
             Some(Segment::Fs) => e.put(&[0x64]),
             Some(Segment::Gs) => e.put(&[0x65]),
-        }
-        if op.lock {
-            e.put(&[0xF0]);
         }
         let (r, x, b, w) = (r >> 3, x >> 3, b >> 3, u8::from(op.w));
         if op.vex {
@@ -415,7 +415,10 @@ mod fit {
             pub fn $name(value: i64) -> Result<$ty, Why> {
                 const MIN: i64 = $min;
                 const MAX: i64 = $max;
-                if value >= MIN && value <= MAX { Ok(value as $ty) } else { Err(Why::OutOfRange { value, min: MIN, max: MAX }) }
+                if !(MIN..=MAX).contains(&value) {
+                    return Err(Why::OutOfRange { value, min: MIN, max: MAX });
+                }
+                Ok(value as $ty)
             }
         )*};
     }

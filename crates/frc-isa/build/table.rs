@@ -40,8 +40,6 @@ pub fn fail<T>(line: usize, message: impl Into<String>) -> Result<T, TableError>
 #[derive(Debug, Clone)]
 pub struct RawRow {
     pub line: usize,
-    /// Everything before the first operand.
-    pub mnemonic: String,
     /// The instruction as printed, with operands in braces.
     pub template: String,
     /// The operands in the order in which they are printed.
@@ -200,11 +198,9 @@ fn row(line: usize, text: &str, flags: &str, features: &[String]) -> Result<RawR
         operands.push(operand.trim().to_owned());
         rest = tail;
     }
-    let mnemonic = template.split([' ', '{']).next().unwrap_or("").to_owned();
 
     let mut row = RawRow {
         line,
-        mnemonic,
         template: template.to_owned(),
         operands,
         encoding: encoding.split_whitespace().collect::<Vec<_>>().join(" "),

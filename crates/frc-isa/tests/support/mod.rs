@@ -74,7 +74,7 @@ pub fn decode(name: &str, format: &str, options: &[&str], comment: &str, cases: 
     let (raw, object) = (raw.to_str().expect("UTF-8 path"), object.to_str().expect("UTF-8 path"));
     let section = "--rename-section=.data=.text,code,alloc";
     run(&tools.join("llvm-objcopy"), &["-I", "binary", "-O", format, "--strip-all", section, raw, object]);
-    let mut args = vec!["-d", "--no-show-raw-insn"];
+    let mut args = vec!["-d", "--disassemble-zeroes", "--no-show-raw-insn"];
     args.extend(options);
     args.push(object);
     let listing = run(&tools.join("llvm-objdump"), &args);

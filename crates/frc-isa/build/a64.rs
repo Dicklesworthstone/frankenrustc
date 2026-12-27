@@ -368,7 +368,10 @@ fn write_function(out: &mut String, row: &Row) {
         .unwrap();
     }
     let (_, value) = row.pattern();
-    write!(out, "    c.append(&({value:#010x}_u32").unwrap();
+    let mut parts = Vec::new();
+    if value != 0 {
+        parts.push(format!("{value:#010x}_u32"));
+    }
     for (piece, width, at) in &row.pieces {
         if let Piece::Field { name, low } = piece {
             let i = row.operands.iter().position(|o| o.field == *name).expect("checked");
@@ -385,8 +388,9 @@ fn write_function(out: &mut String, row: &Row) {
             if *at != 0 {
                 bits = format!("{bits} << {at}");
             }
-            write!(out, " | {bits}").unwrap();
+            parts.push(bits);
         }
     }
-    writeln!(out, ").to_le_bytes());\n    Ok(())\n}}\n").unwrap();
+    writeln!(out, "    let word: u32 = {};", parts.join(" | ")).unwrap();
+    writeln!(out, "    c.append(&word.to_le_bytes());\n    Ok(())\n}}\n").unwrap();
 }

@@ -10,7 +10,7 @@
 
 </div>
 
-> **Status: there is no compiler here yet.** This repository holds the [plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md), the task graph, the [rules for contributors](./AGENTS.md) and the first working part: Igor, the bridge to `rustc`. Every speed below is a target. None has been measured.
+> **Status: there is no compiler here yet.** This repository holds the [plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md), the task graph, the [rules for contributors](./AGENTS.md) and the first working parts: Igor, the bridge to `rustc`, and the machine-code encoders. Every speed below is a target. None has been measured.
 
 ## The goal
 
@@ -105,7 +105,7 @@ The rung changes how fast a build is, never whether it is right. Every fallback 
 
 | Gate | What you get | State |
 |---|---|---|
-| **G0 Numbers** | Baselines, and seven experiments that could prove the idea wrong cheaply | started: Igor works, the experiments come next |
+| **G0 Numbers** | Baselines, and seven experiments that could prove the idea wrong cheaply | started: Igor and the encoders work, the experiments are running |
 | **G1 Complete** | Any Cargo project builds with `frc`. Dev builds use `rustc`'s front end and our back end. Release builds still come from `rustc`. | not started |
 | **G2 Own front end** | frc checks real crates itself, with `rustc` as referee | not started |
 | **G3 Trusted** | The common language is qualified, dev builds and edits meet their targets, and release builds use our optimizer | not started |

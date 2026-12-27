@@ -23,7 +23,7 @@ const PAIR: TyId = TyId(2);
 const POINTER: TyId = TyId(3);
 
 fn sample() -> (Sample, Builder) {
-    let mut out = Builder::new();
+    let mut out = Builder::default();
     let name = out.push_str("first");
     let symbol = out.push_str("_RNvCs1_4main5first");
     let kind = out.push_str("function");

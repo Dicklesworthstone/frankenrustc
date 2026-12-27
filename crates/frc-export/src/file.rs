@@ -94,8 +94,8 @@ pub struct Builder {
     bytes: Vec<u8>,
 }
 
-impl Builder {
-    pub fn new() -> Self {
+impl Default for Builder {
+    fn default() -> Self {
         Builder {
             tables: vec![Pending::default(); SECTIONS],
             strings: Vec::new(),
@@ -103,7 +103,9 @@ impl Builder {
             bytes: Vec::new(),
         }
     }
+}
 
+impl Builder {
     /// Appends a record and returns its number.
     pub fn push<T: Record>(&mut self, record: &T) -> u32 {
         let table = &mut self.tables[T::SECTION as usize];
@@ -112,7 +114,7 @@ impl Builder {
         table.index.len() as u32 - 1
     }
 
-    pub fn len<T: Record>(&self) -> u32 {
+    pub fn count<T: Record>(&self) -> u32 {
         self.tables[T::SECTION as usize].index.len() as u32
     }
 
