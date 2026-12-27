@@ -1,18 +1,39 @@
 //! Every schedule of small cases, by loom: `cargo test -p frc-base --features loom-tests --test loom --release`.
 //!
 //! In these builds a table starts with two slots and a worker takes room for one term at a time, so that a few terms
-//! reach the growth of both.
+//! reach the growth of both. The last test makes an ordering too weak, which the model has to notice.
 
 use frc_base::{Flags, Head, Interner, Term, Terms};
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, Ordering};
 use loom::thread;
+use std::process::Command;
 
 /// Explores the schedules with at most three preemptions, which is loom's own advice for models of this size.
 fn explore(model: impl Fn() + Sync + Send + 'static) {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
+    if has_defect("relaxed") {
+        frc_base::relax_publication();
+    }
     builder.check(model);
+}
+
+/// Names the defect that a model has to notice. Set only in processes that [`fails_with`] starts.
+const DEFECT: &str = "FRC_LOOM_DEFECT";
+
+fn has_defect(name: &str) -> bool {
+    std::env::var_os(DEFECT).is_some_and(|defect| defect == name)
+}
+
+/// Whether a test of this file fails with a defect. It runs in a process of its own, because a model that fails may take
+/// its process along: loom drops the other threads of the model when the model is over already, and that aborts.
+fn fails_with(defect: &str, test: &str) -> bool {
+    let this = std::env::current_exe().unwrap();
+    let output = Command::new(this).args(["--exact", test]).env(DEFECT, defect).output().unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains("running 1 test\n"), "there is no test {test}: {report}");
+    !output.status.success()
 }
 
 fn head(kind: u8, data: u32) -> Head {
@@ -94,4 +115,9 @@ fn a_term_that_was_announced_is_found() {
         }
         other.join().unwrap();
     });
+}
+
+#[test]
+fn seeded_defect_a_handle_is_seen_before_its_term() {
+    assert!(fails_with("relaxed", "the_same_term_at_the_same_time_gets_one_handle"));
 }

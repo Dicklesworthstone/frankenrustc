@@ -8,4 +8,6 @@ mod store;
 mod table;
 mod terms;
 
+#[cfg(feature = "loom-tests")]
+pub use primitives::relax_publication;
 pub use terms::{Base, Counts, Flags, Head, Interner, Layer, Term, Terms, View};

@@ -3,13 +3,12 @@
 //! All words are atomics, so there is no unsafe code here. A relaxed load is an ordinary load on x86-64 and AArch64.
 //! Who writes words passes their place on by a release store or a lock, and that makes them visible to the reader.
 
-use crate::primitives::{AtomicU32, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use crate::primitives::{AtomicU32, AtomicU64, OnceLock, Ordering};
 
 /// Words in a chunk: 1 MiB.
 const CHUNK: u32 = if cfg!(feature = "loom-tests") { 8 } else { 1 << 17 };
 /// Enough for 2^31 words.
-const CHUNKS: u32 = if cfg!(feature = "loom-tests") { 8 } else { 1 << 14 };
+const CHUNKS: u32 = if cfg!(feature = "loom-tests") { 4 } else { 1 << 14 };
 /// Words that a worker takes at a time, so that workers seldom meet at the counter and never write to the same line.
 const BLOCK: u32 = if cfg!(feature = "loom-tests") { 2 } else { 1 << 10 };
 

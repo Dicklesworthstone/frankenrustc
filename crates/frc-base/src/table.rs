@@ -3,16 +3,16 @@
 //! A slot holds 32 bits of the hash and a handle, or zero. Slots are only ever filled, so a hit is always right. A miss
 //! may be out of date, and is looked up again under the lock of its shard before anything is added.
 
-use crate::primitives::{AtomicU32, AtomicU64, Mutex, Ordering};
+use crate::primitives::{AtomicU32, AtomicU64, Mutex, OnceLock, Ordering, publish};
 use crate::store::zeros;
 use std::num::NonZero;
-use std::sync::{OnceLock, PoisonError};
+use std::sync::PoisonError;
 
 const SHARDS: usize = if cfg!(feature = "loom-tests") { 1 } else { 256 };
 /// Slots of a shard at first. They double whenever three quarters are full.
 const FIRST: usize = if cfg!(feature = "loom-tests") { 2 } else { 256 };
 /// Enough for all handles, even if a single shard gets them.
-const SIZES: usize = 24;
+const SIZES: usize = if cfg!(feature = "loom-tests") { 4 } else { 24 };
 
 pub(crate) struct Table {
     shards: Box<[Shard]>,
@@ -54,7 +54,7 @@ impl Table {
     pub fn new() -> Self {
         let shard = |_| Shard {
             size: AtomicU32::new(0),
-            slots: [const { OnceLock::new() }; SIZES],
+            slots: std::array::from_fn(|_| OnceLock::new()),
             filled: Filled(Mutex::new(0)),
         };
         Table { shards: (0..SHARDS).map(shard).collect() }
@@ -107,7 +107,7 @@ impl Table {
             assert!(shard.slots[size as usize + 1].set(more).is_ok(), "a shard grows under its lock");
             shard.size.store(size + 1, Ordering::Release);
         } else {
-            slots[empty].store(slot(tag, handle), Ordering::Release);
+            slots[empty].store(slot(tag, handle), publish());
         }
         *filled += 1;
         (handle, true)
