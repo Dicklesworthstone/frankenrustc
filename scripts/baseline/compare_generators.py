@@ -77,7 +77,9 @@ def report(folder):
     seconds = collections.defaultdict(list)
     for arm, cpu, _ in found["rounds"]:
         seconds[arm].append(cpu)
-    print(f"{found['functions']} functions in {found['crates']} crates, {found['skipped']} of them skipped by Reflex")
+    print(f"{found['functions']} functions in {found['crates']} crates, {len(found['skipped'])} of them skipped by Reflex:")
+    reasons = collections.Counter(line.split("\t")[1] for line in found["skipped"])
+    print("\n".join(f"  {number:4} {reason}" for reason, number in reasons.most_common()))
     print(f"other processes used {found['others']:.0%} of the cores")
     middle = {arm: statistics.median(values) for arm, values in seconds.items()}
     for arm, values in seconds.items():
@@ -128,7 +130,7 @@ def main():
 
     build("igor", FLAGS, {"RUSTC": os.path.abspath(a.igor), "LD_LIBRARY_PATH": sysroot + "/lib", "FRC_IGOR_PHASES": "runtime", "RUSTC_ICE": "0"})
     exports = sorted(glob.glob(os.path.join(folder, "igor", "target", host, "**", "*.frcx"), recursive=True))
-    functions = skipped = 0
+    functions, skipped = 0, []
     for export in exports:
         _, printed = spent([a.reflex, "time", export])
         functions += int(printed.split()[0])
@@ -141,7 +143,7 @@ def main():
             if arm == "reflex":
                 os.mkdir(os.path.join(folder, name))
                 done = [spent([a.reflex, "object", export, os.path.join(folder, name, f"{i}.o")]) for i, export in enumerate(exports)]
-                cpu, skipped = sum(seconds for seconds, _ in done), sum(len(printed.splitlines()) for _, printed in done)
+                cpu, skipped = sum(seconds for seconds, _ in done), [line for _, printed in done for line in printed.splitlines()]
             else:
                 records = os.path.join(folder, name, "records")
                 os.makedirs(records)
@@ -152,7 +154,7 @@ def main():
             print(f"{name}: {cpu:.2f} s", flush=True)
     others = share_of_others(before, busy_ticks(), sum(os.times()[2:4]) - used, os.times().elapsed - start)
     with open(os.path.join(folder, "rounds.json"), "x") as f:
-        json.dump({"functions": functions + skipped, "skipped": skipped, "crates": len(exports), "others": others, "rounds": rounds}, f)
+        json.dump({"functions": functions + len(skipped), "skipped": skipped, "crates": len(exports), "others": others, "rounds": rounds}, f)
     report(folder)
 
 
