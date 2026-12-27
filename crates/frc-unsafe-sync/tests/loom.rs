@@ -7,13 +7,35 @@ use frc_unsafe_sync::{Accepts, Outcome, Sleep, Steal, lend, scope, without_fence
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::thread;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::Command;
 
 /// Explores the schedules with at most three preemptions, which is loom's own advice for models of this size.
 fn explore(model: impl Fn() + Sync + Send + 'static) {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
-    builder.check(model);
+    if has_defect("no fences") {
+        without_fences(|| builder.check(model));
+    } else {
+        builder.check(model);
+    }
+}
+
+/// Names the defect that a model has to notice. Set only in processes that [`fails_with`] starts.
+const DEFECT: &str = "FRC_LOOM_DEFECT";
+
+fn has_defect(name: &str) -> bool {
+    std::env::var_os(DEFECT).is_some_and(|defect| defect == name)
+}
+
+/// Whether a test of this file fails with a defect. It runs in a process of its own, because a model that fails may take
+/// its process along: loom drops the other threads of the model when the model is over already, and that aborts.
+/// And a task that runs twice is also freed twice.
+fn fails_with(defect: &str, test: &str) -> bool {
+    let this = std::env::current_exe().unwrap();
+    let output = Command::new(this).args(["--exact", test]).env(DEFECT, defect).output().unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains("running 1 test\n"), "there is no test {test}: {report}");
+    !output.status.success()
 }
 
 /// Makes the tests of both deques from one text.
@@ -24,7 +46,7 @@ macro_rules! deque_models {
 
             /// The owner pushes `before` tasks, a thief steals `steals` times, the owner pushes one more and pops all.
             /// Each task counts its own runs.
-            pub fn every_task_runs_once(capacity: usize, before: usize, steals: usize) {
+            fn every_task_runs_once(capacity: usize, before: usize, steals: usize) {
                 let runs: Arc<Vec<AtomicUsize>> = Arc::new((0..=before).map(|_| AtomicUsize::new(0)).collect());
                 let (owner, thief) = frc_unsafe_sync::$deque::deque_with_capacity::<()>(capacity);
                 let ((), panic) = scope(0, |s| {
@@ -219,7 +241,7 @@ fn an_urgent_task_reaches_a_worker_that_waits_for_urgent_work() {
 
 /// Worker 0 waits for a flag, and worker 1 has no thread yet. An urgent task arrives, and then the flag is set. Whether
 /// worker 0 takes the task or leaves, one of the two has to look after it.
-fn leave_while_an_urgent_task_waits(pass_on: bool) {
+fn leave_while_an_urgent_task_waits() {
     let sleep = Arc::new(Sleep::new(2));
     let queue = Arc::new(AtomicUsize::new(0));
     let over = Arc::new(AtomicBool::new(false));
@@ -243,33 +265,29 @@ fn leave_while_an_urgent_task_waits(pass_on: bool) {
         sleep.sleep(0, Accepts::Urgent, || over.load(Ordering::Relaxed) || queue.load(Ordering::Relaxed) > 0);
     };
     let left = !taken && queue.load(Ordering::Relaxed) > 0;
-    let started = if left && pass_on { sleep.published_urgent() } else { sleep.searched(Accepts::Urgent) };
+    let started =
+        if left && !has_defect("left behind") { sleep.published_urgent() } else { sleep.searched(Accepts::Urgent) };
     let started = started.or(other.join().unwrap());
     assert!(taken || started == Some(1), "an urgent task waits, and nobody looks for it");
 }
 
 #[test]
 fn an_urgent_task_is_passed_on() {
-    explore(|| leave_while_an_urgent_task_waits(true));
-}
-
-/// Whether loom finds a schedule that fails.
-fn fails(model: impl Fn() + Sync + Send + 'static) -> bool {
-    catch_unwind(AssertUnwindSafe(|| explore(model))).is_err()
+    explore(leave_while_an_urgent_task_waits);
 }
 
 #[test]
 fn seeded_defect_without_fences_a_task_runs_twice_or_never() {
-    assert!(without_fences(|| fails(|| chase_lev::every_task_runs_once(4, 1, 2))));
+    assert!(fails_with("no fences", "chase_lev::two_tasks_and_two_steals"));
 }
 
 #[test]
 fn seeded_defect_without_fences_a_wake_up_is_lost() {
-    assert!(without_fences(|| fails(|| publish_to_a_sleeper(2))));
-    assert!(without_fences(|| fails(|| wait_for_a_flag(Accepts::Everything))));
+    assert!(fails_with("no fences", "a_publisher_wakes_a_sleeper"));
+    assert!(fails_with("no fences", "a_waiting_worker_is_woken"));
 }
 
 #[test]
 fn seeded_defect_an_urgent_task_is_left_behind() {
-    assert!(fails(|| leave_while_an_urgent_task_waits(false)));
+    assert!(fails_with("left behind", "an_urgent_task_is_passed_on"));
 }
