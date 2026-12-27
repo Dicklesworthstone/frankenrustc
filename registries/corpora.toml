@@ -1,0 +1,96 @@
+# The projects frc is measured on (plan §23.2). Read by scripts/baseline/corpus.py, which also checks these rules:
+#
+# - Commits and lock files are fixed. `lock` is the SHA-256 digest of Cargo.lock.
+# - A project leaves this file only through a [[removed]] entry with a reason. That frc loses on it is not a reason.
+# - At least a third of the projects come from outside the suite.
+#
+# S holds small tools of up to 100 crates, M projects of 50 to 150 crates, L projects of 300 or more crates or with over
+# 500,000 lines of their own. `packages` and `lines` come from count_source.py on macOS: packages in the build graph, and
+# lines of Rust as written, dependencies included. `needs` lists programs besides rustc that a build runs. `builds` says
+# where a dev build with the pinned nightly succeeded, and when.
+#
+# The held-out set of the plan does not exist yet. The owner chooses it (OQ-05).
+
+[[project]]
+name = "ripgrep"
+corpus = "S"
+url = "https://github.com/BurntSushi/ripgrep"
+commit = "496a9db8afade4e21334133af92fabff15f7cf4e"
+lock = "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361"
+suite = false
+packages = 38
+lines = 589784
+needs = []
+builds = {}
+
+[[project]]
+name = "fd"
+corpus = "S"
+url = "https://github.com/sharkdp/fd"
+commit = "d38148f0aabdd073b4080cde770f679f3197b920"
+lock = "26682f1e67130a6c0d35e6c46a706f6db7b31cb4fdff40ab767c16bc1ff2dd1e"
+suite = false
+packages = 55
+lines = 694705
+needs = []
+builds = {}
+
+[[project]]
+name = "hyperfine"
+corpus = "S"
+url = "https://github.com/sharkdp/hyperfine"
+commit = "975fe108c4ee7bd2600d10758207b44ca3dae738"
+lock = "f3b341ae4c03197e61ee9e9b157c3a8669ea0cce23da68ded1e085fcbca8b9ba"
+suite = false
+packages = 73
+lines = 596548
+needs = []
+builds = {}
+
+[[project]]
+name = "eza"
+corpus = "M"
+url = "https://github.com/eza-community/eza"
+commit = "98442ab17c2c3738701b62a7e060b1431ae2d6ea"
+lock = "0129ecd4d40b5a511c5f8ce81852171719678509ac942ea42ca9998525431ce2"
+suite = false
+packages = 97
+lines = 914203
+needs = []
+builds = {}
+
+[[project]]
+name = "just"
+corpus = "M"
+url = "https://github.com/casey/just"
+commit = "debd90f78f42da6b74bfd405435ed4c9fe5d84dd"
+lock = "753318da2c003842d080f318e670c87b6f9b5664d31fcf12936aa7956d91f10c"
+suite = false
+packages = 97
+lines = 964499
+needs = []
+builds = {}
+
+[[project]]
+name = "nushell"
+corpus = "L"
+url = "https://github.com/nushell/nushell"
+commit = "b72ec21e2ad4a499d8c11f44408120d7cad8bc55"
+lock = "8aa19b37602d9e3a02bc169edf371aced0098b6816a56288a1a3904239dbe54e"
+suite = false
+packages = 602
+lines = 6000040
+needs = []
+builds = {}
+
+[[project]]
+name = "asupersync"
+corpus = "L"
+url = "https://github.com/Dicklesworthstone/asupersync"
+commit = "1cafa6c98e40f29f6fb52b000432fe84eda23842"
+lock = "6fffde5c326d1e26f0bcdcf4594e8f7cebe70b17b3dd582a7b5228e43df39bc3"
+suite = true
+packages = 124
+lines = 4177506
+needs = []
+builds = {}
