@@ -1,9 +1,16 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/frc-base",
     "crates/frc-export",
     "crates/frc-isa",
     "crates/frc-reflex",
+    "crates/frc-spark",
+    "crates/frc-suture",
+    "crates/frc-unsafe-arena",
+    "crates/frc-unsafe-map",
+    "crates/frc-unsafe-sync",
+    "crates/frc-unsafe-sys",
 ]
 # Igor links the compiler's own crates (rustc-dev) and is built on its own.
 exclude = ["crates/frc-igor"]

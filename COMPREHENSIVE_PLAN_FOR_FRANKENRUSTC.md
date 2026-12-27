@@ -173,7 +173,7 @@ Away from the critical chain, a speedup is the product of two ratios: how much l
 |---|---|---|
 | Never generate the same instance twice | 1.2 to 1.35 | 15 to 26% of the generated IR repeats exactly in six projects `[OBSERVED]`, K2. In the seventh, asupersync, most code is in one crate and only 2% repeats. For ripgrep the factor is 1.6 by number of copies `[OBSERVED]` and 1.15 by bytes of machine code `[REPORTED: review]`. |
 | Generate code only for functions that survive inlining | up to 2.8 | 20,561 / 7,231 `[OBSERVED]`. An upper bound, because inlined code still has to be optimized once inside its callers. |
-| Cheaper work per remaining function: no LLVM, no per-instance clean-up of library layers, no object files | 2 to 3 needed | `[HYPOTHESIS]`, spike K5 and lane P8 |
+| Cheaper work per remaining function: no LLVM, no per-instance clean-up of library layers, no object files | 2 to 3 needed | `[HYPOTHESIS]` for release, lane P8. For dev code K5 measured 10.8 `[OBSERVED, busy host]`. |
 | Compile equal bodies once (§15.4) | 1.05 to 1.2 | 7 to 20% of the IR that is left equals other code `[OBSERVED]`, K2. Where we measured it, LLVM's saving in CPU time was a little over half of the share of IR. |
 
 So the back end does not need a code generator ten times faster than LLVM. It needs one about three times faster, doing a quarter to a third of the jobs. In a dev build there is less inlining to exploit, exact repeats are only 8 to 9% of the IR `[OBSERVED]` (K2), and the generator itself must carry more of the factor. That is why Reflex has the harder per-function target (§16.1).
@@ -1643,6 +1643,8 @@ ftlc's AArch64 back end is much weaker than its x86-64 one: 7 fold kinds against
 
 60 µs per instance at an assumed average of 120 instructions is 0.5 µs per instruction, about 2,000 cycles at 4 GHz. That leaves much room, because the figure includes lowering from the generic body, unwind rows, line rows and relocations. TPDE's published ratio against LLVM `-O0` `[REPORTED]` suggests the emission walk itself can be several times cheaper. If K5 shows 20 µs, the model in §0.5 is corrected downwards, not left as slack.
 
+K5 shows 53 µs with process start, input and output, and 5.3 µs for the emission itself (§26.3) `[OBSERVED, busy host]`. The average function is smaller than assumed: 233 bytes of machine code, some 55 instructions. The model keeps its 60 µs until Reflex also writes unwind rows and line rows. That is when it can be corrected.
+
 ### 16.9 What this section does not claim
 
 Reflex does not compete with Brawn on run time. The target is `-O0`, and the gain over it that comes from pre-optimized generics is a hope until lane P8's dev variant measures it.
@@ -2381,7 +2383,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | **K2 independence** | How many bodies keep the *may-declare* bit? How many are input to an attribute macro, and so wait on that macro before S1? How much instance work repeats exactly, and how much more could be shared? | ≤ 5% of bodies flagged, attribute macros counted separately. Sharing by observation saves ≥ 10% of instance CPU time **beyond** exact duplicates (R-04). Exact duplicates are removed in any case and do not count here. | Expand flagged bodies early, or drop sharing by observation. **Answered, see below.** |
 | **K3 interner** | Replay a recorded type trace at 1 to 64 workers. `rustc` has no hook in its interner, so the trace is made from Igor's exports: all types of all recorded bodies, and all types of generic bodies again for each instance. It has no inference types, which never reach the shared table | ≥ 40× at 64 | Per-crate tables with translation |
 | **K4 writing** | Lay out, copy, hash and sign 100 MB on both systems | ≤ 50 ms on 36 cores | Smaller pages of work, `pwrite`, or in-place patching only |
-| **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned |
+| **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned. **Met on x86-64 at 10.8×, see below.** AArch64 is still to come. |
 | **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts |
 | **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. |
 
@@ -2445,6 +2447,22 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 3. **Names need no bodies.** The largest part of the time until names are done, 40 to 85%, is `expand_crate`, in which `rustc` also parses and expands every function body. Scalpel leaves bodies for later (§9.5). How much that saves is the first thing to measure once `SCL.02` runs.
 
 *Procedural macros and C code.* With build scripts and macros the outline chain of just grows from 4.9 to 16.9 s, and it runs through `proc-macro2`, `syn` and `serde_derive`. At least 71% of it is macros, so R-06 is real for a cold build without a store. In eza (18.0 s) and nushell (51.7 s) the chain runs through C libraries, of which 9.2 s and 47.1 s are the C compiler.
+
+**K5 meets its threshold on x86-64** `[OBSERVED, busy host]`. `compare_generators.py` builds ripgrep and its libraries in the dev profile (panic = abort, no unwind tables, no debug information) with LLVM `-O0` and with Cranelift, and generates the same crates with Reflex from Igor's exports. Three blocks of six builds, 31,693 functions in 37 crates. For LLVM and Cranelift only the activities of code generation count, scaled to the CPU time of their process. For Reflex the whole process counts, including start, reading the export and writing the object file:
+
+| Generator | CPU time, median (range) | Per function | Next to Reflex | First half of the runs against the second |
+|---|---|---|---|---|
+| LLVM `-O0` | 18.15 s (12.40 to 19.46) | 573 µs | 10.8× | 1.04 |
+| Cranelift | 13.58 s (11.91 to 19.43) | 429 µs | 8.1× | 1.07 |
+| Reflex | 1.68 s (1.46 to 1.91) | 53 µs | 1 | 1.12 |
+
+Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians differ by far more than any generator differs from itself. The exact factor waits for a quiet host.
+
+*What Reflex's time is spent on.* In the best of five runs, generating code takes 5.3 µs per function and decoding the export about twice that. The rest is process start, layout and output. frc will have the bodies in memory, so the decoding does not come back.
+
+*The code is right, and it is larger and slower.* A `rg` whose functions all come from Reflex passes 386 of ripgrep's 386 integration tests. For the 22,301 library functions that all three generators made, Reflex needs 5.20 MB, LLVM 4.37 MB and Cranelift 4.49 MB. Searches run 1 to 3 times as long as with `rustc`'s dev code. So a second look at code quality is due before `RFX.02` is done, not after.
+
+*What is missing.* Reflex skipped 14 functions and counts them: six take vectors of an unusual size as arguments, six are processor intrinsics such as byte shuffles, two are inline assembly. Unwinding, unwind tables and debug information were off for all three generators, but a normal dev build has them, and nothing here says what they cost Reflex.
 
 *What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts comes second and has to prove itself (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
 
