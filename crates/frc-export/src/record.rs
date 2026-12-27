@@ -32,6 +32,8 @@ crate::wire! {
         externs: Vec<Extern>,
         /// The function `main` of an executable, and the `lang_start` instance that calls it.
         entry: Option<Entry>,
+        /// What rustc adds to a program or dynamic library beside the instances: the functions that lead to the allocator.
+        shims: Vec<Shim>,
         /// `core::panic::Location`, if there are any [`Caller`]s. Its first three fields are file name, line and column.
         location: Option<TyId>,
         /// What rustc had and this file lacks, by name and number of places.
@@ -43,6 +45,8 @@ crate::wire! {
 
     struct Extern { name: StrId, id: u64 }
     struct Entry { main: InstId, start: Option<InstId> }
+    /// A function that hands its arguments on to `to` and returns what that returns. Without `to` it only returns.
+    struct Shim { symbol: StrId, to: Option<StrId> }
     struct Omitted { what: StrId, places: u32 }
 
     /// An error that made rustc reject the crate.
@@ -405,7 +409,7 @@ crate::wire! {
     /// A codegen unit of rustc's partition.
     struct Unit { name: StrId, items: Vec<UnitItem> }
     struct UnitItem { item: Item, linkage: Linkage, visibility: Visibility }
-    enum Item { 0 Fn { inst: InstId }, 1 Static { def: DefId }, 2 Asm { text: StrId } }
+    enum Item { 0 Fn { inst: InstId }, 1 Static { def: DefId }, 2 Asm { def: DefId, text: StrId, options: u32 } }
     #[derive(Copy)]
     enum Linkage {
         0 External, 1 AvailableExternally, 2 LinkOnceAny, 3 LinkOnceOdr, 4 WeakAny, 5 WeakOdr, 6 Internal,

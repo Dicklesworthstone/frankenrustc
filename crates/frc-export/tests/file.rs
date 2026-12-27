@@ -2,6 +2,7 @@
 //!
 //! Real exports are tested where they are made, in `frc-igor/tests/agree.rs`.
 
+use frc_export::file::VERSION;
 use frc_export::*;
 
 const HEADER: usize = 64;
@@ -44,6 +45,7 @@ fn sample() -> (Sample, Builder) {
         promoted: 0,
         externs: vec![Extern { name: other, id: u64::MAX - 1 }],
         entry: None,
+        shims: vec![Shim { symbol: name, to: Some(other) }],
         location: None,
         omitted: Vec::new(),
     };
@@ -227,7 +229,7 @@ fn headers_are_checked() {
         read(&file).unwrap_err()
     };
     assert_eq!(with(0, b'X'), "not an export file: wrong magic number");
-    assert_eq!(with(4, 9), "export format 9, but this program reads format 1");
+    assert_eq!(with(4, 9), format!("export format 9, but this program reads format {VERSION}"));
     assert_eq!(with(6, 2), "not an export file: another kind of object");
     for end in 0..file.len() {
         assert!(read(&file[..end]).is_err(), "cut off after {end} of {} bytes", file.len());

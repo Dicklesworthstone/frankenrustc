@@ -19,6 +19,7 @@ use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Span, Symbol};
 
 /// The tables of the file under construction, with what has been written already.
+#[derive(Default)]
 pub struct Tables {
     pub out: x::Builder,
     strings: FxHashMap<String, StrId>,
@@ -33,24 +34,6 @@ pub struct Tables {
     pub adts: FxIndexSet<DefId>,
     pub allocs: FxIndexSet<interpret::AllocId>,
     pub omitted: BTreeMap<&'static str, u32>,
-}
-
-impl Default for Tables {
-    fn default() -> Self {
-        Tables {
-            out: x::Builder::default(),
-            strings: Default::default(),
-            symbols: Default::default(),
-            spans: Default::default(),
-            files: Default::default(),
-            types: Default::default(),
-            consts: Default::default(),
-            defs: Default::default(),
-            adts: Default::default(),
-            allocs: Default::default(),
-            omitted: Default::default(),
-        }
-    }
 }
 
 impl Tables {

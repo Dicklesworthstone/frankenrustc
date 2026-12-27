@@ -248,10 +248,21 @@ fn instances(of: &Compiled) -> Result<String, String> {
 
     let found = format!("{} functions and {} statics", functions.len(), statics.len());
     let objects = [format!("{}.o", of.file), format!("lib{}.rlib", of.file)].map(|name| of.rustc.join(name));
-    let Some(object) = objects.iter().find(|path| path.exists()) else {
-        return Ok(format!("{found}, only counted: a linked file does not say which objects it was made of"));
+    let (mut code, data) = match objects.iter().find(|path| path.exists()) {
+        Some(object) => symbols(object),
+        None => linked(&of.rustc, &of.file).ok_or("rustc left no object file")?,
     };
-    let (mut code, data) = symbols(object);
+    let meta = export.meta().unwrap();
+    for shim in &meta.shims {
+        let name = export.str(shim.symbol).unwrap();
+        if !code.remove(name) {
+            return Err(format!("{name} is said to be added by rustc, but is in no object file"));
+        }
+    }
+    // The C function that calls `lang_start` with the function `main` of the program.
+    if meta.entry.is_some() {
+        code.remove("main");
+    }
     // LLVM's back end writes a function for this intrinsic. rustc does not list it either.
     let catches = |one: &x::Instance| x::text::code(&export, &one.code).unwrap().ends_with("intrinsics::catch_unwind");
     if export.table::<x::Instance>().iter().any(|one| catches(&one.unwrap())) {
@@ -269,6 +280,22 @@ fn instances(of: &Compiled) -> Result<String, String> {
         }
     }
     Ok(format!("{found}, {} functions in the object file", code.len()))
+}
+
+/// The same as [`symbols`] for all object files that a linked output was made of. `-Csave-temps` keeps them.
+fn linked(folder: &Path, file: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut all = None;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        if name.starts_with(&format!("{file}.")) && name.ends_with(".rcgu.o") {
+            let (code, data): &mut (BTreeSet<_>, BTreeSet<_>) = all.get_or_insert_default();
+            let (more_code, more_data) = symbols(&entry.path());
+            code.extend(more_code);
+            data.extend(more_data);
+        }
+    }
+    all
 }
 
 /// The names of functions and of data that an object file or library defines, without the assembler's own labels.
@@ -476,6 +503,13 @@ fn texts(of: &Compiled) -> Vec<(x::Phase, Vec<String>, String)> {
             }
         }
         out.push((x::Phase::Checked, printed(&of.export(), x::Phase::Checked), early));
+    } else {
+        // Without dumps, rustc's final text still has each body by name.
+        let theirs: HashSet<_> = parse(&last).into_iter().map(|body| body.name).collect();
+        for text in printed(&of.export(), x::Phase::Checked) {
+            let [body] = &parse(&text)[..] else { panic!("not one body:\n{text}") };
+            assert!(theirs.contains(&body.name), "{}: rustc has no body named {}", of.name, body.name);
+        }
     }
     out.push((x::Phase::Runtime, printed(&of.export(), x::Phase::Runtime), last));
     out
@@ -1232,7 +1266,7 @@ fn again(command: &str, project: &Path, out: &Path) -> Compiled {
         assert!(output.status.success(), "{command}\n{}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap()
     };
-    let items = run(format!("{command} -Zprint-mono-items"));
+    let items = run(format!("{command} -Zprint-mono-items -Csave-temps"));
     // On its own, because rustc divides a crate into other codegen units if it also writes MIR.
     let mir = command.replacen(&format!(" --emit={}", after(" --emit=")), " --emit=mir,llvm-ir", 1);
     run(format!("{mir} -Zmir-include-spans=off"));
@@ -1263,6 +1297,41 @@ fn checking_alone_exports_checked_bodies() {
 }
 
 #[test]
+fn a_program_is_linked_from_what_the_export_names() {
+    let out = scratch("linked");
+    let compile = |mut compiler: Command, by: &str| {
+        let out = out.join(by);
+        compiler.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+            "tests/programs/linked.rs",
+            "--edition=2024",
+            "-Csave-temps",
+        ]);
+        compiler.args(["--emit=link,mir", "-Zprint-mono-items", "-Zmir-include-spans=off", "--out-dir"]).arg(&out);
+        let output = compiler.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        (out, String::from_utf8(output.stdout).unwrap())
+    };
+    let (rustc, items) = compile(plain_rustc(), "rustc");
+    // Printing the list of items is no reason for Igor to stay silent.
+    let (igor, _) = compile(igor_program(), "igor");
+    // The program names itself, unlike its file.
+    let export = std::fs::read(igor.join("renamed.frcx")).unwrap();
+    let (name, file) = ("linked".into(), "renamed".into());
+    let of = Compiled { name, rustc, file, keeps_all: true, project: false, items, export };
+    assert_eq!(of.export().check(), Ok(()));
+    println!("{}", instances(&of).unwrap());
+    let export = of.export();
+    let shims = export.meta().unwrap().shims;
+    let named = |part: &str| shims.iter().filter(|shim| export.str(shim.symbol).unwrap().contains(part)).count();
+    assert_eq!(
+        (named("rust_alloc"), named("rust_dealloc"), named("no_alloc_shim")),
+        (2, 1, 1),
+        "{} shims",
+        shims.len()
+    );
+}
+
+#[test]
 fn a_rejected_crate_leaves_its_errors_and_no_bodies() {
     let out = scratch("rejected");
     let args = ["--emit=metadata".into(), format!("--out-dir={}", out.display())];
@@ -1270,7 +1339,8 @@ fn a_rejected_crate_leaves_its_errors_and_no_bodies() {
     let output = compile(igor_program(), &case, &args);
     let plain = compile(plain_rustc(), &case, &args);
     assert_eq!(output.status.code(), plain.status.code());
-    assert_eq!(same_messages(&[plain.stderr, output.stderr]), Ok(()));
+    assert_eq!(same_messages(&[plain.stderr.clone(), output.stderr]), Ok(()));
+    let plain = plain.stderr;
     let file = std::fs::read(out.join("rejected.frcx")).unwrap();
     let export = x::Export::open(&file).unwrap();
     assert_eq!(export.check(), Ok(()));
@@ -1286,5 +1356,14 @@ fn a_rejected_crate_leaves_its_errors_and_no_bodies() {
         })
         .collect();
     let file = "tests/programs/rejected.rs";
-    assert_eq!(errors[..2], [(Some("E0308"), Some((file, 5, 5))), (Some("E0505"), Some((file, 11, 10)))]);
+    let text = String::from_utf8(plain).unwrap();
+    let mut lints = 0;
+    for error in export.table::<x::Rejection>().iter() {
+        let message = export.str(error.unwrap().message).unwrap();
+        assert!(text.contains(message), "rustc does not say `{message}`");
+        lints += usize::from(message == "unused variable: `nobody_reads_this`");
+    }
+    assert_eq!(lints, 1);
+    let expected = [(Some("E0308"), (file, 5, 5)), (None, (file, 19, 9)), (Some("E0505"), (file, 11, 10))];
+    assert_eq!(errors[..3], expected.map(|(code, place)| (code, Some(place))));
 }

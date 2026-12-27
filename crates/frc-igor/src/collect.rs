@@ -8,7 +8,9 @@
 use frc_export as x;
 use frc_export::{AbiId, BodyId, InstId, TyId};
 use rustc_abi::{self as abi, FieldIdx, Reg, RegKind, Signedness, VariantIdx};
+use rustc_ast::expand::allocator::{NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name};
 use rustc_attr_ir::lang_items::LangItem;
+use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
@@ -19,6 +21,7 @@ use rustc_middle::ty::layout::{LayoutCx, TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::{DUMMY_SP, RemapPathScopeComponents, Span, sym};
+use rustc_symbol_mangling::mangle_internal_symbol;
 use rustc_target::callconv::{ArgAbi, ArgAttributes, FnAbi, IndirectMode, PassMode};
 
 use crate::lower::{self, Reference, Slots, Tables};
@@ -85,7 +88,7 @@ impl<'tcx> Collect<'tcx> {
                     item: match *item {
                         MonoItem::Fn(instance) => x::Item::Fn { inst: self.inst(instance) },
                         MonoItem::Static(def) => x::Item::Static { def: self.tables.def(def) },
-                        MonoItem::GlobalAsm(id) => x::Item::Asm { text: self.global_asm(id) },
+                        MonoItem::GlobalAsm(id) => self.global_asm(id),
                     },
                     linkage: linkage(data.linkage),
                     visibility: match data.visibility {
@@ -585,12 +588,32 @@ impl<'tcx> Collect<'tcx> {
         }
     }
 
-    fn global_asm(&mut self, id: rustc_hir::ItemId) -> x::StrId {
+    fn global_asm(&mut self, id: rustc_hir::ItemId) -> x::Item {
         let item = self.tcx.hir_item(id);
         let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!("not a global asm item") };
         self.tables.omit("operands of global_asm!", asm.operands.len());
         let text: String = asm.template.iter().map(|piece| piece.to_string()).collect();
-        self.tables.str(&text)
+        x::Item::Asm {
+            def: self.tables.def(item.owner_id.to_def_id()),
+            text: self.tables.str(&text),
+            options: u32::from(asm.options.bits()),
+        }
+    }
+
+    /// The functions that `rustc_codegen_ssa` adds to a linked output and that no instance stands for.
+    pub fn shims(&mut self) -> Vec<x::Shim> {
+        let tcx = self.tcx;
+        let Some(kind) = allocator_kind_for_codegen(tcx) else { return Vec::new() };
+        let mut shim = |from: &str, to: Option<String>| x::Shim {
+            symbol: self.tables.str(&mangle_internal_symbol(tcx, from)),
+            to: to.map(|to| self.tables.str(&mangle_internal_symbol(tcx, &to))),
+        };
+        let methods = allocator_shim_contents(tcx, kind);
+        let methods =
+            methods.iter().map(|method| shim(&global_fn_name(method.name), Some(default_fn_name(method.name))));
+        let mut shims: Vec<_> = methods.collect();
+        shims.push(shim(NO_ALLOC_SHIM_IS_UNSTABLE, None));
+        shims
     }
 
     /// Writes what is only looked up at the end: layouts, structs and enums, and the names of items.

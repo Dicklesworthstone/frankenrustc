@@ -1,4 +1,4 @@
-//! rustc rejects this crate, once for a type and once for a borrow.
+//! rustc rejects this crate: for a type, for a borrow and for a lint.
 #![no_std]
 
 pub fn wrong_type(value: u32) -> bool {
@@ -13,3 +13,8 @@ pub fn moved_while_borrowed(value: Owned) -> u32 {
 }
 
 pub struct Owned(u32);
+
+#[deny(unused_variables)]
+pub fn unused() {
+    let nobody_reads_this = 1;
+}

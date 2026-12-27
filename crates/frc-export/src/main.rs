@@ -129,6 +129,10 @@ fn info(x: &Export<'_>) -> Result<String, Fault> {
         };
         out += &format!("  {code} at {place}: {}\n", x.str(rejection.message)?);
     }
+    for shim in &meta.shims {
+        let to = shim.to.map_or(Ok("nothing"), |to| x.str(to))?;
+        out += &format!("  added by rustc: {} leads to {to}\n", x.str(shim.symbol)?);
+    }
     for omitted in &meta.omitted {
         out += &format!("  not exported: {} ({} places)\n", x.str(omitted.what)?, omitted.places);
     }

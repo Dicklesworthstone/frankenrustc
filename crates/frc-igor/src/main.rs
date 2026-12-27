@@ -21,6 +21,7 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_errors;
@@ -30,6 +31,7 @@ extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
 mod collect;
@@ -42,6 +44,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use frc_export as x;
+use rustc_ast::Crate;
 use rustc_data_structures::steal::Steal;
 use rustc_driver::Compilation;
 use rustc_errors::DiagInner;
@@ -53,7 +56,7 @@ use rustc_middle::ty::{self, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_session::Session;
 use rustc_session::config::Input;
-use rustc_span::ErrorGuaranteed;
+use rustc_span::{ErrorGuaranteed, sym};
 
 use crate::collect::Collect;
 use crate::lower::Tables;
@@ -205,6 +208,20 @@ impl rustc_driver::Callbacks for Igor {
         config.psess_created = Some(Box::new(|_| watch_errors()));
     }
 
+    /// A crate can also name itself. The command line wins, and rustc compares the two.
+    fn after_crate_root_parsing(&mut self, compiler: &interface::Compiler, krate: &mut Crate) -> Compilation {
+        let named = krate.attrs.iter().find(|attribute| attribute.has_name(sym::crate_name));
+        if compiler.sess.opts.crate_name.is_none()
+            && let Some(name) = named.and_then(|attribute| attribute.value_str())
+            && let Some(path) = &mut self.path
+        {
+            let extra = &compiler.sess.opts.cg.extra_filename;
+            path.set_file_name(format!("{name}{extra}.frcx"));
+            self.crate_name = name.to_string();
+        }
+        Compilation::Continue
+    }
+
     fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         if let Some(path) = &self.path
             && tcx.dcx().has_errors().is_none()
@@ -248,8 +265,11 @@ fn export(tcx: TyCtxt<'_>) -> Vec<u8> {
         // rustc makes these up when needed, in their final form. There is nothing to borrow-check.
         collect.body(ty::InstanceKind::Item(def.to_def_id()));
     }
-    let entry =
-        if phases().runtime && tcx.sess.opts.output_types.should_codegen() { collect.instances() } else { None };
+    let (mut entry, mut shims) = (None, Vec::new());
+    if phases().runtime && tcx.sess.opts.output_types.should_codegen() {
+        entry = collect.instances();
+        shims = collect.shims();
+    }
     let externs = collect.externs();
     let (mut tables, location) = collect.finish();
 
@@ -273,6 +293,7 @@ fn export(tcx: TyCtxt<'_>) -> Vec<u8> {
         promoted,
         externs,
         entry,
+        shims,
         location,
         omitted,
     };
@@ -311,10 +332,8 @@ fn watch_errors() {
                 let at = map.lookup_char_pos(span.lo());
                 Some((at.file.name.prefer_local_unconditionally().to_string(), at.line as u32, at.col.0 as u32 + 1))
             });
-            let message = diagnostic.messages.iter().map(|(message, _)| match message {
-                rustc_errors::DiagMessage::Str(text) | rustc_errors::DiagMessage::Inline(text) => text.as_ref(),
-            });
-            let error = Error { code: diagnostic.code.map(|code| code.to_string()), message: message.collect(), place };
+            let message = rustc_errors::formatting::format_diag_messages(&diagnostic.messages, &diagnostic.args);
+            let error = Error { code: diagnostic.code.map(|code| code.to_string()), message, place };
             ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push(error);
         }
         match TRACK.get() {
@@ -353,6 +372,7 @@ fn write_rejection(path: &Path, crate_name: &str) {
         promoted: 0,
         externs: Vec::new(),
         entry: None,
+        shims: Vec::new(),
         location: None,
         omitted: Vec::new(),
     };

@@ -24,7 +24,7 @@ use crate::record::*;
 use crate::wire::{Cursor, Fault, Space, StrId, Wire, word_at};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FRCX");
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 const KIND: u16 = 1;
 const HEADER: usize = 64;
 const ENTRY: usize = 24;
