@@ -105,6 +105,11 @@ impl Compiled {
         x::Export::open(&self.export).unwrap()
     }
 
+    /// Whether the export has bodies as they were checked.
+    fn keeps_checked_bodies(&self) -> bool {
+        self.export().table::<x::Body>().iter().any(|body| body.unwrap().phase == x::Phase::Checked)
+    }
+
     /// rustc's text of the final bodies.
     fn mir(&self) -> String {
         std::fs::read_to_string(self.rustc.join(format!("{}.mir", self.file))).unwrap()
@@ -149,7 +154,12 @@ fn complete(of: &Compiled) -> Result<String, String> {
     if !version.contains(&format!("commit-hash: {commit}")) {
         return Err(format!("the export names commit {commit}, but this is {version}"));
     }
-    let expected = ["user type annotations", "debug information of removed statements"];
+    let expected = [
+        "user type annotations",
+        "debug information of removed statements",
+        "the crate's metadata inside the output",
+        "scripts for the debugger",
+    ];
     let omitted = meta.omitted.iter().map(|omitted| export.str(omitted.what).unwrap());
     let surprises: Vec<_> = omitted.filter(|what| !expected.contains(what)).collect();
     if !surprises.is_empty() {
@@ -172,7 +182,7 @@ fn complete(of: &Compiled) -> Result<String, String> {
     let mut checked = [0, 0];
     for body in export.table::<x::Body>().iter().map(Result::unwrap) {
         // rustc checks the body of a `global_asm!` item but does not count it.
-        let counted = !x::text::code(&export, &body.code).unwrap().contains("{global_asm#");
+        let counted = !is_global_asm(&x::text::code(&export, &body.code).unwrap());
         if counted && body.phase == x::Phase::Checked || constructs(&export, &body) {
             checked[usize::from(body.promoted.is_some())] += 1;
         }
@@ -182,6 +192,11 @@ fn complete(of: &Compiled) -> Result<String, String> {
         return Err(format!("rustc built {plain} + {promoted} bodies, the file has {checked:?} and says {found:?}"));
     }
     Ok(format!("{plain} bodies and {promoted} promoted constants"))
+}
+
+/// Whether this is the name of the item itself, and not of a constant inside it.
+fn is_global_asm(name: &str) -> bool {
+    name.rsplit("::").next().unwrap().starts_with("{global_asm#")
 }
 
 #[test]
@@ -222,7 +237,21 @@ fn instances(of: &Compiled) -> Result<String, String> {
                     statics.insert(export.str(found.symbol).unwrap().to_owned());
                     "static"
                 }
-                x::Item::Asm { .. } => "global_asm",
+                x::Item::Asm { def, options, .. } => {
+                    // The body of the same item says it again, and has the operands.
+                    let bodies = export.table::<x::Body>().iter().map(Result::unwrap);
+                    let mut of_item = bodies.filter(|body| matches!(body.code, x::Code::Item { def: of } if of == def));
+                    let found = of_item.next().map(|body| {
+                        body.blocks.iter().find_map(|block| match block.end.kind {
+                            x::TerminatorKind::Asm { options, .. } => Some(options),
+                            _ => None,
+                        })
+                    });
+                    if found != Some(Some(options)) && of.keeps_checked_bodies() {
+                        return Err(format!("global_asm! has options {options}, its body {found:?}"));
+                    }
+                    "global_asm"
+                }
             };
             let linkage = match item.linkage {
                 x::Linkage::External => "External",
@@ -258,6 +287,11 @@ fn instances(of: &Compiled) -> Result<String, String> {
         if !code.remove(name) {
             return Err(format!("{name} is said to be added by rustc, but is in no object file"));
         }
+        let to = shim.to.map(|to| export.str(to).unwrap());
+        let calls = calls(&of.rustc, &of.file, name);
+        if !calls.iter().map(String::as_str).eq(to) {
+            return Err(format!("{name} is said to lead to {to:?}, but rustc's leads to {calls:?}"));
+        }
     }
     // The C function that calls `lang_start` with the function `main` of the program.
     if meta.entry.is_some() {
@@ -282,29 +316,52 @@ fn instances(of: &Compiled) -> Result<String, String> {
     Ok(format!("{found}, {} functions in the object file", code.len()))
 }
 
-/// The same as [`symbols`] for all object files that a linked output was made of. `-Csave-temps` keeps them.
+/// The object files that a linked output was made of. `-Csave-temps` keeps them.
+fn objects(folder: &Path, file: &str) -> Vec<PathBuf> {
+    let names = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let ours = names.filter(|name| name.starts_with(&format!("{file}.")) && name.ends_with(".rcgu.o"));
+    ours.map(|name| folder.join(name)).collect()
+}
+
+/// The same as [`symbols`] for all [`objects`], if there are any.
 fn linked(folder: &Path, file: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
-    let mut all = None;
-    for entry in std::fs::read_dir(folder).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        if name.starts_with(&format!("{file}.")) && name.ends_with(".rcgu.o") {
-            let (code, data): &mut (BTreeSet<_>, BTreeSet<_>) = all.get_or_insert_default();
-            let (more_code, more_data) = symbols(&entry.path());
-            code.extend(more_code);
-            data.extend(more_data);
+    let all = objects(folder, file).into_iter().map(|object| symbols(&object));
+    all.reduce(|(mut code, mut data), (more_code, more_data)| {
+        code.extend(more_code);
+        data.extend(more_data);
+        (code, data)
+    })
+}
+
+/// The functions that a small function calls or jumps to, according to the relocations in its [`objects`].
+fn calls(folder: &Path, file: &str, function: &str) -> Vec<String> {
+    let plain = |name: &str| match name.strip_prefix('_') {
+        Some(name) if cfg!(target_os = "macos") => name.to_owned(),
+        _ => name.to_owned(),
+    };
+    let mut found = Vec::new();
+    for object in objects(folder, file) {
+        if !symbols(&object).0.contains(function) {
+            continue;
+        }
+        let output = Command::new(llvm("llvm-objdump")).args(["-d", "-r"]).arg(object).output().unwrap();
+        assert!(output.status.success(), "llvm-objdump: {}", String::from_utf8_lossy(&output.stderr));
+        let mut here = false;
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            if let Some((_, name)) = line.strip_suffix(">:").and_then(|line| line.split_once(" <")) {
+                here = plain(name) == function;
+            } else if here && (line.contains("R_") || line.contains("_RELOC_")) {
+                let name = line.split_whitespace().last().unwrap();
+                found.push(plain(name.split(['+', '-']).next().unwrap()));
+            }
         }
     }
-    all
+    found
 }
 
 /// The names of functions and of data that an object file or library defines, without the assembler's own labels.
 fn symbols(object: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
-    let ask = |args: &[&str]| String::from_utf8(plain_rustc().args(args).output().unwrap().stdout).unwrap();
-    let version = ask(&["-vV"]);
-    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
-    let nm = PathBuf::from(ask(&["--print=sysroot"]).trim()).join(format!("lib/rustlib/{host}/bin/llvm-nm"));
-    let output = Command::new(nm).args(["--defined-only", "--format=posix"]).arg(object).output().unwrap();
+    let output = Command::new(llvm("llvm-nm")).args(["--defined-only", "--format=posix"]).arg(object).output().unwrap();
     assert!(output.status.success(), "llvm-nm: {}", String::from_utf8_lossy(&output.stderr));
     let (mut code, mut data) = (BTreeSet::new(), BTreeSet::new());
     let mut from_rustc = true;
@@ -321,6 +378,18 @@ fn symbols(object: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
         }
     }
     (code, data)
+}
+
+/// A program of the toolchain's component `llvm-tools`.
+fn llvm(name: &str) -> PathBuf {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    let folder = FOLDER.get_or_init(|| {
+        let ask = |args: &[&str]| String::from_utf8(plain_rustc().args(args).output().unwrap().stdout).unwrap();
+        let version = ask(&["-vV"]);
+        let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+        PathBuf::from(ask(&["--print=sysroot"]).trim()).join(format!("lib/rustlib/{host}/bin"))
+    });
+    folder.join(name)
 }
 
 /// An instance made for concrete types, or by the compiler, exists because something refers to it. If a link led to the
@@ -508,6 +577,10 @@ fn texts(of: &Compiled) -> Vec<(x::Phase, Vec<String>, String)> {
         let theirs: HashSet<_> = parse(&last).into_iter().map(|body| body.name).collect();
         for text in printed(&of.export(), x::Phase::Checked) {
             let [body] = &parse(&text)[..] else { panic!("not one body:\n{text}") };
+            if is_global_asm(&body.name) {
+                // rustc has no use for it after checking.
+                continue;
+            }
             assert!(theirs.contains(&body.name), "{}: rustc has no body named {}", of.name, body.name);
         }
     }
@@ -1306,7 +1379,8 @@ fn a_program_is_linked_from_what_the_export_names() {
             "--edition=2024",
             "-Csave-temps",
         ]);
-        compiler.args(["--emit=link,mir", "-Zprint-mono-items", "-Zmir-include-spans=off", "--out-dir"]).arg(&out);
+        compiler.args(["--emit=link,mir,llvm-ir", "-Zprint-mono-items", "-Zmir-include-spans=off"]);
+        compiler.args(["-Zon-broken-pipe=kill", "--out-dir"]).arg(&out);
         let output = compiler.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         (out, String::from_utf8(output.stdout).unwrap())
@@ -1321,6 +1395,17 @@ fn a_program_is_linked_from_what_the_export_names() {
     assert_eq!(of.export().check(), Ok(()));
     println!("{}", instances(&of).unwrap());
     let export = of.export();
+    // rustc calls `lang_start` with the address of `main` first, and last with what to do about closed pipes.
+    let entry = export.meta().unwrap().entry.unwrap();
+    let symbol = |inst: x::InstId| {
+        let instance = export.table::<x::Instance>().get(inst.0).unwrap();
+        export.str(instance.symbol.unwrap()).unwrap()
+    };
+    let llvm = std::fs::read_to_string(of.rustc.join("renamed.ll")).unwrap();
+    let main = llvm.split("\ndefine ").find(|function| function.lines().next().unwrap().contains(" @main(")).unwrap();
+    let call = main.lines().find(|line| line.contains(&format!("@{}(", symbol(entry.start.unwrap())))).unwrap();
+    assert!(call.contains(&format!("(ptr @{}, ", symbol(entry.main))), "{call}");
+    assert!(call.contains(&format!(" i8 {})", entry.sigpipe)), "{call} but {}", entry.sigpipe);
     let shims = export.meta().unwrap().shims;
     let named = |part: &str| shims.iter().filter(|shim| export.str(shim.symbol).unwrap().contains(part)).count();
     assert_eq!(

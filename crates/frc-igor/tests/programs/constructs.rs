@@ -450,7 +450,8 @@ pub extern "C" fn bare() {
     naked_asm!("ret")
 }
 
-core::arch::global_asm!("/* text of the whole crate */");
+core::arch::global_asm!("/* text of the whole crate, number {} */", const 3 + 4);
+core::arch::global_asm!("/* {no operand} */", options(raw));
 
 /// A back end that does not know `select_unpredictable` calls the Rust code behind it.
 pub fn chosen(which: bool) -> u32 {

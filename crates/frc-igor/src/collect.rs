@@ -20,7 +20,9 @@ use rustc_middle::mono::{MonoItem, Visibility};
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt, TypingEnv};
+use rustc_session::config::{DebugInfo, EntryFnType};
 use rustc_span::{DUMMY_SP, RemapPathScopeComponents, Span, sym};
+use rustc_structures::CrateType;
 use rustc_symbol_mangling::mangle_internal_symbol;
 use rustc_target::callconv::{ArgAbi, ArgAttributes, FnAbi, IndirectMode, PassMode};
 
@@ -140,12 +142,12 @@ impl<'tcx> Collect<'tcx> {
         let result = tcx.fn_sig(main).instantiate_identity().skip_norm_wip().output();
         let result = tcx.erase_and_anonymize_regions(result.no_bound_vars()?);
         let main = self.inst(Instance::mono(tcx, main));
-        let rustc_session::config::EntryFnType::Main { .. } = kind;
+        let EntryFnType::Main { sigpipe } = kind;
         let start = tcx.lang_items().start_fn().map(|start| {
             let args = tcx.mk_args(&[result.into()]);
             self.inst(Instance::expect_resolve(tcx, self.env, start, args, DUMMY_SP))
         });
-        Some(x::Entry { main, start })
+        Some(x::Entry { main, start, sigpipe: sigpipe.into() })
     }
 
     fn inst(&mut self, instance: Instance<'tcx>) -> InstId {
@@ -591,12 +593,28 @@ impl<'tcx> Collect<'tcx> {
     fn global_asm(&mut self, id: rustc_hir::ItemId) -> x::Item {
         let item = self.tcx.hir_item(id);
         let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!("not a global asm item") };
-        self.tables.omit("operands of global_asm!", asm.operands.len());
+        if !crate::phases().checked {
+            // Otherwise they are in the body of the item.
+            self.tables.omit("operands of global_asm!", asm.operands.len());
+        }
         let text: String = asm.template.iter().map(|piece| piece.to_string()).collect();
         x::Item::Asm {
             def: self.tables.def(item.owner_id.to_def_id()),
             text: self.tables.str(&text),
             options: u32::from(asm.options.bits()),
+        }
+    }
+
+    /// Names the data that rustc writes into a linked output and that is not in the export.
+    pub fn omit_linked_data(&mut self) {
+        let types = self.tcx.crate_types();
+        let session = self.tcx.sess;
+        if self.tcx.needs_metadata() && types.iter().any(|kind| *kind != CrateType::Rlib) {
+            self.tables.omit("the crate's metadata inside the output", 1);
+        }
+        let leaf = types.iter().any(|kind| !matches!(kind, CrateType::Rlib | CrateType::ProcMacro));
+        if leaf && session.opts.debuginfo != DebugInfo::None && session.target.emit_debug_gdb_scripts {
+            self.tables.omit("scripts for the debugger", 1);
         }
     }
 

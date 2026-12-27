@@ -31,6 +31,7 @@ extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
@@ -269,6 +270,7 @@ fn export(tcx: TyCtxt<'_>) -> Vec<u8> {
     if phases().runtime && tcx.sess.opts.output_types.should_codegen() {
         entry = collect.instances();
         shims = collect.shims();
+        collect.omit_linked_data();
     }
     let externs = collect.externs();
     let (mut tables, location) = collect.finish();

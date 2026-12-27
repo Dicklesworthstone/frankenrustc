@@ -44,7 +44,8 @@ crate::wire! {
     enum Verdict { 0 Accepted, 1 Rejected }
 
     struct Extern { name: StrId, id: u64 }
-    struct Entry { main: InstId, start: Option<InstId> }
+    /// `start` gets `main`, both arguments of the C function `main`, and `sigpipe`: what to do about writes to closed pipes.
+    struct Entry { main: InstId, start: Option<InstId>, sigpipe: u32 }
     /// A function that hands its arguments on to `to` and returns what that returns. Without `to` it only returns.
     struct Shim { symbol: StrId, to: Option<StrId> }
     struct Omitted { what: StrId, places: u32 }
