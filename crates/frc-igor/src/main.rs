@@ -14,6 +14,7 @@
 //!
 //! - `FRC_IGOR_PHASES`: which bodies to export, from `checked`, `elaborated` and `runtime`, separated by commas. The
 //!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
+//!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export.
 
 #![feature(rustc_private)]
@@ -26,7 +27,9 @@ extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_hir;
+extern crate rustc_hir_typeck;
 extern crate rustc_index;
+extern crate rustc_infer;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -34,9 +37,13 @@ extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
+extern crate rustc_trait_selection;
+extern crate rustc_type_ir;
 
 mod collect;
+mod goals;
 mod lower;
+mod table;
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -82,7 +89,13 @@ fn main() -> ExitCode {
     }
     let mut igor = Igor::default();
     let exit = rustc_driver::catch_with_exit_code(|| rustc_driver::compiler_entrypoint(&args, &mut igor));
-    if let Some(path) = igor.path.filter(|_| exit != ExitCode::SUCCESS) {
+    if let Some(path) = &igor.path
+        && phases().goals
+    {
+        // Also for a rejected crate. In others, hardly a goal fails.
+        write(&path.with_extension("goals"), goals::text(&igor.crate_name).as_bytes());
+    }
+    if let Some(path) = igor.path.filter(|_| exit != ExitCode::SUCCESS && phases().bodies()) {
         write_rejection(&path, &igor.crate_name);
     }
     exit
@@ -112,6 +125,13 @@ struct Phases {
     checked: bool,
     elaborated: bool,
     runtime: bool,
+    goals: bool,
+}
+
+impl Phases {
+    fn bodies(self) -> bool {
+        self.checked || self.elaborated || self.runtime
+    }
 }
 
 fn phases() -> Phases {
@@ -119,7 +139,7 @@ fn phases() -> Phases {
     *PHASES.get_or_init(|| {
         let wanted = std::env::var("FRC_IGOR_PHASES").unwrap_or_else(|_| "checked,runtime".into());
         let has = |name| wanted.split(',').any(|part| part.trim() == name);
-        Phases { checked: has("checked"), elaborated: has("elaborated"), runtime: has("runtime") }
+        Phases { checked: has("checked"), elaborated: has("elaborated"), runtime: has("runtime"), goals: has("goals") }
     })
 }
 
@@ -174,6 +194,9 @@ fn override_queries(_: &Session, providers: &mut Providers) {
     let original = providers.queries.mir_drops_elaborated_and_const_checked;
     ELABORATE.get_or_init(|| original);
     providers.queries.mir_drops_elaborated_and_const_checked = elaborate;
+    if phases().goals {
+        providers.queries.typeck_root = goals::typeck_root;
+    }
 }
 
 #[derive(Default)]
@@ -188,8 +211,7 @@ impl rustc_driver::Callbacks for Igor {
         // rustc's own `main` sets this as well. Without it, messages would name every item by its full path.
         config.opts.trimmed_def_paths = true;
         let from_file = matches!(config.input, Input::File(_));
-        let Phases { checked, elaborated, runtime } = phases();
-        if !config.opts.prints.is_empty() || !from_file || !(checked || elaborated || runtime) {
+        if !config.opts.prints.is_empty() || !from_file || !(phases().bodies() || phases().goals) {
             return;
         }
         self.crate_name = match &config.opts.crate_name {
@@ -224,7 +246,11 @@ impl rustc_driver::Callbacks for Igor {
     }
 
     fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if self.path.is_some() && phases().goals {
+            goals::check_again(tcx);
+        }
         if let Some(path) = &self.path
+            && phases().bodies()
             && tcx.dcx().has_errors().is_none()
         {
             let start = Instant::now();
