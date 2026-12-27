@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "frc-export"
 version = "0.0.0"
+
+[[package]]
+name = "frc-isa"
+version = "0.0.0"
