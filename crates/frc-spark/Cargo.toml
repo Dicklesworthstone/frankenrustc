@@ -1,0 +1,28 @@
+[package]
+name = "frc-spark"
+description = "The compute lane: compile tasks on every core, inside one asupersync CPU scope per session"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Uses the deque behind a mutex in place of the one by Chase and Lev.
+locked-deque = []
+
+[dependencies]
+asupersync = { version = "0.7.0", default-features = false, features = ["proc-macros"] }
+frc-unsafe-sync = { path = "../frc-unsafe-sync" }
+frc-unsafe-sys = { path = "../frc-unsafe-sys" }
+
+[dev-dependencies]
+# Only to compare with, in benches/lane.rs.
+rayon = "1.12"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "lane"
+harness = false
