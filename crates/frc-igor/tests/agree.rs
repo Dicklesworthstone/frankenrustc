@@ -1369,6 +1369,74 @@ fn checking_alone_exports_checked_bodies() {
     assert_eq!(export.table::<x::Instance>().iter().filter(|one| one.as_ref().unwrap().here).count(), 0);
 }
 
+/// What Igor recorded about a trait goal.
+#[derive(Debug)]
+struct Goal {
+    rustc: String,
+    table: String,
+    rule: String,
+    goal: String,
+}
+
+impl Goal {
+    fn is_answered_wrongly(&self) -> bool {
+        self.table != "pass" && self.table != self.rustc
+    }
+}
+
+fn goals(program: &'static str, name: &str, igor: Command) -> Vec<Goal> {
+    let case = Case { program, phases: "goals", ..DEFAULT };
+    let [ours, theirs] = [name, "rustc"].map(|by| scratch(&format!("goals/{program}/{by}")));
+    let args = |out: &Path| ["--emit=metadata".into(), format!("--out-dir={}", out.display())];
+    let output = compile(igor, &case, &args(&ours));
+    let plain = compile(plain_rustc(), &case, &args(&theirs));
+    assert_eq!(output.status.code(), plain.status.code());
+    assert_eq!(same_messages(&[plain.stderr, output.stderr]), Ok(()));
+    if plain.status.success() {
+        let metadata = [&ours, &theirs].map(|out| std::fs::read(out.join(format!("lib{program}.rmeta"))).unwrap());
+        assert!(metadata[0] == metadata[1], "{program}: the metadata differs");
+    }
+    let text = std::fs::read_to_string(ours.join(format!("{program}.goals"))).unwrap();
+    let rows = text.lines().skip(1).map(|line| line.split('\t').map(String::from).collect::<Vec<_>>());
+    rows.filter(|row| row[0] == "trait")
+        .map(|row| Goal { rustc: row[2].clone(), table: row[3].clone(), rule: row[4].clone(), goal: row[11].clone() })
+        .collect()
+}
+
+#[test]
+fn the_table_answers_goals_as_rustc_does() {
+    let goals = goals("goals", "igor", igor_program());
+    let wrong: Vec<_> = goals.iter().filter(|goal| goal.is_answered_wrongly()).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // The three that were wrong once are asked, and so is something for each rule.
+    for part in ["Option<(A, B)>: std::clone::Clone", "CoerceUnsized<&dyn goals::Node>", "Error: std::convert::Into"] {
+        assert!(goals.iter().any(|goal| goal.goal.contains(part)), "no goal `{part}` in {goals:#?}");
+    }
+    let rules: BTreeSet<_> = goals.iter().map(|goal| goal.rule.as_str()).collect();
+    for rule in ["scalar", "shared reference", "head", "part", "parts", "where clause", "bound of the type", "impl"] {
+        assert!(rules.contains(rule), "no goal for the rule `{rule}`, only {rules:?}");
+    }
+}
+
+#[test]
+fn a_wrong_answer_of_the_table_is_noticed() {
+    let right = goals("goals_rejected", "igor", igor_program());
+    assert_eq!(right.iter().filter(|goal| goal.is_answered_wrongly()).count(), 0, "{right:#?}");
+    for asked in [
+        "Cell<u8>: std::marker::Sync",
+        "Rc<u8>: std::marker::Send",
+        "&mut u8: std::marker::Copy",
+        "String: std::marker::Copy",
+    ] {
+        let found = right.iter().any(|goal| goal.goal.ends_with(asked) && goal.rustc == "no" && goal.table == "no");
+        assert!(found, "no goal `{asked}` in {right:#?}");
+    }
+    let mut igor = igor_program();
+    igor.env("FRC_IGOR_WRONG_TABLE", "1");
+    let wrong = goals("goals_rejected", "wrong", igor);
+    assert!(wrong.iter().any(|goal| goal.is_answered_wrongly() && goal.goal.contains("Cell<u8>")), "{wrong:#?}");
+}
+
 #[test]
 fn a_program_is_linked_from_what_the_export_names() {
     let out = scratch("linked");
