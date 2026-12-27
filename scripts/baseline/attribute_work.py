@@ -6,11 +6,10 @@ usage: attribute_work.py <new folder> <checkout> <check|dev|release>
 
 There are two builds. The first is an ordinary one. It shows how long cargo takes, and how long each build script runs.
 
-The second has this script as RUSTC_WRAPPER, and every rustc process writes a self-profile. The program `summarize` of
-https://github.com/rust-lang/measureme turns it into the time per activity, and FRC_SUMMARIZE names that program. The clock of
-the profile goes on while a thread waits for a core. So this build runs few processes at a time, and each does the same work as
-before with one thread. The report takes the shares within a process from the profile, and the CPU time of the process from the
-operating system. It says how far both clocks are apart.
+The second has this script as RUSTC_WRAPPER, and every rustc process writes a self-profile, from which the wrapper takes the time
+per activity. The clock of the profile goes on while a thread waits for a core. So this build runs few processes at a time, and
+each does the same work as before with one thread. The report takes the shares within a process from the profile, and the CPU
+time of the process from the operating system. It says how far both clocks are apart.
 
 The report gives the share of each class of work, and the longest chains through the graph of crates:
 
@@ -27,10 +26,11 @@ A chain counts one core per crate, so it is an upper bound. On a busy host the r
 import argparse
 import collections
 import dataclasses
+import functools
 import json
 import os
 import re
-import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -97,8 +97,60 @@ def stage_of(name, checked):
     return next((stage for stage, names in STAGES.items() if name in names), "check" if checked else "code")
 
 
-def nanoseconds(duration):
-    return duration["secs"] * 10**9 + duration["nanos"]
+def self_times(profile):
+    """Nanoseconds per activity in a self-profile of rustc, without what it called and without waiting for another thread.
+
+    Format 9 and the rule for nested events are those of https://github.com/rust-lang/measureme at d3d4cac (MIT or Apache-2.0):
+    `split_streams`, `RawEvent`, `StringTable` and `perform_analysis`.
+    """
+    if profile[:8] != b"MMPD" + (9).to_bytes(4, "little"):
+        raise ValueError("no self-profile in format 9")
+    pages, at = ([], [], []), 8
+    while at < len(profile):
+        kind, size = struct.unpack_from("<BI", profile, at)
+        pages[kind].append(profile[at + 5:at + 5 + size])
+        at += 5 + size
+    events, strings, index = map(b"".join, pages)
+    addresses = dict(struct.iter_unpack("<QQ", index[8:]))
+
+    @functools.cache
+    def text(at):
+        parts = []
+        while strings[at] != 0xFF:
+            if strings[at] == 0xFE:
+                parts.append(name(int.from_bytes(strings[at + 1:at + 9], "little")))
+                at += 9
+            else:
+                end = re.compile(rb"[\xfe\xff]").search(strings, at).start()
+                parts.append(strings[at:end].decode(errors="replace"))
+                at = end
+        return "".join(parts)
+
+    def name(number):
+        at = addresses.get(number) if number <= 100_000_001 else number - 100_000_003
+        return "<unknown>" if at is None else text(at)
+
+    # An event is written when it ends. Backwards, each one comes before those that it contains.
+    times, stacks, waits = collections.Counter(), collections.defaultdict(list), {}
+    for at in range(len(events) - 32, 7, -32):
+        kind, activity, thread, low_start, low_end, high = struct.unpack_from("<QQIIII", events, at)
+        start, end = low_start | high >> 16 << 32, low_end | (high & 0xFFFF) << 32
+        if end >= 2**48 - 2:
+            continue  # a moment or a count
+        stack = stacks[thread]
+        while stack and not (stack[-1][0] <= start and end <= stack[-1][1]):
+            stack.pop()
+        if stack:
+            times[stack[-1][2]] -= end - start
+        if kind not in waits:
+            waits[kind] = name(kind) == "QueryBlocked"
+        if not waits[kind]:
+            times[activity] += end - start
+        stack.append((start, end, activity))
+    found = collections.Counter()
+    for activity, t in times.items():
+        found[name(activity).split("\x1e")[0]] += t
+    return found
 
 
 def without_threads(args):
@@ -125,15 +177,10 @@ def compile_one(rustc, args, folder):
         seconds, code = time.time() - start, os.waitstatus_to_exitcode(status)
         if code:
             sys.exit(code if code > 0 else 128 - code)
-        for name in os.listdir(profiles):
-            prefix = os.path.join(profiles, name).removesuffix(".mm_profdata")
-            subprocess.run([os.environ["FRC_SUMMARIZE"], "summarize", "--json", prefix], check=True, stdout=subprocess.DEVNULL)
         work = collections.Counter()
         for name in os.listdir(profiles):
-            if name.endswith(".json"):
-                with open(os.path.join(profiles, name)) as f:
-                    for row in json.load(f)["query_data"]:
-                        work[row["label"]] += max(0, nanoseconds(row["self_time"]) - nanoseconds(row["blocked_time"]))
+            with open(os.path.join(profiles, name), "rb") as f:
+                work.update({activity: max(0, t) for activity, t in self_times(f.read()).items()})
     values = [(a, args[i + 1]) for i, a in enumerate(args[:-1])]
     record = {
         "package": os.environ.get("CARGO_PKG_NAME"), "version": os.environ.get("CARGO_PKG_VERSION"), "crate": flag(args, "--crate-name"),
@@ -309,9 +356,8 @@ def main():
     a = ap.parse_args()
     if a.report:
         return report(a.folder)
-    reader = shutil.which(os.environ.get("FRC_SUMMARIZE", ""))
-    if not a.lane or not reader:
-        ap.error("give a folder, a checkout and a lane, and the path of `summarize` in FRC_SUMMARIZE")
+    if not a.lane:
+        ap.error("give a folder, a checkout and a lane")
     folder, checkout = os.path.abspath(a.folder), os.path.realpath(a.checkout)
     os.makedirs(os.path.join(folder, "records"))
     try:
@@ -322,7 +368,7 @@ def main():
     cargo = ["cargo", "+" + a.toolchain, *LANES[a.lane], "--locked"]
     with open(os.path.join(folder, "units.json"), "x") as f:
         subprocess.run([*cargo, "-Zunstable-options", "--unit-graph"], cwd=checkout, env=env, stdout=f, check=True)
-    wrapper = {"RUSTC_WRAPPER": os.path.abspath(__file__), "FRC_RECORDS": os.path.join(folder, "records"), "FRC_SUMMARIZE": reader}
+    wrapper = {"RUSTC_WRAPPER": os.path.abspath(__file__), "FRC_RECORDS": os.path.join(folder, "records")}
     for build, options, more in (("ordinary", ["--timings"], {}), ("profiled", [f"--jobs={a.profile_jobs}"], wrapper)):
         ticks, start, used = busy_ticks(), time.monotonic(), sum(os.times()[2:4])
         with open(os.path.join(folder, build + ".log"), "x") as log:

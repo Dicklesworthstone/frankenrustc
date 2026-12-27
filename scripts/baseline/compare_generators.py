@@ -146,8 +146,7 @@ def main():
                 records = os.path.join(folder, name, "records")
                 os.makedirs(records)
                 build(name, FLAGS + " -Zcodegen-backend=" + arm, {
-                    "RUSTC_WRAPPER": os.path.join(os.path.dirname(os.path.abspath(__file__)), "attribute_work.py"), "FRC_RECORDS": records,
-                    "FRC_SUMMARIZE": os.environ["FRC_SUMMARIZE"]})
+                    "RUSTC_WRAPPER": os.path.join(os.path.dirname(os.path.abspath(__file__)), "attribute_work.py"), "FRC_RECORDS": records})
                 cpu = sum(code_time(records).values())
             rounds.append((arm, cpu, name))
             print(f"{name}: {cpu:.2f} s", flush=True)

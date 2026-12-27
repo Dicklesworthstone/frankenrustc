@@ -1,10 +1,11 @@
 """Tests of attribute_work.py. Run: python3 -m unittest discover scripts/baseline"""
 import os
+import struct
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from attribute_work import Unit, activities, by_class, class_of, longest, package, stage_of, without_threads  # noqa: E402
+from attribute_work import Unit, activities, by_class, class_of, longest, package, self_times, stage_of, without_threads  # noqa: E402
 
 
 class Chains(unittest.TestCase):
@@ -46,6 +47,56 @@ class Chains(unittest.TestCase):
     def test_a_cycle(self):
         with self.assertRaisesRegex(ValueError, "needs itself"):
             longest([Unit("a", "lib", [1]), Unit("b", "lib", [0])])
+
+
+class Profiles(unittest.TestCase):
+    """The cases and their results are those of the tests in analyzeme/src/analysis.rs of measureme."""
+
+    def times(self, *events):
+        """What `self_times` finds for events, each given as kind, activity, thread, start and end."""
+        strings, numbers = bytearray(b"MMSD\x09\0\0\0"), {}
+
+        def number(*parts):
+            if parts not in numbers:
+                encoded = [b"\xfe" + number(part[0]).to_bytes(8, "little") if isinstance(part, tuple) else part.encode() for part in parts]
+                numbers[parts] = len(strings) + 100_000_003
+                strings.extend(b"".join(encoded) + b"\xff")
+            return numbers[parts]
+
+        # Activity 7 has a number that the index translates. All others are addresses. Its name is put together from two parts.
+        index = b"MMSI\x09\0\0\0" + struct.pack("<QQ", 7, number(("type",), "_of\x1ean argument") - 100_000_003)
+        raw = b"MMES\x09\0\0\0" + b"".join(
+            struct.pack("<QQIIII", number(kind), 7 if activity == "type_of" else number(activity), thread, start & 0xFFFFFFFF, end & 0xFFFFFFFF,
+                        start >> 32 << 16 | end >> 32) for kind, activity, thread, start, end in events)
+        # Every stream comes in several pages.
+        return dict(self_times(b"MMPD\x09\0\0\0" + b"".join(
+            struct.pack("<BI", tag, len(page)) + page
+            for tag, stream in ((0, raw), (1, bytes(strings)), (2, index)) for page in (stream[:50], stream[50:]) if page)))
+
+    def test_nested(self):
+        self.assertEqual(self.times(("Query", "q3", 0, 120, 180), ("Query", "q2", 0, 110, 190), ("Query", "q1", 0, 100, 200)),
+                         {"q1": 20, "q2": 20, "q3": 60})
+
+    def test_the_same_start_or_end(self):
+        self.assertEqual(self.times(("Query", "e1", 0, 100, 200), ("Query", "e4", 0, 200, 220), ("Query", "e3", 0, 200, 250), ("Query", "e2", 0, 200, 300)),
+                         {"e1": 100, "e2": 50, "e3": 30, "e4": 20})
+        self.assertEqual(self.times(("Query", "e1", 0, 100, 200), ("Query", "e4", 0, 280, 300), ("Query", "e3", 0, 250, 300), ("Query", "e2", 0, 200, 300)),
+                         {"e1": 100, "e2": 50, "e3": 30, "e4": 20})
+
+    def test_threads_and_large_times(self):
+        late = 5 << 32
+        self.assertEqual(self.times(("Query", "e2", 0, late + 20, late + 80), ("GenericActivity", "type_of", 1, late + 30, late + 90),
+                                    ("Query", "e1", 1, late, late + 100), ("Query", "e1", 0, late, late + 100)),
+                         {"e1": 40 + 40, "e2": 60, "type_of": 60})
+
+    def test_waiting_and_counts(self):
+        """Waiting for another thread is not work, neither of the query that waits nor of the one that called it."""
+        self.assertEqual(self.times(("QueryBlocked", "q2", 0, 110, 150), ("QueryCacheHitCount", "q3", 0, 12, 2**48 - 2),
+                                    ("QueryCacheHit", "q3", 0, 160, 2**48 - 1), ("Query", "q1", 0, 100, 200)), {"q1": 60})
+
+    def test_another_format(self):
+        with self.assertRaisesRegex(ValueError, "format 9"):
+            self_times(b"MMPD\x0a\0\0\0")
 
 
 class Names(unittest.TestCase):

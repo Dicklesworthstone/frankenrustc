@@ -73,7 +73,7 @@ def run(lane, root, limit, keep_free):
 def export(repository, commit, root):
     """Writes the files of a commit, or of the index, to `root`/tree. Returns the hash of the tree."""
     git = ["git", "-C", repository]
-    name = ["write-tree"] if commit is None else ["rev-parse", "--verify", commit + "^{tree}"]
+    name = ["write-tree"] if commit is None else ["rev-parse", "--verify", "--end-of-options", commit + "^{tree}"]
     tree = subprocess.run(git + name, check=True, capture_output=True, text=True).stdout.strip()
     os.mkdir(os.path.join(root, "tree"))
     archive = subprocess.Popen(git + ["archive", tree], stdout=subprocess.PIPE)
