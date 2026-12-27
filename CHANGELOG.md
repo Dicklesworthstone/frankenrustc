@@ -10,11 +10,12 @@ There is no compiler yet.
 
 ### Added
 
-- **Igor**, the bridge to the pinned `rustc` (`crates/frc-igor`). `RUSTC=frc-igor cargo build` works as before and leaves one export per crate: every body as checked and as compiled, types, layouts, constant memory, and each function instance with its symbol, calling convention and resolved callees. For all crates of ripgrep 15.1.0, fd 10.3.0 and hyperfine 1.20.0, bodies, instances, symbols and panic locations agree with what plain `rustc` says. The export adds 4.5% to 5.0% to the instructions `rustc` executes.
+- **Igor**, the bridge to the pinned `rustc` (`crates/frc-igor`). `RUSTC=frc-igor cargo build` works as before and leaves one export per crate: every body as checked and as compiled, types, layouts, constant memory, and each function instance with its symbol, calling convention and resolved callees. For all crates of ripgrep, fd, hyperfine, eza and just (439 compilations), bodies, instances, symbols and panic locations agree with what plain `rustc` says. The export adds 4.5% to 5.0% to the instructions `rustc` executes.
 - The export format, its reader, its checks and a program that prints it (`crates/frc-export`).
 - The [comprehensive plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md): goals, architecture, verification, performance rules, gates, risks and open questions.
 - The task graph in `.beads/`, derived from the plan.
 - [Rules for contributors and agents](./AGENTS.md), including the rule to use asupersync wherever it is a logical choice.
 - [Scripts](./scripts/baseline/) that record what `cargo` and `rustc` do today, and the first counts taken with them (plan §0.7). There is no valid timing yet.
+- [Seven projects](./registries/corpora.toml) that frc is measured on, fixed by commit and lock file. A project cannot leave the list without a recorded reason.
 - `rust-toolchain.toml`, pinned to `nightly-2026-12-26`.
 - README, licence and ignore rules.

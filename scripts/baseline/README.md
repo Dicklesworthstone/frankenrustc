@@ -4,6 +4,7 @@ Records what `cargo` with a nightly `rustc` does on a real project. The counts i
 
 | Script | Records |
 |---|---|
+| `corpus.py` | Whether the projects in [`registries/corpora.toml`](../../registries/corpora.toml) are checked out as fixed there. It also clones them. |
 | `measure_cargo.py` | Wall time, CPU time and load average for `check`, `release`, `dev` and incremental builds, and the cost of each `rustc` process |
 | `count_instances.py` | How many function copies a release build generates, and how many repeat an earlier one |
 | `count_source.py` | Packages, lines and bytes of Rust source in the build graph |
@@ -11,7 +12,7 @@ Records what `cargo` with a nightly `rustc` does on a real project. The counts i
 
 ```bash
 W=<a scratch directory with a few GB free>
-./measure_cargo.py "$W" ripgrep https://github.com/BurntSushi/ripgrep 496a9db8 --steps mono
+./measure_cargo.py "$W" ripgrep --steps mono
 ./count_instances.py "$W/out/ripgrep"
 ./count_source.py "$W/src/ripgrep"
 ```

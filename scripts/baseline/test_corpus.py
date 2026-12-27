@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corpus  # noqa: E402
 
 GOOD = {"name": "a", "corpus": "S", "url": "u", "commit": "0" * 40, "lock": "1" * 64, "suite": False, "packages": 1,
-        "lines": 1, "needs": [], "builds": {}}
+        "lines": 1, "needs": [], "builds": {host: "2026-12-27" for host in corpus.HOSTS}}
 
 
 class Rules(unittest.TestCase):
@@ -26,6 +26,8 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.wrong({**GOOD, "pakages": 3}), ["a: unknown field pakages"])
         self.assertEqual(self.wrong({k: v for k, v in GOOD.items() if k != "lines"}), ["a: no lines"])
         self.assertEqual(self.wrong(GOOD, GOOD), ["a: listed twice"])
+        linux = {"x86_64-unknown-linux-gnu": "fails: needs a library that does not exist there"}
+        self.assertEqual(self.wrong({**GOOD, "builds": linux}), ["a: builds says nothing about aarch64-apple-darwin"])
 
     def test_nothing_leaves_without_a_reason(self):
         gone = "b: gone from the manifest, and not under [[removed]]"
@@ -64,6 +66,20 @@ class Checkout(unittest.TestCase):
             self.assertEqual(corpus.differences(project, folder), [f"a: Cargo.lock has digest {digest}", "a: changed: Cargo.lock"])
             git("commit", "-q", "-a", "-m", "b")
             self.assertEqual(len(corpus.differences(project, folder)), 2)
+
+    def test_no_measurement_with_a_changed_lock_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "src", "ripgrep")
+            os.makedirs(source)
+            for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a"]):
+                subprocess.run(["git", "-C", source, *args], check=True)
+            with open(os.path.join(source, "Cargo.lock"), "w") as f:
+                f.write("version = 3\n")
+            script = os.path.join(os.path.dirname(os.path.abspath(corpus.__file__)), "measure_cargo.py")
+            run = subprocess.run([sys.executable, "-B", script, folder, "ripgrep"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("ripgrep: Cargo.lock has digest", run.stderr)
+            self.assertEqual(os.listdir(folder), ["src"])
 
 
 if __name__ == "__main__":

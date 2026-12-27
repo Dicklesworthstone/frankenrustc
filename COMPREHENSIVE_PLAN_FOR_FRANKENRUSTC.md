@@ -2167,7 +2167,9 @@ frc is built by the pinned `rustc`, giving compiler A. A builds frc, giving B. B
 
 ### 23.2 Lanes
 
-**Corpora.** S: single crates and small tools. M: 50 to 150 crates. L: 300 or more crates or over 500,000 lines. Commits are fixed. A second, held-out set is used only at gates, so that nobody can tune for it.
+**Corpora.** S: single crates and small tools. M: 50 to 150 crates. L: 300 or more crates or over 500,000 lines. Commits and lock files are fixed in `registries/corpora.toml`: ripgrep, fd and hyperfine for S, eza and just for M, nushell and asupersync for L.
+
+**The held-out set** is used only at gates, so that nobody can tune for it. It is not listed anywhere. Each gate draws it: the candidates are the programs in Homebrew's public index that need Rust to build, have a `Cargo.lock`, are not in the corpora and do not belong to the suite. They are ordered by the SHA-256 digest of the frc commit under test followed by the program's name. The first five that `cargo` builds with the pinned nightly on both tier 1 machines are the set. The report names every program passed over, with `cargo`'s error. *Rejected:* a secret list published as a digest. Agents share disks and transcripts, so it would not stay secret.
 
 | Lane | What is timed | Target against default `[TARGET]` |
 |---|---|---|
@@ -2371,7 +2373,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | GOV.05 | Pin-move procedure and script | IGR.02, INQ.03 | G2 | M |
 | GOV.06 | Owner decision on licences: ported files, and code inside users' programs | — | G1 | S |
 | GOV.07 | Measure suite hashing and allocation against external crates | GOV.02, MEM.01 | G1 | S |
-| BAS.01 | Corpora S, M, L and the held-out set, with fixed commits | GOV.01 | G0 | S |
+| BAS.01 | Corpora S, M, L with fixed commits, and how the held-out set is drawn | — | G0 | S |
 | BAS.02 | Benchmark harness under the section 23.1 rules, with A/A control | BAS.01 | G0 | M |
 | BAS.03 | K1: attribute incumbent time and replace the plan's assumed unit costs | BAS.02 | G0 | M |
 | BAS.04 | K2: independence of bodies and amount of duplicated work | IGR.01, BAS.01 | G0 | M |
@@ -2556,7 +2558,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | **OQ-02** | Follow nightly monthly, or the stable release? | Nightly, monthly | owner |
 | **OQ-03** | Use hyperthreads? | No | lane P10 |
 | **OQ-04** | Store size limit | 20 GB | owner |
-| **OQ-05** | Which projects form corpus L and the held-out set? | Chosen in `BAS.01`, at least a third from outside the suite | owner |
+| **OQ-05** | Which projects form corpus L and the held-out set? | As chosen in `BAS.01`: L is nushell and asupersync, and each gate draws its held-out set by the rule of §23.2. At least a third of all projects come from outside the suite. | owner |
 | **OQ-06** | Macros with global state across calls | One host, source order | `MAR.01` |
 | **OQ-07** | Native versions of popular derives | No | after G3 |
 | **OQ-08** | Names of shared instances in debuggers | First instance's name | `RTM.02` |

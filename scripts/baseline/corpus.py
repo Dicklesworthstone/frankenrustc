@@ -16,6 +16,7 @@ import tomllib
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MANIFEST = "registries/corpora.toml"
+HOSTS = ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu")
 FIELDS = {"name": str, "corpus": str, "url": str, "commit": str, "lock": str, "suite": bool, "packages": int,
           "lines": int, "needs": list, "builds": dict}
 
@@ -38,6 +39,7 @@ def rules(manifest, earlier=()):
         for field, digits in (("commit", 40), ("lock", 64)):
             if not re.fullmatch(f"[0-9a-f]{{{digits}}}", str(project.get(field))):
                 wrong.append(f"{name}: {field} is not a full digest")
+        wrong += [f"{name}: builds says nothing about {host}" for host in HOSTS if not project.get("builds", {}).get(host)]
         if name in names:
             wrong.append(f"{name}: listed twice")
         names.add(name)
@@ -60,7 +62,8 @@ def differences(project, folder):
         lock = hashlib.sha256(f.read()).hexdigest()
     if lock != project["lock"]:
         wrong.append(f"Cargo.lock has digest {lock}")
-    changed = git(folder, "status", "--porcelain", "--untracked-files=no").splitlines()
+    # .rch says on which host Cargo runs. A clone that is measured has to change it, and rustc never sees it.
+    changed = git(folder, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!.rch").splitlines()
     wrong += [f"changed: {line[3:]}" for line in changed]
     return [f"{project['name']}: {what}" for what in wrong]
 

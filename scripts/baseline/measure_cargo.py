@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Record what `cargo` with nightly `rustc` does on a project: wall time, CPU time and the cost of every rustc process.
 
-usage: measure_cargo.py <workdir> <name> <git-url> <commit> [--jobs N] [--toolchain T] [--steps LIST] [--touch FILE]
+usage: measure_cargo.py <workdir> <name> [<git-url> <commit>] [--jobs N] [--toolchain T] [--steps LIST] [--touch FILE]
                         [-- <cargo package arguments>]
+
+Address and commit of a project in registries/corpora.toml come from there. Its checkout must match the entry, lock file
+included, or nothing is measured.
 
 Results go to <workdir>/out/<name>/, which must not exist yet. Files are created exclusively and never overwritten.
 Every record holds the load average before and after. A timing from a busy host is indicative and supports no claim
@@ -16,6 +19,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+import corpus
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEPS = ("check", "release", "dev", "inc", "mono")
@@ -37,8 +42,8 @@ def parse():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("workdir")
     ap.add_argument("name")
-    ap.add_argument("url")
-    ap.add_argument("commit")
+    ap.add_argument("url", nargs="?")
+    ap.add_argument("commit", nargs="?")
     ap.add_argument("--jobs", default=str(os.cpu_count()))
     ap.add_argument("--toolchain", default="nightly")
     ap.add_argument("--steps", default=",".join(STEPS), help="comma-separated subset, run in this order: " + ",".join(STEPS))
@@ -48,6 +53,13 @@ def parse():
     unknown = set(a.steps) - set(STEPS)
     if unknown:
         ap.error(f"unknown steps: {', '.join(sorted(unknown))}")
+    a.project = corpus.entry(a.name)
+    if a.project:
+        if a.url:
+            ap.error(f"{a.name} is in {corpus.MANIFEST}, which fixes its address and commit")
+        a.url, a.commit = a.project["url"], a.project["commit"]
+    elif not a.commit:
+        ap.error(f"{a.name} is not in {corpus.MANIFEST}, so its address and commit are needed")
     return a, argv[cut + 1:]
 
 
@@ -56,9 +68,6 @@ def main():
     out = os.path.join(a.workdir, "out", a.name)
     src = os.path.join(a.workdir, "src", a.name)
     target = os.path.join(a.workdir, "target", a.name)
-    os.makedirs(out)
-    os.makedirs(target)
-
     env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_TERM_COLOR="never")
     for key in ("CARGO_BUILD_JOBS", "RUSTFLAGS", "CARGO_TARGET_DIR"):
         env.pop(key, None)
@@ -66,12 +75,19 @@ def main():
     if not os.path.isdir(src):
         subprocess.run(["git", "clone", "-q", a.url, src], check=True)
         subprocess.run(["git", "-C", src, "checkout", "-q", a.commit], check=True)
+    wrong = corpus.differences(a.project, src) if a.project else []
+    if wrong:
+        sys.exit("\n".join(["not measured, because the checkout is not the one in the manifest", *wrong]))
+    os.makedirs(out)
+    os.makedirs(target)
     # Where cargo is wrapped by a remote build helper, keep this throwaway clone on this host. A build that runs
     # somewhere else cannot be measured here.
     helper_config = os.path.join(src, ".rch", "config.toml")
-    if not os.path.exists(helper_config):
-        os.makedirs(os.path.dirname(helper_config), exist_ok=True)
-        write_new(helper_config, "[general]\nforce_local = true\n")
+    os.makedirs(os.path.dirname(helper_config), exist_ok=True)
+    with open(helper_config, "a+") as f:
+        f.seek(0)
+        if "force_local" not in f.read():
+            f.write("\n[general]\nforce_local = true\n")
 
     commit = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     version = subprocess.run(["rustc", "+" + a.toolchain, "-Vv"], capture_output=True, text=True, env=env, check=True).stdout

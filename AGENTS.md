@@ -65,7 +65,7 @@ Read the `asupersync-mega-skill` before you design anything concurrent.
 
 ## Current Status and Priority
 
-**There is no compiler yet.** What exists is Igor, the bridge to `rustc` (`crates/frc-igor`), and the format of its exports (`crates/frc-export`). Other commands, crates, registries and checks named below describe what the project **will** contain. Each belongs to a task in the plan. Until that task lands, say that the thing does not exist. Never report a check as passed when it did not run.
+**There is no compiler yet.** What exists is Igor, the bridge to `rustc` (`crates/frc-igor`), the format of its exports (`crates/frc-export`), and the list of projects frc is measured on (`registries/corpora.toml`). Other commands, crates, registries and checks named below describe what the project **will** contain. Each belongs to a task in the plan. Until that task lands, say that the thing does not exist. Never report a check as passed when it did not run.
 
 **Gate G0, Numbers, comes first.** The plan rests on assumptions about how `rustc` spends its time and how independent Rust function bodies are. Seven spikes (plan §26.3) test them before the compiler is built. Take ready G0 work first: `br ready --json`, filtered by the label `G0`. If you take a later gate's task, say why on that task.
 
