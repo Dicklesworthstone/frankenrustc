@@ -277,7 +277,8 @@ impl<'tcx> Table<'tcx> {
         };
         let mut sum = Answer::No("no impl");
         for &found in same_head.iter().chain(all.blanket_impls()) {
-            let header = tcx.erase_and_anonymize_regions(tcx.impl_trait_ref(found).instantiate_identity().skip_norm_wip());
+            let header =
+                tcx.erase_and_anonymize_regions(tcx.impl_trait_ref(found).instantiate_identity().skip_norm_wip());
             let mut args = vec![None; tcx.generics_of(found).count()];
             let applies = match matches(header.args, asked.args, &mut args) {
                 Some(false) => continue,
@@ -386,7 +387,11 @@ fn matches_one<'tcx>(
         (ty::Param(param), _) => bind(param.index),
         (ty::Alias(..), _) => None,
         (ty::Adt(one, args), ty::Adt(other, others)) => {
-            if one == other { matches(args, others, found) } else { Some(false) }
+            if one == other {
+                matches(args, others, found)
+            } else {
+                Some(false)
+            }
         }
         (ty::Ref(_, one, is), ty::Ref(_, other, other_is)) | (ty::RawPtr(one, is), ty::RawPtr(other, other_is)) => {
             if is == other_is { matches_one(one.into(), other.into(), found) } else { Some(false) }
@@ -397,7 +402,11 @@ fn matches_one<'tcx>(
         }
         (ty::Tuple(one), ty::Tuple(other)) => {
             let arg = |ty: Ty<'tcx>| ty.into();
-            if one.len() == other.len() { matches(one.iter().map(arg), other.iter().map(arg), found) } else { Some(false) }
+            if one.len() == other.len() {
+                matches(one.iter().map(arg), other.iter().map(arg), found)
+            } else {
+                Some(false)
+            }
         }
         _ if pattern == asked => Some(true),
         // Something to fill in or to normalize inside of a function pointer or a trait object.
