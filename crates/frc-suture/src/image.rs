@@ -64,35 +64,35 @@ impl Image<'_> {
         let to = from + out.len() as u64;
         // Pieces do not overlap, so only the last one that starts before `from` can reach in.
         let first = self.layout.addresses.partition_point(|address| *address < from).saturating_sub(1);
-        let mut whole = Vec::new();
         for (piece, &address) in (first..).zip(&self.layout.addresses[first..]) {
-            let end = address + self.pieces[piece].bytes.len() as u64;
             if address >= to {
                 break;
-            } else if address >= from && end <= to {
-                let place = (address - from) as usize..(end - from) as usize;
-                self.copy(piece, address, &mut out[place])?;
-            } else if end > from {
-                // A field may lie across the border, so the piece is made as a whole.
-                whole.resize(self.pieces[piece].bytes.len(), 0);
-                self.copy(piece, address, &mut whole)?;
-                overlay(address - self.base, &whole, offset, out);
             }
+            self.copy(piece, address, from, out)?;
         }
         Ok(())
     }
 
-    /// Writes one piece, whose address is given.
-    fn copy(&self, piece: usize, address: u64, out: &mut [u8]) -> Result<(), Error> {
+    /// Writes the part of one piece that lies in `out`. The piece starts at `address`, and `out` at the address `from`.
+    ///
+    /// A piece can be much longer than `out`, such as a file that a program includes. So no more than the part is copied.
+    fn copy(&self, piece: usize, address: u64, from: u64, out: &mut [u8]) -> Result<(), Error> {
         let Piece { bytes, relocations, .. } = self.pieces[piece];
-        out.copy_from_slice(bytes);
+        overlay(address, bytes, from, out);
         for relocation in relocations {
             let fail = |why| Error::Relocation { piece, at: relocation.at, why };
             let to = self.layout.addresses.get(relocation.to as usize).ok_or_else(|| fail("no such piece"))?;
             let to = to.wrapping_add_signed(relocation.addend.into());
-            let field = out.get_mut(relocation.at as usize..).and_then(|rest| rest.first_chunk_mut());
-            let field = field.ok_or_else(|| fail("not inside of the piece"))?;
-            relocate(relocation.kind, field, address + u64::from(relocation.at), to).ok_or_else(|| fail("too far"))?;
+            let field = bytes.get(relocation.at as usize..).and_then(|rest| rest.first_chunk());
+            let mut field = *field.ok_or_else(|| fail("not inside of the piece"))?;
+            let at = address + u64::from(relocation.at);
+            relocate(relocation.kind, &mut field, at, to).ok_or_else(|| fail("too far"))?;
+            // Before `out` the subtraction wraps around, which is no place in `out` either.
+            match out.get_mut(at.wrapping_sub(from) as usize..).and_then(|rest| rest.first_chunk_mut()) {
+                Some(place) => *place = field,
+                // The field lies across the border, or outside.
+                None => overlay(at, &field, from, out),
+            }
         }
         Ok(())
     }
@@ -116,7 +116,8 @@ fn relocate(kind: RelocationKind, field: &mut [u8; 4], at: u64, to: u64) -> Opti
     Some(())
 }
 
-/// Copies the part of `bytes`, which start at `at` in the file, that lies in `out`, which starts at `offset`.
+/// Copies the part of `bytes`, which start at `at`, that lies in `out`, which starts at `offset`. Both are places in the
+/// file, or both are addresses.
 fn overlay(at: u64, bytes: &[u8], offset: u64, out: &mut [u8]) {
     let from = at.max(offset);
     let to = (at + bytes.len() as u64).min(offset + out.len() as u64);
