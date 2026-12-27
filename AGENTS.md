@@ -152,7 +152,7 @@ python3 scripts/registry_check.py   # unsafe crates, dependencies and the pin
 ubs <changed-files>          # before every commit; exit 0 = safe
 ```
 
-`scripts/check.sh` will run all of this on an exported commit once `GOV.03` lands.
+`python3 scripts/check.py` runs all of this except `ubs` on an exported commit, or with `--index` on what you have staged, so nobody's unfinished work counts. It exits with 0 only if every lane passed, and with 2 if one did not run. `--into` names the place for the export: rch builds only below its own root.
 
 **Three outcomes, not two:** passed, failed, **did not run**. Only the first is green. A lane that was skipped, timed out or ran zero tests did not run. Read exit codes. Do not grep output for good news.
 

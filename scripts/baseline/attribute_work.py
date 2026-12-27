@@ -139,7 +139,7 @@ def compile_one(rustc, args, folder):
         "package": os.environ.get("CARGO_PKG_NAME"), "version": os.environ.get("CARGO_PKG_VERSION"), "crate": flag(args, "--crate-name"),
         "types": sorted({t for a, v in values if a == "--crate-type" for t in v.split(",")}) or ["bin"],
         "features": sorted(m[1] for a, v in values if a == "--cfg" and (m := re.fullmatch(r'feature="(.*)"', v))),
-        "opt": codegen(args, "opt-level") or "0", "checked": "link" not in (flag(args, "--emit") or "link").split(","),
+        "opt": codegen(args, "opt-level") or "0", "checked": "link" not in (flag(args, "--emit") or "link").split(","), "target": flag(args, "--target"),
         "start": start, "seconds": seconds, "cpu": usage.ru_utime + usage.ru_stime, "work": work}
     with open(os.path.join(folder, f"{record['crate']}-{os.getpid()}.json"), "x") as f:
         json.dump(record, f)

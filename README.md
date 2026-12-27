@@ -142,6 +142,7 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-isa/`](./crates/frc-isa/) | Machine-code encoders for x86-64 and AArch64, generated from one table each |
 | [`crates/frc-reflex/`](./crates/frc-reflex/) | A first code generator for spike K5. It turns Igor's exports into object files for x86-64 Linux |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
+| [`scripts/check.py`](./scripts/check.py) | Runs every check on an exported commit and says for each whether it passed, failed or did not run |
 | [`registries/`](./registries/) | The projects frc is measured on, the crates that may contain `unsafe`, and outside dependencies with their reasons. [`scripts/registry_check.py`](./scripts/registry_check.py) compares them with the workspace |
 | `.beads/` | The task graph, for [beads_rust](https://github.com/Dicklesworthstone/beads_rust) |
 

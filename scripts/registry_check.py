@@ -148,13 +148,13 @@ def check(root):
     check_lints(tree, manifests)
     check_deps(tree, manifests)
     check_pin(tree)
-    return tree.found
+    return tree.found, len(manifests)
 
 
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    found = check(root)
-    print("\n".join(found) or "the workspace agrees with the registries")
+    found, crates = check(root)
+    print("\n".join(found) or f"{crates} crates agree with the registries")
     sys.exit(bool(found))
 
 

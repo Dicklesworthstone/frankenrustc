@@ -2309,7 +2309,7 @@ One task: change the toolchain, rebuild Igor, run V2 and V4, port what changed, 
 
 ### 25.6 Checks and releases
 
-`scripts/check.sh` exports the commit and runs every lane that applies, with the three outcomes of §22.2. Releases are built with `dsr`. GitHub Actions are never used (DEC-20).
+`scripts/check.py` exports a commit, or what is staged, and runs every lane there with the three outcomes of §22.2. Releases are built with `dsr`. GitHub Actions are never used (DEC-20).
 
 ### 25.7 asupersync first
 
@@ -2342,7 +2342,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 **G0, Numbers.** The plan's assumptions are tested before the compiler is built.
 1. Baselines exist for all lanes on both machines under §23.1.
 2. The seven spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
-3. `scripts/check.sh` runs, and the registries have readers.
+3. `scripts/check.py` runs, and the registries have readers.
 
 **G1, Complete.** Every program builds.
 1. Any Cargo project that builds with the pinned nightly builds with `frc`, at R0 or R1.
@@ -2448,7 +2448,7 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 |---|---|---|---|---|
 | GOV.01 | Workspace, toolchain pin, lints, ignore rules, licence | — | G0 | S |
 | GOV.02 | Registries and registry-check, each with a named reader | GOV.01 | G0 | M |
-| GOV.03 | scripts/check.sh with three outcomes on an exported tree | GOV.01 | G0 | S |
+| GOV.03 | scripts/check.py with three outcomes on an exported tree | GOV.01 | G0 | S |
 | GOV.04 | Provenance registry and NOTICE generator | GOV.02 | G0 | S |
 | GOV.05 | Pin-move procedure and script | IGR.02, INQ.03 | G2 | M |
 | GOV.06 | Owner decision on licences: ported files, and code inside users' programs | — | G1 | S |

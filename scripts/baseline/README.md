@@ -11,6 +11,7 @@
 | `count_instances.py` | How many function copies a release build generates, and how many repeat an earlier one |
 | `count_shared_code.py` | How much of the generated code repeats for the same types, for other types, or up to names (spike K2) |
 | `count_declaring_bodies.py` | How many function bodies might add an impl, an exported macro or a linker symbol to their crate, and how many do (spike K2). Also the `RUSTC_WRAPPER` that collects the sources for it. |
+| `compare_generators.py` | The CPU time for the machine code of one program: LLVM `-O0`, Cranelift and Reflex on the same functions, and the size of what they made (spike K5) |
 | `count_source.py` | Packages, lines and bytes of Rust source in the build graph |
 | `rustc_meter.py` | The `RUSTC_WRAPPER` behind `measure_cargo.py` |
 

@@ -32,10 +32,10 @@ class Registries(unittest.TestCase):
                 os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
                 with open(os.path.join(root, name), "w") as f:
                     f.write(text.replace(old, new) if name == path else text)
-            return check(root)
+            return check(root)[0]
 
     def test_this_workspace(self):
-        self.assertEqual(check(ROOT), [])
+        self.assertEqual(check(ROOT)[0], [])
 
     def test_a_good_tree(self):
         self.assertEqual(self.seeded("Cargo.toml", "forbid", "forbid"), [])
