@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SUPERSEDED. Do not use. Every timing this script produced is void: its rustc wrapper
+# lost cargo's jobserver. Use measure_cargo.py in this directory.
+#
 # Planning baseline: what cargo + the latest nightly rustc cost on THIS host.
 #
 # Usage: cargo_baseline.sh <empty-output-dir>
