@@ -434,7 +434,7 @@ pub fn assembly(mut value: u64) -> u64 {
     let (first, second): (u64, u64);
     unsafe {
         asm!("/* {0} {1} {2} {3} {4} */", in(reg) value, out(reg) first, lateout(reg) second, inout(reg) value, const 7);
-        asm!("/* {0} {1} */", inlateout(reg) value => _, out(reg) _, options(nostack, readonly));
+        asm!("/* {0} */", "/* {1} */", inlateout(reg) value => _, out(reg) _, options(nostack, readonly));
         asm!("/* {0} {1} */", sym add_one, sym TABLE);
         #[cfg(target_arch = "aarch64")]
         asm!("/* fixed */", in("x3") value, out("x4") _);
@@ -537,6 +537,11 @@ pub struct Gt {
 
 pub fn named_like_an_operator(spans: [u32; 2]) -> Gt {
     Gt { spans }
+}
+
+/// A parameter with the name of an operator, inside the type of a closure.
+pub fn compares_with<Cmp: Fn(u32) -> u32>(compare: Cmp) -> impl Fn(u32) -> u32 {
+    move |value| compare(value)
 }
 
 /// The constants have a type that is a range of `u32`.

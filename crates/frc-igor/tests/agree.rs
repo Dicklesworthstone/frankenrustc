@@ -280,9 +280,13 @@ fn symbols(object: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     let output = Command::new(nm).args(["--defined-only", "--format=posix"]).arg(object).output().unwrap();
     assert!(output.status.success(), "llvm-nm: {}", String::from_utf8_lossy(&output.stderr));
     let (mut code, mut data) = (BTreeSet::new(), BTreeSet::new());
+    let mut from_rustc = true;
     for line in String::from_utf8(output.stdout).unwrap().lines() {
-        // A line without a kind names the next member of a library.
-        let mut fields = line.split(' ');
+        // A line like this names the next member of a library. Those of a C compiler are not our concern.
+        if let Some(member) = line.strip_suffix(':').filter(|member| !member.contains(' ')) {
+            from_rustc = member.ends_with(".rcgu.o");
+        }
+        let mut fields = line.split(' ').filter(|_| from_rustc);
         let (Some(name), Some(kind)) = (fields.next(), fields.next()) else { continue };
         let name = if cfg!(target_os = "macos") { name.strip_prefix('_').unwrap_or("") } else { name };
         if !name.is_empty() {
@@ -531,6 +535,21 @@ struct Parsed {
 /// What [`tokens`] keeps of a line, which is what counts, and the line itself for messages.
 type Line = (Vec<String>, String);
 
+/// The lines of a text, with an `asm!` on a single one. rustc prints the breaks in its template as they are.
+fn whole_lines(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match out.last_mut() {
+            Some(last) if last.trim_start().starts_with("asm!(") && !last.contains(") -> ") => {
+                last.push_str("\\n");
+                last.push_str(line);
+            }
+            _ => out.push(line.to_owned()),
+        }
+    }
+    out
+}
+
 fn parse(text: &str) -> Vec<Parsed> {
     let mut out: Vec<Parsed> = Vec::new();
     let (mut inside, mut comment, mut layout) = (false, false, false);
@@ -545,7 +564,7 @@ fn parse(text: &str) -> Vec<Parsed> {
             last.lines.append(blocks);
         }
     };
-    for line in text.lines() {
+    for line in &whole_lines(text) {
         let trimmed = line.trim();
         // rustc prints the layout of a coroutine inside its body. `every_field_has_an_offset` looks at ours.
         if comment || trimmed.starts_with("/*") {
@@ -707,7 +726,37 @@ const WORDS: &[&str] = &[
     "Transmute",
     "BoxDerefTransmute",
     "Subtype",
-    // Operators.
+    // Terminators.
+    "goto",
+    "switchInt",
+    "resume",
+    "terminate",
+    "abi",
+    "cleanup",
+    "return",
+    "unreachable",
+    "drop",
+    "tailcall",
+    "assert",
+    "yield",
+    "coroutine_drop",
+    "falseEdge",
+    "falseUnwind",
+    "unwind",
+    "continue",
+    "asm",
+    "in",
+    "out",
+    "lateout",
+    "inout",
+    "inlateout",
+    "sym_fn",
+    "sym_static",
+    "label",
+];
+
+/// Operators. Only a `(` tells them from types and parameters with the same names.
+const OPERATORS: &[&str] = &[
     "Add",
     "AddUnchecked",
     "AddWithOverflow",
@@ -737,33 +786,6 @@ const WORDS: &[&str] = &[
     "Not",
     "Neg",
     "PtrMetadata",
-    // Terminators.
-    "goto",
-    "switchInt",
-    "resume",
-    "terminate",
-    "abi",
-    "cleanup",
-    "return",
-    "unreachable",
-    "drop",
-    "tailcall",
-    "assert",
-    "yield",
-    "coroutine_drop",
-    "falseEdge",
-    "falseUnwind",
-    "unwind",
-    "continue",
-    "asm",
-    "in",
-    "out",
-    "lateout",
-    "inout",
-    "inlateout",
-    "sym_fn",
-    "sym_static",
-    "label",
 ];
 
 const INTEGERS: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
@@ -850,11 +872,16 @@ fn tokens(line: &str) -> Vec<String> {
                 out.push(word_from(end + 1));
             } else if before(i, "const ") && (at(end), at(end + 1)) == (':', ':') {
                 out.extend(limit(&word, &word_from(end + 2)));
+            } else if OPERATORS.contains(&word.as_str()) {
+                if at(end) == '(' && previous != ':' {
+                    out.push(word);
+                }
             } else if WORDS.contains(&word.as_str())
-                && !matches!(previous, ':' | '.' | '<' | '@' | '#' | '&')
+                && !matches!(previous, ':' | '.' | '<' | '@' | '#' | '&' | '/')
+                && (word != "view" || at(end) == '!')
                 && !before(i, "as ")
                 && !matches!(at(end), ':' | '<' | '>')
-                // A type with the name of an operator: `Gt { spans: move _2 }`, here `Gt variant#0 { move _2 }`.
+                // A type with such a name: `Unsize { spans: move _2 }`, here `Unsize variant#0 { move _2 }`.
                 && !(at(end) == ' ' && (at(end + 1) == '{' || word_from(end + 1) == "variant"))
             {
                 out.push(word);
@@ -1042,20 +1069,23 @@ fn project() -> (PathBuf, PathBuf, Vec<String>) {
         .current_dir(&project)
         .env("RUSTC", env!("CARGO_BIN_EXE_frc-igor"));
     cargo.env("CARGO_TARGET_DIR", target.join("igor")).env("CARGO_INCREMENTAL", "0");
-    let output = cargo.output().unwrap();
-    let mut log = String::from_utf8(output.stderr).unwrap();
+    // Cargo shows only the commands it runs. So the file keeps those of earlier runs with the same Igor, even of runs that
+    // were interrupted.
+    let version = String::from_utf8(igor_program().arg("-vV").output().unwrap().stdout).unwrap();
+    let program = version.lines().next().unwrap().rsplit(' ').next().unwrap();
+    let saved = target.join(format!("commands-{program}"));
+    let log = std::fs::File::options().create(true).append(true).open(&saved).unwrap();
+    let output = cargo.stderr(log).output().unwrap();
+    let log = std::fs::read_to_string(&saved).unwrap();
     assert!(output.status.success(), "{log}");
-    // Cargo shows only the commands it runs. If everything is fresh, those of the last time still hold.
-    let saved = target.join("commands");
-    if log.contains(" --crate-name ") {
-        std::fs::write(&saved, &log).unwrap();
-    } else {
-        log = std::fs::read_to_string(&saved).unwrap();
-    }
-    let commands: Vec<_> = log.split("Running `").skip(1).filter_map(whole_command).map(str::to_owned).collect();
+    let commands = log.split("Running `").skip(1).filter_map(whole_command);
+    let commands: BTreeMap<_, _> =
+        commands.map(|command| (after(command, " --out-dir "), command.to_owned())).collect();
     // Cargo reports every compilation, also those it did not have to repeat. None may go missing here.
     let compiled = String::from_utf8(output.stdout).unwrap().matches(r#""reason":"compiler-artifact""#).count();
-    assert!(compiled > 0 && compiled == commands.len(), "{compiled} compilations, {} commands", commands.len());
+    let found = commands.len();
+    assert!(compiled > 0 && compiled == found, "{compiled} compilations, but {found} commands in {}", saved.display());
+    let commands = commands.into_values().collect();
     (project, target, commands)
 }
 
