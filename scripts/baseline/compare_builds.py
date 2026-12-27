@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the time two compilers need for the same cold build, under the rules of plan section 23.1.
 
-usage: compare_builds.py [--arms A B] [--control] [--looks 6,12,24] [--precision 0.02] <new folder> <checkout> <check|dev|release>
+usage: compare_builds.py [--arms A B] [--control] [--busy-host] <new folder> <checkout> <check|dev|release>
 
 Arms: `default` is cargo as shipped. `tuned` is the fastest cargo configuration known for the lane (plan section 23.1).
 The ratio says how many times faster the second arm is. --control compares an arm with itself.
@@ -17,9 +17,15 @@ precision of 1, the host changed during the blocks and the experiment is void.
 Nothing is measured if cargo has settings from outside the project, if a store is not empty before a run, or if both arms
 are the same compiler with the same settings. The experiment is void if a build fails or if the program fails its own tests.
 
-The result is `admissible` only if the host was idle at the start. Otherwise it is `indicative` and supports no claim.
+The host must be quiet: other processes use under 5% of all cores, before the start and during every timed run. That share is
+the CPU time that the whole host spent during a run without the CPU time of the build. --wait gives the host time to become
+quiet. An experiment that loses quiet ends, and reports that it did not run. This script stops no process that it did not start.
+
+On a host that stays busy, --busy-host compares the CPU time of the builds and not how long they take. That is `indicative`: it
+may guide work, and it supports no claim.
 """
 import argparse
+import ctypes
 import dataclasses
 import hashlib
 import json
@@ -38,7 +44,7 @@ import time
 LANES = {"check": ["check"], "dev": ["build"], "release": ["build", "--release"]}
 PROFILE = {"check": "dev", "dev": "dev", "release": "release"}
 ERROR = 0.05
-IDLE = 0.05
+QUIET = 0.05
 # What a build needs from the environment. Everything else could change it.
 KEPT = ("PATH", "HOME", "USER", "TMPDIR", "RUSTUP_HOME", "LANG", "SDKROOT", "DEVELOPER_DIR")
 # Settings of cargo that do not change what is built or how fast.
@@ -160,6 +166,38 @@ def programs(target, lane):
     return found
 
 
+def busy_ticks():
+    """How long the cores of this host have been busy, in ticks by kind of work. Each number starts again at 0 after 2^32."""
+    if sys.platform == "linux":
+        with open("/proc/stat") as f:
+            user, nice, system, _idle, _waiting, irq, softirq, stolen = map(int, f.readline().split()[1:9])
+        return [user, nice, system, irq, softirq, stolen]
+    system_library = ctypes.CDLL(None)
+    ticks, length = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
+    if system_library.host_statistics(system_library.mach_host_self(), 3, ticks, ctypes.byref(length)):  # 3 is HOST_CPU_LOAD_INFO
+        raise Refused("this host does not tell how busy it is")
+    user, system, _idle, nice = ticks
+    return [user, system, nice]
+
+
+def share_of_others(before, after, own, seconds):
+    """The share of all cores that was used by other processes. `own` is the CPU time that is not theirs."""
+    busy = sum((b - a) % 2**32 for a, b in zip(before, after)) / os.sysconf("SC_CLK_TCK")
+    return max(0.0, busy - own) / (seconds * os.cpu_count())
+
+
+def wait_for_quiet(minutes, pause=5):
+    """Returns after six quiet samples in a row."""
+    end, quiet = time.monotonic() + 60 * minutes, 0
+    while quiet < 6:
+        before, start = busy_ticks(), time.monotonic()
+        time.sleep(pause)
+        share = share_of_others(before, busy_ticks(), 0, time.monotonic() - start)
+        quiet = quiet + 1 if share < QUIET else 0
+        if not quiet and time.monotonic() >= end:
+            raise Refused(f"the host is busy: other processes use {share:.0%} of its cores")
+
+
 class Watch(threading.Thread):
     """The largest number of processes and threads seen in a process group. Used only for the build that is not timed."""
 
@@ -208,9 +246,9 @@ def tidy_home(folder):
 
 
 class Experiment:
-    def __init__(self, folder, checkout, lane, arms, looks, precision, control=False):
+    def __init__(self, folder, checkout, lane, arms, looks, precision, control=False, busy_host=False):
         self.folder, self.checkout, self.lane, self.arms = folder, checkout, lane, arms
-        self.looks, self.precision, self.control = looks, precision, control
+        self.looks, self.precision, self.control, self.busy_host = looks, precision, control, busy_host
         self.ranks = ranks(looks)
         self.compilers = [None, None]
         self.tested = [set(), set()]
@@ -220,8 +258,9 @@ class Experiment:
         with open(os.path.join(self.folder, name), mode) as f:
             f.write(json.dumps(data) + "\n")
 
-    def elapsed(self, which, start):
-        return time.monotonic() - start
+    def measure(self, which, seconds, cpu, ticks):
+        """What counts for the comparison, and the share of the cores that others used."""
+        return cpu if self.busy_host else seconds, share_of_others(ticks, busy_ticks(), cpu, seconds)
 
     def build(self, which, timed=True):
         """One cold build. The store is made for it, proved empty, and removed afterwards."""
@@ -235,7 +274,7 @@ class Experiment:
         self.count += 1
         log_path = os.path.join(self.folder, f"{self.count:03}-{'ab'[which]}.log")
         with open(log_path, "x") as log:
-            load = os.getloadavg()[0]
+            ticks = busy_ticks()
             start = time.monotonic()
             child = subprocess.Popen(arm.command, cwd=self.checkout, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                      start_new_session=True)
@@ -249,7 +288,8 @@ class Experiment:
                 os.killpg(child.pid, signal.SIGTERM)
                 child.wait()
                 raise
-            seconds = self.elapsed(which, start)
+            seconds = time.monotonic() - start
+            measured, others = self.measure(which, seconds, usage.ru_utime + usage.ru_stime, ticks)
             child.returncode = os.waitstatus_to_exitcode(status)
             if watch:
                 watch.over.set()
@@ -270,10 +310,12 @@ class Experiment:
         self.note("runs.jsonl", {
             "run": self.count, "arm": arm.name, "place": "ab"[which], "timed": timed, "seconds": seconds, "user": usage.ru_utime,
             "system": usage.ru_stime, "largest_process": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
-            "load_before": load, "programs": made,
+            "others": others, "programs": made,
             "seen": {"processes": watch.processes, "threads": watch.threads} if watch else None}, "a")
         shutil.rmtree(target)
-        return seconds
+        if timed and not self.busy_host and others >= QUIET:
+            raise Refused(f"the host lost its quiet: other processes used {others:.0%} of its cores during run {self.count}")
+        return measured
 
     def run(self):
         for which in (0, 1):
@@ -333,17 +375,18 @@ def prepare(a):
     free = shutil.disk_usage(folder).free // 10**9
     if free < a.keep_free:
         raise Refused(f"only {free} GB are free, and {a.keep_free} GB must stay free")
-    experiment = Experiment(folder, checkout, a.lane, arms, a.looks, a.precision, a.control)
+    experiment = Experiment(folder, checkout, a.lane, arms, a.looks, a.precision, a.control, a.busy_host)
     commit = subprocess.run(["git", "-C", checkout, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     subprocess.run(["cargo", "+" + a.toolchain, "fetch", "--locked"], cwd=checkout, env=env, check=True, capture_output=True)
     facts = host()
     if facts.get("usable_cores", facts["cores"]) != facts["cores"]:
         raise Refused(f"this process may use only {facts['usable_cores']} of {facts['cores']} cores")
-    experiment.idle = facts["load"][0] < IDLE * facts["cores"]
     experiment.note("experiment.json", {
         "checkout": checkout, "commit": commit, "lane": a.lane, "arms": [[arm.name, arm.command, arm.env] for arm in arms], "control": a.control,
-        "looks": a.looks, "ranks": experiment.ranks, "precision": a.precision, "host": facts, "cargo": shutil.which("cargo"),
+        "busy_host": a.busy_host, "looks": a.looks, "ranks": experiment.ranks, "precision": a.precision, "host": facts, "cargo": shutil.which("cargo"),
         "settings": asked.stdout})
+    if not a.busy_host:
+        wait_for_quiet(a.wait)
     return experiment
 
 
@@ -354,6 +397,8 @@ def main():
     ap.add_argument("lane", choices=LANES)
     ap.add_argument("--arms", nargs=2, choices=("default", "tuned"), default=("default", "tuned"))
     ap.add_argument("--control", action="store_true")
+    ap.add_argument("--busy-host", action="store_true")
+    ap.add_argument("--wait", type=float, default=0, metavar="MINUTES")
     ap.add_argument("--toolchain", default="nightly")
     ap.add_argument("--looks", type=lambda text: sorted({int(n) for n in text.split(",")}), default=[6, 12, 24])
     ap.add_argument("--precision", type=float, default=0.02)
@@ -369,11 +414,12 @@ def main():
     except Void as why:
         print(f"void: {why}")
         sys.exit(1)
-    found["state"] = "admissible" if experiment.idle else "indicative, because the host was not idle"
+    found["state"] = "indicative, supports no claim" if a.busy_host else "admissible"
+    found["measured"] = "CPU time" if a.busy_host else "time"
     found["reached_precision"] = found["narrow"]
     experiment.note("result.json", found)
-    print(f"{a.arms[1]} is {found['ratio']:.3f} times as fast as {a.arms[0]}, between {found['low']:.3f} and {found['high']:.3f}, "
-          f"{found['blocks']} blocks, {a.lane}: {found['state']}")
+    print(f"{a.lane}, {found['measured']} of {a.arms[0]} / {a.arms[1]}: {found['ratio']:.3f}, between {found['low']:.3f} and {found['high']:.3f}, "
+          f"{found['blocks']} blocks. {found['state']}")
 
 
 if __name__ == "__main__":

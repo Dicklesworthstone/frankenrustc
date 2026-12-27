@@ -27,7 +27,9 @@ W=<a scratch directory with a few GB free>
 ./compare_builds.py --control --arms default default <new folder> <checkout> release   # must give 1
 ```
 
-The checkout must lie outside of your home folder if `~/.cargo/config.toml` changes profiles, flags or the number of jobs. `cargo` reads that file for every project below it, and the harness then refuses to run. It writes each run to `runs.jsonl` as it ends and the verdict to `result.json`. Exit code 0 is a result, 1 is void, and 3 means that nothing was measured. A result is `admissible` only if the host was idle at the start. `BAS.05` adds the check that it stayed idle.
+The checkout must lie outside of your home folder if `~/.cargo/config.toml` changes profiles, flags or the number of jobs. `cargo` reads that file for every project below it, and the harness then refuses to run. It writes each run to `runs.jsonl` as it ends and the verdict to `result.json`. Exit code 0 is a result, 1 is void, and 3 means that it did not run.
+
+The host must be quiet from the start to the end: other processes use under 5% of all cores. `--wait 60` gives it an hour to become quiet. On a host that stays busy, `--busy-host` compares the CPU time of the builds instead of how long they take. That may guide work, and it supports no claim.
 
 ## What the other scripts are not
 

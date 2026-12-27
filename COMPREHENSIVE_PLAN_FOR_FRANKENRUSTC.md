@@ -2209,7 +2209,7 @@ The model itself is checked. If measured unit costs are met and total time is no
 
 ### 23.4 Quiet hosts
 
-Both development machines normally run heavy agent loads. A timing run needs a reservation, a load average under 5% of the core count at the start, and a check that it stayed there. A run that loses quiet is void, and that is reported as *did not run*. Exploration may use CPU time and instruction counts on a busy host. Such numbers guide work and support no claim.
+Both development machines normally run heavy agent loads. A timing run needs a host that its owner has cleared for it (`OQ-14`). Other processes must use under 5% of all cores before the start and during every timed run. The harness measures their share as the CPU time that the whole host spent during a run without the CPU time of the build itself. A load average would not do: it lags behind, and it counts our own build. An experiment that loses quiet ends, and that is reported as *did not run*. Exploration may use CPU time and instruction counts on a busy host. Such numbers guide work and support no claim.
 
 ### 23.5 Order of attack
 
@@ -2425,7 +2425,7 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 | BAS.02 | Benchmark harness under the section 23.1 rules, with A/A control | BAS.01 | G0 | M |
 | BAS.03 | K1: attribute incumbent time and replace the plan's assumed unit costs | BAS.02 | G0 | M |
 | BAS.04 | K2: independence of bodies and amount of duplicated work | IGR.01, BAS.01 | G0 | M |
-| BAS.05 | Quiet-host reservation and load check | BAS.02 | G0 | S |
+| BAS.05 | Quiet hosts: the check, and a host to use | BAS.02 | G0 | S |
 | BAS.06 | Gate run of all lanes on the held-out set | BAS.02, BAS.05, CLI.02 | G1 | M |
 | BAS.07 | Edit corpus and the edit lanes P4, P5, P6 | BAS.06, INQ.06, SUT.04 | G3 | M |
 | BAS.08 | Run-time, size and memory lanes P8 and P9 | BAS.06, CLI.11 | G3 | M |
