@@ -16,6 +16,8 @@ There is no compiler yet.
 - The task graph in `.beads/`, derived from the plan.
 - [Rules for contributors and agents](./AGENTS.md), including the rule to use asupersync wherever it is a logical choice.
 - [Scripts](./scripts/baseline/) that record what `cargo` and `rustc` do today, and the first counts taken with them (plan §0.7). There is no valid timing yet.
+- The answer to spike K2 (plan §26.3), counted on seven projects. Under 2% of function bodies might declare something visible outside. 15% to 26% of the code generated in release builds repeats exactly, and 7% to 19% of the rest equals other code. 30% to 41% of what the front end checks is in bodies that equal an earlier one up to names.
+- A [benchmark harness](./scripts/baseline/compare_builds.py) for cold builds: interleaved runs, an interval for the ratio, each arm compared with itself, and refusal when a store is not empty or both arms are the same compiler.
 - [Seven projects](./registries/corpora.toml) that frc is measured on, fixed by commit and lock file. A project cannot leave the list without a recorded reason.
 - `rust-toolchain.toml`, pinned to `nightly-2026-12-26`.
 - README, licence and ignore rules.

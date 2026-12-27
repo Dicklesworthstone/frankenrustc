@@ -79,7 +79,7 @@ So the only work that must follow the crate graph is the *outline*: names, macro
 | **B1** | **One process, one graph, every core** | The whole crate graph is one parallel program. Tasks are functions and items, never crates. Dependents wait for outlines, never for bodies. | Rust's explicit signatures (§0.3). ftlc shows closed-world compilation works at scale `[OBSERVED]`. | R-01: our own measured outline chain exceeds 1/100 of `cargo` wall time on corpus L after two redesigns. A 50× build has 1/50 in total, so the chain may take at most half of it. |
 | **B2** | **Never do the same work twice** | Every expensive result is stored in the Morgue under the facts it actually observed: expansions, body verdicts, optimized functions. Reuse crosses crates, projects, branches and machines. | ftlc's function memo and pre-lexed library image `[OBSERVED]`; constructive traces from build-system theory. | R-02: a stale hit survives verify mode after the observation model is complete. |
 | **B3** | **Straight to machine code** | One IR, two code generators, no LLVM, no assembler, no object files, no external linker on the main path. | TPDE reports 8 to 24 times LLVM `-O0` compile speed at similar run time `[REPORTED]`. ftlc optimizes at `-O3` quality in a fraction of GCC's time `[REPORTED]`. | R-03: Reflex is under 8× LLVM `-O0` throughput, or Brawn's output is over 1.25× LLVM `-O3` run time after its second campaign. |
-| **B4** | **Optimize generics once** | Generic bodies are inlined and simplified *before* monomorphization, and instances that observe the same type facts share one compilation. | Most instance work is repeated standard-library layers. Observation traces make sharing sound by construction (§15.4). | R-04: sharing by observation saves under 10% of instance CPU time beyond exact duplicates. |
+| **B4** | **Optimize generics once** | Generic bodies are inlined and simplified *before* monomorphization, and instances whose bodies are then equal are compiled once. | Most instance work is repeated standard-library layers. Beyond exact repeats, 7 to 20% of the generated code equals other code of the same program `[OBSERVED]` (§15.4, K2). | R-04: the passes on generic bodies make instantiated bodies less than 30% smaller. |
 | **B5** | **The executable is a living artifact** | The output file has a stable layout with slack and a relocation index. An edit patches changed functions in place. | Direct layout means we own every byte (§18.4). | R-05: patch rate under 90% on the edit corpus. Fall back to a full relayout, which must itself stay under 100 ms. |
 | **B6** | **Always correct, progressively faster** | `rustc` is the definition of Rust. A bridge into the pinned `rustc`, called Igor, can supply any front-end stage from the first day and check every stage for good. A language feature moves to frc's own checker only after qualification. | `rustc_driver` and `rustc_public` exist `[OBSERVED]`. rust-analyzer already shares rustc's trait solver as a library `[REPORTED]`. | None. This is a constraint (C1). |
 | **B7** | **The compiler is deterministic** | Same inputs give the same bytes at any thread count and under any schedule. The scheduler runs inside a deterministic laboratory that explores interleavings. | asupersync's lab runtime and schedule exploration `[OBSERVED]`. | None. This is a constraint (C4). |
@@ -171,14 +171,14 @@ Away from the critical chain, a speedup is the product of two ratios: how much l
 
 | Source | Factor | Basis |
 |---|---|---|
-| Never generate the same instance twice | 1.15 to 1.6 | 1.6 by number of copies `[OBSERVED]`, 1.15 by bytes of machine code `[REPORTED: review]`. K2 weights by CPU time, which is what counts. |
+| Never generate the same instance twice | 1.2 to 1.35 | 15 to 26% of the generated IR repeats exactly, in six projects `[OBSERVED]`, K2. For ripgrep the factor is 1.6 by number of copies `[OBSERVED]` and 1.15 by bytes of machine code `[REPORTED: review]`. |
 | Generate code only for functions that survive inlining | up to 2.8 | 20,561 / 7,231 `[OBSERVED]`. An upper bound, because inlined code still has to be optimized once inside its callers. |
 | Cheaper work per remaining function: no LLVM, no per-instance clean-up of library layers, no object files | 2 to 3 needed | `[HYPOTHESIS]`, spike K5 and lane P8 |
-| Share instances whose types look the same to the code | unknown | `[OPEN]`, spike K2 |
+| Compile equal bodies once (§15.4) | 1.05 to 1.2 | 7 to 20% of the IR that is left equals other code `[OBSERVED]`, K2. Where we measured it, LLVM's saving in CPU time was a little over half of the share of IR. |
 
-So the back end does not need a code generator ten times faster than LLVM. It needs one about three times faster, doing a quarter to a third of the jobs. In a dev build there is less inlining to exploit, and the generator itself must carry more of the factor. That is why Reflex has the harder per-function target (§16.1).
+So the back end does not need a code generator ten times faster than LLVM. It needs one about three times faster, doing a quarter to a third of the jobs. In a dev build there is less inlining to exploit, exact repeats are only 8 to 9% of the IR `[OBSERVED]` (K2), and the generator itself must carry more of the factor. That is why Reflex has the harder per-function target (§16.1).
 
-**The front end has no such list, and this is the weakest point of the thesis.** `rustc` already checks each generic function once, so there are no duplicates to remove. Suppose `cargo` keeps 7 cores busy, so that 50× needs 10× less work, and suppose 30% of a release build is front end `[MODEL]`. If the back end shrinks by 12×, it still costs 6% of the old total. That leaves 4% for the front end, which must become **about 7 times cheaper** per line. If the back end shrinks by only 10×, the front end must do the same. In a `check` build, where everything is front end, it is always the full 10×. The candidates:
+**The front end has no such list, and this is the weakest point of the thesis.** `rustc` already checks each generic function once, so there are no duplicate instances to remove. Suppose `cargo` keeps 7 cores busy, so that 50× needs 10× less work, and suppose 30% of a release build is front end `[MODEL]`. If the back end shrinks by 12×, it still costs 6% of the old total. That leaves 4% for the front end, which must become **about 7 times cheaper** per line. If the back end shrinks by only 10×, the front end must do the same. In a `check` build, where everything is front end, it is always the full 10×. The candidates:
 
 | Candidate | What it removes | Evidence |
 |---|---|---|
@@ -187,12 +187,13 @@ So the back end does not need a code generator ten times faster than LLVM. It ne
 | Verdict only (DEC-14) | Diagnostic data that is built and never printed, blame tracking in borrow checking | `[HYPOTHESIS]`, `CUS.01` |
 | Fast answers for common trait goals (§11.13) | Most calls into the general solver | `[HYPOTHESIS]`, K6 |
 | Compact data, one arena per body | Cache misses and page faults | `[HYPOTHESIS]`, `CTX.10` |
+| Check bodies that differ only in names once (§11.8) | At most 30 to 41% of the tokens after expansion, so a factor of at most 1.4 to 1.7 | `[OBSERVED]` upper bound, K2. `CTX.15` measures how much of it is left. |
 
 **Spike K7** (`CTX.10`) attacks the question directly. It checks real bodies from `regex-automata`, `serde_core` and an async crate with a minimal version of our design, with outlines supplied by Igor, and compares the CPU time with `rustc`'s for the same bodies. If K1, K6 and K7 together cannot make the factor plausible, the cold targets come down at G0, before the front end is written. The edit, second-checkout and test lanes rest on reuse and do not depend on this factor.
 
 ### 0.9 What this section does not claim
 
-Nothing here has been built. The back-end factors come from one project, are ratios of counts, and are not independent of one another. The 30% share and the 7 busy cores are chosen to show the arithmetic. Two outside reviewers, both AI models, doubt the cold targets (§23.2). One expects 15 to 30× for cold release builds of pure Rust. The other would fund the experiment on selected Rust-heavy programs and would promise neither 50× nor 100× for complex projects. Both consider 50× plausible for body edits. The incumbent will also be faster by the time any lane runs, which is why every lane runs it live (§23.1).
+Nothing here has been built. The back-end factors are ratios of counts, some of them from one project, and are not independent of one another. The 30% share and the 7 busy cores are chosen to show the arithmetic. Two outside reviewers, both AI models, doubt the cold targets (§23.2). One expects 15 to 30× for cold release builds of pure Rust. The other would fund the experiment on selected Rust-heavy programs and would promise neither 50× nor 100× for complex projects. Both consider 50× plausible for body edits. The incumbent will also be faster by the time any lane runs, which is why every lane runs it live (§23.1).
 
 ---
 
@@ -948,7 +949,13 @@ To seal S2 without expanding every body, Scalpel must know which bodies could de
 - for each macro call, whether that macro's transcribers can produce such tokens, directly or by forwarding caller tokens, as a least fixed point over the macro call graph;
 - any procedural macro call, which always sets the bit unless its expansion is already stored.
 
-The bit may be wrong only in the safe direction. Standard macros such as `vec!`, `println!`, `assert_eq!` and `matches!` are proved clear when the standard library image is built. The spike K2 measures how many bodies in the corpora keep the bit.
+Derives inside a body count too. Built-in ones add only impls for the type they stand at and are clear. Any other derive is a procedural macro.
+
+The bit may be wrong only in the safe direction. Standard macros such as `vec!`, `println!`, `assert_eq!` and `matches!` are proved clear when the standard library image is built.
+
+K2 applied this rule by macro name to the corpora. Under 2% of bodies keep the bit in every project, and no body judged clear declared anything visible outside `[OBSERVED]` (§26.3). The danger is real, though. In `zerocopy`, `transmute_ref!` is used as an expression and adds an `impl SizeEq` that the whole crate can see.
+
+An impl whose type or trait is declared in the same body cannot be named from outside. Nearly all impls found in bodies are of this kind, most of them visitors for `serde`. If flagged bodies ever hold up S2, such impls can be judged clear as well.
 
 ### 9.6 Editions and `cfg`
 
@@ -1173,7 +1180,9 @@ Overlap checks run per trait in parallel and only between impls whose fingerprin
 
 ### 11.8 Repetitive code
 
-Derive output and macro-generated impls make thousands of bodies that differ only in names. Before checking, a body's token stream is normalized by replacing each resolved path with an ordinal. If a body with the same normal form was already accepted *and* the facts observed for each ordinal are equal, the verdict is reused. This is the ordinary Morgue rule applied inside one session. How often it hits is measured in K2.
+Derive output and macro-generated impls make thousands of bodies that differ only in names. Before checking, a body's token stream is normalized by replacing each resolved path with an ordinal. If a body with the same normal form was already accepted *and* the facts observed for each ordinal are equal, the verdict is reused, and the generic body is the stored one with its ordinals bound to other items. This is the ordinary Morgue rule applied inside one session.
+
+**This is common.** In each of seven projects, 30 to 41% of all tokens after expansion are in bodies that equal an earlier one up to names, and 55 to 69% of all bodies are such repeats `[OBSERVED]` (K2, §26.3). Most are derive output: `fmt`, `clone`, `eq`, `deserialize`. The count is an upper bound. It compared literals by kind only, and it did not ask whether the facts are equal. The real normal form keeps the values of literals, because lints and constant evaluation look at them. `CTX.15` builds this and measures what is left.
 
 ### 11.9 Budget
 
@@ -1261,7 +1270,7 @@ We do not claim that porting inference is quick. It is the largest risk to the s
 | **CTX.08** (G3) Closures: kinds, signatures and precise captures | Deduction of closure signatures and kinds, capture analysis with edition rules, `move`, reborrows and packed fields, async closures. | Capture lists with paths and modes equal Igor's for every closure in the corpora. | R1 for crates with closures. In practice that is nearly every crate, so this task is on the path to G3. |
 | **CTX.12** (G2) Method lookup and autoderef | Autoderef steps, inherent and trait candidates, by-value, autoref and pointer steps, unsizing of arrays, private and unstable candidates, edition rules, and per-name filters. | The resolved function and adjustments of every method call equal Igor's on the corpora. | R1 for the crate. |
 | **CTX.14** (G3) Opaque types, coroutines and async | `impl Trait` in all positions, defining scopes, auto-trait leakage with dependencies between bodies, coroutine witnesses, `async fn` in traits. | Hidden types and `Send` verdicts equal Igor's on the async corpora. | R1 for crates with async. |
-| **CTX.15** (G2) The body task: from tokens to verdict, trace and generic body | The task that runs all steps of §11.12 for one body or closure group, parks on seals, and emits verdict, trace and generic body. Largest bodies start first. | 10,000 bodies checked in random order and at any worker count give identical verdicts, traces and bodies. | None. This is the core of the design. |
+| **CTX.15** (G2) The body task: from tokens to verdict, trace and generic body | The task that runs all steps of §11.12 for one body or closure group, parks on seals, and emits verdict, trace and generic body. Largest bodies start first. Before the check, a body is looked up by its form without names, and a body that repeats an accepted one with equal facts takes over its verdict (§11.8). | 10,000 bodies checked in random order and at any worker count give identical verdicts, traces and bodies. | None. This is the core of the design. |
 | **CTX.17** (G2) Privacy, stability and item-level passes | Privacy of types and fields, stability and feature gates, attribute placement, entry point, language items, `Copy` and `Drop` conflicts, `repr` rules, recursion through types. | `tests/ui/privacy`, `tests/ui/stability-attribute` and `tests/ui/feature-gates` agree on accept or reject. | Igor's verdict for the crate. |
 | **CTX.18** (G2) Layout and argument conventions | Layout of all types with niches, field order, `repr` variants, SIMD types and coroutines, platform argument rules for both targets, and rustc's private rule for `--rust-abi=rustc`. | Size, alignment, field offsets, niches and register classes equal Igor's for every type in the corpora and std. | Layouts from Igor's export. |
 
@@ -1479,24 +1488,27 @@ For the standard library this happens when the Specimen is built. `for x in v.it
 
 Generic optimization may only use facts that hold for every instantiation. Each rule states them.
 
-### 15.4 Sharing instances by observation
+### 15.4 Equal bodies are compiled once
 
-`Vec<u32>::push` and `Vec<i32>::push` compile to the same machine code, as do `Option<&A>::map` variants for many types. `Vec<f32>::push` does not, because its argument arrives in a floating-point register. A static analysis that predicts such cases was tried in `rustc` as polymorphization, never became the default, and was later removed `[REPORTED]`.
+`Vec<u32>::push` and `Vec<i32>::push` compile to the same machine code, as do `Option<&A>::map` variants for many types. `Vec<f32>::push` does not, because its argument arrives in a floating-point register.
 
-frc uses observation. When an instance is lowered to Concrete state, every question asked about a type parameter is recorded with its answer:
+frc finds such cases by comparing what the code generator would get. In Concrete state a type is reduced to what the code depends on:
 
-- size, alignment, register class and valid range, **also for every type built from the parameter**: `Option<T>` has a niche for `NonZeroU32` and none for `u32`;
-- needs-drop, `Freeze`, `Unpin` and `UnsafeUnpin`, which decide the alias facts;
-- values of associated constants and const parameters, `type_id`, type name;
-- which instance each call, vtable and drop resolves to.
+- size, alignment, register class, valid range and offsets: `Option<T>` has a niche for `NonZeroU32` and none for `u32`;
+- the alias facts, which follow from needs-drop, `Freeze`, `Unpin` and `UnsafeUnpin`;
+- the values of constants, `type_id` and type name included.
 
-The code is a function of the generic body and those answers. A second instance with equal answers reuses the first result without being lowered. A lookup uses the answers in recorded order and stops at the first mismatch.
+Local names become ordinals, and each callee, vtable and constant is replaced by its class. Bodies that are then equal form one class and are compiled once, whether or not they come from the same generic function. A hash proposes the match and a full comparison decides. That hash is also the key under which the Morgue stores function code (§8.2), so it has to be computed anyway.
 
-**Calls are compared by the class of the callee, not by its name.** `f::<u32>` calls `g::<u32>`, and `f::<i32>` calls `g::<i32>`. The two `f` can be shared only if the two `g` are already known to be the same code. Two calls further down, `TypeId::of::<T>()` may tell them apart. So classes are built from the leaves upwards, and an instance is compared only after its callees have their class. Members of a call cycle are not shared, unless K2 shows that this loses much.
+**Calls are compared by the class of the callee, not by its name.** `f::<u32>` calls `g::<u32>`, and `f::<i32>` calls `g::<i32>`. The two `f` can be merged only if the two `g` are already known to be the same code. Two calls further down, `TypeId::of::<T>()` may tell them apart. So classes are built from the leaves upwards, and an instance is compared only after its callees have their class. Members of a call cycle are not merged. K2 shows that this loses little (§26.3).
 
-**Sharing code never skips an error.** Constants and assertions that `rustc` evaluates for the second instance are evaluated for it as well (§15.5).
+**Merging code never skips an error.** Constants and assertions that `rustc` evaluates for the second instance are evaluated for it as well (§15.5).
 
-The rule is sound for the same reason as the Morgue rule, `FRC-INV-02`. Rust does not promise distinct addresses for distinct functions, so sharing code is allowed. Debug information for a shared instance names the first instance unless full debug names are requested (`OQ-08`).
+The rule is sound because the code generator sees nothing except the body that was compared. Rust does not promise distinct addresses for distinct functions, so merging is allowed. Debug information for a merged instance names the first instance unless full debug names are requested (`OQ-08`).
+
+**What this replaced.** An earlier version of the plan recorded every question that lowering asks about a type parameter. A second instance with equal answers would then have reused the first result without being lowered at all. K2 bounded what that can save (§26.3): 5 to 10% of the code in release builds, about the 10% at which R-04 wanted it dropped, and 10 to 17% in dev builds. Comparing finished bodies finds every one of these cases, and equal bodies of *different* generic functions as well, with far less machinery. It gives up one thing, the time to lower the second instance. `SNW.05` measures that time. If it is large, recording answers can be added in front.
+
+`rustc` tried to predict such cases by static analysis (polymorphization). That never became the default and was later removed `[REPORTED]`.
 
 ### 15.5 Discovering instances
 
@@ -1539,15 +1551,15 @@ About 120 operations, in families. The list is closed. Adding one means adding i
 
 The standard library reaches the compiler through intrinsics and `#[lang]` items. `library/core/src/intrinsics/mod.rs` alone declares 146 public intrinsic functions at the pinned commit, by a plain text count `[OBSERVED]`, and SIMD and platform intrinsics come on top. Many have a fallback body in Rust, which we compile until a direct lowering exists. The rest must be implemented in the interpreter and both generators. `SNW.06` keeps a generated table with one row per intrinsic and its status in each. If emitted code needs an intrinsic without a lowering, the build goes to R0, and the summary names the intrinsic and the crate.
 
-### 15.9 A second way to share: one body for many layouts
+### 15.9 One body for many layouts: dropped
 
-Sharing by equal observations still leaves separate copies of `RawVec::grow_amortized` for element sizes 1, 2, 4, 8, 16 and 24. Such functions spend their time in the allocator or in `memcpy`, and nobody notices an extra argument. For generic functions that are cold, or in the dev profile, Sinew can emit *one* body that takes a small static descriptor with size, alignment and drop function. Swift compiles unspecialized generics in this way. A value of type `T` travels in different registers depending on `T`, so the shared body takes such values by address, and callers go through a small adapter. K2 counts that cost.
+Merging equal bodies still leaves separate copies of `RawVec::grow_amortized` for element sizes 1, 2, 4, 8, 16 and 24. Such a function spends its time in the allocator or in `memcpy`, and nobody would notice an extra argument. The plan was to emit *one* body for it, with a small descriptor that holds size, alignment and drop function. Swift compiles unspecialized generics in this way.
 
-The choice is made per generic function from its body, never per call, so it does not depend on the program. It applies when all uses of the type parameter are size, alignment, drop, move and pointer arithmetic. K2 measures how much instance work falls in this class. Kill: under 15% of instance work on corpus L, or more than 1% run-time loss on lane P8.
+The condition for dropping it was fixed before anything was measured: under 15% of instance work on corpus L. K2 gives an upper bound by counting all instances of one generic function as one body if they call the same generic functions and differ only in sizes, constants and drop code. For nushell the bound is 11.8% of the code in a release build and 12.4% in a dev build, on top of §15.4. The real saving would be smaller, because values of type `T` travel in different registers and callers would need adapters. So `SNW.07` is dropped. The generated code of asupersync, the other project of corpus L, is not counted yet. If its bound is above 15%, the task comes back. Reopen it if a profile of frc shows more than 15% of code generation in cold functions of this kind.
 
 ### 15.10 What this section does not claim
 
-We do not know how much sharing saves beyond exact duplicates. Exact duplicates are 37% of copies in one project (§0.7), and a share of copies is not a share of work.
+K2 weighs code by the number of IR instructions, and that is not time. In the seven crates where we measured both, LLVM saved a little over half of what the count promised (§26.3). How much the passes on generic bodies save (`SNW.04`) is not known at all, and it is the larger part of bet B4.
 
 **Work items**
 
@@ -1557,9 +1569,8 @@ We do not know how much sharing saves beyond exact duplicates. Exact duplicates 
 | **SNW.02** (G2) Lowering from checked bodies, drop elaboration | Places, matches to decision trees, temporaries by edition, two-phase borrows, overflow and bounds checks, drop scopes and flags, cleanup paths, coroutine transform. | Drop and storage events per control-flow path equal those of Igor's MIR on the corpora. | Import MIR through Igor. |
 | **SNW.03** (G1) Parallel instance discovery | Sharded set of instances on `OpenSet`, discovery of callees, vtables, drop glue, statics and constants, a deterministic order from the roots, S3. | The set equals rustc's collector for programs without generics-dependent `const` conditions, compared by name. | The instance list from Igor. |
 | **SNW.04** (G2) Optimization of generic bodies | Passes that hold for all type arguments: inlining of small generic callees, copy and reference elimination, constant folding, removal of unreachable cleanup when it does not depend on types. | Instantiated bodies are at least 30% smaller by instruction count than without the passes on corpus M, or the bet is recorded as failed. | Per-instance clean-up only. |
-| **SNW.05** (G3) Sharing instances by observation | Recording of all answers listed in §15.4, classes built from the leaves upwards, lookup by recorded order, names and debug information for shared code. | In verify mode, every shared instance is generated anyway and compared byte for byte, relocations included. | Exact duplicates only. |
+| **SNW.05** (G3) Equal bodies are compiled once | Reduction of types to what code depends on, a canonical form and hash of lowered bodies, classes built from the leaves upwards, one compilation per class, names and debug information for merged code. | In verify mode, every merged instance is compiled anyway and compared byte for byte, relocations included. | Exact duplicates only. |
 | **SNW.06** (G1) Intrinsics and language items | A table generated from the pinned `library/core`, with one row per intrinsic and language item and its state in the interpreter, Reflex and Brawn. Lowerings for all that std and the corpora use. | An intrinsic without a row fails the check. The table is regenerated at each pin move. | The fallback body where std has one, else R0. |
-| **SNW.07** (G3) One body for many layouts | Descriptor with size, alignment and drop function, a per-function decision from its body, adapters for by-value arguments. | The decision depends only on the generic body, so it is the same in every program. | One copy per type. |
 | **SNW.08** (G2) Required instances and errors after instantiation | Roots per crate as in rustc's collector, mentioned items, evaluation of required constants for instances that are not emitted, size and recursion limits. | Negative: an uncalled public dependency function that instantiates a failing `const { assert!(..) }` fails `frc build` and passes `frc check`, as with Cargo. | Igor's verdict from a full `rustc` build. |
 
 ---
@@ -2218,11 +2229,11 @@ Drawn from the graveyard corpus and the artifact catalogue. The score is (impact
 | Discrimination index over impl heads | Cortex (§11.2) | 4·4·3 / 2·1 = 24 | linear scan of the trait's impls |
 | Anytime-valid audit of reuse | Morgue (§8.6) | 3·4·4 / 2·1 = 24 | fixed-size audit |
 | Union-find with rollback | Cortex (§11.3) | 3·5·3 / 2·1 = 22.5 | snapshot by copy |
+| One compilation per class of equal bodies | Sinew (§15.4) | 3·5·3 / 2·1 = 22.5 | compile each instance |
 | Optimize generics before instantiation | Sinew (§15.3) | 5·4·4 / 4·1 = 20 | instantiate first |
-| Observation traces | Morgue (§8), Sinew (§15.4) | 5·4·5 / 4·2 = 12.5 | hash all inputs that could be read |
+| Observation traces | Morgue (§8) | 5·4·5 / 4·2 = 12.5 | hash all inputs that could be read |
 | Minimal perfect hash for the store's base index | Morgue (§8.5) | 2·4·3 / 2·1 = 12 | open addressing |
 | Macro matchers as automata | Scalpel (§9.4) | 3·4·2 / 3·1 = 8 | try arms in order |
-| Sharing instances with equal observations | Sinew (§15.4) | 4·3·4 / 3·2 = 8 | compile each instance |
 | Bounded acyclic e-graph | Brawn (§17.3) | 4·4·3 / 4·2 = 6 | ordinary value numbering |
 | Offline search for rewrite rules | Brawn (§17.4) | 2·3·3 / 4·2 = 2.25 | hand-written rules |
 
@@ -2237,6 +2248,7 @@ Drawn from the graveyard corpus and the artifact catalogue. The score is (impact
 | Technique | Why |
 |---|---|
 | Equality saturation in normal builds | Unbounded time. Kept for `frc anneal`. |
+| Sharing instances with equal observations | K2: comparing finished bodies finds more, with less machinery (§15.4). Reopen if `SNW.05` finds that lowering the merged instances costs much. |
 | Conformal prediction of task costs | Score 1.0. Largest-first with token counts is probably enough. Reopen if η stays under 0.5. |
 | Self-adjusting computation for the whole compiler | Tracks every read. DEC-06 records once per task. |
 | Learned index structures | A perfect hash is already one or two cache misses. |
@@ -2266,7 +2278,7 @@ Drawn from the graveyard corpus and the artifact catalogue. The score is (impact
 | `frc-cli` | The `frc` executable |
 | `frc-igor` | The rustc bridge, built separately with `rustc-dev` |
 | `frc-export` | The format of Igor's exports: records, reader, writer, checks and a text form |
-| `frc-inquest` | Oracles, generators, benchmark harness |
+| `frc-inquest` | Oracles and generators. The benchmark harness is a script, `scripts/baseline/compare_builds.py`: it runs one build at a time, and what a process used is known only to `wait4`, which the standard library of Rust does not offer. |
 
 No ordinary crate may depend on `frc-igor`. They share only the data format that `frc-export` declares.
 
@@ -2351,7 +2363,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | Spike | Question | Threshold | If it fails |
 |---|---|---|---|
 | **K1 critical chain** | From `rustc` self-profiles of corpus L: how much time is outline, bodies, back end, link, macros? What is the longest chain of outlines, as `rustc` runs them? | `rustc`'s own outline chain ≤ 1/25 of `cargo` wall time. A 50× build has 1/50 in total, so ours must then come in at ≤ 1/100 (R-01). Separately: the foreign floor of each project, the longest single body and function, and the largest call cycle | Redesign the outline split, then reconsider B1 |
-| **K2 independence** | How many bodies keep the *may-declare* bit? How many are input to an attribute macro, and so wait on that macro before S1? How much instance work repeats exactly, and how much more could be shared by observation (§15.4)? Both by count and by CPU time. | ≤ 5% of bodies flagged, attribute macros counted separately. Sharing by observation saves ≥ 10% of instance CPU time **beyond** exact duplicates (R-04). Exact duplicates are removed in any case and do not count here. | Expand flagged bodies early, or drop sharing by observation |
+| **K2 independence** | How many bodies keep the *may-declare* bit? How many are input to an attribute macro, and so wait on that macro before S1? How much instance work repeats exactly, and how much more could be shared? | ≤ 5% of bodies flagged, attribute macros counted separately. Sharing by observation saves ≥ 10% of instance CPU time **beyond** exact duplicates (R-04). Exact duplicates are removed in any case and do not count here. | Expand flagged bodies early, or drop sharing by observation. **Answered, see below.** |
 | **K3 interner** | Replay a recorded type trace at 1 to 64 workers | ≥ 40× at 64 | Per-crate tables with translation |
 | **K4 writing** | Lay out, copy, hash and sign 100 MB on both systems | ≤ 50 ms on 36 cores | Smaller pages of work, `pwrite`, or in-place patching only |
 | **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned |
@@ -2359,6 +2371,42 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. |
 
 K1 and K2 need only `rustc` and its exports, so they start first.
+
+**K2 is answered** `[OBSERVED]`. The scripts are `count_declaring_bodies.py` and `count_shared_code.py` in `scripts/baseline/`, and the corpora are those of `registries/corpora.toml`.
+
+*Bodies that may declare something.* The rule of §9.5, applied to every function body as written in all crates of a `cargo check` build, and then compared with what `rustc` made of it:
+
+| Project | Crates | Bodies | May declare: bodies / tokens | Input to an attribute macro: bodies | Declare something visible outside | Judged clear, and wrong | Equal to an earlier body up to names: bodies / tokens, after expansion |
+|---|---|---|---|---|---|---|---|
+| ripgrep | 51 | 9,842 | 0.47 / 2.59% | 0.15% | 0 | 0 | 54.9 / 32.0% |
+| fd | 67 | 12,810 | 0.80 / 3.62% | 0 | 0 | 0 | 58.0 / 33.7% |
+| hyperfine | 111 | 11,322 | 1.64 / 7.39% | 0 | 0.05% | 0 | 68.8 / 41.1% |
+| eza | 123 | 21,125 | 1.93 / 7.54% | 0 | 0 | 0 | 64.1 / 37.1% |
+| just | 121 | 19,313 | 1.60 / 7.03% | 0 | 0 | 0 | 61.4 / 31.5% |
+| nushell | 716 | 132,015 | 1.58 / 5.53% | 0.08% | under 0.01% | 0 | 64.0 / 32.8% |
+| asupersync | 153 | 61,178 | 0.66 / 2.68% | 0.08% | 0 | 0 | 56.9 / 29.8% |
+
+The threshold of 5% of bodies holds everywhere. Flagged bodies are longer than others, so by tokens the share reaches 7.5%. Twelve bodies in hyperfine could not be compared, because a macro outside of any body produces them. A crate that Cargo builds twice is counted once.
+
+*Repeated generated code.* The IR that `rustc` hands to LLVM, weighed by instructions. Dependencies and the project are counted, build scripts and procedural macros are not. The last three columns are shares of what is left after exact repeats:
+
+| Build | Functions | Instructions | Exact repeats | Same generic function, equal code | Any equal code (§15.4) | One body for many layouts as well (§15.9), upper bound |
+|---|---|---|---|---|---|---|
+| ripgrep, release | 24,895 | 1.01 M | 16.8% | 6.8% | 8.8% | 19.2% |
+| fd, release | 27,199 | 1.08 M | 19.0% | 5.0% | 7.3% | 16.5% |
+| hyperfine, release | 14,049 | 0.54 M | 16.6% | 4.8% | 9.1% | 17.7% |
+| eza, release | 27,487 | 1.17 M | 15.5% | 6.0% | 18.9% | 24.2% |
+| just, release | 46,386 | 2.48 M | 22.2% | 10.2% | 11.9% | 28.3% |
+| nushell, release | 507,405 | 22.59 M | 25.9% | 7.8% | 12.1% | 23.9% |
+| ripgrep, dev | 31,785 | 0.75 M | 8.2% | 10.0% | 12.9% | 26.4% |
+| just, dev | 61,915 | 1.69 M | 7.6% | 17.1% | 19.8% | 35.5% |
+| nushell, dev | 614,049 | 16.10 M | 9.4% | 12.9% | 18.2% | 30.6% |
+
+Leaving out the members of call cycles costs at most 2.3 points (just, dev).
+
+*What the counts are worth.* Tokens and instructions are not CPU time. In seven crates we removed the repeats that lie within the crate and measured the instructions that LLVM retired. It saved between 0.3 and 1.0 times the share of IR that was gone, 0.58 on average. The front-end shares have no such check yet. `CTX.15` makes it.
+
+*What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts is dropped (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
 
 ### 26.4 Tasks
 
@@ -2453,9 +2501,8 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | SNW.02 | Lowering from checked bodies, drop elaboration | SNW.01, CTX.06, CTX.07, CEV.01 | G2 | L |
 | SNW.03 | Parallel instance discovery | SNW.01, SPK.02 | G1 | M |
 | SNW.04 | Optimization of generic bodies | SNW.03 | G2 | L |
-| SNW.05 | Sharing instances by observation | SNW.04, MRG.03, SNW.08 | G3 | L |
+| SNW.05 | Equal bodies are compiled once | SNW.04, MRG.03, SNW.08 | G3 | L |
 | SNW.06 | Intrinsics and language items | SNW.01, CEV.01 | G1 | L |
-| SNW.07 | One body for many layouts | SNW.04, BAS.04 | G3 | M |
 | SNW.08 | Required instances and errors after instantiation | SNW.03, CEV.02, CLI.10 | G2 | M |
 | ISA.01 | Encoder tables for x86-64 and AArch64, checked by a disassembler | GOV.01 | G0 | L |
 | ISA.02 | Assemblers for asm!, global_asm! and naked functions | ISA.01 | G2 | L |
@@ -2537,7 +2584,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | **R-01** | The outline chain is too long (B1) | K1 | Split outlines by module, speculate on imports | Our measured chain over 1/100 of `cargo` wall time after two redesigns: publish a lower cold target |
 | **R-02** | Stale reuse (B2) | Edit replay, audit | Fix the missing observation, add its class to the mutation test | Any mismatch once the observation model is complete: that object class is no longer reused |
 | **R-03** | Our code generators are too slow or too weak (B3) | K5, lane P8 | Second campaign on the worst programs | Reflex under 8×, or Brawn over 1.25×: offer LLVM through R0 for release, visibly |
-| **R-04** | Little to share between instances (B4) | K2 | Keep generic optimization and one copy per instance, drop sharing by observation | Under 10% of instance CPU time beyond exact duplicates |
+| **R-04** | Optimizing generic code once saves little (B4). K2 replaced the other half of the bet, sharing by observation, with a simpler merge of equal bodies (§15.4) | `SNW.04` | Clean up each instance on its own | Instantiated bodies less than 30% smaller by instruction count: the generic passes are removed |
 | **R-05** | Patching rarely applies (B5) | Edit corpus | More slack | Under 90%: full layout each time, under 100 ms |
 | **R-06** | Procedural macros dominate the cold chain | K1 | The four measures of §10.2 | If still over 40% of the chain at G3: native derives (`OQ-07`) |
 | **R-07** | The borrow filter accepts too few bodies | `CUS.01` | Refine with block-level liveness | Under 60%: full algorithm for everything, and a new budget |
