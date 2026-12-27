@@ -185,7 +185,7 @@ So the back end does not need a code generator ten times faster than LLVM. It ne
 | One process | Start-up, metadata encoding and decoding, and repeated interning, once per crate | `[HYPOTHESIS]`. K1 reads the share from self-profiles. |
 | No query system on hot paths (DEC-06) | Hashing, locking and dependency recording per query | `[HYPOTHESIS]`, K1 |
 | Verdict only (DEC-14) | Diagnostic data that is built and never printed, blame tracking in borrow checking | `[HYPOTHESIS]`, `CUS.01` |
-| Fast answers for common trait goals (§11.13) | Most calls into the general solver | `[HYPOTHESIS]`, K6 |
+| Fast answers for common trait goals (§11.13) | 96 to 97% of trait goals, but only 19 to 27% of the time in `rustc`'s solver. With the redesign of §11.13 more than half of that time. | `[OBSERVED, busy host]` for the first part, K6. `[MODEL]` for the second. |
 | Compact data, one arena per body | Cache misses and page faults | `[HYPOTHESIS]`, `CTX.10` |
 | Check bodies that differ only in names once (§11.8) | At most 30 to 41% of the tokens after expansion, so a factor of at most 1.4 to 1.7 | `[OBSERVED]` upper bound, K2. `CTX.15` measures how much of it is left. |
 
@@ -1196,7 +1196,7 @@ Derive output and macro-generated impls make thousands of bodies that differ onl
 
 ### 11.9 Budget
 
-0.4 M expanded lines per second per core for inference, including trait solving `[TARGET]`. Shared-cache hit rate and solver time per body are reported by `frc why`.
+0.4 M expanded lines per second per core for inference, including trait solving `[TARGET]`. In the model of §0.5 that is 75 µs per body. At most 35 µs of it may go to trait goals, which is what K6 leaves after the redesign of §11.13 `[MODEL]`. Shared-cache hit rate and solver time per body are reported by `frc why`.
 
 ### 11.10 Where `rustc` keeps the rules
 
@@ -1247,32 +1247,55 @@ A median body should pass through in 40 to 80 µs `[TARGET]`, short enough that 
 
 **Snapshots.** Probing needs cheap undo. The union-find, the obligation list and the opaque-type table all share one undo log. A probe records its position and rolls back to it. ftlc uses `setjmp` with an undo log for this `[OBSERVED]`. We return `Result` instead.
 
-### 11.13 Fast paths that may answer
+### 11.13 Goals that need no solver
 
-| Fast path | Precondition | Checked by |
+K6 (§26.3) recorded the goals of `rustc`'s own type checking and tried a prototype of this table on them, `crates/frc-igor/src/table.rs`. Every row below that K6 covers gave the same answer as `rustc` for each of 611,770 distinct goals `[OBSERVED]`.
+
+| Answer without the solver | Precondition | Checked by |
 |---|---|---|
-| `Sized`, `Copy`, `Clone`, `Send`, `Sync`, `Unpin` for integer, float, `bool` and `char` types | none | verify mode |
-| `Copy` and `Clone` for `&T` | none, for any `T`. `&mut T` is neither. | verify mode |
-| `Send` for `&T` | `T: Sync`, a separate goal. `&Cell<u8>` is **not** `Send`. | verify mode, seeded defect |
-| `str`, `[T]`, `dyn Trait` | **not** `Sized`, `Copy` or `Clone`. `Send` and `Sync` follow the element or the bounds. | verify mode, seeded defect |
-| "This trait has no impl for this type head" | bucket is empty, no blanket impl, sealed crate set | bucket digest |
+| Exact match of a goal with a `where` clause | Asked first. A clause of the same trait that has bound lifetimes or something to normalize sends the goal to the solver. | K6, verify mode |
+| Bound declared for an associated type, `type Item: Bound` | The type is that projection and stays one. A bound that an outer associated type states about an inner one goes to the solver. | K6, verify mode |
+| `Sized`, `Copy`, `Clone`, `Send`, `Sync`, `Unpin` for integer, float, `bool` and `char` types | The type is known. `{integer}: Clone` stays undecided, as in `rustc`. | K6, verify mode |
+| `Copy` and `Clone` for `&T` | none, for any `T`. `&mut T` is neither. | K6, verify mode |
+| `Send` for `&T` | `T: Sync`, a separate goal. `&Cell<u8>` is **not** `Send`. | K6, verify mode, seeded defect |
+| `str`, `[T]`, `dyn Trait` | **not** `Sized`, `Copy` or `Clone`. `Send` and `Sync` follow the element or the bounds. | K6, verify mode, seeded defect |
+| `Sized` for structs, `Copy` and `Clone` for tuples, arrays and closures | The parts decide. An array of unknown length stays undecided. | K6, verify mode |
+| Auto traits for structs, enums and closures | Impls for this head decide if there are any, otherwise all fields or captures. A goal that meets itself counts as "yes". | K6, verify mode |
+| An impl whose header matches and whose conditions the table can answer | Exactly one impl applies, and every other one of this head and every blanket impl is refuted. A header with a projection inside goes to the solver unless its head already differs. | K6, verify mode |
+| `T: Unsize<dyn Trait>` | Every bound of the `dyn` type holds for `T`, and `T: Sized` | K6, verify mode |
+| "This trait has no impl for this type head" | bucket is empty, no blanket impl, sealed crate set | K6, bucket digest |
+| Associated type of a type with one matching impl | As for the impl, then read from it | verify mode. K6 did not cover it. |
+| "This type is well-formed" | One bit in the interned type, computed once. For generic types once per environment | verify mode. K6 only counted it. |
 | "No method of this name exists anywhere in scope" | per-name filter over traits in scope and inherent impls | verify mode |
-| Exact match of a goal with a `where` clause | single candidate | verify mode |
-| Repeated ground goal | shared cache | trace union (§8.12) |
+| Repeated goal without open types | shared cache, looked up by the ids of trait and types | trace union (§8.12) |
 
 DEC-15 applies: a fast path answers yes with proof, answers "no candidate" only when the table is sealed, and otherwise passes the goal to the solver.
 
+**A "no" needs more care than a "yes".** On nushell the first version of the table answered 7 of 611,074 distinct goals wrongly, and each was a wrong "no". Three rules were missing. All three have a regression test in `crates/frc-igor/tests/programs/goals.rs`:
+
+- `where (A, B): Clone` holds even if nothing is known about `A`. So clauses come before the structure of a type.
+- An impl for `Entry<fn(&<dyn Debug as Strict>::Object)>` matches a type that is written differently. So "not equal" refutes a header only if nothing inside has to be normalized.
+- `type Component: TryFrom<u8, Error: Into<String>>` states a bound about the inner `Error`. So the search for bounds has to walk outwards through all enclosing projections.
+
+**What the design does about cost.** The goals that the table answers are the cheap ones, so counting answers is not enough:
+
+1. *Well-formedness belongs to the type.* It is half of all goals and 20 to 28% of the price of first evaluations. nushell asks 5.3 million times about 0.4 million types. The interner has free bits for the answer.
+2. *A goal is a key of interned ids.* 50% of all goals repeat a closed goal of the same crate that the table does not answer. `rustc` pays about 600 ns for each cached answer, because it builds a canonical form first.
+3. *Auto traits get a summary per type definition.* It lists the parameters whose arguments must be `Send`, computed once over the graph of types. `Send` for a closure cost `rustc` up to 164 ms on the busy host.
+4. *Impls are indexed by the head of the first argument as well.* `Index`, `PartialEq`, `Shl` and `From` have hundreds of impls per type, and the second head leaves few of them.
+5. *Projections come next.* They are only 4% of the goals, but 23 to 31% of the price of first evaluations. Most belong to `Index`, `FnOnce`, `IntoIterator`, `Iterator` and `Try`, where one impl applies and names the type.
+
 ### 11.14 What this section does not claim
 
-We do not claim that porting inference is quick. It is the largest risk to the schedule (R-08), though not to correctness. 0.4 M lines per second is a target without evidence. It implies a front end about 7 to 10 times cheaper than `rustc`'s (§0.8). Spikes K1, K6 and K7 test whether that is plausible.
+We do not claim that porting inference is quick. It is the largest risk to the schedule (R-08), though not to correctness. 0.4 M lines per second is a target without evidence. It implies a front end about 7 to 10 times cheaper than `rustc`'s (§0.8). K6 shows how the trait goals can fit into it, and that they are the smaller part: 68 to 73% of `rustc`'s type checking is something else. K7 tests that part.
 
 **Work items**
 
 | Task | Deliverable | Accepted when (first criterion) | If it fails |
 |---|---|---|---|
-| **CTX.01** (G2) Type tables and rustc's `Interner` interface | Types, constants, regions, predicates and generic arguments in the layered interner, with cached flag words, and an implementation of `rustc_type_ir::Interner` and the solver's delegate trait. | Every type and signature in Igor's export of corpus M round-trips through our tables unchanged. | None. Everything in Cortex needs it. |
+| **CTX.01** (G2) Type tables and rustc's `Interner` interface | Types, constants, regions, predicates and generic arguments in the layered interner, with cached flag words that also say whether a type is well-formed, and an implementation of `rustc_type_ir::Interner` and the solver's delegate trait. | Every type and signature in Igor's export of corpus M round-trips through our tables unchanged. | None. Everything in Cortex needs it. |
 | **CTX.02** (G2) Port of the shared trait solver | Snapshot of `rustc_next_trait_solver` at the pinned commit with origin and licence recorded, connected to our tables, with candidate assembly, opaque types, coherence mode and recursion limits. | For goals dumped from rustc on corpus M, the canonical response is equal: certainty, substitutions, outlives constraints and opaque types, not only yes or no. | Igor's verdict for crates whose goals differ. |
-| **CTX.03** (G2) Impl index, fast answers, shared answer cache | Impl buckets by trait and head with digests, blanket impls held apart, the fast answers of §11.13, and a session cache whose entries carry their observations. Provisional answers inside cycles are never cached. | With `--verify-shortcuts`, every fast answer equals the solver's on all corpora. | The solver for everything. |
+| **CTX.03** (G2) Impl index, fast answers, shared answer cache | Impl buckets by trait, head and head of the first argument with digests, blanket impls held apart, the answers of §11.13 including projections, a summary per type definition for auto traits, and a session cache keyed by interned ids whose entries carry their observations. Provisional answers inside cycles are never cached. | With `--verify-shortcuts`, every fast answer equals the solver's on all corpora. | The solver for everything. |
 | **CTX.04** (G2) Signatures, generics, variances, inferred bounds | Lowering of written types, generics and where clauses, elided and late-bound lifetimes, associated types, defaults, variance computation and inferred outlives bounds, with a digest per item. | Every signature, predicate list and variance equals Igor's export on the corpora. | Igor's outline for crates with unsupported signatures. |
 | **CTX.05** (G2) Coherence and well-formedness | Overlap check in the solver's coherence mode, orphan rule with `#[fundamental]`, negative impls, well-formedness of items and impls, comparison of impl items with trait items. | `tests/ui/coherence`, `tests/ui/wf` and `tests/ui/associated-types` agree on accept or reject. | Igor's verdict for the crate. |
 | **CTX.06** (G2) Body inference: expressions, coercion, operators, fallback | Inference tables with one undo log, expectations, coercion sites and least upper bounds, casts, operators, calls, obligation queue, integer and never-type fallback by edition, and write-back. | The type and adjustments of every expression equal Igor's on corpus M, or the body is listed with the first difference. | R1 for crates that use a missing class. |
@@ -2384,7 +2407,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | **K3 interner** | Replay a recorded type trace at 1 to 64 workers. `rustc` has no hook in its interner, so the trace is made from Igor's exports: all types of all recorded bodies, and all types of generic bodies again for each instance. It has no inference types, which never reach the shared table | ≥ 40× at 64 | Per-crate tables with translation |
 | **K4 writing** | Lay out, copy, hash and sign 100 MB on both systems | ≤ 50 ms on 36 cores | Smaller pages of work, `pwrite`, or in-place patching only |
 | **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned. **Met on x86-64 at 10.8×, see below.** AArch64 is still to come. |
-| **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts |
+| **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts. **Missed, see below.** |
 | **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. |
 
 K1 and K2 need only `rustc` and its exports, so they start first.
@@ -2435,15 +2458,16 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 | just, release | 31.9 | 4.9 | 1.76 | 0.88 | 0.32 |
 | nushell, check | 113.7 | 27.8 | 11.83 | 6.95 | 1.14 |
 | nushell, dev | 145.3 | 35.0 | 14.04 | 5.71 | 1.45 |
+| asupersync, check | 913.1 | 289.6 | 122.7 | 54.4 | 9.13 |
 
-*Why a busy host is enough for this answer.* The seconds are too long, but all columns of a row come from the same records and are too long together. `rustc`'s outline chain is 15 to 30% of the chain that Cargo waits for, and a build cannot be shorter than its chain. To meet the threshold of 4%, Cargo would have to need 4 to 8 times as long as its own chain on a machine with 64 cores. The last column assumes the hardest case, in which it needs only its chain. nushell in release did not finish within two hours, and asupersync is still to come. `BAS.03` stays open until it has run on a quiet host.
+*Why a busy host is enough for this answer.* The seconds are too long, but all columns of a row come from the same records and are too long together. `rustc`'s outline chain is 15 to 32% of the chain that Cargo waits for, and a build cannot be shorter than its chain. To meet the threshold of 4%, Cargo would have to need 4 to 8 times as long as its own chain on a machine with 64 cores. The last column assumes the hardest case, in which it needs only its chain. nushell in release did not finish within two hours. asupersync ran under the highest load, so its row compares with the others by shares only. Its release build did not run, because the disk was too full. `BAS.03` stays open until it has run on a quiet host.
 
-*What it says about B1.* The bet holds, but it does not carry the target alone. If dependents wait for outlines and not for checked crates, the chain is 3 to 6 times shorter. If they wait for signatures and impls, 8 to 18 times. If they wait for names, 15 to 36 times. The rest has to come from cheaper work and from more than one core per crate. For names, the hardest case leaves a factor of 3 to 7 to find.
+*What it says about B1.* The bet holds, but it does not carry the target alone. If dependents wait for outlines and not for checked crates, the chain is 3 to 6 times shorter. If they wait for signatures and impls, 7 to 18 times. If they wait for names, 15 to 36 times. The rest has to come from cheaper work and from more than one core per crate. For names, the hardest case leaves a factor of 3 to 7 to find.
 
 *What changes.*
 
 1. **Signatures leave the seal** (§5.3). They are computed on demand, and only impl headers are complete at S2. S2 no longer waits for S2 of other crates.
-2. **S1 closes by module** (§9.10). nu-protocol, rustix and nu-command hold 64% of nushell's chain, so cores inside of a crate matter more than further tricks between crates.
+2. **S1 closes by module** (§9.10). nu-protocol, rustix and nu-command hold 64% of nushell's chain, and one crate holds 98% of asupersync's. So cores inside of a crate matter more than further tricks between crates.
 3. **Names need no bodies.** The largest part of the time until names are done, 40 to 85%, is `expand_crate`, in which `rustc` also parses and expands every function body. Scalpel leaves bodies for later (§9.5). How much that saves is the first thing to measure once `SCL.02` runs.
 
 *Procedural macros and C code.* With build scripts and macros the outline chain of just grows from 4.9 to 16.9 s, and it runs through `proc-macro2`, `syn` and `serde_derive`. At least 71% of it is macros, so R-06 is real for a cold build without a store. In eza (18.0 s) and nushell (51.7 s) the chain runs through C libraries, of which 9.2 s and 47.1 s are the C compiler.
@@ -2463,6 +2487,26 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 *The code is right, and it is larger and slower.* A `rg` whose functions all come from Reflex passes 386 of ripgrep's 386 integration tests. For the 22,301 library functions that all three generators made, Reflex needs 5.20 MB, LLVM 4.37 MB and Cranelift 4.49 MB. Searches run 1 to 3 times as long as with `rustc`'s dev code. So a second look at code quality is due before `RFX.02` is done, not after.
 
 *What is missing.* Reflex skipped 14 functions and counts them: six take vectors of an unusual size as arguments, six are processor intrinsics such as byte shuffles, two are inline assembly. Unwinding, unwind tables and debug information were off for all three generators, but a normal dev build has them, and nothing here says what they cost Reflex.
+
+**K6 misses its budget, and the tables have changed because of it** `[OBSERVED, busy host]`. The plan was to replay dumped goals through a snapshot of the solver. It was simpler and better to ask inside of `rustc`: the pinned nightly already uses the new solver for everything, and Igor's phase `goals` sees each root goal of type checking after its evaluation. It asks the prototype of the table the same question and compares. `compare_goals.py` reads the records:
+
+| | ripgrep and libraries | nushell and libraries |
+|---|---|---|
+| Crates / lines / bodies | 51 / 444,116 / 23,117 | 716 / 4,669,066 / 409,861 |
+| Decided goals (per body) | 491,913 (21) | 10,674,279 (26) |
+| of these well-formed / trait / projection | 49 / 45 / 4% | 50 / 44 / 4% |
+| Trait goals that the table answers | 96.9% | 95.9% |
+| Its answers that differ from `rustc`'s, of all distinct ones | 0 of 27,433 | 0 of 611,770 |
+| All decided goals: table / repeats of a closed goal / rest | 44 / 50 / 6% | 42 / 51 / 6% |
+| `rustc`'s solver, per body: first evaluations + cached answers | 44 + 16 = 60 µs | 70 + 19 = 89 µs |
+| The rest of `rustc`'s type checking, per body | 164 µs | 192 µs |
+| Solver per line. The budget for all of inference is 2,500 ns | 3,125 ns | 7,813 ns |
+
+*Verdict: missed.* The table answers nearly all trait goals and saves only 27 and 19% of the solver's time, because the dear goals are others: the dearest hundredth takes 35 to 39% of the price of first evaluations. So even with a table that costs nothing, the solver needs 44 µs per body in ripgrep and 72 µs in nushell. The model allows 75 µs for all of inference. That would leave 31 and 3 µs for the rest, on which `rustc` spends 164 and 192. Counted per line, ripgrep (2,289 ns) stays just below the budget and nushell (6,319 ns) is 2.5 times above it. The lines here are source lines, and nushell has more derived code per line. A quiet host will give shorter times. It will not turn 3 µs into room for a type checker.
+
+*What the redesign leaves* `[MODEL]`. Without the trait goals that the table answers, well-formedness and auto traits, 46 to 51% of the price of first evaluations remains. At `rustc`'s cost per goal that is 22 and 32 µs per body, and answers by id add 1 to 2 µs. That is where the 35 µs of §11.9 come from. `CTX.03` is accepted only if it stays below.
+
+*What was not measured.* Two kinds of evaluations do not pass the place where Igor listens: the last check of a method candidate, and some normalizations. Their first evaluations are in the totals, their cached answers are not, so the solver's part is a lower bound. A goal is recorded after its evaluation. If that evaluation made a type known, the table was asked an easier question than `rustc`, and nobody has counted how often. With `rustc`'s own fast paths switched off, ripgrep has 721,684 decided goals, and the table answers 33,841 distinct ones without a difference. The control is a table that calls every shared reference `Send`. The comparison reports it.
 
 *What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts comes second and has to prove itself (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
 
@@ -2539,7 +2583,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | CTX.08 | Closures: kinds, signatures and precise captures | CTX.06 | G3 | L |
 | CTX.09 | Lint framework and the unused, dead-code and style lints | CTX.06, CTX.17 | G3 | L |
 | CTX.10 | Spike K7: check real bodies with a minimal front end | IGR.01, MEM.02, CTX.11 | G0 | L |
-| CTX.11 | Spike K6: replay real trait goals | IGR.01, MEM.02 | G0 | M |
+| CTX.11 | Spike K6: replay real trait goals | IGR.01 | G0 | M |
 | CTX.12 | Method lookup and autoderef | CTX.03, CTX.04 | G2 | L |
 | CTX.13 | Remaining lints that are on by default | CTX.09 | G3 | L |
 | CTX.14 | Opaque types, coroutines and async | CTX.08 | G3 | L |
