@@ -14,8 +14,9 @@ operating system. It says how far both clocks are apart.
 
 The report gives the share of each class of work, and the longest chains through the graph of crates:
 
-  signatures     a dependent waits for what it has to know about a crate: parsing, macro expansion, names, signatures and
-                 impls. Procedural macros and build scripts cost nothing here.
+  names          a dependent waits until all names of a crate are known: parsing, macro expansion, imports. Procedural
+                 macros and build scripts cost nothing here.
+  signatures     the same, with signatures and impls: everything that a dependent has to know about a crate
   outlines       the same, with all other work of rustc that is not about bodies: checks of items, and metadata
   with tools     the same as outlines, but rustc first compiles the procedural macros and build scripts, and they run
   cargo          a dependent waits until its dependency is checked, as it does today
@@ -62,13 +63,15 @@ CLASSES = [(name, re.compile(pattern)) for name, pattern in (
     ("item checks", r"check_\w+|compare_impl_item|\w*coheren\w+|orphan_\w+|\w*overlap_check|late_resolve_crate|resolve_(check_unused|report_errors)"
                     r"|\w*lint_checks|lower_to_hir|hir_\w+|\w*privacy\w*|\w*visibilit\w+|drop_ast|AST_validation|misc_checking_1|enforce_\w+"
                     r"|\w*feature_checking|dyn_compat\w+|debugger_visualizers"),
-    ("signatures", r"parse_crate|\w*expand_crate|\w*resol\w+|finalize_\w+|index_ast|\w*lang_items|type_of|generics_of|\w*clauses\w*|\w*fn_sig|adt_\w+"
-                   r"|associated_\w+|\w*impls?\w*|\w*trait\w*|\w*outlives\w*|\w*variances\w*|\w*specializ\w+|def_\w+|visibility|attrs_for_def"
-                   r"|\w*bounds\w*|defaultness|\w*lookup_\w+|\w*bound_vars\w*|crate\w*|\w*stability\w*|module_children|\w*constness"),
+    ("names", r"parse_crate|\w*expand_crate|resolver\w*|resolve_(?!bound_vars)\w*|finalize_\w+|index_ast|module_children|crate\w*|setup_global_ctxt"
+              r"|attrs_for_def|\w*lang_items"),
+    ("signatures", r"\w*resol\w+|type_of|generics_of|\w*clauses\w*|\w*fn_sig|adt_\w+"
+                   r"|associated_\w+|\w*impls?\w*|\w*trait\w*|\w*outlives\w*|\w*variances\w*|\w*specializ\w+|def_\w+|visibility"
+                   r"|\w*bounds\w*|defaultness|\w*lookup_\w+|\w*bound_vars\w*|\w*stability\w*|\w*constness"),
 )]
 # The stages of a crate, and the classes in each. Activities without a class count as signatures, so that the chains come out
 # too long and not too short. What is in no stage here belongs to the code.
-STAGES = {"signatures": ("signatures", "macros", "other"), "outline": ("item checks", "metadata"), "check": ("bodies", "generic MIR passes"), "code": ()}
+STAGES = {"names": ("names", "macros"), "signatures": ("signatures", "other"), "outline": ("item checks", "metadata"), "check": ("bodies", "generic MIR passes"), "code": ()}
 
 
 def class_of(activity):
@@ -148,6 +151,7 @@ class Unit:
     name: str
     kind: str  # lib, bin, tool (a procedural macro or a build script) or run (of a build script)
     needs: list
+    names: float = 0.0
     signatures: float = 0.0
     outline: float = 0.0
     check: float = 0.0
@@ -280,14 +284,14 @@ def report(folder):
     for name, t in by_class(times).most_common():
         print(f"  {name:20}{t / cpu:7.2%}")
     print("  largest without a class:", ", ".join([f"{a} {t / cpu:.3%}" for a, t in times.most_common() if class_of(a) == "other"][:5]))
-    for title, until, tools in (("signatures", "signatures", False), ("outlines", "outline", False), ("with tools", "outline", True), ("cargo", "check", True),
+    for title, until, tools in (("names", "names", False), ("signatures", "signatures", False), ("outlines", "outline", False), ("with tools", "outline", True), ("cargo", "check", True),
                                 ("foreign floor", None, True)):
         seconds, chain = longest(units, until, tools)
         print(f"{title:14}{seconds:8.2f} s, {seconds / wall:6.1%} of cargo's time, {len(chain)} units: {' > '.join(units[i].name for i in chain[-14:])}")
         if title == "outlines":
             parts = collections.Counter()
             for i in chain:
-                parts.update({a: t for a, t in units[i].times.items() if stage_of(class_of(a), False) in ("signatures", "outline")})
+                parts.update({a: t for a, t in units[i].times.items() if stage_of(class_of(a), False) in ("names", "signatures", "outline")})
             print("  most of it:", ", ".join(f"{a} {t:.2f}" for a, t in parts.most_common(12)))
 
 

@@ -97,7 +97,7 @@ T(p)  ≤  W / (p · η)  +  C
 
 The equation also gives a hard rule. If `cargo` takes 60 s and we want 50×, the budget is 1.2 s in total. **Any serial step longer than about 10 ms needs a justification, and the critical chain gets at most half of the budget.** For small projects that is severe: if `cargo` takes 10 s, frc has 0.2 s in total and about 0.1 s for its chain. That single constraint shapes most of the design.
 
-**A worked budget** `[MODEL]`. Take a large project: 100 MB of source as written, of which 1.0 M lines remain after `cfg`, 1.8 M after macro expansion, 60,000 function bodies, 120,000 reachable instances. These inputs are assumptions. nushell, a real 612-package graph, is already larger as written: 236 MB and 6.7 M lines, much of it generated tables and code for other platforms `[OBSERVED, §0.7]`. Task `BAS.03` replaces the assumptions with measurements.
+**A worked budget** `[MODEL]`. Take a large project: 100 MB of source as written, of which 1.0 M lines remain after `cfg`, 1.8 M after macro expansion, 60,000 function bodies, 120,000 reachable instances. These inputs are assumptions. nushell, a real 612-package graph, is already larger as written: 236 MB and 6.7 M lines, much of it generated tables and code for other platforms `[OBSERVED, §0.7]`. It has 233,670 function bodies after expansion, and `rustc` generates 336,813 different functions for a release build and 530,032 for a dev build `[OBSERVED]`. So the largest project in our corpus is about four times the size of this model, and its budget grows with it.
 
 | Work | Assumed unit cost | Core-seconds |
 |---|---|---|
@@ -178,7 +178,7 @@ Away from the critical chain, a speedup is the product of two ratios: how much l
 
 So the back end does not need a code generator ten times faster than LLVM. It needs one about three times faster, doing a quarter to a third of the jobs. In a dev build there is less inlining to exploit, exact repeats are only 8 to 9% of the IR `[OBSERVED]` (K2), and the generator itself must carry more of the factor. That is why Reflex has the harder per-function target (§16.1).
 
-**The front end has no such list, and this is the weakest point of the thesis.** `rustc` already checks each generic function once, so there are no duplicate instances to remove. Suppose `cargo` keeps 7 cores busy, so that 50× needs 10× less work, and suppose 30% of a release build is front end `[MODEL]`. If the back end shrinks by 12×, it still costs 6% of the old total. That leaves 4% for the front end, which must become **about 7 times cheaper** per line. If the back end shrinks by only 10×, the front end must do the same. In a `check` build, where everything is front end, it is always the full 10×. The candidates:
+**The front end has no such list, and this is the weakest point of the thesis.** `rustc` already checks each generic function once, so there are no duplicate instances to remove. Suppose `cargo` keeps 7 cores busy, so that 50× needs 10× less work, and take eza, where parsing, names, signatures and checks are 30% of a release build `[OBSERVED, busy host]` (K1). If the rest shrinks by 12×, it still costs 6% of the old total. That leaves 4% for the front end, which must become **about 7 times cheaper** per line. In ripgrep and just the share is 15 to 17%, and the same sum asks for a factor of 5 to 6. If the back end shrinks by only 10×, the front end must do the same. In a `check` build, where everything is front end, it is always the full 10×. The candidates:
 
 | Candidate | What it removes | Evidence |
 |---|---|---|
@@ -444,10 +444,12 @@ There are no global phases. A task runs as soon as the facts it needs are final.
 | Seal | Per | What becomes final | Who waits for it |
 |---|---|---|---|
 | **S1, names** | crate | Every module scope and exported macro | Macro and path resolution in dependents |
-| **S2, impls** | crate | Every item signature, trait impl and inherent impl | Any trait query from this crate or a dependent |
+| **S2, impls** | crate | The header of every trait impl and inherent impl: its generics, trait and self type | Any trait query from this crate or a dependent |
 | **S3, reach** | program | The set of reachable instances | Final layout order, whole-program decisions in release |
 
-The critical path of the front end is therefore the chain of S1 and S2 seals along the crate graph. Function bodies are never on it, with two exceptions: procedural macros, which must run before S1 can close (§10), and constants used in types (§13).
+**Signatures have no seal.** The type of a function or field, the bounds of an item, its variances: each is a pure function of names and of other such facts. It is computed when the first task asks for it, and once. A trait query needs the *complete* list of impls, because absence matters. It does not need the signature of a function that nobody calls.
+
+Headers need names and nothing else. An impl whose self type is a projection is filed under "any type", so that no trait query runs before S2. S2 of a crate therefore waits for S1 of that crate and not for S2 of its dependencies. The critical path of the front end is the chain of S1 seals along the crate graph, and one S2 at its end. In a first design S2 also held all signatures, and K1 showed that this makes the chain 1.5 to 2.7 times longer (§26.3). Function bodies are never on the path, with two exceptions: procedural macros, which must run before S1 can close (§10), and constants used in types (§13).
 
 **Bodies can contain declarations that matter outside.** Rust lets a function body hold an `impl` for an outer type, or a `#[macro_export]` macro. S2 cannot close while such a body is unexpanded. Scalpel computes a conservative *may-declare* bit for each body from its tokens and from the transcribers of the macros it calls (§9.5). Bodies with the bit set are expanded before S2. The rest are left for later. `FRC-INV-06` guards this, and Igor checks it.
 
@@ -480,7 +482,7 @@ A cold `frc build` of a 300-crate workspace on 64 cores:
 
 1. **0 ms.** Map the standard-library image. Read `Cargo.lock` and the manifests. If the unit graph for these exact inputs is stored, load it.
 2. **1 ms.** Read and lex every `.rs` file under every package root, in parallel, before knowing which ones are used. Parse item skeletons. Body tokens are skipped through bracket links.
-3. **5 ms.** Leaf crates close S1 and S2. Their bodies enter the pool. The outline wave moves up the graph at the speed of signatures.
+3. **5 ms.** Leaf crates close S1 and S2. Their bodies enter the pool. The outline wave moves up the graph at the speed of names.
 4. **Meanwhile.** Procedural-macro crates are compiled first with Reflex, only the functions their macros reach, and loaded by Marionette. This is usually the longest chain.
 5. **Throughout.** Checked bodies are lowered. Roots are instantiated and callees discovered. In a dev build, machine code is emitted as soon as an instance exists.
 6. **S3.** No instance is pending. Suture assigns addresses by prefix sum, and all cores copy and relocate into the mapped output.
@@ -508,7 +510,7 @@ A cold `frc build` of a 300-crate workspace on 64 cores:
 - **DEC-18, no LLVM anywhere in `frc`.** `core::arch` intrinsics are generated from vendor data into our own lowering tables. An unsupported intrinsic in emitted code sends the build to R0. LLVM exists only inside the pinned `rustc`.
 - **DEC-19, same licence as FrankenOS** for our own work, with upstream notices kept for ported parts (§25.4).
 - **DEC-20, GitHub Actions are not used.** Checks and releases run through `dsr` and local scripts, as in the rest of the suite.
-- **DEC-21, speculate ahead of S2, off by default.** After S1 has closed, a body may be checked before S2 closes, against the impl tables as they stand. Conditions: a goal of the form `?T: Trait` waits, because "only one candidate" is not yet a fact; variances, inferred bounds and auto-trait structure are recorded as observations; answers stay out of the shared trait cache until validated; speculation has a memory budget. When S2 closes, the observations are compared, and the body is rerun if any differs. *Status:* built only if `SPK.05` shows more than 10% idle time during the outline, and dropped if more than 20% of speculated bodies rerun. *Rejected:* speculation before S1, where names themselves can still change.
+- **DEC-21, speculate ahead of S2, off by default.** After S1 has closed, a body may be checked before S2 closes, against the impl tables as they stand. Conditions: a goal of the form `?T: Trait` waits, because "only one candidate" is not yet a fact; auto-trait structure is recorded as an observation; answers stay out of the shared trait cache until validated; speculation has a memory budget. When S2 closes, the observations are compared, and the body is rerun if any differs. *Status:* built only if `SPK.05` shows more than 10% idle time during the outline, and dropped if more than 20% of speculated bodies rerun. *Rejected:* speculation before S1, where names themselves can still change.
 - **DEC-22, no ambient reads.** Shared tables can be reached only through an observer handle that records the read (§8.10). *Why:* a forgotten observation is a miscompile, and the type checker is a better guard than a code review. *Rejected:* a convention plus tests. We keep the tests as well.
 - **DEC-23, validate by ladder.** Digests are arranged by crate, module and item. Validation opens a level only if its digest changed (§8.11). *Rejected:* rechecking each trace on every build, which costs more than the edit itself.
 - **DEC-24, MIR import is the seam between front and back end.** The back end consumes Sinew and does not know whether Igor or Cortex produced it. *Why:* back end, linker and runtime can be built and tested on real programs from the first month, in parallel with the front end. *Rejected:* front end first. Nothing would run for a year.
@@ -580,7 +582,7 @@ The session region enters `Cx::scoped_cpu` once. asupersync lends real threads, 
 
 ### 6.3 Seals
 
-A seal is a counter of outstanding producers plus a frozen flag. Producers register before S1 or S2 can close, so a macro expansion that yields new items cannot be missed. Tasks that need a seal are parked on it and released in bulk. Closing a seal computes the digest that dependents and the Morgue use.
+A seal is a counter of outstanding producers plus a frozen flag. Producers register before S1 or S2 can close, so a macro expansion that yields new items cannot be missed. Tasks that need a seal are parked on it and released in bulk. The digest of an outline, which dependents and the Morgue use, covers names, impl headers and all signatures. It is finished when the last signature is, and no check waits for it.
 
 A cycle between crates is impossible, since Cargo forbids it. Cycles inside a crate, such as a constant whose type mentions itself, are detected by the owning algorithm and reported as `rustc` reports them. They must never appear as a deadlock (`FRC-INV-09`).
 
@@ -657,7 +659,7 @@ ftlc confines its front end to one L3 domain, because that part is serial `[OBSE
 
 ### 6.12 Speculation
 
-DEC-21 allows idle workers to run bodies after S1 and before S2, if measurements justify building it. The order of preference is: chain work, bodies whose crate has S2, bodies whose crate has only S1. A speculated result waits in its session arena with its trace. When S2 closes, its observations of impl buckets, variances and inferred bounds are compared with the final tables. Names need no check, because S1 was closed. If they are equal the result is promoted. If not, it is dropped and the body is queued as ordinary bulk work.
+DEC-21 allows idle workers to run bodies after S1 and before S2, if measurements justify building it. The order of preference is: chain work, bodies whose crate has S2, bodies whose crate has only S1. A speculated result waits in its session arena with its trace. When S2 closes, its observations of impl buckets and auto-trait structure are compared with the final tables. Names need no check, because S1 was closed. If they are equal the result is promoted. If not, it is dropped and the body is queued as ordinary bulk work.
 
 Four limits keep this honest. A goal whose self type is still unknown parks until S2. Speculation never runs a procedural macro. It never produces a diagnostic, because an error against an incomplete table proves nothing. It stops when speculative memory passes 5% of the session limit.
 
@@ -766,7 +768,7 @@ Build-system literature calls this a *constructive trace*. ftlc instead hashes a
 | **Unit graph** | hash of manifests, lock file, configuration | files read, environment | resolved units |
 | **File** | content hash | none | tokens, bracket links, item skeleton |
 | **Expansion** | macro identity, input tokens | names it resolved; for procedural macros, declared environment and files | tokens |
-| **Outline** | crate identity | file hashes, dependency S2 digests | signatures, impl index, exported macros |
+| **Outline** | crate identity | file hashes, dependency outline digests | signatures, impl index, exported macros |
 | **Body verdict** | body hash | signatures, trait answers, name lookups, constants | accepted, plus checked Sinew |
 | **Function code** | hash of optimized-input IR | layouts, callee summaries, symbols by ordinal | machine code, relocations, unwind and line data |
 | **Build script** | script identity, declared inputs | files, environment, tools actually used | directives, output tree |
@@ -785,7 +787,7 @@ Most stale-cache bugs come from things that were *not* there. A body that calls 
 
 ### 8.4 Early cutoff
 
-Editing a function body usually changes its body hash and nothing else. Its signature digest is unchanged, so S2 digests are unchanged, and no other body is even looked at. Editing a private helper's signature reruns only its observers.
+Editing a function body usually changes its body hash and nothing else. Its signature digest is unchanged, so outline digests are unchanged, and no other body is even looked at. Editing a private helper's signature reruns only its observers.
 
 Four kinds of body can be seen from outside, and the trace covers each of them: a `const fn` evaluated in a type or constant, the hidden type behind `impl Trait` or `async fn`, a body that declares impls, and a function that was inlined into others. In the last case the callers' *code* is redone and their verdicts stay.
 
@@ -850,7 +852,7 @@ impl Obs<'_> {
 Checking every trace of a large project costs too much. With 60,000 bodies of about 60 observations each, that is 3.6 million digest comparisons, or tens of core-milliseconds before counting cache misses `[MODEL]`. The ladder avoids almost all of it:
 
 1. **Session.** Compiler digest, target, flags, environment inputs. If the unit graph and all file digests are equal, the last session finished with every verdict, and the output file is still the one it wrote, the output is current. Stop.
-2. **Crate.** Each crate has one digest over its inputs: its files, its flags, and the S1 and S2 digests of its dependencies. Equal: everything recorded for the crate is valid without opening it.
+2. **Crate.** Each crate has one digest over its inputs: its files, its flags, and the outline digests of its dependencies. Equal: everything recorded for the crate is valid without opening it.
 3. **Module and bucket.** For a changed crate, compare digests of module scopes, signatures and impl buckets with the previous build's table. This gives the *changed set*, usually empty or one entry.
 4. **Item.** A reverse index, stored with the crate, maps each fact to the tasks that observed it. Only those traces are opened.
 
@@ -996,7 +998,7 @@ Derives need care as well. They cannot change the item they are attached to, but
 
 ### 9.10 Seals by module
 
-A crate-wide S1 makes a large crate wait for its slowest macro. A further refinement, used only if K1 shows a need: a module scope closes when no unexpanded item-position macro, attribute macro or custom derive remains in it or in any module it glob-imports. Dependents can then resolve paths into closed modules while others are still open. The soundness condition is that no later expansion can add a name to a closed scope. Rust guarantees this apart from `#[macro_export]`, which places names at the crate root and so keeps only the root's macro namespace open.
+A crate-wide S1 makes a large crate wait for its slowest macro, and all its dependents with it. K1 shows that this matters: three crates of nushell hold 64% of the chain (§26.3). So S1 closes module by module. A module scope closes when no unexpanded item-position macro, attribute macro or custom derive remains in it or in any module it glob-imports. Dependents can then resolve paths into closed modules while others are still open. The soundness condition is that no later expansion can add a name to a closed scope. Rust guarantees this apart from `#[macro_export]`, which places names at the crate root and so keeps only the root's macro namespace open.
 
 ### 9.11 Where `rustc` keeps the rules
 
@@ -1138,7 +1140,7 @@ Collection of signatures, well-formedness, coherence, type inference, method loo
 
 1. **Impl index.** For each trait, impls are bucketed by a fingerprint of the self type's head and up to three argument heads. Most queries touch one candidate.
 2. **Trivial goals.** `u32: Copy` and similar ground goals are answered from per-type flags or a table. Nethercote's December work shows how much such goals matter `[REPORTED]`.
-3. **A shared answer cache** for ground and canonical goals, keyed by goal, parameter environment and the S2 digests visible. Read without locks. Provisional results inside cycles never enter it.
+3. **A shared answer cache** for ground and canonical goals, keyed by goal, parameter environment and the set of crates visible. Read without locks. Provisional results inside cycles never enter it.
 4. **Failures are cached too,** since method probing asks mostly failing questions.
 5. **Parameter environments are interned** and elaborated once.
 
@@ -1171,7 +1173,7 @@ Overlap checks run per trait in parallel and only between impls whose fingerprin
 | `-> impl Trait` and `async fn`: a caller may need the hidden type for auto traits such as `Send` | The defining body is checked on demand. The caller parks. A cycle is an error in `rustc` and here. |
 | Constants and `const fn` in types, array lengths, discriminants, patterns | Evaluated on demand (§13). |
 | Closures | Checked with their parent body. |
-| Inferred outlives bounds, variances, auto-trait structure of types | Computed from signatures, by a parallel fixed point per crate, before S2. |
+| Inferred outlives bounds, variances, auto-trait structure of types | Computed from signatures, by a parallel fixed point per crate, when first asked for. |
 | `#[inline]` and cross-crate inlining | A back-end matter. Not a checking dependency. |
 
 ### 11.7 Exhaustiveness and layout
@@ -1430,7 +1432,7 @@ R1 runs at `rustc` front-end speed plus export. The export must add under 15% to
 
 ### 14.7 What the bridge can and cannot buy
 
-At R1 the `rustc` front end still runs, crate by crate. If the front end is a share *f* of `cargo`'s CPU work, then even a back end that costs nothing cannot cut the work by more than 1/*f*. A share of 30% allows 3.3×, a share of 60% allows 1.7×. The chain through `rustc`'s own outlines also stays. K1 measures *f* per project and profile.
+At R1 the `rustc` front end still runs, crate by crate. If the front end is a share *f* of `cargo`'s CPU work, then even a back end that costs nothing cannot cut the work by more than 1/*f*. A share of 30% allows 3.3×, a share of 60% allows 1.7×. The chain through `rustc`'s own outlines also stays. K1 measured *f*, with metadata and the passes on generic MIR included: 21% for ripgrep, 25% for just and 43% for eza in release, 43% for ripgrep and 50% for nushell in dev `[OBSERVED, busy host]`. So R1 can save at most a factor of 2 in dev and of 2 to 5 in release.
 
 **R1 is a correctness and coverage milestone, not a speed milestone.** Its value is that the back end, linker and runtime face every real crate from the start. Any text that announces G1 must say so.
 
@@ -1737,7 +1739,7 @@ if i + 1 <= v.len() { v[i] }
 
 ### 17.10 Inlining for Rust
 
-- **Order without barriers.** Each function has a counter of unfinished callees. Cycles are condensed first, and the members of a cycle are processed one after the other in stable order. That is a serial step, so K1 reports the largest cycle in each corpus. A function starts when its counter reaches zero, which happens only after its callees' summaries are final. Counts used in decisions, such as "called from exactly one place", are computed *before* inlining starts, and only for private functions within their own crate. A count over the whole program would be a caller fact, which §17.13 allows only in `lto = "fat"` builds. The result does not depend on the schedule, and no core waits at a barrier.
+- **Order without barriers.** Each function has a counter of unfinished callees. Cycles are condensed first, and the members of a cycle are processed one after the other in stable order. That is a serial step, so K1 looked for the largest cycles: 19 functions with 1,759 IR instructions in ripgrep (dev), 2 with 5,402 in asupersync (release), 181 with 57,646 in nushell (dev), all in its parser `[OBSERVED]`. The longest single function has 15,203. Only nushell's cycle is long enough to need splitting. A function starts when its counter reaches zero, which happens only after its callees' summaries are final. Counts used in decisions, such as "called from exactly one place", are computed *before* inlining starts, and only for private functions within their own crate. A count over the whole program would be a caller fact, which §17.13 allows only in `lto = "fat"` builds. The result does not depend on the schedule, and no core waits at a barrier.
 - **Cost by specialization.** The callee is walked with the call's known constants, known enum variants, known closure bodies and small by-reference objects, visiting only blocks that remain reachable and stopping at the limit. ftlc's `specialized_size` does this for constants and small objects `[OBSERVED: ir/inline.cpp:1078-1224]`. Iterator adapters are exactly this shape.
 - **Cold paths leave first.** Panic calls, formatting for errors and `Err` construction are moved out of line *before* sizes are computed. Otherwise a hot three-instruction function with a panic message looks large.
 - **Target features.** A callee is inlined only if its enabled features are a subset of the caller's. The verifier enforces it. Breaking the rule yields illegal instructions behind a CPU check (`FRC-INV-22`).
@@ -2365,7 +2367,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 
 | Spike | Question | Threshold | If it fails |
 |---|---|---|---|
-| **K1 critical chain** | From `rustc` self-profiles of corpus L: how much time is outline, bodies, back end, link, macros? What is the longest chain of outlines, as `rustc` runs them? | `rustc`'s own outline chain ≤ 1/25 of `cargo` wall time. A 50× build has 1/50 in total, so ours must then come in at ≤ 1/100 (R-01). Separately: the foreign floor of each project, the longest single body and function, and the largest call cycle | Redesign the outline split, then reconsider B1 |
+| **K1 critical chain** | From `rustc` self-profiles of corpus L: how much time is outline, bodies, back end, link, macros? What is the longest chain of outlines, as `rustc` runs them? | `rustc`'s own outline chain ≤ 1/25 of `cargo` wall time. A 50× build has 1/50 in total, so ours must then come in at ≤ 1/100 (R-01). Separately: the foreign floor of each project, the longest single body and function, and the largest call cycle | Redesign the outline split, then reconsider B1. **Missed, see below.** |
 | **K2 independence** | How many bodies keep the *may-declare* bit? How many are input to an attribute macro, and so wait on that macro before S1? How much instance work repeats exactly, and how much more could be shared? | ≤ 5% of bodies flagged, attribute macros counted separately. Sharing by observation saves ≥ 10% of instance CPU time **beyond** exact duplicates (R-04). Exact duplicates are removed in any case and do not count here. | Expand flagged bodies early, or drop sharing by observation. **Answered, see below.** |
 | **K3 interner** | Replay a recorded type trace at 1 to 64 workers | ≥ 40× at 64 | Per-crate tables with translation |
 | **K4 writing** | Lay out, copy, hash and sign 100 MB on both systems | ≤ 50 ms on 36 cores | Smaller pages of work, `pwrite`, or in-place patching only |
@@ -2409,6 +2411,30 @@ The threshold of 5% of bodies holds everywhere. Flagged bodies are longer than o
 Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 
 *What the counts are worth.* Tokens and instructions are not CPU time. In seven crates we removed the repeats that lie within the crate and measured the instructions that LLVM retired. It saved between 0.3 and 1.0 times the share of IR that was gone, 0.58 on average. The front-end shares have no such check yet. `CTX.15` makes it.
+
+**K1 misses its threshold, and the seals have changed because of it** `[OBSERVED, busy host]`. `attribute_work.py` builds a project twice, once as usual and once with a self-profile of every `rustc` process, and adds up the chains along Cargo's graph. Seconds of CPU time on the chain. The first column has everything that Cargo waits for, the next three leave out build scripts and procedural macros:
+
+| Build | Chain as Cargo runs it | Until the outline is done | Until signatures and impls are done | Until names are done | Half of a 50× budget |
+|---|---|---|---|---|---|
+| ripgrep, check | 12.7 | 3.8 | 1.65 | 0.84 | 0.13 |
+| ripgrep, dev | 12.9 | 3.8 | 1.43 | 0.53 | 0.13 |
+| ripgrep, release | 22.3 | 4.7 | 1.74 | 1.16 | 0.22 |
+| eza, release | 34.7 | 6.8 | 2.18 | 1.10 | 0.35 |
+| just, release | 31.9 | 4.9 | 1.76 | 0.88 | 0.32 |
+| nushell, check | 113.7 | 27.8 | 11.83 | 6.95 | 1.14 |
+| nushell, dev | 145.3 | 35.0 | 14.04 | 5.71 | 1.45 |
+
+*Why a busy host is enough for this answer.* The seconds are too long, but all columns of a row come from the same records and are too long together. `rustc`'s outline chain is 15 to 30% of the chain that Cargo waits for, and a build cannot be shorter than its chain. To meet the threshold of 4%, Cargo would have to need 4 to 8 times as long as its own chain on a machine with 64 cores. The last column assumes the hardest case, in which it needs only its chain. nushell in release did not finish within two hours, and asupersync is still to come. `BAS.03` stays open until it has run on a quiet host.
+
+*What it says about B1.* The bet holds, but it does not carry the target alone. If dependents wait for outlines and not for checked crates, the chain is 3 to 6 times shorter. If they wait for signatures and impls, 8 to 18 times. If they wait for names, 15 to 36 times. The rest has to come from cheaper work and from more than one core per crate. For names, the hardest case leaves a factor of 3 to 7 to find.
+
+*What changes.*
+
+1. **Signatures leave the seal** (§5.3). They are computed on demand, and only impl headers are complete at S2. S2 no longer waits for S2 of other crates.
+2. **S1 closes by module** (§9.10). nu-protocol, rustix and nu-command hold 64% of nushell's chain, so cores inside of a crate matter more than further tricks between crates.
+3. **Names need no bodies.** The largest part of the time until names are done, 40 to 85%, is `expand_crate`, in which `rustc` also parses and expands every function body. Scalpel leaves bodies for later (§9.5). How much that saves is the first thing to measure once `SCL.02` runs.
+
+*Procedural macros and C code.* With build scripts and macros the outline chain of just grows from 4.9 to 16.9 s, and it runs through `proc-macro2`, `syn` and `serde_derive`. At least 71% of it is macros, so R-06 is real for a cold build without a store. In eza (18.0 s) and nushell (51.7 s) the chain runs through C libraries, of which 9.2 s and 47.1 s are the C compiler.
 
 *What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts comes second and has to prove itself (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
 
@@ -2586,12 +2612,12 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 
 | # | Risk | Early signal | Response | Kill or change |
 |---|---|---|---|---|
-| **R-01** | The outline chain is too long (B1) | K1 | Split outlines by module, speculate on imports | Our measured chain over 1/100 of `cargo` wall time after two redesigns: publish a lower cold target |
+| **R-01** | The outline chain is too long (B1). K1 confirms it for `rustc`'s split. The first redesign is in §5.3 and §9.10 | `SCL.02`, `SPK.05` | Speculate on imports | Our measured chain over 1/100 of `cargo` wall time after two redesigns: publish a lower cold target |
 | **R-02** | Stale reuse (B2) | Edit replay, audit | Fix the missing observation, add its class to the mutation test | Any mismatch once the observation model is complete: that object class is no longer reused |
 | **R-03** | Our code generators are too slow or too weak (B3) | K5, lane P8 | Second campaign on the worst programs | Reflex under 8×, or Brawn over 1.25×: offer LLVM through R0 for release, visibly |
 | **R-04** | Optimizing generic code once saves little (B4). K2 replaced the other half of the bet, sharing by observation, with a simpler merge of equal bodies (§15.4) | `SNW.04` | Clean up each instance on its own | Instantiated bodies less than 30% smaller by instruction count: the generic passes are removed |
 | **R-05** | Patching rarely applies (B5) | Edit corpus | More slack | Under 90%: full layout each time, under 100 ms |
-| **R-06** | Procedural macros dominate the cold chain | K1 | The four measures of §10.2 | If still over 40% of the chain at G3: native derives (`OQ-07`) |
+| **R-06** | Procedural macros dominate the cold chain. In just they are at least 71% of it (K1) | `MAR.05` | The four measures of §10.2 | If still over 40% of the chain at G3: native derives (`OQ-07`) |
 | **R-07** | The borrow filter accepts too few bodies | `CUS.01` | Refine with block-level liveness | Under 60%: full algorithm for everything, and a new budget |
 | **R-08** | Porting inference takes far longer than planned | Classes stuck in *shadowed* | Order classes by how many bodies they unlock | None. R1 keeps every program building. |
 | **R-09** | `rustc` moves faster than we port | Pin move takes over a week | Smaller, more frequent moves | Stay one stable release behind, and say so |
