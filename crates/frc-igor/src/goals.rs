@@ -17,12 +17,12 @@ use std::time::Instant;
 use rustc_data_structures::fx::{FxHashMap, FxHasher};
 use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_infer::infer::InferCtxt;
-use rustc_infer::traits::PredicateObligation;
+use rustc_infer::traits::{PredicateObligation, ScrubbedTraitError, TraitEngine};
 use rustc_middle::traits::query::NoSolution;
 use rustc_middle::traits::solve::Certainty;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_resolve_crate_name};
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
-use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+use rustc_trait_selection::solve::FulfillmentCtxt;
 use rustc_type_ir::search_graph::Cx;
 
 use crate::table::{Answer, Table};
@@ -143,10 +143,15 @@ fn inspect<'tcx>(
         "ground"
     };
     MEASURING.set(true);
+    // As in rustc's own loop over pending goals: registering the goal and undoing its effects do not count.
     let solve = || {
-        let start = Instant::now();
-        let _ = black_box(infcx.evaluate_obligation(obligation));
-        start.elapsed().as_nanos() as u64
+        infcx.probe(|_| {
+            let mut pending = FulfillmentCtxt::<ScrubbedTraitError<'tcx>>::new(infcx);
+            pending.register_predicate_obligation(infcx, obligation.clone());
+            let start = Instant::now();
+            let _ = black_box(pending.try_evaluate_obligations(infcx));
+            start.elapsed().as_nanos() as u64
+        })
     };
     let known = tcx.with_global_cache(std::mem::take);
     let empty_cache = solve();

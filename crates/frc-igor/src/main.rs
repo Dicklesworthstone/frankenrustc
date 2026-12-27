@@ -14,7 +14,8 @@
 //!
 //! - `FRC_IGOR_PHASES`: which bodies to export, from `checked`, `elaborated` and `runtime`, separated by commas. The
 //!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
-//!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking.
+//!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking. `types`
+//!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export.
 
 #![feature(rustc_private)]
@@ -41,9 +42,12 @@ extern crate rustc_trait_selection;
 extern crate rustc_type_ir;
 
 mod collect;
+mod facts;
 mod goals;
 mod lower;
 mod table;
+mod tree;
+mod types;
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -126,11 +130,16 @@ struct Phases {
     elaborated: bool,
     runtime: bool,
     goals: bool,
+    types: bool,
 }
 
 impl Phases {
     fn bodies(self) -> bool {
         self.checked || self.elaborated || self.runtime
+    }
+
+    fn any(self) -> bool {
+        self.bodies() || self.goals || self.types
     }
 }
 
@@ -139,7 +148,13 @@ fn phases() -> Phases {
     *PHASES.get_or_init(|| {
         let wanted = std::env::var("FRC_IGOR_PHASES").unwrap_or_else(|_| "checked,runtime".into());
         let has = |name| wanted.split(',').any(|part| part.trim() == name);
-        Phases { checked: has("checked"), elaborated: has("elaborated"), runtime: has("runtime"), goals: has("goals") }
+        Phases {
+            checked: has("checked"),
+            elaborated: has("elaborated"),
+            runtime: has("runtime"),
+            goals: has("goals"),
+            types: has("types"),
+        }
     })
 }
 
@@ -211,7 +226,7 @@ impl rustc_driver::Callbacks for Igor {
         // rustc's own `main` sets this as well. Without it, messages would name every item by its full path.
         config.opts.trimmed_def_paths = true;
         let from_file = matches!(config.input, Input::File(_));
-        if !config.opts.prints.is_empty() || !from_file || !(phases().bodies() || phases().goals) {
+        if !config.opts.prints.is_empty() || !from_file || !phases().any() {
             return;
         }
         self.crate_name = match &config.opts.crate_name {
@@ -248,6 +263,13 @@ impl rustc_driver::Callbacks for Igor {
     fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         if self.path.is_some() && phases().goals {
             goals::check_again(tcx);
+        }
+        if let Some(path) = &self.path
+            && phases().types
+            && tcx.dcx().has_errors().is_none()
+        {
+            let text = with_no_trimmed_paths!(types::text(tcx, &self.crate_name));
+            write(&path.with_extension("types"), text.as_bytes());
         }
         if let Some(path) = &self.path
             && phases().bodies()

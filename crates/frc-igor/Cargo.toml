@@ -10,6 +10,8 @@ repository = "https://github.com/Dicklesworthstone/frankenrustc"
 publish = false
 
 [dependencies]
+frc-base = { path = "../frc-base" }
+frc-cortex = { path = "../frc-cortex" }
 frc-export = { path = "../frc-export" }
 
 [package.metadata.rust-analyzer]
