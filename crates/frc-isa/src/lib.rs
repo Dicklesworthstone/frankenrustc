@@ -128,6 +128,17 @@ impl<Feature: CpuFeature> Code<Feature> {
         self.bytes.extend_from_slice(bytes);
     }
 
+    /// Appends the lowest `len` bytes of `bytes`.
+    ///
+    /// All 16 are written, and the rest is cut off again: a copy whose length is known here is one store, and any other
+    /// is a call of `memcpy`.
+    #[inline]
+    fn append_low(&mut self, bytes: u128, len: usize) {
+        let end = self.bytes.len() + len;
+        self.bytes.extend_from_slice(&bytes.to_le_bytes());
+        self.bytes.truncate(end);
+    }
+
     #[inline]
     fn need<Row>(&self, row: Row, feature: Feature) -> Result<(), Refused<Row>> {
         if self.features & 1 << feature.position() != 0 {

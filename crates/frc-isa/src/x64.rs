@@ -274,28 +274,35 @@ impl Op {
 }
 
 /// One instruction. The longest one that the processor accepts has 15 bytes.
+///
+/// It is made in registers and not in memory, where a processor waits if it reads 16 bytes that it has just written one
+/// by one.
 struct Encoded {
-    bytes: [u8; 16],
-    len: u8,
+    /// The first byte is the lowest.
+    bytes: u128,
+    len: u32,
 }
 
 impl Encoded {
     #[inline]
-    fn put(&mut self, bytes: &[u8]) {
-        let at = usize::from(self.len);
-        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len() as u8;
+    fn put<const N: usize>(&mut self, bytes: &[u8; N]) {
+        const { assert!(N <= 8) };
+        debug_assert!(self.len as usize + N <= 16, "an instruction of more than 16 bytes");
+        let mut low = [0; 8];
+        low[..N].copy_from_slice(bytes);
+        self.bytes |= u128::from(u64::from_le_bytes(low)) << (8 * self.len);
+        self.len += N as u32;
     }
 
     #[inline]
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+    fn append_to(&self, c: &mut Code) {
+        c.append_low(self.bytes, self.len as usize);
     }
 
     /// Prefixes and opcode. `r`, `x` and `b` are whole register numbers, of which bit 3 goes into the prefix.
     #[inline]
     fn start(op: &Op, segment: Option<Segment>, r: u8, x: u8, b: u8, vex: u8, rex: bool) -> Encoded {
-        let mut e = Encoded { bytes: [0; 16], len: 0 };
+        let mut e = Encoded { bytes: 0, len: 0 };
         if op.lock {
             e.put(&[0xF0]);
         }

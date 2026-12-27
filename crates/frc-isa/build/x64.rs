@@ -474,5 +474,5 @@ fn write_function(out: &mut String, row: &Row) {
         writeln!(out, "    e.put(&{:?});", e.tail).unwrap();
     }
     out.push_str(&after);
-    writeln!(out, "    c.append(e.as_slice());\n    Ok(())\n}}\n").unwrap();
+    writeln!(out, "    e.append_to(c);\n    Ok(())\n}}\n").unwrap();
 }
