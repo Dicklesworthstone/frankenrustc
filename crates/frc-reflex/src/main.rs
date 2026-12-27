@@ -184,7 +184,7 @@ fn time(files: &[&str]) -> Outcome {
             Target::X64 => each::<X64>(&p),
             Target::A64 => each::<A64>(&p),
         };
-        let name = |inst| p.instances[inst].symbol.map_or(String::new(), |name| p.str(name).to_string());
+        let name = |inst: usize| p.instances[inst].symbol.map_or(String::new(), |name| p.str(name).to_string());
         times.extend(each.into_iter().map(|(time, bytes, inst)| (time, bytes, name(inst.index()))));
     }
     println!("{functions} functions, {code} bytes of code, {relocations} relocations");
