@@ -175,6 +175,7 @@ Two errors matter most: **accepting a program `rustc` rejects**, and **miscompil
 - **An oracle counts only if it catches its seeded defect.**
 - Every task has at least one test that a plausible wrong implementation would fail.
 - Code and its tests ship together, in the same task.
+- If a task's test needs something that only a later task builds, say so on the task and ask the owner of the graph to move the test. Never close the task without it.
 - A flaky test is a defect. Fix it. Never retry it into passing.
 
 ### Performance claims (plan §23)

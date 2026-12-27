@@ -106,9 +106,9 @@ The rung changes how fast a build is, never whether it is right. Every fallback 
 | Gate | What you get | State |
 |---|---|---|
 | **G0 Numbers** | Baselines, and seven experiments that could prove the idea wrong cheaply | not started |
-| **G1 Complete** | Any Cargo project builds with `frc`, with `rustc`'s front end and our back end | not started |
+| **G1 Complete** | Any Cargo project builds with `frc`. Dev builds use `rustc`'s front end and our back end. Release builds still come from `rustc`. | not started |
 | **G2 Own front end** | frc checks real crates itself, with `rustc` as referee | not started |
-| **G3 Trusted** | The common language is qualified, and dev builds and edits meet their targets | not started |
+| **G3 Trusted** | The common language is qualified, dev builds and edits meet their targets, and release builds use our optimizer | not started |
 | **G4 Optimized** | Release builds meet their targets. Version 1.0. | not started |
 | **G5 Fleet** | Results shared between machines | not started |
 

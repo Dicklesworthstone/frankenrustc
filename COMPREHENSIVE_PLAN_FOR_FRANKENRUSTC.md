@@ -461,6 +461,8 @@ Each crate is handled at the highest rung for which its features are qualified. 
 | **R2** | Igor's bodies are used. frc's front end runs beside it and is compared, stage by stage. | frc | Features are implemented but not yet qualified (*shadowed*) |
 | **R3** | frc | frc | Every feature class in the crate is qualified |
 
+**Release builds before Brawn.** Until `CLI.11` is done, `--release` runs at R0, and the summary says so. Reflex could compile release builds at once, but its programs would run slowly, which C7 forbids. A user can ask for it explicitly.
+
 **Why R2 does not ship frc's own bodies.** Two front ends can both accept a program and still choose different methods, captures or drop orders. An equal verdict is not an equal meaning (§22.4). So R2 is as fast as R1 for builds. For `frc check` it already helps: frc's answer appears at once, marked *provisional*, and the exit code waits for `rustc`.
 
 `rustc` works crate by crate, so its verdict and export are per crate and are stored in the Morgue. The cost is paid once for each distinct crate content, not on each build.
@@ -891,12 +893,12 @@ A hit rate is not claimed for any project before edit replay (`INQ.06`) runs. Re
 |---|---|---|---|
 | **MRG.01** (G1) Store: object format, segments, mapped index | Segment files, the header of Appendix C, index with a perfect-hash base and a small delta, typed readers that validate offsets, and compaction. | A lookup in a store of 10^7 objects takes at most two cache misses on average, measured with hardware counters where available. | One file per object, sharded by prefix. |
 | **MRG.02** (G1) Publication protocol, model and crash injection | Write, flush, publish protocol. TLA+ model of writers, readers, compaction and crash. A test harness that stops the process, or drops unsynced writes, at every step. | The model checker finds no violation with three writers, two readers, one compaction and one crash. | One writer, guarded by a file lock. |
-| **MRG.03** (G2) Observation traces, absences included | Trace recording with typed facts, hash-consed observation sets that travel with cached answers (§8.12), trace storage, and lookup that compares digests. | Adding an impl reruns exactly the bodies that consulted its bucket. The test counts them. | Hash everything a crate can see. Correct, with far fewer hits. |
+| **MRG.03** (G2) Observation traces, absences included | Trace recording with typed facts, hash-consed observation sets that travel with cached answers (§8.12), trace storage, and lookup that compares digests. The tests use a model program whose tasks read every kind of fact through `Obs`, because real body checks come later. | Adding an impl reruns exactly the bodies that consulted its bucket. The test counts them. | Hash everything a crate can see. Correct, with far fewer hits. |
 | **MRG.04** (G2) Audit sampling and mismatch bound | Idle-time recomputation of a random sample, the anytime-valid bound of §24.2, quarantine by object class, `frc store audit`. | A store with one corrupted object in 10,000 is detected within the sample count the bound predicts, over 100 trials. | Fixed-size sample on request. |
 | **MRG.05** (G2) Limits, eviction and build history | Size limit with second-chance eviction by segment, never evicting what a running session uses, and an append-only history file for `frc why --history`. frankensqlite stays an option behind an owner decision. | The store stays within its limit plus one segment under continuous load. | Delete all segments of older compiler builds. |
 | **MRG.06** (G5) Sharing objects between machines | Export, import and fetch of objects by content hash from configured, authenticated peers, using RABS contracts and ATP, with a higher audit rate for foreign objects. | A build with a warm peer and an empty local store gives the same bytes as a local build. | Copy segment files by hand with `frc store export`. |
 | **MRG.07** (G1) Obs capability: no ambient reads (DEC-22) | `Obs` as the only route from tasks to shared facts, private world tables, and lints that deny statics, environment access and file access in task crates. | Negative: a task crate that tries to read a table directly does not compile. A compile-fail test proves it for every table. | Convention and review, with the mutation test as the only net. |
-| **MRG.08** (G2) Validation ladder and reverse index (DEC-23) | Digests by session, crate, module and bucket, a stored reverse index from fact to observers, input checks by file metadata with the one-second rule. | After a body edit in a graph of 300 crates, the number of traces opened is at most ten. | Validate every trace of changed crates. |
+| **MRG.08** (G2) Validation ladder and reverse index (DEC-23) | Digests by session, crate, module and bucket, a stored reverse index from fact to observers, input checks by file metadata with the one-second rule. | After a body edit in a model graph of 300 crates, the number of traces opened is at most ten. | Validate every trace of changed crates. |
 
 ---
 
@@ -1443,7 +1445,7 @@ At R1 the `rustc` front end still runs, crate by crate. If the front end is a sh
 | **IGR.01** (G0) Igor: export expanded items, generic MIR, layouts, instances | `frc-igor`, a driver built against the pinned `rustc` with `rustc-dev`. Exports items, polymorphic MIR after borrow checking, layouts, the verdict, and what rustc's collector resolved: instances, callee per call, vtables, shims, drop glue, constant allocations, symbol names and argument conventions. Section format of §14.8. | ripgrep and its dependencies export completely. Every body `rustc` built is present, by count and by name. | Textual MIR for the spikes only. |
 | **IGR.02** (G2) Igor: export every stage for comparison | Tokens, resolutions per path, signatures, variances, expression types, adjustments, resolved callees, closure captures, drop order, promoted constants, live loans per point, lints. | Negative: for each stage, a deliberately altered frc result is reported at the exact expression or item. | Compare verdicts, MIR and layouts only. |
 | **IGR.03** (G1) MIR to Sinew import with validation | Translation of all MIR statements, terminators, constants and shims to Sinew, and a list of constructs not yet covered. | Every body in corpus M either imports and passes the Sinew verifier, or is on the list of missing constructs by name. | None. G1 needs it. |
-| **IGR.04** (G1) Standard-library image from Igor's export | Specimens of `core`, `alloc`, `std`, `test` and `proc_macro` for both targets, with outlines, generic bodies, layouts and common instances, plus a manifest of digests. | A hello-world and the `alloc` test-suite subset build from the image without `rustc` running. | Import bodies on demand from Igor's export files. |
+| **IGR.04** (G1) Standard-library image from Igor's export | Specimens of `core`, `alloc`, `std`, `test` and `proc_macro` for both targets, with outlines, generic bodies, layouts and common instances, plus a manifest of digests. | The `alloc` test-suite subset runs from the image in the interpreter, without `rustc` running. | Import bodies on demand from Igor's export files. |
 | **IGR.05** (G1) Export format: specification and hostile-input validator | Written specification, validator for ranges, dominance, operand types and references, and a fuzzer. | Fuzzing for 24 CPU-hours finds no panic and no accepted malformed body among mutations of valid files. | None needed. |
 
 ---
@@ -1777,6 +1779,7 @@ So the default release build keeps its code reusable between programs and betwee
 | **BRN.10** (G3) Removal of bounds, overflow and tag checks, with proofs | A scoped set of ordering facts over the dominator tree, from branches, passed checks, loop variables and equal lengths; a bounded search of at most four steps; hoisting with a check-free copy of the loop. Each removed check records the facts used, and a small independent checker verifies that record. | A fact passes through an addition only if that addition is proved not to wrap (FRC-INV-25). | Remove only checks that repeat an identical earlier check. |
 | **BRN.11** (G4) Closed-world facts for lto = "fat" | Constant arguments propagated from all callers, unused parameters removed, checked direct calls for dyn calls with one or two possible targets, and a separate class of store entries for the results. | Used only with lto = "fat" or frc anneal. The default release build is unchanged, byte for byte. | Treat fat LTO as the default release build and say so in the summary. |
 | **BRN.12** (G5) Sampled profiles for inlining and layout | A reader for perf and Instruments samples, mapping to functions and blocks by stable identity, use in inlining, splitting and function order, and the profile digest as an input of the build. | The same profile file gives the same bytes on every machine. | Function order from the profile only. |
+| **CLI.11** (G3) `frc build --release` through Brawn | The release path of `frc build`: summaries and inlining over the whole program, the pass pipeline, code generation and layout, and the profile settings `opt-level`, `lto`, `codegen-units`, `debug`, `strip`, `overflow-checks`, `debug-assertions` and `panic`. A setting that frc cannot honour leads to R0 and is named. | All projects of corpora S and M build with `--release` at R1 and pass their own tests, on both targets. | The projects that fail stay at R0, which is LLVM, and the summary says so. |
 
 ---
 
@@ -1864,13 +1867,13 @@ Suture is not a general linker and is not offered as one. The 50 ms figure for 1
 
 | Task | Deliverable | Accepted when (first criterion) | If it fails |
 |---|---|---|---|
-| **SUT.02** (G1) ELF executables for Linux | Position-independent executables with dynamic section, symbol versions, RELRO, GNU hash table, relative relocations (packed only where the target's minimum glibc can load them), thread-locals, init arrays, unwind index, build identifier and symbol table. C start files are found once through the system compiler and cached. The few linker-script commands used by libc.so are understood. | Programs of corpora S and M start, run their tests and unwind on the oldest and newest supported glibc. | Write one relocatable object and call the system linker (SUT.07). |
-| **SUT.03** (G1) Foreign objects, archives and shared libraries as input | Readers for ELF and Mach-O relocatable objects, static archives, shared libraries, .tbd stubs and frameworks. Symbol resolution covers weak and common symbols, COMDAT groups, GOT and PLT, thread-local storage and merging of unwind tables. Input files are treated as untrusted. | All corpus projects with C parts link and pass their tests, or are sent to the system linker with the reason shown. | The system linker for the whole program. |
+| **SUT.02** (G1) ELF executables for Linux | Position-independent executables with dynamic section, symbol versions, RELRO, GNU hash table, relative relocations (packed only where the target's minimum glibc can load them), thread-locals, init arrays, unwind index, build identifier and symbol table. C start files are found once through the system compiler and cached. The few linker-script commands used by libc.so are understood. | Hand-assembled test programs start and run on the oldest and newest supported glibc. They print, start a thread, run a thread-local destructor and call into a C library. SUT.03 adds the corpora. | Write one relocatable object and call the system linker (SUT.07). |
+| **SUT.03** (G1) Foreign objects, archives and shared libraries as input | Readers for ELF and Mach-O relocatable objects, static archives, shared libraries, .tbd stubs and frameworks. Symbol resolution covers weak and common symbols, COMDAT groups, GOT and PLT, thread-local storage and merging of unwind tables. Input files are treated as untrusted. A test-only front, `frc-ld`, takes the command line that rustc gives its linker. With it, Suture links whole corpora from rustc's own objects before frc generates any code. | With `-C linker=frc-ld`, every project of corpora S and M, C parts included, links from rustc's objects, starts, unwinds and passes its tests on the oldest and newest supported systems, or is listed with the reason why not. | The system linker for the whole program. |
 | **SUT.04** (G3) Patch the previous dev executable after an edit | Slack behind each function, a side file with the reference index, in-slot replacement or placement in free space, updates of unwind and line tables, rehash of touched pages on macOS, and publication by clone and rename. | Patch and publish take at most 5 ms at the median for a one-function edit of a 100 MB program, on both systems. | A full parallel layout after each edit. |
 | **SUT.05** (G3) Shared and static libraries: cdylib and staticlib | cdylib on both systems with export lists, versions, install names and the thread-local models for shared libraries, and staticlib archives that other linkers accept. | Exported symbols equal those of rustc's output for the corpora. | R0 for these crate types. |
-| **SUT.06** (G1) Mach-O executables for macOS, signed | Executables with platform version, libSystem through its .tbd stub, chained fixups, function starts, compact unwind with DWARF where needed, thread-local descriptors, symbol table, and an ad-hoc signature hashed in parallel. | Programs of corpora S and M run their tests and unwind on the oldest supported macOS and the newest. | Write one relocatable object and call the system linker (SUT.07). |
+| **SUT.06** (G1) Mach-O executables for macOS, signed | Executables with platform version, libSystem through its .tbd stub, chained fixups, function starts, compact unwind with DWARF where needed, thread-local descriptors, symbol table, and an ad-hoc signature hashed in parallel. | Hand-assembled test programs run on the oldest supported macOS and the newest. They print, start a thread, run a thread-local destructor and call into libSystem. SUT.03 adds the corpora. | Write one relocatable object and call the system linker (SUT.07). |
 | **SUT.07** (G1) Decide when to use the system linker, and hand over cleanly | A list of understood link arguments, detection of everything else, output of the whole Rust program as one relocatable object, one run of the configured linker, and a line in the build summary with the option that caused it and the time it took. | Every link-arg in the corpora is on the understood list or leads to the system linker. | None. This is the fallback. |
-| **SUT.08** (G1) Symbol names equal to rustc's | A port of the pinned rustc's default mangling, with its origin recorded, formatted in parallel during emission, and support for no_mangle, export_name, link_name and the strip setting. | For corpora S and M every function present in both outputs has the same name. | None needed. |
+| **SUT.08** (G1) Symbol names equal to rustc's | A port of the pinned rustc's default mangling, with its origin recorded, formatted in parallel during emission, and support for no_mangle, export_name, link_name and the strip setting. | For corpora S and M, the name frc computes for each instance equals the one in Igor's export. | None needed. |
 | **SUT.09** (G3) Many executables from one layout of the shared part | One ordered list per session of functions and data with relocations by ordinal, from which each executable selects what it reaches, assigns addresses and copies. The executables are written in parallel under the session's memory and I/O limits. | For a workspace with 80 test programs, each one after the first costs at most a fifth of the first, in CPU time. | Link each executable separately, in parallel. |
 
 ---
@@ -1929,11 +1932,11 @@ Debug information for optimized code will be less precise than LLVM's until G4. 
 | Task | Deliverable | Accepted when (first criterion) | If it fails |
 |---|---|---|---|
 | **ISA.02** (G2) Assemblers for asm!, global_asm! and naked functions | Parsers for Intel and AT&T syntax on x86-64 and for AArch64 syntax, over the ISA.01 tables. They cover operands, register classes, modifiers, clobbers, options, labels and the directives that the corpora use. A list records what is not supported. | Every asm! block in corpora S, M and L either gives the bytes rustc gives, or is on the unsupported list by instruction or directive. | The build falls back to R0, and the summary names the crate and the instruction. |
-| **ISA.03** (G2) Tables for core::arch and portable SIMD | A generated table that maps each stable core::arch intrinsic and each core::simd operation to an encoding or a short sequence, with its required features. The interpreter has matching semantics for the same table, so results can be compared. | The table has one row per intrinsic of the pinned library, with a status for each target and for the interpreter. | R0 for the crate, or the library's Rust fallback body where one exists. |
-| **RTM.01** (G1) Unwind tables and personality on both systems | `.eh_frame` with header on ELF, compact unwind with DWARF fallback on Mach-O, language-specific tables, landing pads, foreign and forced unwinding, `panic = "abort"` without tables. | A panic at every call of a test program runs exactly the drops that rustc's build runs. | None. G1 needs it. |
+| **ISA.03** (G2) Tables for core::arch and portable SIMD | A generated table that maps each stable core::arch intrinsic and each core::simd operation to an encoding or a short sequence, with its required features. The interpreter has matching semantics for the same table, so results can be compared. | The table has one row per intrinsic of the pinned library, with a status for each target and for the interpreter. | The library's Rust fallback body where one exists, otherwise R0 for the build, and the summary names the crate and the intrinsic. |
+| **RTM.01** (G1) Unwind tables and personality on both systems | `.eh_frame` with header on ELF, compact unwind with DWARF fallback on Mach-O, language-specific tables, landing pads, foreign and forced unwinding, `panic = "abort"` without tables. The test programs are built with the driver of INQ.13, which learns AArch64 and macOS here, and use rustc's own `std` objects, read by SUT.03. | A panic at every call of a test program runs exactly the drops that rustc's build runs. | None. G1 needs it. |
 | **RTM.02** (G1) Debug information and debugger sessions | Line tables at every debug level, functions, variables, types and scopes for dev builds, inline records, split between shared and per-function parts so that it is written in parallel. | Scripted `lldb` and `gdb` sessions (break by line and name, print locals, step, backtrace) match rustc's dev build on 50 programs. | Line tables only, reported in the summary. |
 | **RTM.03** (G1) Start-up, thread-locals, allocator and the output licence check | Platform start files, ELF and Mach-O thread-local models, allocator shims for `#[global_allocator]`, stack probes from `compiler_builtins`, and a check of every object that enters an output. | Programs with thread-locals with destructors, a custom allocator and deep recursion behave as with rustc on both targets. | None. |
-| **RTM.04** (G1) Backtraces and panic text | Location strings with path remapping, per-file location tables, symbol names, inline frames, and behaviour with and without debug information. | Panic text and backtraces equal rustc's on 100 programs, addresses excluded, in dev and release. | None. |
+| **RTM.04** (G1) Backtraces and panic text | Location strings with path remapping, per-file location tables, symbol names, inline frames, and behaviour with and without debug information. | Panic text and backtraces equal rustc's on 100 programs, addresses excluded, in dev and release, with and without debug information. | None. |
 
 ---
 
@@ -2031,6 +2034,7 @@ Warnings look optional and are not. `#![deny(warnings)]`, `-D warnings` in `RUST
 | **CLI.07** (G2) Cargo details: fingerprints, messages, environment | Variables for `env!` and build scripts, artifact messages, dependency files, coexistence of `cargo` and `frc` in one `target/`, `trim-paths`, custom profiles. | JSON messages equal Cargo's in kind, order and fields on corpus M, apart from listed exceptions. | Document the difference and use R0. |
 | **CLI.08** (G3) Native unit graph for locked workspaces | Feature resolution, profile and target selection for an existing lock file, compared with Cargo. Anything that would change the lock file still goes to Cargo. | For all corpora and 1,000 generated workspaces, the graph equals Cargo's. | Keep the stored graph from Cargo. |
 | **CLI.09** (G1) `frc doctor` | Checks of toolchain pin, sandbox, linker, start files, disk space, huge pages, store health and permissions, each with an exact command to fix it. | Each check has a test in which it fails, and its advice is correct on a clean machine. | Plain error messages. |
+| **CLI.10** (G2) `frc check` and `frc build` with frc's own front end | The session that runs Scalpel, Marionette, Cortex, Custody and lowering over the whole graph. At R2 it runs beside Igor: `frc check` shows frc's answer as provisional, the exit code waits for `rustc`, and `frc build` ships `rustc`'s bodies. At R3 it runs alone. A crate reaches R3 only through `registries/features.toml`. Tests may load a ledger of their own, and a program built that way is marked as unqualified and is not written to `target/`. | Corpus M runs at R2 with every stage compared, and every difference is fixed or has a divergence row that only rejects more. | R1 stays the default, and frc's front end is released only as a faster provisional answer in `frc check`. |
 | **AGT.03** (G1) Report bundles for internal errors | A bundle with versions, flags, the smallest set of inputs, both answers, stage and seed, and a command that replays it. Source is included only after asking. Nothing is sent. | Replaying a bundle on a second machine shows the same failure. | Print the location of the trace. |
 
 ---
@@ -2111,6 +2115,7 @@ The counts in items 3 and 4 are `[TARGET]` and may be raised, not lowered. Any w
 
 ### 22.5 Checking the back ends
 
+- **Linker before generator:** a test-only front, `frc-ld`, takes the command line that `rustc` gives its linker. With it, Suture links whole corpora from `rustc`'s own objects, and their tests run, before frc generates any code (`SUT.03`). A failure there is the linker's. A later failure with frc's own code is most likely the generator's.
 - **Encoders:** every generated encoding is decoded by an independent disassembler and compared. The pinned toolchain's `llvm-objdump` serves in tests only.
 - **Register allocation:** a checker replays each function symbolically and verifies that every use reads the value that was assigned. Always on in tests, sampled in release builds of frc.
 - **Differential execution:** the same Sinew runs through the interpreter (§13), Reflex and Brawn. Results and side effects must match.
@@ -2320,7 +2325,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 1. Any Cargo project that builds with the pinned nightly builds with `frc`, at R0 or R1.
 2. R1 programs in corpora S and M pass their own tests on both tier 1 targets.
 3. Output is identical at every thread count.
-4. Ratios are recorded and not gated. R1 speeds up only code generation and linking. Its ceiling on a project is the release build's cost divided by the cost of `check`. `BAS.03` measures that ratio, and any text announcing G1 must quote it.
+4. Ratios are recorded and not gated. R1 speeds up only code generation and linking, and until `CLI.11` only in dev builds (§5.4). Its ceiling on a project is the build's cost divided by the cost of `check`. `BAS.03` measures that ratio, and any text announcing G1 must quote it.
 
 **G2, Own front end.** frc checks real crates itself, in shadow.
 1. Outline, inference and borrow checking run on corpus M with no unexplained V2 difference.
@@ -2371,14 +2376,14 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | BAS.05 | Quiet-host reservation and load check | BAS.02 | G0 | S |
 | BAS.06 | Gate run of all lanes on the held-out set | BAS.02, BAS.05, CLI.02 | G1 | M |
 | BAS.07 | Edit corpus and the edit lanes P4, P5, P6 | BAS.06, INQ.06, SUT.04 | G3 | M |
-| BAS.08 | Run-time, size and memory lanes P8 and P9 | BAS.06, BRN.05 | G3 | M |
+| BAS.08 | Run-time, size and memory lanes P8 and P9 | BAS.06, CLI.11 | G3 | M |
 | BAS.09 | Scaling lane P10 and the unit-cost gates | BAS.06, SPK.05 | G2 | M |
 | SPK.01 | Compute lane: deques, join, par_map, topology | GOV.01 | G0 | M |
 | SPK.02 | Seals, parked tasks, watchdog | SPK.01 | G1 | M |
 | SPK.03 | Session on asupersync: regions, cancellation, child processes | SPK.02 | G1 | M |
 | SPK.04 | Lab port: seeded schedules and exploration | SPK.02 | G1 | L |
 | SPK.05 | Critical-chain report | SPK.02 | G1 | S |
-| SPK.06 | Core and memory limits shared between sessions | SPK.03 | G2 | M |
+| SPK.06 | Core and memory limits shared between sessions | SPK.03, CLI.02 | G2 | M |
 | SPK.07 | Offer the compute lane to asupersync (UCR-01) | SPK.04 | G2 | M |
 | SPK.08 | Speculative body checks before S2 (DEC-21) | SPK.05, MRG.03, CTX.15 | G3 | M |
 | MEM.01 | Arena boundary crate | GOV.02 | G0 | M |
@@ -2390,7 +2395,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | MRG.03 | Observation traces, absences included | MRG.01, MRG.07, SPK.02, MRG.02 | G2 | L |
 | MRG.04 | Audit sampling and mismatch bound | MRG.03 | G2 | S |
 | MRG.05 | Limits, eviction and build history | MRG.01 | G2 | M |
-| MRG.06 | Sharing objects between machines | MRG.04 | G5 | L |
+| MRG.06 | Sharing objects between machines | MRG.04, CLI.02 | G5 | L |
 | MRG.07 | Obs capability: no ambient reads (DEC-22) | MEM.03 | G1 | M |
 | MRG.08 | Validation ladder and reverse index (DEC-23) | MRG.03 | G2 | M |
 | IGR.01 | Igor: export expanded items, generic MIR, layouts, instances | GOV.01 | G0 | L |
@@ -2411,23 +2416,23 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | MAR.02 | Sandbox and purity observation | MAR.01 | G2 | M |
 | MAR.03 | Expansion reuse | MAR.02, MRG.03 | G2 | M |
 | MAR.04 | Build scripts: execution, directives, reuse | MAR.02, MRG.01 | G2 | M |
-| MAR.05 | Compile macros with Reflex, reachable part first | MAR.01, RFX.03 | G2 | M |
+| MAR.05 | Compile macros with Reflex, reachable part first | MAR.01, RFX.03, CLI.10 | G2 | M |
 | MAR.06 | Answer `$RUSTC` probes from build scripts | MAR.04, CLI.02 | G2 | M |
-| MAR.07 | Run C compilers beside the build instead of in front of it | MAR.04, SUT.03 | G3 | L |
+| MAR.07 | Run C compilers beside the build instead of in front of it | MAR.04, SUT.03, CLI.02 | G3 | L |
 | CTX.01 | Type tables and rustc's `Interner` interface | MEM.02, IGR.02, CTX.11, CTX.10, BAS.03 | G2 | L |
 | CTX.02 | Port of the shared trait solver | CTX.01, CTX.11, GOV.04 | G2 | L |
 | CTX.03 | Impl index, fast answers, shared answer cache | CTX.02, MRG.03, SPK.02 | G2 | L |
-| CTX.04 | Signatures, generics, variances, inferred bounds | CTX.01, SCL.04 | G2 | L |
+| CTX.04 | Signatures, generics, variances, inferred bounds | CTX.01, SCL.04, INQ.03 | G2 | L |
 | CTX.05 | Coherence and well-formedness | CTX.03, CTX.04 | G2 | L |
 | CTX.06 | Body inference: expressions, coercion, operators, fallback | CTX.03, CTX.04, CTX.12, SCL.07 | G2 | L |
 | CTX.07 | Pattern checking and exhaustiveness | CTX.01 | G2 | M |
-| CTX.08 | Closures: kinds, signatures and precise captures | CTX.06 | G3 | L |
+| CTX.08 | Closures: kinds, signatures and precise captures | CTX.06, SNW.02 | G3 | L |
 | CTX.09 | Lint framework and the unused, dead-code and style lints | CTX.06, CTX.17 | G3 | L |
 | CTX.10 | Spike K7: check real bodies with a minimal front end | IGR.01, MEM.02, CTX.11 | G0 | L |
 | CTX.11 | Spike K6: replay real trait goals | IGR.01, MEM.02 | G0 | M |
 | CTX.12 | Method lookup and autoderef | CTX.03, CTX.04 | G2 | L |
 | CTX.13 | Remaining lints that are on by default | CTX.09 | G3 | L |
-| CTX.14 | Opaque types, coroutines and async | CTX.08 | G3 | L |
+| CTX.14 | Opaque types, coroutines and async | CTX.08, INQ.06 | G3 | L |
 | CTX.15 | The body task: from tokens to verdict, trace and generic body | CTX.06, CTX.07, CUS.02, CUS.05, CUS.06, CUS.07, SNW.02, MRG.03, SCL.05, SCL.06, SCL.08, CTX.05, CTX.18 | G2 | L |
 | CTX.17 | Privacy, stability and item-level passes | CTX.04 | G2 | M |
 | CTX.18 | Layout and argument conventions | CTX.01, CEV.02 | G2 | M |
@@ -2441,16 +2446,16 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | CUS.06 | Universal regions, type tests, closure requirements | CUS.02, CTX.02 | G2 | L |
 | CUS.07 | Unsafety checker and rules for const bodies | CTX.06 | G2 | S |
 | SNW.01 | IR definition, builder, verifier, text form | MEM.01 | G1 | M |
-| SNW.02 | Lowering from checked bodies, drop elaboration | SNW.01, CTX.06, CTX.07 | G2 | L |
+| SNW.02 | Lowering from checked bodies, drop elaboration | SNW.01, CTX.06, CTX.07, CEV.01 | G2 | L |
 | SNW.03 | Parallel instance discovery | SNW.01, SPK.02 | G1 | M |
 | SNW.04 | Optimization of generic bodies | SNW.03 | G2 | L |
 | SNW.05 | Sharing instances by observation | SNW.04, MRG.03, SNW.08 | G3 | L |
 | SNW.06 | Intrinsics and language items | SNW.01, CEV.01 | G1 | L |
 | SNW.07 | One body for many layouts | SNW.04, BAS.04 | G3 | M |
-| SNW.08 | Required instances and errors after instantiation | SNW.03, CEV.02 | G2 | M |
+| SNW.08 | Required instances and errors after instantiation | SNW.03, CEV.02, CLI.10 | G2 | M |
 | ISA.01 | Encoder tables for x86-64 and AArch64, checked by a disassembler | GOV.01 | G0 | L |
-| ISA.02 | Assemblers for asm!, global_asm! and naked functions | ISA.01 | G2 | L |
-| ISA.03 | Tables for core::arch and portable SIMD | ISA.01 | G2 | L |
+| ISA.02 | Assemblers for asm!, global_asm! and naked functions | ISA.01, CLI.02 | G2 | L |
+| ISA.03 | Tables for core::arch and portable SIMD | ISA.01, CLI.02 | G2 | L |
 | RFX.01 | Spike K5: minimal emitter over real MIR | ISA.01, IGR.01 | G0 | M |
 | RFX.02 | Reflex: shared one-pass core and the x86-64 target | RFX.01, SNW.03 | G1 | L |
 | RFX.03 | Load code into the running process through frc-unsafe-exec | RFX.02, RFX.04 | G2 | M |
@@ -2460,35 +2465,37 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | BRN.03 | Memory passes: alias versions, aggregates and known tags | BRN.02 | G3 | L |
 | BRN.04 | Loops: invariant motion, unswitching, induction variables, unrolling | BRN.03, BRN.10 | G4 | L |
 | BRN.05 | Instruction selection and register allocation, with a checker | ISA.01, BRN.02 | G3 | L |
-| BRN.06 | Reuse of optimized functions after inlining | BRN.01, MRG.03 | G3 | M |
+| BRN.06 | Reuse of optimized functions after inlining | BRN.01, MRG.03, CLI.11 | G3 | M |
 | BRN.07 | frc anneal: spend idle time on the hottest functions | BRN.08, MRG.04 | G5 | L |
 | BRN.08 | Vectorizer for counted loops and slice chains | BRN.04, ISA.03 | G4 | L |
 | BRN.09 | Pass driver: gates that prove themselves, budgets and fuel | SNW.01 | G3 | M |
-| BRN.10 | Removal of bounds, overflow and tag checks, with proofs | BRN.02 | G3 | L |
+| BRN.10 | Removal of bounds, overflow and tag checks, with proofs | BRN.02, CLI.11 | G3 | L |
 | BRN.11 | Closed-world facts for lto = "fat" | BRN.01, BRN.06 | G4 | M |
-| BRN.12 | Sampled profiles for inlining and layout | BRN.01, BRN.05, SUT.02, SUT.06 | G5 | M |
+| BRN.12 | Sampled profiles for inlining and layout | BRN.01, BRN.05, CLI.11 | G5 | M |
 | SUT.01 | Spike K4: lay out, write and sign 100 MB in parallel | SPK.01 | G0 | M |
-| SUT.02 | ELF executables for Linux | SUT.01 | G1 | L |
+| SUT.02 | ELF executables for Linux | SUT.01, ISA.01 | G1 | L |
 | SUT.03 | Foreign objects, archives and shared libraries as input | SUT.02, SUT.06 | G1 | L |
-| SUT.04 | Patch the previous dev executable after an edit | SUT.02, SUT.06, MRG.03 | G3 | L |
+| SUT.04 | Patch the previous dev executable after an edit | SUT.02, SUT.06, MRG.03, CLI.02 | G3 | L |
 | SUT.05 | Shared and static libraries: cdylib and staticlib | SUT.03 | G3 | M |
-| SUT.06 | Mach-O executables for macOS, signed | SUT.01 | G1 | L |
+| SUT.06 | Mach-O executables for macOS, signed | SUT.01, ISA.01 | G1 | L |
 | SUT.07 | Decide when to use the system linker, and hand over cleanly | SUT.03 | G1 | M |
 | SUT.08 | Symbol names equal to rustc's | SUT.02, SUT.06, IGR.03 | G1 | S |
-| SUT.09 | Many executables from one layout of the shared part | SUT.02, SUT.06 | G3 | M |
-| RTM.01 | Unwind tables and personality on both systems | RFX.02, RFX.04, SUT.02, SUT.06 | G1 | L |
-| RTM.02 | Debug information and debugger sessions | RFX.02, RFX.04, SUT.02, SUT.06 | G1 | L |
-| RTM.03 | Start-up, thread-locals, allocator and the output licence check | SUT.03, GOV.06 | G1 | M |
+| SUT.09 | Many executables from one layout of the shared part | SUT.02, SUT.06, CLI.03 | G3 | M |
+| RTM.01 | Unwind tables and personality on both systems | RFX.02, RFX.04, SUT.02, SUT.06, RTM.03, INQ.13 | G1 | L |
+| RTM.02 | Debug information and debugger sessions | RFX.02, RFX.04, SUT.02, SUT.06, RTM.03, INQ.13 | G1 | L |
+| RTM.03 | Start-up, thread-locals, allocator and the output licence check | SUT.03 | G1 | M |
 | RTM.04 | Backtraces and panic text | RTM.01, RTM.02, SUT.08 | G1 | S |
 | CLI.01 | Unit graph from Cargo, stored | GOV.01 | G1 | M |
-| CLI.02 | `frc build` at R0 and R1, with a truthful summary | CLI.01, IGR.03, IGR.04, IGR.06, RFX.02, RFX.04, SUT.07, RTM.01, MRG.01, SPK.03, RTM.03 | G1 | L |
+| CLI.02 | `frc build` at R0 and R1, with a truthful summary | CLI.01, IGR.03, IGR.04, IGR.06, RFX.02, RFX.04, SUT.07, SUT.08, RTM.01, MRG.01, SPK.03, RTM.03 | G1 | L |
 | CLI.03 | `frc test` and `frc run` | CLI.02 | G2 | M |
-| CLI.04 | Drop-in mode: `RUSTC=frc-rustc` | CLI.02 | G2 | M |
-| CLI.05 | Diagnostics: short form at once, official text from Igor | CLI.02, CTX.06, IGR.06 | G2 | L |
+| CLI.04 | Drop-in mode: `RUSTC=frc-rustc` | CLI.10 | G2 | M |
+| CLI.05 | Diagnostics: short form at once, official text from Igor | CLI.10, IGR.06 | G2 | L |
 | CLI.06 | `frc watch` | CLI.03, SUT.04, MRG.08 | G3 | M |
 | CLI.07 | Cargo details: fingerprints, messages, environment | CLI.02, MAR.04 | G2 | M |
 | CLI.08 | Native unit graph for locked workspaces | CLI.01, CLI.07 | G3 | L |
 | CLI.09 | `frc doctor` | CLI.02 | G1 | S |
+| CLI.10 | `frc check` and `frc build` with frc's own front end | CLI.02, CTX.15, INQ.03, MAR.04 | G2 | L |
+| CLI.11 | `frc build --release` through Brawn | CLI.02, BRN.01, BRN.03, BRN.05 | G3 | L |
 | AGT.01 | JSON envelope, exit codes, `frc why` | CLI.02, SPK.05 | G1 | M |
 | AGT.02 | MCP server and `frc top` | AGT.01 | G3 | M |
 | AGT.03 | Report bundles for internal errors | AGT.01 | G1 | S |
@@ -2497,13 +2504,14 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | INQ.03 | Stage differential against Igor | INQ.01, IGR.02 | G2 | L |
 | INQ.04 | rustc tests/ui runner with feature classes and denominators | INQ.01, CLI.02 | G2 | L |
 | INQ.05 | Program generators and back-end fuzzing | INQ.01, CEV.01, RFX.02 | G2 | L |
-| INQ.06 | Edit replay and unobserved mutation | INQ.01, MRG.03 | G2 | M |
-| INQ.07 | Promotion ledger and rung decision | INQ.03, INQ.04, INQ.05, CUS.04, CTX.13, SNW.08 | G3 | M |
+| INQ.06 | Edit replay and unobserved mutation | INQ.01, MRG.08, CLI.10 | G2 | M |
+| INQ.07 | Promotion ledger and rung decision | INQ.03, INQ.04, INQ.05, CUS.04, CTX.13, SNW.08, CLI.10 | G3 | M |
 | INQ.08 | Bootstrap check | INQ.07, SNW.05, CTX.08, CTX.14 | G3 | M |
 | INQ.09 | Model checks of the compute lane's atomics; seeded task-order permutation | INQ.01, SPK.02, MEM.02 | G1 | M |
 | INQ.10 | Corpus runs: build, run each project's own tests, compare with rustc | INQ.01, BAS.01, CLI.02, RTM.04 | G1 | M |
 | INQ.11 | Execution differential: frc's code against LLVM's for the same MIR | INQ.01, IGR.03, RFX.02, RFX.04 | G1 | L |
 | INQ.12 | Miscompile bisection: mix frc and rustc functions in one program | INQ.11, SUT.03 | G1 | M |
+| INQ.13 | First light: one program from source to running executable | IGR.03, SNW.03, SNW.06, RFX.02, SUT.02 | G1 | M |
 | REL.01 | dsr release lanes, installer and standard-library images | CLI.02, IGR.04, GOV.06, CLI.09, AGT.03 | G1 | M |
 | REL.02 | Version 1.0 qualification | INQ.08, INQ.10, BRN.08, BRN.11, BAS.07, BAS.08, BAS.09, CUS.03, CLI.05, MRG.05, INQ.02 | G4 | L |
 
@@ -2511,6 +2519,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 
 - Code and its tests are one task.
 - Every task names a check that a plausible wrong implementation would fail.
+- A task's tests use only what the task itself and the tasks before it provide. A check that needs a whole build belongs to a task that comes after the first whole build. Otherwise the task can never be closed honestly.
 - XL tasks are split before they start.
 - Tasks of size L are split into pieces of a few days each. The pieces are child beads in `.beads/` and are not listed here. A task is closed last, on its own acceptance list.
 - One agent owns the structure of the bead graph at any time.
