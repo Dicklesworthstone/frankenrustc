@@ -171,7 +171,7 @@ Away from the critical chain, a speedup is the product of two ratios: how much l
 
 | Source | Factor | Basis |
 |---|---|---|
-| Never generate the same instance twice | 1.2 to 1.35 | 15 to 26% of the generated IR repeats exactly, in six projects `[OBSERVED]`, K2. For ripgrep the factor is 1.6 by number of copies `[OBSERVED]` and 1.15 by bytes of machine code `[REPORTED: review]`. |
+| Never generate the same instance twice | 1.2 to 1.35 | 15 to 26% of the generated IR repeats exactly in six projects `[OBSERVED]`, K2. In the seventh, asupersync, most code is in one crate and only 2% repeats. For ripgrep the factor is 1.6 by number of copies `[OBSERVED]` and 1.15 by bytes of machine code `[REPORTED: review]`. |
 | Generate code only for functions that survive inlining | up to 2.8 | 20,561 / 7,231 `[OBSERVED]`. An upper bound, because inlined code still has to be optimized once inside its callers. |
 | Cheaper work per remaining function: no LLVM, no per-instance clean-up of library layers, no object files | 2 to 3 needed | `[HYPOTHESIS]`, spike K5 and lane P8 |
 | Compile equal bodies once (§15.4) | 1.05 to 1.2 | 7 to 20% of the IR that is left equals other code `[OBSERVED]`, K2. Where we measured it, LLVM's saving in CPU time was a little over half of the share of IR. |
@@ -1506,7 +1506,7 @@ Local names become ordinals, and each callee, vtable and constant is replaced by
 
 The rule is sound because the code generator sees nothing except the body that was compared. Rust does not promise distinct addresses for distinct functions, so merging is allowed. Debug information for a merged instance names the first instance unless full debug names are requested (`OQ-08`).
 
-**What this replaced.** An earlier version of the plan recorded every question that lowering asks about a type parameter. A second instance with equal answers would then have reused the first result without being lowered at all. K2 bounded what that can save (§26.3): 5 to 10% of the code in release builds, about the 10% at which R-04 wanted it dropped, and 10 to 17% in dev builds. Comparing finished bodies finds every one of these cases, and equal bodies of *different* generic functions as well, with far less machinery. It gives up one thing, the time to lower the second instance. `SNW.05` measures that time. If it is large, recording answers can be added in front.
+**What this replaced.** An earlier version of the plan recorded every question that lowering asks about a type parameter. A second instance with equal answers would then have reused the first result without being lowered at all. K2 bounded what that can save (§26.3): 5 to 16% of the code in release builds and 10 to 17% in dev builds. R-04 wanted it dropped under 10%, and three of ten builds are above that by more than a point. Comparing finished bodies finds every one of these cases, and equal bodies of *different* generic functions as well, with far less machinery. It gives up one thing, the time to lower the second instance. `SNW.05` measures that time. If it is large, recording answers can be added in front.
 
 `rustc` tried to predict such cases by static analysis (polymorphization). That never became the default and was later removed `[REPORTED]`.
 
@@ -1551,11 +1551,13 @@ About 120 operations, in families. The list is closed. Adding one means adding i
 
 The standard library reaches the compiler through intrinsics and `#[lang]` items. `library/core/src/intrinsics/mod.rs` alone declares 146 public intrinsic functions at the pinned commit, by a plain text count `[OBSERVED]`, and SIMD and platform intrinsics come on top. Many have a fallback body in Rust, which we compile until a direct lowering exists. The rest must be implemented in the interpreter and both generators. `SNW.06` keeps a generated table with one row per intrinsic and its status in each. If emitted code needs an intrinsic without a lowering, the build goes to R0, and the summary names the intrinsic and the crate.
 
-### 15.9 One body for many layouts: dropped
+### 15.9 A second way to share: one body for many layouts
 
-Merging equal bodies still leaves separate copies of `RawVec::grow_amortized` for element sizes 1, 2, 4, 8, 16 and 24. Such a function spends its time in the allocator or in `memcpy`, and nobody would notice an extra argument. The plan was to emit *one* body for it, with a small descriptor that holds size, alignment and drop function. Swift compiles unspecialized generics in this way.
+Merging equal bodies still leaves separate copies of `RawVec::grow_amortized` for element sizes 1, 2, 4, 8, 16 and 24. Such a function spends its time in the allocator or in `memcpy`, and nobody would notice an extra argument. For generic functions that are cold, or in the dev profile, Sinew can emit *one* body that takes a small static descriptor with size, alignment and drop function. Swift compiles unspecialized generics in this way. A value of type `T` travels in different registers depending on `T`, so the shared body takes such values by address, and callers go through a small adapter.
 
-The condition for dropping it was fixed before anything was measured: under 15% of instance work on corpus L. K2 gives an upper bound by counting all instances of one generic function as one body if they call the same generic functions and differ only in sizes, constants and drop code. For nushell the bound is 11.8% of the code in a release build and 12.4% in a dev build, on top of §15.4. The real saving would be smaller, because values of type `T` travel in different registers and callers would need adapters. So `SNW.07` is dropped. The generated code of asupersync, the other project of corpus L, is not counted yet. If its bound is above 15%, the task comes back. Reopen it if a profile of frc shows more than 15% of code generation in cold functions of this kind.
+The choice is made per generic function from its body, never per call, so it does not depend on the program. It applies when all uses of the type parameter are size, alignment, drop, move and pointer arithmetic.
+
+**K2 leaves this undecided.** The limit was fixed in advance: under 15% of instance work on corpus L, the idea is dropped. K2 gives an upper bound by counting all instances of one generic function as one body if they call the same generic functions and differ only in sizes, constants and drop code. On top of §15.4, that is 11.8% of nushell's code in a release build and 12.4% in a dev build, but 17.4% of asupersync's. The adapters reduce the real saving. So `SNW.07` stays, comes after §15.4, and measures again. Kill: under 15% less instance work on corpus L, or more than 1% run-time loss on lane P8.
 
 ### 15.10 What this section does not claim
 
@@ -1571,6 +1573,7 @@ K2 weighs code by the number of IR instructions, and that is not time. In the se
 | **SNW.04** (G2) Optimization of generic bodies | Passes that hold for all type arguments: inlining of small generic callees, copy and reference elimination, constant folding, removal of unreachable cleanup when it does not depend on types. | Instantiated bodies are at least 30% smaller by instruction count than without the passes on corpus M, or the bet is recorded as failed. | Per-instance clean-up only. |
 | **SNW.05** (G3) Equal bodies are compiled once | Reduction of types to what code depends on, a canonical form and hash of lowered bodies, classes built from the leaves upwards, one compilation per class, names and debug information for merged code. | In verify mode, every merged instance is compiled anyway and compared byte for byte, relocations included. | Exact duplicates only. |
 | **SNW.06** (G1) Intrinsics and language items | A table generated from the pinned `library/core`, with one row per intrinsic and language item and its state in the interpreter, Reflex and Brawn. Lowerings for all that std and the corpora use. | An intrinsic without a row fails the check. The table is regenerated at each pin move. | The fallback body where std has one, else R0. |
+| **SNW.07** (G3) One body for many layouts | Descriptor with size, alignment and drop function, a per-function decision from its body, adapters for by-value arguments. | The decision depends only on the generic body, so it is the same in every program. | One copy per type. |
 | **SNW.08** (G2) Required instances and errors after instantiation | Roots per crate as in rustc's collector, mentioned items, evaluation of required constants for instances that are not emitted, size and recursion limits. | Negative: an uncalled public dependency function that instantiates a failing `const { assert!(..) }` fails `frc build` and passes `frc check`, as with Cargo. | Igor's verdict from a full `rustc` build. |
 
 ---
@@ -2398,6 +2401,7 @@ The threshold of 5% of bodies holds everywhere. Flagged bodies are longer than o
 | eza, release | 27,487 | 1.17 M | 15.5% | 6.0% | 18.9% | 24.2% |
 | just, release | 46,386 | 2.48 M | 22.2% | 10.2% | 11.9% | 28.3% |
 | nushell, release | 507,405 | 22.59 M | 25.9% | 7.8% | 12.1% | 23.9% |
+| asupersync, release | 252,311 | 12.80 M | 1.8% | 15.5% | 19.8% | 37.2% |
 | ripgrep, dev | 31,785 | 0.75 M | 8.2% | 10.0% | 12.9% | 26.4% |
 | just, dev | 61,915 | 1.69 M | 7.6% | 17.1% | 19.8% | 35.5% |
 | nushell, dev | 614,049 | 16.10 M | 9.4% | 12.9% | 18.2% | 30.6% |
@@ -2406,7 +2410,7 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 
 *What the counts are worth.* Tokens and instructions are not CPU time. In seven crates we removed the repeats that lie within the crate and measured the instructions that LLVM retired. It saved between 0.3 and 1.0 times the share of IR that was gone, 0.58 on average. The front-end shares have no such check yet. `CTX.15` makes it.
 
-*What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts is dropped (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
+*What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts comes second and has to prove itself (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
 
 ### 26.4 Tasks
 
@@ -2503,6 +2507,7 @@ Leaving out the members of call cycles costs at most 2.3 points (just, dev).
 | SNW.04 | Optimization of generic bodies | SNW.03 | G2 | L |
 | SNW.05 | Equal bodies are compiled once | SNW.04, MRG.03, SNW.08 | G3 | L |
 | SNW.06 | Intrinsics and language items | SNW.01, CEV.01 | G1 | L |
+| SNW.07 | One body for many layouts | SNW.05, BAS.04 | G3 | M |
 | SNW.08 | Required instances and errors after instantiation | SNW.03, CEV.02, CLI.10 | G2 | M |
 | ISA.01 | Encoder tables for x86-64 and AArch64, checked by a disassembler | GOV.01 | G0 | L |
 | ISA.02 | Assemblers for asm!, global_asm! and naked functions | ISA.01 | G2 | L |
