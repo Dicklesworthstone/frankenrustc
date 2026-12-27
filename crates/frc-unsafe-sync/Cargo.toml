@@ -1,0 +1,29 @@
+[package]
+name = "frc-unsafe-sync"
+description = "Boundary crate: work-stealing deques, tasks that borrow from their caller, and a sleep that loses no wake-up"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Replaces atomics, locks and threads by loom's, for `--test loom` only.
+loom-tests = ["dep:loom"]
+
+[dependencies]
+loom = { version = "0.7", optional = true }
+
+[[test]]
+name = "loom"
+required-features = ["loom-tests"]
+
+# This is a boundary crate, so it does not inherit the workspace's `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
