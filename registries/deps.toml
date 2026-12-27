@@ -1,0 +1,54 @@
+# The crates from outside this workspace that frc's own manifests name (plan §25.3). Read by scripts/registry_check.py.
+#
+# `why` is the reason, `exit` is what would let us drop the crate. `tests_only` rows do not cover shipped code. What these
+# crates need in turn is listed in `indirect`, also what is there for other platforms only and never compiled. Tokio is
+# refused anywhere in the graph.
+
+indirect = [
+    "aead", "aes", "aes-gcm", "aho-corasick", "allocator-api2", "anyhow", "asupersync-macros", "autocfg", "base64",
+    "base64ct", "bincode-next", "bincode_derive-next", "bitflags", "block-buffer", "bumpalo", "bytes", "cfg-if",
+    "cfg_aliases", "chacha20", "chacha20poly1305", "cipher", "cmov", "concurrent-queue", "const-oid", "cpubits",
+    "cpufeatures", "crc32fast", "crossbeam-deque", "crossbeam-epoch", "crossbeam-queue", "crossbeam-utils",
+    "crypto-common", "ctr", "ctutils", "curve25519-dalek", "curve25519-dalek-derive", "data-encoding", "der", "digest",
+    "dispatch2", "ed25519", "ed25519-dalek", "either", "equivalent", "errno", "fastrand", "fiat-crypto", "foldhash",
+    "franken-decision", "franken-evidence", "franken-kernel", "futures-core", "futures-io", "futures-lite",
+    "futures-task", "futures-util", "generator", "generic-array", "getrandom", "ghash", "hashbrown", "hermit-abi",
+    "hex", "hmac", "hybrid-array", "inout", "itertools", "itoa", "js-sys", "lazy_static", "libc", "linux-raw-sys",
+    "lock_api", "log", "matchers", "memchr", "memoffset", "nix", "nkeys", "ntapi", "nu-ansi-term", "num-traits",
+    "objc2", "objc2-core-foundation", "objc2-encode", "objc2-foundation", "objc2-io-kit", "objc2-open-directory",
+    "once_cell", "parking", "parking_lot", "parking_lot_core", "pastey", "pem-rfc7468", "pin-project",
+    "pin-project-internal", "pin-project-lite", "pkcs8", "polling", "poly1305", "polyval", "portable-atomic",
+    "ppv-lite86", "proc-macro2", "prost", "prost-derive", "quote", "r-efi", "rand", "rand_chacha", "rand_core",
+    "rapidhash", "rayon-core", "redox_syscall", "regex-automata", "regex-syntax", "rmp", "rmp-serde", "rustc_version",
+    "rustix", "rustversion", "scoped-tls", "scopeguard", "semver", "serde", "serde_core", "serde_derive", "serde_json",
+    "sha1", "sharded-slab", "signal-hook", "signal-hook-registry", "signatory", "signature", "slab", "smallvec",
+    "socket2", "spki", "subtle", "syn", "sysinfo", "tempfile", "thiserror", "thiserror-impl", "thread_local", "tinyvec",
+    "tracing", "tracing-core", "tracing-log", "tracing-subscriber", "typenum", "unicode-ident", "unicode-normalization",
+    "universal-hash", "unty-next", "valuable", "version_check", "virtue-next", "wasi", "wasm-bindgen",
+    "wasm-bindgen-futures", "wasm-bindgen-macro", "wasm-bindgen-macro-support", "wasm-bindgen-shared", "web-sys",
+    "winapi", "winapi-i686-pc-windows-gnu", "winapi-x86_64-pc-windows-gnu", "windows", "windows-collections",
+    "windows-core", "windows-future", "windows-implement", "windows-interface", "windows-link", "windows-numerics",
+    "windows-result", "windows-strings", "windows-sys", "windows-threading", "xattr", "zerocopy", "zerocopy-derive",
+    "zeroize", "zeroize_derive", "zmij",
+]
+
+[[crate]]
+name = "asupersync"
+why = "Sessions, cancellation, child processes and the CPU scope that the compute lane runs in. The owner's rule is to use it wherever it is a logical choice (§25.7)."
+exit = "None planned. It belongs to the suite."
+
+[[crate]]
+name = "sha2"
+why = "macOS demands a SHA-256 of every page of a program. asupersync has the same version in its graph already."
+exit = "A kernel of our own in frc-unsafe-simd, if hashing shows on the critical chain."
+
+[[crate]]
+name = "loom"
+why = "Tries the interleavings of the deques and the sleep protocol. Only the feature `loom-tests` of frc-unsafe-sync turns it on."
+exit = "The deques move to asupersync (UCR-01)."
+
+[[crate]]
+name = "rayon"
+tests_only = true
+why = "The benchmark of the compute lane compares with it."
+exit = "The comparison is done and recorded."

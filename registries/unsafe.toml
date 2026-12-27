@@ -1,0 +1,25 @@
+# The crates that may contain unsafe code (plan §25.2). Read by scripts/registry_check.py.
+#
+# All other crates forbid it, and the compiler enforces that. A crate in this list explains every unsafe block next to the
+# block, and clippy enforces that. `why` says what safe Rust cannot do here. `substitute` is the safe code with the same
+# interface, for tests and as a fallback, or the reason why there is none.
+
+[[crate]]
+name = "frc-unsafe-sync"
+why = "Tasks borrow from their caller's stack and travel through lock-free deques as thin pointers. Threads fill one vector together."
+substitute = "The module `locked`, a deque behind a mutex. frc-spark uses it with the feature `locked-deque`."
+
+[[crate]]
+name = "frc-unsafe-sys"
+why = "System calls that the standard library does not offer, such as pinning a thread to a CPU."
+substitute = "None. The calls only make a build faster, so a caller can go on without them. The Linux half goes when asupersync publishes its own."
+
+[[crate]]
+name = "frc-unsafe-arena"
+why = "Values stay where they are while an arena grows, and other threads read them without a lock."
+substitute = "The module `plain`, with the same interface."
+
+[[crate]]
+name = "frc-unsafe-map"
+why = "Several threads fill one mapped file at once."
+substitute = "`FileExt::write_all_at` does the same work."
