@@ -209,7 +209,7 @@ bv --robot-triage                            # never run bare `bv`; it blocks
 
 - Titles carry the plan's task ID and gate, for example `CUS.01 G1 · ...`. The bead ID contains it too: `frc-cus-01-...`.
 - Labels: gate (`G1`), subsystem (`custody`), task (`CUS-01`), size (`size-L`), and `gate`, `spike` or `piece`. `br ready --label G0` lists the ready work of a gate.
-- Large tasks have child beads, their pieces (`CTX.06/2`). Work on the pieces. The parent holds the design text and is closed last. Pieces wait for the parent's blockers.
+- Large tasks have child beads, their pieces (`CTX.06/2`). Work on the pieces. The parent holds the design text and is closed last. A piece waits for its parent's blockers and for its own.
 - **One agent owns the graph's structure at a time.** Others change only status, assignee and comments on tasks they have claimed.
 - A task closes on evidence, not on belief. Do not close someone else's task.
 

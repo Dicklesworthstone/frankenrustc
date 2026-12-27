@@ -2418,7 +2418,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | MAR.04 | Build scripts: execution, directives, reuse | MAR.02, MRG.01 | G2 | M |
 | MAR.05 | Compile macros with Reflex, reachable part first | MAR.01, RFX.03, CLI.10 | G2 | M |
 | MAR.06 | Answer `$RUSTC` probes from build scripts | MAR.04, CLI.02 | G2 | M |
-| MAR.07 | Run C compilers beside the build instead of in front of it | MAR.04, SUT.03, CLI.02 | G3 | L |
+| MAR.07 | Run C compilers beside the build instead of in front of it | MAR.04, SUT.03 | G3 | L |
 | CTX.01 | Type tables and rustc's `Interner` interface | MEM.02, IGR.02, CTX.11, CTX.10, BAS.03 | G2 | L |
 | CTX.02 | Port of the shared trait solver | CTX.01, CTX.11, GOV.04 | G2 | L |
 | CTX.03 | Impl index, fast answers, shared answer cache | CTX.02, MRG.03, SPK.02 | G2 | L |
@@ -2426,13 +2426,13 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | CTX.05 | Coherence and well-formedness | CTX.03, CTX.04 | G2 | L |
 | CTX.06 | Body inference: expressions, coercion, operators, fallback | CTX.03, CTX.04, CTX.12, SCL.07 | G2 | L |
 | CTX.07 | Pattern checking and exhaustiveness | CTX.01 | G2 | M |
-| CTX.08 | Closures: kinds, signatures and precise captures | CTX.06, SNW.02 | G3 | L |
+| CTX.08 | Closures: kinds, signatures and precise captures | CTX.06 | G3 | L |
 | CTX.09 | Lint framework and the unused, dead-code and style lints | CTX.06, CTX.17 | G3 | L |
 | CTX.10 | Spike K7: check real bodies with a minimal front end | IGR.01, MEM.02, CTX.11 | G0 | L |
 | CTX.11 | Spike K6: replay real trait goals | IGR.01, MEM.02 | G0 | M |
 | CTX.12 | Method lookup and autoderef | CTX.03, CTX.04 | G2 | L |
 | CTX.13 | Remaining lints that are on by default | CTX.09 | G3 | L |
-| CTX.14 | Opaque types, coroutines and async | CTX.08, INQ.06 | G3 | L |
+| CTX.14 | Opaque types, coroutines and async | CTX.08 | G3 | L |
 | CTX.15 | The body task: from tokens to verdict, trace and generic body | CTX.06, CTX.07, CUS.02, CUS.05, CUS.06, CUS.07, SNW.02, MRG.03, SCL.05, SCL.06, SCL.08, CTX.05, CTX.18 | G2 | L |
 | CTX.17 | Privacy, stability and item-level passes | CTX.04 | G2 | M |
 | CTX.18 | Layout and argument conventions | CTX.01, CEV.02 | G2 | M |
@@ -2454,8 +2454,8 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | SNW.07 | One body for many layouts | SNW.04, BAS.04 | G3 | M |
 | SNW.08 | Required instances and errors after instantiation | SNW.03, CEV.02, CLI.10 | G2 | M |
 | ISA.01 | Encoder tables for x86-64 and AArch64, checked by a disassembler | GOV.01 | G0 | L |
-| ISA.02 | Assemblers for asm!, global_asm! and naked functions | ISA.01, CLI.02 | G2 | L |
-| ISA.03 | Tables for core::arch and portable SIMD | ISA.01, CLI.02 | G2 | L |
+| ISA.02 | Assemblers for asm!, global_asm! and naked functions | ISA.01 | G2 | L |
+| ISA.03 | Tables for core::arch and portable SIMD | ISA.01 | G2 | L |
 | RFX.01 | Spike K5: minimal emitter over real MIR | ISA.01, IGR.01 | G0 | M |
 | RFX.02 | Reflex: shared one-pass core and the x86-64 target | RFX.01, SNW.03 | G1 | L |
 | RFX.03 | Load code into the running process through frc-unsafe-exec | RFX.02, RFX.04 | G2 | M |
@@ -2469,14 +2469,14 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | BRN.07 | frc anneal: spend idle time on the hottest functions | BRN.08, MRG.04 | G5 | L |
 | BRN.08 | Vectorizer for counted loops and slice chains | BRN.04, ISA.03 | G4 | L |
 | BRN.09 | Pass driver: gates that prove themselves, budgets and fuel | SNW.01 | G3 | M |
-| BRN.10 | Removal of bounds, overflow and tag checks, with proofs | BRN.02, CLI.11 | G3 | L |
+| BRN.10 | Removal of bounds, overflow and tag checks, with proofs | BRN.02 | G3 | L |
 | BRN.11 | Closed-world facts for lto = "fat" | BRN.01, BRN.06 | G4 | M |
 | BRN.12 | Sampled profiles for inlining and layout | BRN.01, BRN.05, CLI.11 | G5 | M |
 | SUT.01 | Spike K4: lay out, write and sign 100 MB in parallel | SPK.01 | G0 | M |
 | SUT.02 | ELF executables for Linux | SUT.01, ISA.01 | G1 | L |
 | SUT.03 | Foreign objects, archives and shared libraries as input | SUT.02, SUT.06 | G1 | L |
-| SUT.04 | Patch the previous dev executable after an edit | SUT.02, SUT.06, MRG.03, CLI.02 | G3 | L |
-| SUT.05 | Shared and static libraries: cdylib and staticlib | SUT.03 | G3 | M |
+| SUT.04 | Patch the previous dev executable after an edit | SUT.02, SUT.06, MRG.03 | G3 | L |
+| SUT.05 | Shared and static libraries: cdylib and staticlib | SUT.03, CLI.02 | G3 | M |
 | SUT.06 | Mach-O executables for macOS, signed | SUT.01, ISA.01 | G1 | L |
 | SUT.07 | Decide when to use the system linker, and hand over cleanly | SUT.03 | G1 | M |
 | SUT.08 | Symbol names equal to rustc's | SUT.02, SUT.06, IGR.03 | G1 | S |
@@ -2489,7 +2489,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 | CLI.02 | `frc build` at R0 and R1, with a truthful summary | CLI.01, IGR.03, IGR.04, IGR.06, RFX.02, RFX.04, SUT.07, SUT.08, RTM.01, MRG.01, SPK.03, RTM.03 | G1 | L |
 | CLI.03 | `frc test` and `frc run` | CLI.02 | G2 | M |
 | CLI.04 | Drop-in mode: `RUSTC=frc-rustc` | CLI.10 | G2 | M |
-| CLI.05 | Diagnostics: short form at once, official text from Igor | CLI.10, IGR.06 | G2 | L |
+| CLI.05 | Diagnostics: short form at once, official text from Igor | CLI.02, CTX.06, IGR.06 | G2 | L |
 | CLI.06 | `frc watch` | CLI.03, SUT.04, MRG.08 | G3 | M |
 | CLI.07 | Cargo details: fingerprints, messages, environment | CLI.02, MAR.04 | G2 | M |
 | CLI.08 | Native unit graph for locked workspaces | CLI.01, CLI.07 | G3 | L |
@@ -2521,7 +2521,7 @@ K1 and K2 need only `rustc` and its exports, so they start first.
 - Every task names a check that a plausible wrong implementation would fail.
 - A task's tests use only what the task itself and the tasks before it provide. A check that needs a whole build belongs to a task that comes after the first whole build. Otherwise the task can never be closed honestly.
 - XL tasks are split before they start.
-- Tasks of size L are split into pieces of a few days each. The pieces are child beads in `.beads/` and are not listed here. A task is closed last, on its own acceptance list.
+- Tasks of size L are split into pieces of a few days each. The pieces are child beads in `.beads/` and are not listed here. A piece waits for its parent's dependencies. If only one piece needs more, for example a whole build, that dependency is on the piece, so the others can start early. A task is closed last, on its own acceptance list.
 - One agent owns the structure of the bead graph at any time.
 
 ---
