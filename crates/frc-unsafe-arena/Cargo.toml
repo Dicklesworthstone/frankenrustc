@@ -1,0 +1,25 @@
+[package]
+name = "frc-unsafe-arena"
+description = "Boundary crate: typed arenas that hand out 32-bit handles and never move a value"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+frc-unsafe-sys = { path = "../frc-unsafe-sys" }
+
+[[bench]]
+name = "arena"
+harness = false
+
+# This is a boundary crate, so it does not inherit the workspace's `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
