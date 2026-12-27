@@ -215,7 +215,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                         One::Abs => self.m.binary_constant(Op::And, a, sign - 1, bytes, false)?,
                         One::Ones => self.m.ones(a, bytes)?,
                         // These use the first register that the address may be in.
-                        _ if x.mem.base == first => return Err(Skip("an unusual operation on vectors behind a pointer")),
+                        _ if x.mem.base == first => {
+                            return Err(Skip("an unusual operation on vectors behind a pointer"));
+                        }
                         One::Leading => self.m.leading_zeros(a, bytes)?,
                         One::Trailing => self.m.trailing_zeros(a, bytes)?,
                         One::SwapBytes => self.m.swap_bytes(a, bytes)?,

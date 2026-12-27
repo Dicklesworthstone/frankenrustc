@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from attribute_work import Unit, activities, by_class, class_of, longest, package, stage_of  # noqa: E402
+from attribute_work import Unit, activities, by_class, class_of, longest, package, stage_of, without_threads  # noqa: E402
 
 
 class Chains(unittest.TestCase):
@@ -70,6 +70,10 @@ class Names(unittest.TestCase):
         self.assertEqual([stage_of(name, False) for name in ("other", "metadata", "bodies", "instances", "link")],
                          ["signatures", "outline", "check", "code", "code"])
         self.assertEqual(stage_of("instances", True), "check")
+
+    def test_threads_of_the_project(self):
+        self.assertEqual(without_threads(["a.rs", "-Z", "threads=4", "-Zthreads=8", "-Z", "no-codegen", "-O"]),
+                         ["a.rs", "-Z", "no-codegen", "-O"])
 
     def test_packages(self):
         self.assertEqual(package("registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5"), ("cfg-if", "1.0.5"))

@@ -110,11 +110,17 @@ impl Cursor<'_> {
             if self.rules.even_pairs {
                 self.ints = self.ints.next_multiple_of(2);
             }
-            if self.ints + 2 > self.rules.ints {
-                return Err("an integer of 128 bits as an argument on the stack");
-            }
-            for part in [0, 8] {
-                let spot = self.int();
+            // Both halves travel the same way.
+            let spots = if self.ints + 2 <= self.rules.ints {
+                [self.int(), self.int()]
+            } else {
+                if self.rules.even_pairs {
+                    self.ints = self.rules.ints;
+                }
+                let at = self.stack(16, 16);
+                [Spot::Stack(at), Spot::Stack(at + 8)]
+            };
+            for (part, spot) in [0, 8].into_iter().zip(spots) {
                 self.pieces.push(Piece { offset: offset + part, prim: Prim::WORD, spot });
             }
         } else {
@@ -131,6 +137,10 @@ impl Cursor<'_> {
             PassMode::Ignore => return Way::Ignore,
             PassMode::Direct { .. } | PassMode::Pair { .. } => match p.layout(pass.ty).map(|layout| layout.repr) {
                 Some(AbiRepr::Scalar { value }) => self.scalar(Prim::of(value.kind), 0),
+                // The receiver of a call through a vtable: only its first half travels.
+                Some(AbiRepr::Pair { a, .. }) if matches!(pass.mode, PassMode::Direct { .. }) => {
+                    self.scalar(Prim::of(a.kind), 0)
+                }
                 Some(AbiRepr::Pair { a, b, b_offset }) => {
                     self.scalar(Prim::of(a.kind), 0).and_then(|()| self.scalar(Prim::of(b.kind), b_offset as i32))
                 }

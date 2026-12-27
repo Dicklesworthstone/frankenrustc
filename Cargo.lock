@@ -9,3 +9,11 @@ version = "0.0.0"
 [[package]]
 name = "frc-isa"
 version = "0.0.0"
+
+[[package]]
+name = "frc-reflex"
+version = "0.0.0"
+dependencies = [
+ "frc-export",
+ "frc-isa",
+]

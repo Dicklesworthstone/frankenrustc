@@ -5,7 +5,7 @@
 use frc_export::*;
 
 use crate::lower::{At, Metadata, Source, Walk, negated};
-use crate::machine::{Atomic, Cond, Machine, Mem, Op, Result, Skip, Symbol};
+use crate::machine::{Atomic, Cond, FloatOp, Machine, Mem, Op, Result, Skip, Symbol};
 use crate::program::{Prim, PrimKind, Value};
 use crate::simd::{Lanes, unsigned};
 
@@ -14,6 +14,9 @@ macro_rules! known {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Known {
             Lanes(Lanes),
+            Float(FloatOp),
+            /// A function of the C library, for `f32` and `f64`.
+            Library([&'static str; 2]),
             $($variant),*
         }
 
@@ -21,7 +24,10 @@ macro_rules! known {
             pub fn named(name: &str) -> Option<Known> {
                 match name {
                     $($($name)|+ => Some(Known::$variant),)*
-                    _ => Lanes::named(name).map(Known::Lanes),
+                    _ => arithmetic(name)
+                        .map(Known::Float)
+                        .or_else(|| library(name).map(Known::Library))
+                        .or_else(|| Lanes::named(name).map(Known::Lanes)),
                 }
             }
         }
@@ -52,7 +58,7 @@ known! {
     Copy "copy",
     CopyNonOverlapping "copy_nonoverlapping",
     ExactDiv "exact_div",
-    Fabs "fabs" | "fabsf32" | "fabsf64",
+    Fabs "fabs",
     Fence "atomic_fence",
     FunnelLeft "unchecked_funnel_shl",
     FunnelRight "unchecked_funnel_shr",
@@ -71,7 +77,7 @@ known! {
     SaturatingSub "saturating_sub",
     Select "select_unpredictable",
     SizeOfVal "size_of_val",
-    Sqrt "sqrtf32" | "sqrtf64",
+    Sqrt "sqrt",
     StaticallyKnown "is_val_statically_known",
     Swap "typed_swap_nonoverlapping",
     SwapBytes "bswap",
@@ -81,6 +87,39 @@ known! {
     VtableAlign "vtable_align",
     VtableSize "vtable_size",
     WriteBytes "write_bytes" | "volatile_set_memory",
+}
+
+/// Arithmetic that may ignore some rules of floats, and does not here.
+fn arithmetic(name: &str) -> Option<FloatOp> {
+    match name.strip_suffix("_fast").or_else(|| name.strip_suffix("_algebraic"))? {
+        "fadd" => Some(FloatOp::Add),
+        "fsub" => Some(FloatOp::Sub),
+        "fmul" => Some(FloatOp::Mul),
+        "fdiv" => Some(FloatOp::Div),
+        _ => None,
+    }
+}
+
+fn library(name: &str) -> Option<[&'static str; 2]> {
+    Some(match name {
+        "ceil" => ["ceilf", "ceil"],
+        "cos" => ["cosf", "cos"],
+        "exp" => ["expf", "exp"],
+        "exp2" => ["exp2f", "exp2"],
+        "floor" => ["floorf", "floor"],
+        "fma" => ["fmaf", "fma"],
+        "frem_fast" | "frem_algebraic" => ["fmodf", "fmod"],
+        "log" => ["logf", "log"],
+        "log10" => ["log10f", "log10"],
+        "log2" => ["log2f", "log2"],
+        "powf" => ["powf", "pow"],
+        "powi" => ["__powisf2", "__powidf2"],
+        "round" => ["roundf", "round"],
+        "round_ties_even" => ["rintf", "rint"],
+        "sin" => ["sinf", "sin"],
+        "trunc" => ["truncf", "trunc"],
+        _ => return None,
+    })
 }
 
 const COUNT: Skip = Skip("an intrinsic with other arguments than expected");
@@ -128,6 +167,30 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         let word = Value::One(Prim::WORD);
         match (known, args) {
             (Known::Lanes(op), _) => self.lanes(op, args, result),
+            (Known::Float(op), [left, right]) => {
+                let (_, class) = self.operand(left, M::A)?;
+                self.operand(right, M::B)?;
+                let Value::One(prim @ Prim { bytes: 4 | 8, .. }) = class.value else {
+                    return Err(Skip("a float of 16 or 128 bits"));
+                };
+                self.m.float(op, M::A.floats[0], M::B.floats[0], prim.bytes)?;
+                self.store(result, class.value)
+            }
+            (Known::Library(names), _) => {
+                let (mut ints, mut floats) = (0, 0);
+                for operand in args {
+                    let (source, ty) = self.source(operand, M::FROM)?;
+                    let Value::One(prim @ Prim { bytes: 4 | 8, .. }) = self.class(ty)?.value else {
+                        return Err(Skip("a float of 16 or 128 bits"));
+                    };
+                    self.load_part(&source, 0, prim, M::ARGS[ints], M::FLOAT_ARGS[floats])?;
+                    if prim.float() { floats += 1 } else { ints += 1 }
+                }
+                let value = self.of(inst).and_then(|of| self.class(of))?.value;
+                let Value::One(prim) = value else { return Err(COUNT) };
+                self.m.call(Symbol::Runtime(names[usize::from(prim.bytes == 8)]), None)?;
+                self.store(result, value)
+            }
             (Known::Nothing, _) => Ok(()),
             (Known::Abort, _) => self.m.trap(),
             (Known::Fence, _) => self.m.fence(),
@@ -153,7 +216,8 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             (Known::AssertValid, _) => {
                 let layout = self.of(inst).and_then(|of| self.layout(of))?;
                 // A range that wraps around contains zero.
-                let zero_fits = |scalar: &Scalar| scalar.valid.is_none_or(|valid| valid.start == 0 || valid.start > valid.end);
+                let zero_fits =
+                    |scalar: &Scalar| scalar.valid.is_none_or(|valid| valid.start == 0 || valid.start > valid.end);
                 let valid = !layout.uninhabited
                     && match &layout.repr {
                         _ if self.asks_only_for_a_value(inst) => true,
@@ -232,13 +296,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             }
             (Known::CallerLocation, _) => {
                 match (span, self.location) {
-                    (Some(span), _) => self.load_part(
-                        &Source::Address(Symbol::Caller(span)),
-                        0,
-                        Prim::WORD,
-                        a,
-                        M::A.floats[0],
-                    )?,
+                    (Some(span), _) => {
+                        self.load_part(&Source::Address(Symbol::Caller(span)), 0, Prim::WORD, a, M::A.floats[0])?
+                    }
                     (None, Some(own)) => self.m.load(a, own, 8, false)?,
                     (None, None) => return Err(Skip("a call from nowhere")),
                 }

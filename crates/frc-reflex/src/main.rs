@@ -69,7 +69,7 @@ fn write_object(file: &str, out: &str) -> Outcome {
     let p = open(file, &bytes)?;
     let text = text_of(&p)?;
     let extra = extra(&p, &mut X64::default()).map_err(|why| why.0.to_string())?;
-    let object = object::write(&p, target(&p)?, &text, &extra);
+    let object = object::write(&p, target(&p)?, &text, &extra).map_err(|why| why.to_string())?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why.0);

@@ -98,6 +98,17 @@ def nanoseconds(duration):
     return duration["secs"] * 10**9 + duration["nanos"]
 
 
+def without_threads(args):
+    """The arguments without `-Zthreads`, which a project may set for itself and which rustc refuses beside `--jobs-frontend`."""
+    kept = []
+    for arg in args:
+        if kept and kept[-1] == "-Z" and arg.startswith("threads="):
+            kept.pop()
+        elif not arg.startswith("-Zthreads="):
+            kept.append(arg)
+    return kept
+
+
 def compile_one(rustc, args, folder):
     """The wrapper: compiles as asked, and leaves one record."""
     if flag(args, "--crate-name") in (None, "___"):  # a question from cargo, not a compilation
@@ -105,7 +116,7 @@ def compile_one(rustc, args, folder):
     with tempfile.TemporaryDirectory(dir=folder) as profiles:
         start = time.time()
         # cargo passes its jobserver as open descriptors, see rustc_meter.py.
-        child = subprocess.Popen([rustc, *args, "-Zunstable-options", "--jobs-frontend=1", "--jobs-backend=1", "-Zself-profile=" + profiles,
+        child = subprocess.Popen([rustc, *without_threads(args), "-Zunstable-options", "--jobs-frontend=1", "--jobs-backend=1", "-Zself-profile=" + profiles,
                                   "-Zself-profile-events=default"], close_fds=False)
         _, status, usage = os.wait4(child.pid, 0)
         seconds, code = time.time() - start, os.waitstatus_to_exitcode(status)

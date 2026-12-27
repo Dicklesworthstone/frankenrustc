@@ -38,6 +38,8 @@ pub struct At<R> {
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'p, R> {
     At(Mem<R>),
+    /// A value of unknown size, which travels as its address and the metadata in this register.
+    Unsized(Mem<R>, R),
     /// A constant that is not in memory, and how far into it the operand starts.
     Const(&'p ConstValue, i32),
     Number(u64),
@@ -49,7 +51,11 @@ pub enum Source<'p, R> {
 pub enum Arg<'p> {
     Operand(&'p Operand),
     /// One field of a tuple whose fields travel on their own.
-    Field { of: &'p Operand, offset: i32, ty: TyId },
+    Field {
+        of: &'p Operand,
+        offset: i32,
+        ty: TyId,
+    },
     /// Where the call is, for functions that report their caller.
     Location,
 }
@@ -107,18 +113,8 @@ pub fn function<'p, M: Machine>(
     }
     m.start(body.blocks.len());
     let abi = instance.abi.ok_or(Skip("no calling convention"))?;
-    let mut walk = Walk {
-        p,
-        m,
-        conventions,
-        instance,
-        body,
-        filled,
-        buffers,
-        location: None,
-        tested: None,
-        condition: None,
-    };
+    let mut walk =
+        Walk { p, m, conventions, instance, body, filled, buffers, location: None, tested: None, condition: None };
     walk.frame(&conventions[abi.index()])?;
     walk.blocks()?;
     walk.cold()?;
@@ -158,7 +154,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
     fn field_offset(&self, ty: TyId, variant: Option<u32>, index: u32) -> Result<u64> {
         let layout = self.layout(ty)?;
         let fields = match (&layout.variants, variant, &layout.shape) {
-            (Variants::Many { all, .. }, Some(variant), _) => &all.get(variant as usize).ok_or(Skip("no variant"))?.fields,
+            (Variants::Many { all, .. }, Some(variant), _) => {
+                &all.get(variant as usize).ok_or(Skip("no variant"))?.fields
+            }
             (Variants::None, Some(_), _) => return Ok(0),
             (Variants::One { index }, Some(variant), _) if *index != variant => return Ok(0),
             (_, _, Shape::Struct { fields }) => fields,
@@ -425,12 +423,10 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
     /// The value of an operand that decides a branch, if the compiler knows it.
     fn known(&self, operand: &Operand) -> Option<u128> {
         match operand {
-            Operand::Const { value } => {
-                match self.p.consts[self.filled.consts.get(value.index())?.index()].value {
-                    ConstValue::Bits { bits, .. } => Some(bits),
-                    _ => None,
-                }
-            }
+            Operand::Const { value } => match self.p.consts[self.filled.consts.get(value.index())?.index()].value {
+                ConstValue::Bits { bits, .. } => Some(bits),
+                _ => None,
+            },
             Operand::Check { which } => Some(self.check(*which).into()),
             _ => None,
         }
@@ -469,6 +465,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 | TerminatorKind::Assert { to, .. }
                 | TerminatorKind::FalseEdge { real: to, .. }
                 | TerminatorKind::FalseUnwind { real: to, .. } => work.push(to.0),
+                TerminatorKind::Asm { targets, .. } => work.extend(targets.iter().map(|to| to.0)),
                 _ => {}
             }
         }
@@ -512,8 +509,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         })?;
         let StatementKind::Assign { to, value: Rvalue::Binary { op, .. } } = last else { return None };
         let checked = matches!(op, Binary::AddWithOverflow | Binary::SubWithOverflow | Binary::MulWithOverflow);
-        let compared =
-            matches!(op, Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge);
+        let compared = matches!(op, Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge);
         let fits = if place.projection.is_empty() { compared } else { checked };
         (fits && to.local == place.local && to.projection.is_empty()).then_some(to.local)
     }
@@ -563,7 +559,28 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 self.go(*to, next)
             }
             TerminatorKind::TailCall { .. } => Err(Skip("a tail call")),
-            TerminatorKind::Asm { .. } => Err(Skip("inline assembly")),
+            TerminatorKind::Asm { template, operands, targets, .. } => {
+                // Without instructions it only hides values from the optimizer.
+                let texts = template.iter().map(|piece| match piece {
+                    AsmPiece::Text { text } => self.p.str(*text),
+                    AsmPiece::Operand { .. } => "operand",
+                });
+                let ([to], true) = (&targets[..], only_comments(&texts.collect::<String>())) else {
+                    return Err(Skip("inline assembly"));
+                };
+                for operand in operands {
+                    match operand {
+                        AsmOperand::In { .. } | AsmOperand::Out { place: None, .. } => {}
+                        AsmOperand::InOut { place: None, .. } => {}
+                        AsmOperand::InOut { value, place: Some(place), .. } => {
+                            let to = self.place(place, M::TO)?;
+                            self.put(to, value)?;
+                        }
+                        _ => return Err(Skip("inline assembly")),
+                    }
+                }
+                self.go(*to, next)
+            }
             TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => Err(Skip("a coroutine in early form")),
         }
     }
@@ -584,9 +601,6 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         }
         let (source, ty) = self.source(on, M::FROM)?;
         let Value::One(prim) = self.class(ty)?.value else { return Err(Skip("a switch on something else")) };
-        if prim.bytes > 8 {
-            return Err(Skip("a switch on 128 bits"));
-        }
         let live = |walk: &Self, to: &Block| walk.buffers.live[to.index()];
         let last = targets.len() - 1;
         // If every value is listed, the last test decides nothing.
@@ -606,6 +620,12 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 return self.go(*to, next);
             }
             match source {
+                _ if prim.bytes == 16 => {
+                    self.load_value(&source, Value::One(prim), M::A)?;
+                    self.m.constant(M::B.ints[0], *value as u64)?;
+                    self.m.constant(M::B.ints[1], (value >> 64) as u64)?;
+                    self.m.wide_compare(Cond::Eq, M::A.ints, M::B.ints)?;
+                }
                 Source::At(mem) if arms == 1 => self.m.compare_memory(mem, *value as u64, prim.bytes)?,
                 _ => {
                     if !loaded {
@@ -866,6 +886,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                     self.m.load(int, at, prim.bytes, prim.signed())
                 };
             }
+            Source::Unsized(mem, metadata) => {
+                return if offset == 0 { self.m.address(int, *mem) } else { self.m.copy(int, *metadata) };
+            }
             Source::Number(number) => *number,
             Source::Address(symbol) => return self.m.symbol(int, *symbol, 0, Distance::Here),
             Source::Const(value, base) => match (value, offset + base) {
@@ -1123,9 +1146,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         let prim = tag_prim(tag);
         let to = at.mem.plus(*tag_offset as i64)?;
         let value = match encoding {
-            TagEncoding::Direct => {
-                all.get(variant as usize).and_then(|one| one.discriminant).unwrap_or(variant.into())
-            }
+            TagEncoding::Direct => all.get(variant as usize).and_then(|one| one.discriminant).unwrap_or(variant.into()),
             TagEncoding::Niche { untagged, .. } if *untagged == variant => return Ok(()),
             TagEncoding::Niche { first, start, .. } => start.wrapping_add(u128::from(variant.wrapping_sub(*first))),
         };
@@ -1149,10 +1170,22 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                     // No discriminant needs more than the low half, except in enums of an unstable kind.
                     return self.m.load(result, from, prim.bytes.min(8), prim.signed());
                 };
-                if prim.bytes > 8 {
-                    return Err(Skip("a niche of 128 bits"));
-                }
                 let (untagged, first, count) = (u64::from(*untagged), u64::from(*first), u64::from(last - first));
+                let other = M::B.ints[0];
+                if prim.bytes > 8 {
+                    self.load_value(&Source::At(from), Value::One(prim), M::A)?;
+                    self.m.constant(other, *start as u64)?;
+                    self.m.constant(M::B.ints[1], (start >> 64) as u64)?;
+                    self.m.wide(Op::Sub, M::A.ints, M::B.ints, false)?;
+                    // Beyond 64 bits it is certainly no number of a variant.
+                    self.m.constant(other, u64::MAX)?;
+                    self.m.compare_constant(M::A.ints[1], 0, 8)?;
+                    self.m.select(result, Cond::Eq, result, other)?;
+                    self.m.compare_constant(result, count, 8)?;
+                    self.m.constant(other, untagged)?;
+                    self.m.address(result, Mem { base: result, offset: first as i32 })?;
+                    return self.m.select(result, Cond::BelowEq, result, other);
+                }
                 let start = *start as u64;
                 if count == 0 && first <= 1 && untagged <= 1 {
                     // Such as `Option<&T>`.
@@ -1163,7 +1196,6 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 if start != 0 {
                     self.m.binary_constant(Op::Sub, result, start, prim.bytes, false)?;
                 }
-                let other = M::B.ints[0];
                 if start != 0 && prim.bytes < 8 {
                     self.m.extend(result, prim.bytes, false)?;
                 }
@@ -1177,14 +1209,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         }
     }
 
-    fn cast(
-        &mut self,
-        to: &'p Place,
-        kind: Cast,
-        value: &'p Operand,
-        ty: TySlot,
-        link: Option<LinkSlot>,
-    ) -> Result {
+    fn cast(&mut self, to: &'p Place, kind: Cast, value: &'p Operand, ty: TySlot, link: Option<LinkSlot>) -> Result {
         let target = self.class(self.slot_ty(ty))?;
         let link = link.map(|link| &self.filled.links[link.index()]);
         match kind {
@@ -1242,7 +1267,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 };
                 let (int, float) = (M::A.ints[0], M::A.floats[0]);
                 match kind {
-                    _ if from.float() && !matches!(from.bytes, 4 | 8) || into.float() && !matches!(into.bytes, 4 | 8) => {
+                    _ if from.float() && !matches!(from.bytes, 4 | 8)
+                        || into.float() && !matches!(into.bytes, 4 | 8) =>
+                    {
                         return Err(Skip("a float of 16 or 128 bits"));
                     }
                     Cast::FloatToInt if into.bytes == 16 => {
@@ -1652,13 +1679,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
     }
 
     /// Calls the Rust function that stands behind an intrinsic.
-    pub fn behind(
-        &mut self,
-        inst: InstId,
-        args: &'p [Operand],
-        result: &'p Place,
-        span: Option<SpanId>,
-    ) -> Result {
+    pub fn behind(&mut self, inst: InstId, args: &'p [Operand], result: &'p Place, span: Option<SpanId>) -> Result {
         let behind = self.p.instances[inst.index()].behind.ok_or(Skip("an intrinsic without code here"))?;
         let all = self.arguments(Target::Instance(behind), args)?;
         self.call_function(Target::Instance(behind), &all, Some(result), span)
@@ -1713,6 +1734,14 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         registers: [M::Reg; 2],
     ) -> Result<(Source<'p, M::Reg>, Option<TyId>)> {
         match arg {
+            Arg::Operand(Operand::Copy { place } | Operand::Move { place }) => {
+                let at = self.place(place, registers)?;
+                let source = match at.metadata {
+                    Metadata::None => Source::At(at.mem),
+                    Metadata::Register => Source::Unsized(at.mem, registers[1]),
+                };
+                Ok((source, Some(at.ty)))
+            }
             Arg::Operand(operand) => self.source(operand, registers).map(|(source, ty)| (source, Some(ty))),
             Arg::Field { of, offset, ty } => {
                 let source = match self.source(of, registers)?.0 {
@@ -1933,6 +1962,26 @@ fn tag_prim(tag: &Scalar) -> Prim {
         ScalarKind::Bool => Prim::BOOL,
         ScalarKind::Pointer { .. } => Prim::WORD,
         ScalarKind::Float { bytes } => Prim { bytes: bytes as u8, kind: PrimKind::Unsigned },
+    }
+}
+
+/// Whether a piece of assembly has no instructions, only space and comments such as `/* {0} */`.
+fn only_comments(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start();
+        let Some(comment) = text.strip_prefix("/*") else { return text.is_empty() };
+        let Some((_, rest)) = comment.split_once("*/") else { return false };
+        text = rest;
+    }
+}
+
+#[test]
+fn comments_are_no_instructions() {
+    for text in ["", " \n", "/* operand */", "/* a */ /* b\n */\n"] {
+        assert!(only_comments(text), "{text}");
+    }
+    for text in ["nop", "/* a */ nop", "/* a", "/ * a */", "/* a */ operand"] {
+        assert!(!only_comments(text), "{text}");
     }
 }
 

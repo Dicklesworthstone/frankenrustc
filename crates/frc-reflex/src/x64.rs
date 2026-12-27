@@ -630,19 +630,11 @@ impl Machine for X64 {
         let ([low, high], [other_low, other_high]) = (to, by);
         let c = &mut self.code;
         ok(match op {
-            Op::Add => {
-                isa::add_r64_r64(c, low, other_low).and_then(|()| isa::adc_r64_r64(c, high, other_high))
-            }
-            Op::Sub => {
-                isa::sub_r64_r64(c, low, other_low).and_then(|()| isa::sbb_r64_r64(c, high, other_high))
-            }
-            Op::And => {
-                isa::and_r64_r64(c, low, other_low).and_then(|()| isa::and_r64_r64(c, high, other_high))
-            }
+            Op::Add => isa::add_r64_r64(c, low, other_low).and_then(|()| isa::adc_r64_r64(c, high, other_high)),
+            Op::Sub => isa::sub_r64_r64(c, low, other_low).and_then(|()| isa::sbb_r64_r64(c, high, other_high)),
+            Op::And => isa::and_r64_r64(c, low, other_low).and_then(|()| isa::and_r64_r64(c, high, other_high)),
             Op::Or => isa::or_r64_r64(c, low, other_low).and_then(|()| isa::or_r64_r64(c, high, other_high)),
-            Op::Xor => {
-                isa::xor_r64_r64(c, low, other_low).and_then(|()| isa::xor_r64_r64(c, high, other_high))
-            }
+            Op::Xor => isa::xor_r64_r64(c, low, other_low).and_then(|()| isa::xor_r64_r64(c, high, other_high)),
             _ if to != [Gpr::RAX, Gpr::RDX] || other_low != Gpr::RCX => {
                 return Err(Skip("128 bits in other registers"));
             }
@@ -881,7 +873,9 @@ impl Machine for X64 {
             self.compare_floats(from, limit, float)?;
             ok(isa::cmovcc_r64_r64(&mut self.code, Cc::AE, to, other))?;
         }
-        let (low, high) = if signed { (-2f64.powi(bits as i32 - 1), 2f64.powi(bits as i32 - 1)) } else {
+        let (low, high) = if signed {
+            (-2f64.powi(bits as i32 - 1), 2f64.powi(bits as i32 - 1))
+        } else {
             (0.0, 2f64.powi(bits as i32))
         };
         let least = if signed { (-1i64 << (bits - 1)) as u64 } else { 0 };

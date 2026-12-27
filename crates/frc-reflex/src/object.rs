@@ -77,13 +77,18 @@ struct Section {
     relocations: Vec<(u64, u32, u32, i64)>,
 }
 
+const LOCAL: u8 = 0;
+const GLOBAL: u8 = 1;
+const WEAK: u8 = 2;
+
 #[derive(Default)]
 struct Name {
     name: String,
     /// The section and place where it is defined, if here.
     at: Option<(u16, u64)>,
     size: u64,
-    global: bool,
+    binding: u8,
+    visibility: u8,
     function: bool,
     thread_local: bool,
 }
@@ -116,7 +121,7 @@ impl<'p> Writer<'p> {
             return *found;
         }
         let id = self.names.len() as u32;
-        let mut new = Name { global: true, ..Name::default() };
+        let mut new = Name { binding: GLOBAL, ..Name::default() };
         match symbol {
             Symbol::Function(inst) => {
                 new.name = self.p.instances[inst.index()].symbol.map_or("", |name| self.p.str(name)).to_string();
@@ -130,7 +135,7 @@ impl<'p> Writer<'p> {
             Symbol::Named(name) => new.name = self.p.str(name).to_string(),
             Symbol::Runtime(name) => new.name = name.to_string(),
             Symbol::Memory(_) | Symbol::Caller(_) => {
-                new.global = false;
+                new.binding = LOCAL;
                 self.waiting.push((symbol, id));
             }
         }
@@ -217,6 +222,38 @@ impl<'p> Writer<'p> {
         self.define(id, section, start as u64, *size);
     }
 
+    /// Who sees the functions and statics that are defined here, as rustc decided it. Every crate has its own copy of a
+    /// small function under the same name, so most of them stay private.
+    fn bind(&mut self) -> Result<(), Fault> {
+        for unit in self.p.export.table::<Unit>().iter() {
+            for one in unit?.items {
+                let symbol = match one.item {
+                    Item::Fn { inst } => Symbol::Function(inst),
+                    Item::Static { def } => Symbol::Static(def),
+                    Item::Asm { .. } => continue,
+                };
+                let Some(id) = self.symbols.get(&symbol) else { continue };
+                let name = &mut self.names[*id as usize];
+                if name.at.is_none() {
+                    continue; // it was left out
+                }
+                name.binding = match one.linkage {
+                    Linkage::External | Linkage::AvailableExternally => GLOBAL,
+                    Linkage::LinkOnceAny | Linkage::LinkOnceOdr => WEAK,
+                    Linkage::WeakAny | Linkage::WeakOdr | Linkage::ExternalWeak => WEAK,
+                    Linkage::Internal => LOCAL,
+                };
+                name.visibility = match one.visibility {
+                    _ if name.binding == LOCAL => 0,
+                    Visibility::Default => 0,
+                    Visibility::Hidden => 2,
+                    Visibility::Protected => 3,
+                };
+            }
+        }
+        Ok(())
+    }
+
     /// Gives every constant a place that something points to.
     fn constants(&mut self) {
         while let Some((symbol, id)) = self.waiting.pop() {
@@ -248,7 +285,7 @@ pub struct Extra {
 }
 
 /// Writes a relocatable object file.
-pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra]) -> Vec<u8> {
+pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra]) -> Result<Vec<u8>, Fault> {
     let (sections, by_name, names) = (Vec::new(), HashMap::new(), Vec::new());
     let mut w = Writer { p, target, sections, by_name, names, symbols: HashMap::new(), waiting: Vec::new() };
     let code = w.section(".text", ALLOC | EXECUTE);
@@ -271,9 +308,9 @@ pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra
             name: one.symbol.clone(),
             at: Some((code, start as u64)),
             size: one.code.len() as u64,
-            global: true,
+            binding: GLOBAL,
             function: true,
-            thread_local: false,
+            ..Name::default()
         });
         for relocation in &one.relocations {
             let id = w.symbol(relocation.to);
@@ -283,9 +320,10 @@ pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra
     }
     w.statics();
     w.constants();
+    w.bind()?;
     // Says that the stack needs no permission to execute.
     w.section(".note.GNU-stack", 0);
-    file(&w)
+    Ok(file(&w))
 }
 
 /// A table of strings, each with a zero at its end.
@@ -332,7 +370,7 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
     }
     // Local symbols come first, so all symbols get new numbers.
     let mut order: Vec<usize> = (0..w.names.len()).collect();
-    order.sort_by_key(|id| w.names[*id].global);
+    order.sort_by_key(|id| w.names[*id].binding != LOCAL);
     let mut place = vec![0u32; w.names.len()];
     let mut symbols = vec![0u8; 24];
     for (position, id) in (1..).zip(order) {
@@ -346,12 +384,12 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
         };
         let (section, value) = name.at.map_or((0, 0), |(section, at)| (section + 1, at));
         symbols.extend(strings.add(&name.name).to_le_bytes());
-        symbols.extend([u8::from(name.global) << 4 | kind, 0]);
+        symbols.extend([name.binding << 4 | kind, name.visibility]);
         symbols.extend(section.to_le_bytes());
         symbols.extend(value.to_le_bytes());
         symbols.extend(name.size.to_le_bytes());
     }
-    let locals = 1 + w.names.iter().filter(|name| !name.global).count() as u32;
+    let locals = 1 + w.names.iter().filter(|name| name.binding == LOCAL).count() as u32;
     let tables = w.sections.iter().filter(|section| !section.relocations.is_empty()).count();
     let table = (1 + w.sections.len() + tables) as u32;
     for (index, section) in (1..).zip(&w.sections).filter(|(_, section)| !section.relocations.is_empty()) {
@@ -363,7 +401,8 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
         }
         let name = titles.add(&format!(".rela{}", section.name));
         // The flag says that `info` names a section.
-        let header = Header { name, kind: RELA, flags: 0x40, link: table, info: index, align: 8, each: 24, ..Header::default() };
+        let header =
+            Header { name, kind: RELA, flags: 0x40, link: table, info: index, align: 8, each: 24, ..Header::default() };
         append(header, &bytes);
     }
     let name = titles.add(".symtab");
