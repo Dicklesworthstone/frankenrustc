@@ -1520,3 +1520,59 @@ fn a_rejected_crate_leaves_its_errors_and_no_bodies() {
     let expected = [(Some("E0308"), (file, 5, 5)), (None, (file, 19, 9)), (Some("E0505"), (file, 11, 10))];
     assert_eq!(errors[..3], expected.map(|(code, place)| (code, Some(place))));
 }
+
+/// Igor's comparison of types for a program: the number of bodies, the number of those with the same types, and the
+/// reasons why others were left out.
+fn types(program: &'static str, name: &str, igor: Command) -> (usize, usize, Vec<String>) {
+    let edition = if program == "older" { "2021" } else { "2024" };
+    let case = Case { program, edition, phases: "types", ..DEFAULT };
+    let out = scratch(&format!("types/{name}"));
+    let output = compile(igor, &case, &["--emit=metadata".into(), format!("--out-dir={}", out.display())]);
+    assert!(output.status.success(), "{program}: {}", String::from_utf8_lossy(&output.stderr));
+    let file = Path::new(program).file_name().unwrap();
+    let text = std::fs::read_to_string(out.join(file).with_extension("types")).unwrap();
+    let mut lines = text.lines();
+    let counts: Vec<_> = lines.next().unwrap().split('\t').map(|column| column.split(' ').next().unwrap()).collect();
+    (counts[1].parse().unwrap(), counts[2].parse().unwrap(), lines.map(String::from).collect())
+}
+
+#[test]
+fn cortex_finds_the_same_types_as_rustc() {
+    let programs = ["types", "constructs", "shapes", "older"];
+    for program in
+        programs.into_iter().chain(["../run/data", "../run/ends", "../run/floats", "../run/ints", "../run/maps"])
+    {
+        let (all, same, left_out) = types(program, "igor", igor_program());
+        let mut left_out: Vec<_> = left_out.iter().map(|line| line.splitn(3, '\t').last().unwrap()).collect();
+        left_out.sort_unstable();
+        // Unstable constructs, inline assembly and closures that are `async`.
+        let missing: &[_] = match program {
+            "constructs" => &[
+                "assembly",
+                "async_closure",
+                "bare",
+                "binders",
+                "coroutine",
+                "reborrows",
+                "tail",
+                "{global_asm#0}",
+                "{global_asm#1}",
+            ],
+            _ => &[],
+        };
+        let missing_here = left_out.iter().map(|what| what.split(':').next().unwrap());
+        assert!(missing_here.eq(missing.iter().copied()), "{program}: {left_out:#?}");
+        assert_eq!(same, all - missing.len(), "{program}");
+        assert!(same > 0, "{program}");
+    }
+}
+
+#[test]
+fn a_wrong_type_of_cortex_is_noticed() {
+    let mut igor = igor_program();
+    igor.env("FRC_IGOR_WRONG_TYPES", "1");
+    let (all, same, left_out) = types("types", "wrong", igor);
+    assert!(same < all);
+    let found = left_out.iter().any(|line| line.contains("another type") && line.contains("i64 and not i32"));
+    assert!(found, "{left_out:#?}");
+}

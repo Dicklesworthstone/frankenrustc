@@ -160,11 +160,23 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
                 for &part in before {
                     self.pat(body, part, element, mode)?;
                 }
-                if let Some(Some(middle)) = *middle {
-                    if self.infer.types.kind(ty) == Kind::Array {
-                        return Err(Stop::Unsupported("the rest of an array"));
+                let mut rest = ty;
+                if self.infer.types.kind(ty) == Kind::Array {
+                    let count = self.infer.shallow(self.infer.types.arg(ty, 1));
+                    let named = before.len() + after.len();
+                    if middle.is_none() {
+                        let named = self.infer.types.length(named);
+                        self.infer.unify(count, named)?;
+                    } else if let Some(Some(_)) = middle {
+                        let known = self.infer.types.known_length(count);
+                        let left = known.ok_or(Stop::Unsupported("the rest of an array of unknown length"))?;
+                        let left = left.checked_sub(named).ok_or(Stop::Mismatch("more elements than the array has"))?;
+                        let left = self.infer.types.length(left);
+                        rest = self.infer.types.make(Kind::Array, 0, &[element, left]);
                     }
-                    self.pat(body, middle, ty, mode)?;
+                }
+                if let Some(Some(middle)) = *middle {
+                    self.pat(body, middle, rest, mode)?;
                 }
                 for &part in after {
                     self.pat(body, part, element, mode)?;
