@@ -290,11 +290,11 @@ impl Shared {
     /// The handle of a term, which gets the word that `derive` returns if it is new. Also returns whether it is.
     fn get_or_add(&self, blocks: &mut Blocks, wanted: &Wanted<'_>, derive: impl FnOnce() -> u64) -> (Term, bool) {
         let make = || {
-            let derived = derive();
-            // A variable means something in one body only. If this fires, other bodies would have seen it.
+            // A variable means something in one body only. If this fires, other bodies would have seen it. The arguments
+            // are not looked at before their layers are known: those of a body are not in these stores.
             let infer = u64::from(Flags::INFER.0) << ALL_AT;
-            let is_ground = derived & infer == 0 && wanted.args.iter().all(|arg| arg.layer() != Layer::Body);
-            assert!(is_ground, "a term with inference variables was offered to all bodies");
+            let derived = if wanted.args.iter().any(|arg| arg.layer() == Layer::Body) { infer } else { derive() };
+            assert!(derived & infer == 0, "a term with inference variables was offered to all bodies");
             let tail = if wanted.args.len() <= 2 {
                 pair(wanted.args)
             } else {
