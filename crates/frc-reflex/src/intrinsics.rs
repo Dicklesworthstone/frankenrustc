@@ -68,7 +68,7 @@ known! {
     Nothing "cold_path" | "atomic_singlethreadfence" | "assume" | "prefetch",
     OffsetFrom "ptr_offset_from" | "ptr_offset_from_unsigned",
     Ones "ctpop",
-    Pause "pause",
+    Pause "pause" | "isb",
     RawEq "raw_eq",
     ReverseBits "bitreverse",
     RotateLeft "rotate_left",

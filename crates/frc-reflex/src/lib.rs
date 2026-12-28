@@ -16,12 +16,14 @@ pub mod program;
 pub mod simd;
 pub mod x64;
 
+use a64::A64;
 use convention::{Convention, Rules};
 use frc_export::InstId;
 use lower::Buffers;
 use machine::{Distance, Machine, Relocation, Skip, Symbol};
-use object::Extra;
+use object::{Extra, Target};
 use program::Program;
+use x64::X64;
 
 /// The code of all functions of a crate.
 #[derive(Default)]
@@ -84,6 +86,22 @@ pub fn extra<M: Machine>(p: &Program<'_>, machine: &mut M) -> machine::Result<Ve
         all.push(added(p.str(shim.symbol), machine));
     }
     Ok(all)
+}
+
+/// The object file with everything that this crate defines, except for the functions in [`Text::skipped`].
+pub fn object(p: &Program<'_>) -> Result<(Text, Vec<u8>), String> {
+    fn with<M: Machine + Default>(p: &Program<'_>, target: Target) -> Result<(Text, Vec<u8>), String> {
+        let text = generate(p, &conventions::<M>(p), &mut M::default(), p.here());
+        let extra = extra(p, &mut M::default()).map_err(|why| why.0)?;
+        let object = object::write(p, target, &text, &extra).map_err(|why| why.to_string())?;
+        Ok((text, object))
+    }
+    let triple = p.str(p.meta.target);
+    match Target::of(triple) {
+        Some(target @ Target::X64) => with::<X64>(p, target),
+        Some(target @ Target::A64) => with::<A64>(p, target),
+        None => Err(format!("no code for {triple}")),
+    }
 }
 
 fn added<M: Machine>(symbol: &str, machine: &M) -> Extra {

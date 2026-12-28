@@ -145,8 +145,9 @@ impl Cursor<'_> {
                 Some(AbiRepr::Pair { a, b, b_offset }) => {
                     self.scalar(Prim::of(a.kind), 0).and_then(|()| self.scalar(Prim::of(b.kind), b_offset as i32))
                 }
-                Some(AbiRepr::Vector { .. }) if class.size == 16 => {
-                    self.scalar(Prim { bytes: 16, kind: PrimKind::Vector }, 0)
+                // The half registers of AArch64 count like whole ones.
+                Some(AbiRepr::Vector { .. }) if class.size == 16 || class.size == 8 && self.rules.whole_values => {
+                    self.scalar(Prim { bytes: class.size as u8, kind: PrimKind::Vector }, 0)
                 }
                 _ => Err("a vector of an unusual size as an argument"),
             },

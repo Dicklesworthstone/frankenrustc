@@ -1576,3 +1576,84 @@ fn a_wrong_type_of_cortex_is_noticed() {
     let found = left_out.iter().any(|line| line.contains("another type") && line.contains("i64 and not i32"));
     assert!(found, "{left_out:#?}");
 }
+
+/// Workers of the compute lane find the same types as the run that was compared with rustc. If only they are wrong,
+/// every measurement says so.
+#[test]
+fn the_replay_notices_other_types() {
+    for (name, wrong) in [("replay", None), ("wrong_replay", Some("replay"))] {
+        let mut igor = igor_program();
+        igor.env("FRC_IGOR_REPLAY", "2");
+        if let Some(value) = wrong {
+            igor.env("FRC_IGOR_WRONG_TYPES", value);
+        }
+        let (all, same, lines) = types("types", name, igor);
+        assert_eq!(same, all, "{lines:#?}");
+        let replay: Vec<Vec<&str>> = lines.iter().map(|line| line.split('\t').collect()).collect();
+        assert!(replay.iter().all(|columns| columns[0] == "replay" && columns.len() == 11), "{lines:#?}");
+        // Two rounds, and in each of them one worker twice at least.
+        assert!(replay.len() >= 4, "{lines:#?}");
+        for columns in replay {
+            let different: usize = columns[9].parse().unwrap();
+            assert_eq!(different > 0, wrong.is_some(), "{lines:#?}");
+        }
+    }
+}
+
+/// Builds a program without debug information. Igor's messages say who made the code.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn built(mut compiler: Command, program: &str, panic: &str, folder: &str) -> (PathBuf, String) {
+    let out = scratch(&format!("run/{folder}"));
+    compiler.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_TIME", "1");
+    compiler.arg(format!("tests/run/{program}.rs")).arg("--edition=2024").arg(format!("-Cpanic={panic}"));
+    let output = compiler.arg(format!("--out-dir={}", out.display())).output().unwrap();
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{program}: {messages}");
+    (out.join(program), messages)
+}
+
+/// How a program ends and what it prints. A crash leaves no core file, and an endless recursion ends after 8 MB.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn outcome(program: &Path, args: &[String]) -> (std::process::ExitStatus, String, String) {
+    let mut command = Command::new("prlimit");
+    let output = command.args(["--core=1", "--stack=8388608"]).arg(program).args(args).output().unwrap();
+    let mut errors = String::from_utf8(output.stderr).unwrap();
+    // A panic names its thread with the number that the system gave it.
+    if let Some((before, after)) = errors.split_once(" (")
+        && let Some((number, after)) = after.split_once(')')
+        && number.parse::<u32>().is_ok()
+    {
+        errors = format!("{before} (N){after}");
+    }
+    (output.status, String::from_utf8(output.stdout).unwrap(), errors)
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn programs_run_the_same_with_code_from_reflex() {
+    std::thread::scope(|scope| {
+        for (program, endings) in [("data", 0), ("floats", 0), ("ints", 0), ("maps", 0), ("ends", 21)] {
+            scope.spawn(move || {
+                let mut igor = igor_program();
+                igor.env("FRC_IGOR_CODEGEN", "1");
+                let (ours, messages) = built(igor, program, "abort", "reflex");
+                assert!(messages.contains(&format!("igor: {program} reflex ")), "{program}: {messages}");
+                let (theirs, _) = built(plain_rustc(), program, "abort", "rustc");
+                for ending in 0..=endings {
+                    let args = [ending.to_string()];
+                    assert_eq!(outcome(&ours, &args), outcome(&theirs, &args), "{program} {ending}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn llvm_makes_the_code_that_reflex_cannot() {
+    let mut igor = igor_program();
+    igor.env("FRC_IGOR_CODEGEN", "1");
+    let (program, messages) = built(igor, "ends", "unwind", "llvm");
+    assert!(messages.contains("igor: ends llvm because of a panic has to unwind"), "{messages}");
+    assert_eq!(outcome(&program, &["17".into()]).0.code(), Some(3));
+}

@@ -16,7 +16,11 @@
 //!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
 //!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking. `types`
 //!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's.
-//! - `FRC_IGOR_TIME`: set to print the time spent on the export.
+//! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
+//!   `FRC_IGOR_PHASES` asks for one. Cargo does not notice that this changes, so use a target folder of its own.
+//! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
+//!   workers.
+//! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
 
 #![feature(rustc_private)]
 
@@ -32,6 +36,7 @@ extern crate rustc_hir_typeck;
 extern crate rustc_index;
 extern crate rustc_infer;
 extern crate rustc_interface;
+extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
@@ -41,6 +46,7 @@ extern crate rustc_target;
 extern crate rustc_trait_selection;
 extern crate rustc_type_ir;
 
+mod backend;
 mod collect;
 mod facts;
 mod goals;
@@ -124,7 +130,7 @@ fn check_pin(pin: &str, built_against: &str) -> Result<(), String> {
     ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Phases {
     checked: bool,
     elaborated: bool,
@@ -146,7 +152,8 @@ impl Phases {
 fn phases() -> Phases {
     static PHASES: OnceLock<Phases> = OnceLock::new();
     *PHASES.get_or_init(|| {
-        let wanted = std::env::var("FRC_IGOR_PHASES").unwrap_or_else(|_| "checked,runtime".into());
+        let wanted = std::env::var("FRC_IGOR_PHASES")
+            .unwrap_or_else(|_| if backend::wanted() { "none".into() } else { "checked,runtime".into() });
         let has = |name| wanted.split(',').any(|part| part.trim() == name);
         Phases {
             checked: has("checked"),
@@ -226,6 +233,9 @@ impl rustc_driver::Callbacks for Igor {
         // rustc's own `main` sets this as well. Without it, messages would name every item by its full path.
         config.opts.trimmed_def_paths = true;
         let from_file = matches!(config.input, Input::File(_));
+        if from_file && backend::wanted() {
+            config.make_codegen_backend = Some(Box::new(backend::make));
+        }
         if !config.opts.prints.is_empty() || !from_file || !phases().any() {
             return;
         }
@@ -277,7 +287,7 @@ impl rustc_driver::Callbacks for Igor {
         {
             let start = Instant::now();
             // Short paths are for messages only: rustc stops with an internal error if one is made and none follows.
-            let file = with_no_trimmed_paths!(export(tcx));
+            let file = with_no_trimmed_paths!(export(tcx, phases()));
             let len = file.len();
             write(path, &file);
             if std::env::var_os("FRC_IGOR_TIME").is_some() {
@@ -288,12 +298,12 @@ impl rustc_driver::Callbacks for Igor {
     }
 }
 
-fn export(tcx: TyCtxt<'_>) -> Vec<u8> {
+fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
     let mut early = EARLY.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
     let (mut built, mut constructors) = (0, Vec::new());
     for def in Collect::local_bodies(tcx) {
         built += 1;
-        if !phases().checked || early.checked.contains(&def) {
+        if !phases.checked || early.checked.contains(&def) {
             continue;
         }
         if Collect::is_constructor(tcx, def) {
@@ -315,7 +325,7 @@ fn export(tcx: TyCtxt<'_>) -> Vec<u8> {
         collect.body(ty::InstanceKind::Item(def.to_def_id()));
     }
     let (mut entry, mut shims) = (None, Vec::new());
-    if phases().runtime && tcx.sess.opts.output_types.should_codegen() {
+    if phases.runtime && tcx.sess.opts.output_types.should_codegen() {
         entry = collect.instances();
         shims = collect.shims();
         collect.omit_linked_data();

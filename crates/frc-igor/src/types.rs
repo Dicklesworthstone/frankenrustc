@@ -4,53 +4,73 @@
 //! The clock covers rustc's type checking and Cortex's of the same bodies, each with everything loaded that it asks for.
 //! rustc does more in that time: it looks at what closures capture, at whether types are well formed, at lints, and it
 //! converts the types that are written in the body. Neither side checks borrows here.
+//!
+//! With `FRC_IGOR_REPLAY=6`, Cortex also checks the bodies six times on Spark's compute lane, with each of [`WORKERS`]. See
+//! [`replay`] for what that adds to the file. Its workers take all cores, so use `cargo -j 1` and a quiet machine.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::hint::black_box;
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use asupersync::cx::Cx;
+use asupersync::cx::scoped_cpu::ScopedCpuError;
+use asupersync::runtime::RuntimeBuilder;
+use asupersync::types::Budget;
 use frc_base::{Interner, Term, Terms};
-use frc_cortex::check::Checker;
+use frc_cortex::check::{Checker, Output};
 use frc_cortex::facts::{
     Adt, Clause, DynShape, Fast, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait, TypeHead, World,
 };
 use frc_cortex::infer::Stop;
 use frc_cortex::tree::{Body, Expr, ExprId, Unary};
 use frc_cortex::types::{Def, Kind, Name, Types};
+use frc_spark::{Config, Topology, Worker, par_map, session};
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_hir::HirId;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty::adjustment::{Adjust, AutoBorrow};
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_type_ir::search_graph::Cx;
+use rustc_type_ir::search_graph::Cx as _;
 
 use crate::facts::{Aliases, Items, known};
 use crate::tree::{Converted, convert};
 
-/// The numbers of workers for the replay.
+/// The numbers of workers for the replay. Those that are more than the machine has cores are left out.
 const WORKERS: [usize; 4] = [1, 8, 36, 64];
 
-/// Set for the control that has to be noticed: numbers without a type then become `i64`.
-fn wrong() -> bool {
-    std::env::var_os("FRC_IGOR_WRONG_TYPES").is_some()
+/// A guess at the nanoseconds for an expression. It tells the lane when bodies are worth sharing, and nothing else.
+const EXPR_COST: u32 = 400;
+
+/// Set for the control that has to be noticed: numbers without a type then become `i64`. With the value `replay`, only
+/// the workers of the replay do this.
+fn wrong(in_replay: bool) -> bool {
+    std::env::var("FRC_IGOR_WRONG_TYPES").is_ok_and(|value| in_replay || value != "replay")
 }
 
-fn checker<'w, 's, L: Loader>(world: &'w World<L>, terms: &'s Terms) -> Checker<'w, 's, L> {
+/// How many rounds the replay has, if there is one.
+fn rounds() -> Option<usize> {
+    let rounds = std::env::var("FRC_IGOR_REPLAY").ok()?;
+    Some(rounds.parse().expect("FRC_IGOR_REPLAY is a number of rounds"))
+}
+
+fn checker<'w, 's, L: Loader>(world: &'w World<L>, terms: &'s Terms, wrong: bool) -> Checker<'w, 's, L> {
     let mut checker = Checker::new(world, Interner::new(terms));
-    if wrong() {
+    if wrong {
         let types = checker.types_mut();
         types.common.i32 = types.leaf(Kind::Int, 8);
     }
     checker
 }
 
-/// The text of a file: one line for the crate, then up to twenty examples for each reason why bodies were left out. The
-/// first one of a reason has their number. Columns are separated by tabs.
+/// The text of a file: one line for the crate, the lines of the replay, then up to twenty examples for each reason why
+/// bodies were left out. The first one of a reason has their number. Columns are separated by tabs.
 pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let terms = Terms::new(None);
-    let world = World::new(Items::new(tcx, &terms), |items, one| known(items.tcx, one).map(|item| items.def(item)));
+    let mut world = World::new(Items::new(tcx, &terms), |items, one| known(items.tcx, one).map(|item| items.def(item)));
     let items = &world.loader;
 
     let mut left_out: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
@@ -66,7 +86,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     }
 
     // The first run asks for all facts.
-    let mut first = checker(&world, &terms);
+    let mut first = checker(&world, &terms, wrong(false));
     let mut compared = 0;
     let mut right = Vec::new();
     for (def, converted) in &bodies {
@@ -86,7 +106,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         comparison.all(&first);
         compared += comparison.compared;
         match comparison.wrong {
-            None => right.push((*def, &converted.body)),
+            None => right.push((*def, &converted.body, found(first.output()))),
             Some((id, what)) => leave_out("another type".into(), format!("{what} at {}", place(id))),
         }
     }
@@ -94,9 +114,9 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
 
     let mut shortest = vec![[u64::MAX; 2]; right.len()];
     for _ in 0..5 {
-        let mut checker = checker(&world, &terms);
+        let mut checker = checker(&world, &terms, wrong(false));
         for pass in 0..2 {
-            for ((_, body), shortest) in right.iter().zip(&mut shortest) {
+            for ((_, body, _), shortest) in right.iter().zip(&mut shortest) {
                 let start = Instant::now();
                 let _ = black_box(checker.check(body).is_ok());
                 shortest[pass] = shortest[pass].min(start.elapsed().as_nanos() as u64);
@@ -104,20 +124,22 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         }
     }
     let ours = sums(&shortest);
-    let theirs = time_rustc(tcx, &right.iter().map(|(def, _)| *def).collect::<Vec<_>>());
+    let theirs = time_rustc(tcx, &right.iter().map(|(def, _, _)| *def).collect::<Vec<_>>());
     let whole = time_rustc(tcx, &all);
 
-    let bodies: Vec<_> = right.into_iter().map(|(_, body)| body).collect();
+    let (bodies, expected): (Vec<_>, Vec<_>) = right.into_iter().map(|(_, body, found)| (body, found)).unzip();
     let exprs: usize = bodies.iter().map(|body| body.tree.exprs.len()).sum();
     let mut out = format!("{crate_name}\t{} bodies\t{} compared\t{exprs} expressions", all.len(), bodies.len());
     let _ = write!(out, "\t{compared} types");
     for [empty, full] in [ours, theirs, whole] {
         let _ = write!(out, "\t{empty}\t{full}");
     }
-    for nanoseconds in replay(world, &terms, &bodies) {
-        let _ = write!(out, "\t{nanoseconds}");
-    }
     out.push('\n');
+    if let Some(rounds) = rounds() {
+        // The items have the numbers of all definitions, so the replay needs these and no new ones.
+        let items = std::mem::replace(&mut world.loader, Items::new(tcx, &terms));
+        out.push_str(&replay(world, &items, &Work { terms: &terms, bodies, expected, rounds }));
+    }
     for (why, examples) in left_out {
         for (n, example) in examples.iter().enumerate().take(20) {
             let count = if n == 0 { examples.len() } else { 0 };
@@ -147,92 +169,207 @@ fn time_rustc(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> [u64; 2] {
     sums(&shortest)
 }
 
-/// Checks the bodies on several workers at once. Returns the nanoseconds for one round, by the number of workers.
-fn replay(world: World<Items<'_, '_>>, terms: &Terms, bodies: &[&Body]) -> [u64; WORKERS.len()] {
-    let world = world.with_loader(Loaded);
+/// Everything that the checker finds in a body.
+type Found = (Vec<Option<Term>>, Vec<Option<Term>>, Vec<Option<Term>>, Vec<(ExprId, Term)>);
+
+fn found(out: &Output) -> Found {
+    (out.exprs.clone(), out.adjusted.clone(), out.pats.clone(), out.items.clone())
+}
+
+/// What the replay does.
+struct Work<'a> {
+    terms: &'a Terms,
+    bodies: Vec<&'a Body>,
+    /// What the first run found in each body. This was compared with rustc.
+    expected: Vec<Found>,
+    rounds: usize,
+}
+
+/// Checks the bodies on the compute lane. Returns a line for each measurement, with these columns:
+///
+/// 1. `replay`, the round, the number of workers, and `a` or `b`. Each number of workers is measured twice in a round.
+///    Both do the same, so their difference is what the machine adds. Every second round goes backwards.
+/// 2. How many workers got a thread.
+/// 3. Nanoseconds for all bodies, by the clock and as the sum over the workers, if every worker starts without answers
+///    to goals. Workers do not share such answers. The more there are, the more often a common goal is answered, and
+///    the sum shows this.
+/// 4. The same two numbers with all answers that a worker has collected, for one of many repetitions.
+/// 5. In how many bodies a worker found other types than the first run, or stopped. It has to be zero.
+/// 6. How many facts were loaded during the measurement. The first run has loaded nearly all, and the interner is full
+///    too, so the times do not show what it costs to fill them.
+///
+/// If something goes wrong, the last line says `replay`, `failed` and why.
+#[expect(clippy::result_large_err, reason = "asupersync chose the size of its error type")]
+fn replay(world: World<Items<'_, '_>>, items: &Items<'_, '_>, work: &Work<'_>) -> String {
+    if work.bodies.is_empty() {
+        return String::new();
+    }
+    let cores = Topology::detect().choose(None).len();
+    // One more for the thread that measures.
+    let runtime = RuntimeBuilder::new().worker_threads(1).enable_platform_reactor(false);
+    let runtime = runtime.scoped_cpu_worker_limit(cores + 1).build().expect("a runtime");
+    let cx = runtime.handle().request_cx_with_budget(Budget::INFINITE);
+    let (questions, inbox) = channel();
+    let world = world.with_loader(Remote { questions, asked: AtomicUsize::new(0) });
+    let lines = Mutex::new(String::new());
+    let (cx, slot) = (&cx, &lines);
+    let result = cx.scoped_cpu(1, |threads| {
+        threads.spawn(move |_| measure(cx, &world, work, cores, slot))?;
+        // Ends when the other thread is done with the world, or has panicked.
+        for question in inbox {
+            question(items);
+        }
+        Ok(())
+    });
+    let mut lines = lines.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let result: Result<(), ScopedCpuError> = result.and_then(|started| started);
+    if let Err(error) = result {
+        let _ = writeln!(lines, "replay\tfailed\t{}", error.to_string().replace(['\t', '\n'], " "));
+    }
+    lines
+}
+
+fn measure<Caps: Send + Sync + 'static>(
+    cx: &Cx<Caps>,
+    world: &World<Remote>,
+    work: &Work<'_>,
+    cores: usize,
+    lines: &Mutex<String>,
+) {
+    let Work { terms, bodies, expected, rounds } = work;
+    let teams = WORKERS.into_iter().filter(|&team| team <= cores);
+    let teams: Vec<_> = teams.flat_map(|team| [(team, "a"), (team, "b")]).collect();
     let exprs: usize = bodies.iter().map(|body| body.tree.exprs.len()).sum();
-    WORKERS.map(|workers| {
-        // Enough rounds that starting the threads does not count.
-        let rounds = (500_000 * workers / exprs.max(1)).clamp(1, 10_000);
-        let next = AtomicUsize::new(0);
-        let barrier = Barrier::new(workers);
-        let work = || {
-            let mut checker = checker(&world, terms);
-            barrier.wait();
-            let start = Instant::now();
-            loop {
-                let at = next.fetch_add(8, Ordering::Relaxed);
-                if at >= bodies.len() * rounds {
-                    return start.elapsed().as_nanos() as u64;
+    let once: Vec<usize> = (0..bodies.len()).collect();
+    let cost = |&n: &usize| (bodies[n].tree.exprs.len() as u32).saturating_mul(EXPR_COST);
+
+    for round in 0..*rounds {
+        for step in 0..teams.len() {
+            let (team, name) = teams[if round % 2 == 0 { step } else { teams.len() - 1 - step }];
+            // A small crate is over before all workers have woken up, so it is repeated.
+            let times = (200_000 * team / exprs.max(1)).clamp(1, 1_000);
+            let many: Vec<usize> = std::iter::repeat_n(&once, times).flatten().copied().collect();
+            let config = Config { workers: Some(team), unpinned: false };
+            let asked = world.loader.asked.load(Ordering::Relaxed);
+            let measured = session(cx, &config, |w| {
+                let checkers: Vec<_> = (0..team).map(|_| Mutex::new(checker(world, terms, wrong(true)))).collect();
+                let own = |w: &Worker| checkers[w.index()].lock().expect("no check panics");
+                let check = |w: &Worker, &n: &usize| {
+                    let mut checker = own(w);
+                    let start = Instant::now();
+                    let _ = black_box(checker.check(bodies[n]).is_ok());
+                    start.elapsed().as_nanos() as u64
+                };
+                let pass = |numbers: &[usize]| {
+                    let start = Instant::now();
+                    let each = par_map(w, numbers, cost, check);
+                    [start.elapsed().as_nanos() as u64, each.iter().sum()]
+                };
+                start_all(w, team);
+                let [empty, full] = [pass(&once), pass(&many).map(|time| time / times as u64)];
+                let same =
+                    par_map(w, &once, cost, |w, &n| own(w).check(bodies[n]).is_ok_and(|out| found(out) == expected[n]));
+                (empty, full, same.into_iter().filter(|same| !same).count())
+            });
+            let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+            let ((empty, full, different), report) = match measured {
+                Ok(measured) => measured,
+                Err(error) => {
+                    let _ = writeln!(lines, "replay\tfailed\t{}", error.to_string().replace(['\t', '\n'], " "));
+                    return;
                 }
-                for n in at..(at + 8).min(bodies.len() * rounds) {
-                    assert!(checker.check(bodies[n % bodies.len()]).is_ok(), "the first run accepted it");
-                }
-            }
-        };
-        let slowest = std::thread::scope(|scope| {
-            let all: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
-            all.into_iter().map(|worker| worker.join().expect("no worker panics")).max()
-        });
-        slowest.unwrap_or(0) / rounds as u64
-    })
+            };
+            let asked = world.loader.asked.load(Ordering::Relaxed) - asked;
+            let _ = write!(lines, "replay\t{round}\t{team}\t{name}\t{}", report.workers.len());
+            let _ = write!(lines, "\t{}\t{}\t{}\t{}", empty[0], empty[1], full[0], full[1]);
+            let _ = writeln!(lines, "\t{different}\t{asked}");
+        }
+    }
 }
 
-/// Stands for rustc in a replay, in which every fact is known.
-struct Loaded;
-
-/// A replay without a fact would measure something else, so it ends here.
-fn missing() -> ! {
-    panic!("the first run has loaded all facts") // ubs:ignore[rust.ownership.panic-macro]
+/// Keeps the lane busy for a moment. It starts its threads only when there is work for them.
+fn start_all(w: &Worker, team: usize) {
+    const MOMENT: Duration = Duration::from_micros(200);
+    let wait = |_: &Worker, _: &u8| {
+        let start = Instant::now();
+        while start.elapsed() < MOMENT {
+            std::hint::spin_loop();
+        }
+        start.elapsed()
+    };
+    black_box(par_map(w, &vec![0; 8 * team], |_| MOMENT.as_nanos() as u32, wait));
 }
 
-impl Loader for Loaded {
-    fn generics(&self, _: Def) -> Generics {
-        missing()
+/// Something that a worker wants to know from the thread that has rustc's tables.
+type Question = Box<dyn FnOnce(&Items<'_, '_>) + Send>;
+
+/// The loader of a replay: asks the thread that has rustc's tables, because no other may read them.
+///
+/// The first run has not loaded everything. Goals for auto traits can form a cycle, and which facts a cycle needs depends
+/// on the goal that it is entered from. So a worker that starts with another body may get to facts that are still missing.
+struct Remote {
+    questions: Sender<Question>,
+    asked: AtomicUsize,
+}
+
+impl Remote {
+    fn ask<T: Send + 'static>(&self, question: impl FnOnce(&Items<'_, '_>) -> T + Send + 'static) -> T {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let (answer, inbox) = channel();
+        // The worker waits for the answer, so it is there to receive it.
+        let question = move |items: &Items<'_, '_>| drop(answer.send(question(items)));
+        self.questions.send(Box::new(question)).expect("questions are answered until the replay is over");
+        inbox.recv().expect("every question has an answer")
+    }
+}
+
+impl Loader for Remote {
+    fn generics(&self, of: Def) -> Generics {
+        self.ask(move |items| items.generics(of))
     }
 
-    fn clauses(&self, _: Def) -> Vec<Clause> {
-        missing()
+    fn clauses(&self, of: Def) -> Vec<Clause> {
+        self.ask(move |items| items.clauses(of))
     }
 
-    fn signature(&self, _: Def) -> Signature {
-        missing()
+    fn signature(&self, of: Def) -> Signature {
+        self.ask(move |items| items.signature(of))
     }
 
-    fn type_of(&self, _: Def) -> Term {
-        missing()
+    fn type_of(&self, of: Def) -> Term {
+        self.ask(move |items| items.type_of(of))
     }
 
-    fn adt(&self, _: Def) -> Adt {
-        missing()
+    fn adt(&self, of: Def) -> Adt {
+        self.ask(move |items| items.adt(of))
     }
 
-    fn a_trait(&self, _: Def) -> Trait {
-        missing()
+    fn a_trait(&self, of: Def) -> Trait {
+        self.ask(move |items| items.a_trait(of))
     }
 
-    fn implementation(&self, _: Def) -> Impl {
-        missing()
+    fn implementation(&self, of: Def) -> Impl {
+        self.ask(move |items| items.implementation(of))
     }
 
-    fn impls(&self, _: Def) -> Impls {
-        missing()
+    fn impls(&self, of: Def) -> Impls {
+        self.ask(move |items| items.impls(of))
     }
 
-    fn inherent(&self, _: TypeHead) -> std::collections::HashMap<Name, Vec<Member>, Fast> {
-        missing()
+    fn inherent(&self, of: TypeHead) -> HashMap<Name, Vec<Member>, Fast> {
+        self.ask(move |items| items.inherent(of))
     }
 
-    fn in_scope(&self, _: Lookup) -> Vec<Member> {
-        missing()
+    fn in_scope(&self, of: Lookup) -> Vec<Member> {
+        self.ask(move |items| items.in_scope(of))
     }
 
-    fn bounds(&self, _: Def) -> Vec<Clause> {
-        missing()
+    fn bounds(&self, of: Def) -> Vec<Clause> {
+        self.ask(move |items| items.bounds(of))
     }
 
-    fn shape(&self, _: u32) -> DynShape {
-        missing()
+    fn shape(&self, of: u32) -> DynShape {
+        self.ask(move |items| items.shape(of))
     }
 }
 

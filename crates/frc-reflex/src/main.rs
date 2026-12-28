@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use frc_export::{Export, InstId, text};
 use frc_reflex::a64::A64;
 use frc_reflex::machine::Machine;
-use frc_reflex::object::{self, Target};
+use frc_reflex::object::Target;
 use frc_reflex::program::{Callee, Program};
 use frc_reflex::x64::X64;
-use frc_reflex::{Text, conventions, extra, generate};
+use frc_reflex::{Text, conventions, generate};
 
 type Outcome<T = ()> = Result<T, String>;
 
@@ -108,14 +108,7 @@ fn spread(mut times: Vec<(Duration, u32, String)>) {
 fn write_object(file: &str, out: &str) -> Outcome {
     let bytes = read(file)?;
     let p = open(file, &bytes)?;
-    let text = text_of(&p)?;
-    let target = target(&p)?;
-    let extra = match target {
-        Target::X64 => extra(&p, &mut X64::default()),
-        Target::A64 => extra(&p, &mut A64::default()),
-    };
-    let extra = extra.map_err(|why| why.0.to_string())?;
-    let object = object::write(&p, target, &text, &extra).map_err(|why| why.to_string())?;
+    let (text, object) = frc_reflex::object(&p).map_err(|e| format!("{file}: {e}"))?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why.0);
