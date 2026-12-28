@@ -67,10 +67,16 @@ const fn mix(hash: u64, word: u64) -> u64 {
 /// How many of the low bytes of `word` are ASCII letters, digits or `_`, before the first that is not.
 #[inline]
 const fn name_run(word: u64) -> usize {
+    run_to(word, b'z')
+}
+
+/// As [`name_run`], but only with the letters up to `last`, in both cases. There are none if it is the byte before `a`.
+#[inline]
+const fn run_to(word: u64, last: u8) -> usize {
     let low = word & !TOPS;
     // Adding moves a byte's top bit from 0 to 1 at one bound. No sum leaves its byte, because all are below 0x80 before.
     let lower = low | (0x20 * ONES);
-    let letters = (lower + (0x80 - b'a' as u64) * ONES) & !(lower + (0x7f - b'z' as u64) * ONES);
+    let letters = (lower + (0x80 - b'a' as u64) * ONES) & !(lower + (0x7f - last as u64) * ONES);
     let digits = (low + (0x80 - b'0' as u64) * ONES) & !(low + (0x7f - b'9' as u64) * ONES);
     let underscores = !((low ^ (b'_' as u64 * ONES)) + 0x7f * ONES);
     let stops = !((letters | digits | underscores) & !word) & TOPS;
@@ -518,7 +524,29 @@ impl Lexer<'_> {
         name.end
     }
 
+    /// Takes a number that has only digits, or `0x` and digits, and is short. Leaves all others to `long_number`.
+    #[inline]
     fn number(&mut self, start: usize) -> usize {
+        let word = self.word_at(start);
+        let (base, end) = if word as u16 == u16::from_le_bytes(*b"0x") {
+            let digits = word >> 16;
+            // An underscore in front may be the only thing there is.
+            if digits as u8 == b'_' {
+                return self.long_number(start);
+            }
+            (16, start + 2 + run_to(digits, b'f'))
+        } else {
+            (10, start + run_to(word, b'a' - 1))
+        };
+        let goes_on = matches!(self.byte(end), b'.' | b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | 0x80..);
+        if goes_on || end == start + 2 && base == 16 {
+            return self.long_number(start);
+        }
+        self.push(start, Kind::Int, base, 0, (end - start) as u32);
+        end
+    }
+
+    fn long_number(&mut self, start: usize) -> usize {
         let digits = |lexer: &Self, mut at: usize| {
             let from = at;
             let mut some = false;
@@ -981,6 +1009,31 @@ mod tests {
         );
         let tokens = lex(&Text::from_str("1.5e-3f32 0x1f 7u8"), Edition::E2024);
         assert_eq!(tokens.list.iter().map(|token| token.suffix()).collect::<Vec<_>>(), [3, 0, 2, 0]);
+    }
+
+    #[test]
+    fn short_numbers_are_read_like_long_ones() {
+        const BYTES: &[u8] = b"019_xbeafFgu.+ ";
+        let mut taken = 0;
+        for len in 0..5 {
+            for number in 0..BYTES.len().pow(len) {
+                let rest = (0..len).map(|place| BYTES[number / BYTES.len().pow(place) % BYTES.len()] as char);
+                let rest: String = rest.collect();
+                for front in ["0", "7", "0x", "0x123", "12345", "0x12345"] {
+                    let text = Text::from_str(&format!("{front}{rest}"));
+                    let read = |number: fn(&mut Lexer, usize) -> usize| {
+                        let bytes = text.padded().as_bytes();
+                        let (edition, open, out) = (Edition::E2021, Vec::new(), Tokens::default());
+                        let mut lexer = Lexer { text: text.padded(), bytes, end: text.len(), edition, open, out };
+                        (number(&mut lexer, 0), lexer.out.list, lexer.out.starts, lexer.out.faults)
+                    };
+                    let long = read(|lexer, at| lexer.long_number(at));
+                    taken += usize::from(long.1[0].kind == Kind::Int && long.1[0].short == 0);
+                    assert_eq!(read(|lexer, at| lexer.number(at)), long, "{}", text.as_str());
+                }
+            }
+        }
+        assert!(taken > 10_000, "{taken}");
     }
 
     #[test]
