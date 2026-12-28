@@ -87,6 +87,7 @@ pub(crate) enum Event {
 /// The threads come from `Cx::scoped_cpu`, so the runtime's limit for such threads holds. The first runs `root`, and
 /// others start as work appears. This call blocks: make it from synchronous code or from `spawn_blocking`, never from a
 /// thread that runs async tasks.
+#[expect(clippy::result_large_err, reason = "asupersync chose the size of its error type")]
 pub fn session<Caps, R>(
     cx: &Cx<Caps>,
     config: &Config,
