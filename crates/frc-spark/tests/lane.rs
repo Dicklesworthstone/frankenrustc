@@ -156,8 +156,8 @@ fn a_panic_reaches_the_caller_after_the_other_side_is_over() {
                 *payload.downcast::<&str>().unwrap()
             };
             let messages = [
-                message(&|| drop(join(w, |_| panic!("first"), |_| slow()))),
-                message(&|| drop(join(w, |_| slow(), |_| panic!("second")))),
+                message(&|| _ = join(w, |_| panic!("first"), |_| slow())),
+                message(&|| _ = join(w, |_| slow(), |_| panic!("second"))),
                 message(&|| {
                     scope(w, Priority::Bulk, |s| {
                         s.spawn(w, |_| slow());
