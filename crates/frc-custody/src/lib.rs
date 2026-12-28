@@ -161,9 +161,6 @@ impl Checker {
                         needs.outlives.push((longer, shorter));
                     }
                 }
-                if body.outer == 0 {
-                    return Err(fault);
-                }
             }
         }
         for &(generic, region) in &collected.generics {
@@ -176,7 +173,7 @@ impl Checker {
             if reached.is_empty() || bounds.clone().any(|bound| reached.iter().all(|&region| is_known(bound, region))) {
                 continue;
             }
-            if body.outer == 0 {
+            if body.outer.is_none() {
                 return Err(Fault::Generic(generic, reached[0]));
             }
             for region in reached {
@@ -211,13 +208,14 @@ fn is_outlived(body: &Body, longer: u32, shorter: u32) -> bool {
 /// The regions that the body around a closure knows and that stand for one that only the closure knows: those that it
 /// outlives, or with `longer`, those that outlive it. A region that is known outside stands for itself.
 fn outer(body: &Body, region: u32, longer: bool) -> Vec<u32> {
-    if region <= body.outer {
+    let known = body.outer.unwrap_or(0);
+    if region <= known {
         return vec![region];
     }
     let is_near = |other: &u32| {
         if longer { is_outlived(body, *other, region) } else { is_outlived(body, region, *other) }
     };
-    let found: Vec<u32> = (1..=body.outer).filter(is_near).collect();
+    let found: Vec<u32> = (1..=known).filter(is_near).collect();
     if found.is_empty() && longer {
         return vec![0];
     }

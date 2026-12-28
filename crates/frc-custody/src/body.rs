@@ -432,8 +432,8 @@ pub struct Body {
     pub inherited: u32,
     /// Where the other parameters begin.
     pub late: u32,
-    /// How many of the universals the function around a closure knows.
-    pub outer: u32,
+    /// For a closure, how many of the universals the function around it knows.
+    pub outer: Option<u32>,
     /// The slots of the arguments and of the result: which region each of them is.
     pub signature: Vec<(Local, Vec<Slot>)>,
     /// What the signature itself demands of its regions, for instance because of a type that it mentions.

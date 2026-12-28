@@ -201,9 +201,9 @@ fn regions_of_a_signature_need_a_reason() {
     body.universals = vec![Vec::new(), Vec::new()];
     assert_eq!(tiers(&body), Err(Fault::Outlives(1, 2)));
     // The function around a closure may know more.
-    body.outer = 2;
+    body.outer = Some(2);
     assert_eq!(check(false, &body).map(|accepted| accepted.needs.outlives), Ok(vec![(1, 2)]));
-    body.outer = 0;
+    body.outer = None;
     body.universals[0].push(Slot::universal(1));
     assert!(tiers(&body).is_ok());
 }
