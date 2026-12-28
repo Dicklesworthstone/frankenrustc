@@ -3,6 +3,8 @@
 //! rustc has checked the body before. What it inferred must not get into the tree, so types are taken from its results
 //! only where they are written out in full, and lengths of arrays only where they are written.
 
+use std::cell::Cell;
+
 use frc_base::Term;
 use frc_cortex::facts::Lookup;
 use frc_cortex::tree::{
@@ -39,6 +41,7 @@ struct Convert<'a, 'tcx, 's> {
     pats: Vec<HirId>,
     locals: FxHashMap<HirId, Local>,
     targets: FxHashMap<HirId, Target>,
+    holes: Cell<u32>,
 }
 
 pub fn convert<'tcx>(items: &Items<'tcx, '_>, def: LocalDefId) -> Converts<Converted> {
@@ -53,6 +56,7 @@ pub fn convert<'tcx>(items: &Items<'tcx, '_>, def: LocalDefId) -> Converts<Conve
         pats: Vec::new(),
         locals: FxHashMap::default(),
         targets: FxHashMap::default(),
+        holes: Cell::new(0),
     };
     let whole = |ty| items.ty(ty, Aliases::Open);
     let (inputs, output) = match tcx.def_kind(def) {
@@ -86,8 +90,10 @@ pub fn convert<'tcx>(items: &Items<'tcx, '_>, def: LocalDefId) -> Converts<Conve
 }
 
 impl<'tcx> Convert<'_, 'tcx, '_> {
+    /// Each one has its own number, because a type alias may use its parameter in several places.
     fn hole(&self) -> Term {
-        self.items.with_types(|types| types.common.hole)
+        let number = self.holes.replace(self.holes.get() + 1);
+        self.items.with_types(|types| types.leaf(Kind::Hole, number))
     }
 
     fn local(&mut self, id: HirId) -> Local {
@@ -196,7 +202,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
             }
             ExprKind::Index(on, at, _) => Expr::Index(self.expr(on)?, self.expr(at)?),
             ExprKind::Struct(path, fields, tail) => {
-                let (shape, variant) = self.shape(path)?;
+                let (shape, variant) = self.shape(path, expr.hir_id)?;
                 let mut all = Vec::with_capacity(fields.len());
                 for field in fields {
                     all.push((field_number(variant, field.ident.name)?, self.expr(field.expr)?));
@@ -237,7 +243,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
             }
             ExprKind::ConstBlock(ref block) => Expr::Group(self.expr(self.tcx.hir_body(block.body).value)?),
             ExprKind::InlineAsm(_) => return Err("inline assembly"),
-            ExprKind::OffsetOf(..) => return Err("offset_of"),
+            ExprKind::OffsetOf(of, _) => Expr::OffsetOf(self.written(of)?),
             ExprKind::Yield(value, _) => Expr::Yield(self.expr(value)?),
             _ => return Err("another expression"),
         })
@@ -303,7 +309,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 Pat::Bind { local: self.local(id), mode, inner: inner.map(|inner| self.pat(inner)).transpose()? }
             }
             PatKind::Struct(ref path, fields, _) => {
-                let (shape, variant) = self.shape(path)?;
+                let (shape, variant) = self.shape(path, pat.hir_id)?;
                 let mut all = Vec::with_capacity(fields.len());
                 for field in fields {
                     all.push((field_number(variant, field.ident.name)?, self.pat(field.pat)?));
@@ -311,7 +317,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 Pat::Fields(shape, all)
             }
             PatKind::TupleStruct(ref path, parts, gap) => {
-                let (shape, variant) = self.shape(path)?;
+                let (shape, variant) = self.shape(path, pat.hir_id)?;
                 let skipped = variant.fields.len().checked_sub(parts.len()).ok_or("wrong number of fields")?;
                 let gap = gap.as_opt_usize().unwrap_or(parts.len());
                 let parts = self.pats(parts)?.into_iter().enumerate();
@@ -365,13 +371,16 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
         Ok(all)
     }
 
-    /// The arguments for the parameters that an item itself declares, added to those of the item around it.
+    /// The arguments for the parameters that an item itself declares, added to those of the item around it. The `Self` of
+    /// a trait may be there already, because `trait PartialEq<Rhs = Self>` refers to it.
     fn own_args(&self, of: DefId, segment: Option<&'tcx hir::PathSegment<'tcx>>, all: &mut Vec<Term>) -> Converts<()> {
         let tcx = self.tcx;
         let written = segment.map_or(&[][..], |segment| segment.args().args);
         let mut written = written.iter().filter(|arg| !matches!(arg, hir::GenericArg::Lifetime(_)));
         let is_open = segment.is_none_or(|segment| segment.infer_args);
-        for param in &tcx.generics_of(of).own_params {
+        let generics = tcx.generics_of(of);
+        let known = all.len() - generics.parent_count;
+        for param in &generics.own_params[known..] {
             all.push(match param.kind {
                 ty::GenericParamDefKind::Lifetime => self.items.with_types(|types| types.common.erased),
                 _ if is_open || param.name == kw::SelfUpper => self.hole(),
@@ -573,8 +582,17 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
         self.items.ty(self.tcx.type_of(of).instantiate_identity().skip_norm_wip(), Aliases::Open)
     }
 
-    fn shape(&self, path: &'tcx QPath<'tcx>) -> Converts<(Shape, &'tcx ty::VariantDef)> {
+    fn shape(&self, path: &'tcx QPath<'tcx>, id: HirId) -> Converts<(Shape, &'tcx ty::VariantDef)> {
         match path {
+            // `Self::Item { .. }` says exactly which struct it means, so nothing inferred gets in this way.
+            QPath::TypeRelative(of, segment)
+                if !self.has_hole(of)
+                    && !self.args_have_hole(segment)
+                    && let Some((DefKind::AssocTy, _)) = self.typeck.type_dependent_def(id) =>
+            {
+                let known = self.typeck.node_type_opt(id).ok_or("a type without a record")?;
+                self.shape_from(self.items.ty(known, Aliases::Rigid), None)
+            }
             QPath::Resolved(_, path) => self.shape_by_name(path),
             QPath::TypeRelative(of, segment) => self.shape_from(self.written(of)?, Some(segment.ident.name)),
         }
@@ -645,10 +663,10 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 let parent = self.tcx.parent(def);
                 if let DefKind::Trait = self.tcx.def_kind(parent) {
                     let before = path.segments.len().checked_sub(2).map(|n| &path.segments[n]);
-                    self.own_args(parent, before, &mut args)?;
                     if let Some(of) = of {
-                        args[0] = self.written(of)?;
+                        args.push(self.written(of)?);
                     }
+                    self.own_args(parent, before, &mut args)?;
                 } else {
                     // Only the compiler names such an item, as for `a..=b`.
                     self.own_args(parent, None, &mut args)?;

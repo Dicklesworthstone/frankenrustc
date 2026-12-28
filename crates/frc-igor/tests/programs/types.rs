@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fmt::Debug;
 use std::future::Future;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
@@ -231,7 +232,182 @@ pub fn matched(n: u8, pair: &(u8, Option<String>)) -> &str {
     }
 }
 
+// A type alias that uses its parameter twice, a struct named through an associated type, and `offset_of!`.
+
+pub struct Seen<I, T, S> {
+    from: I,
+    all: HashMap<T, bool, S>,
+}
+
+impl<I: Iterator<Item = T>, T: std::hash::Hash + Eq, S: std::hash::BuildHasher> Seen<I, T, S> {
+    fn new(from: I, with: S) -> Self {
+        Seen { from, all: HashMap::with_hasher(with) }
+    }
+
+    pub fn repeats(self) -> usize {
+        let Seen { from, mut all } = self;
+        from.filter_map(|one| all.insert(one, true)).count()
+    }
+}
+
+pub type Items<I, S = std::hash::RandomState> = Seen<I, <I as Iterator>::Item, S>;
+
+pub fn seen<I, S>(all: I, with: S) -> Items<I, S>
+where
+    I: Iterator<Item: std::hash::Hash + Eq>,
+    S: std::hash::BuildHasher,
+{
+    Items::new(all, with)
+}
+
+pub trait Flavor<B> {
+    type Nonce;
+    fn nonce(block: &[B]) -> Self::Nonce;
+}
+
+pub struct Nonce<B> {
+    pub count: u32,
+    pub first: Option<B>,
+}
+
+pub enum Small32 {}
+
+impl<B: Copy> Flavor<B> for Small32 {
+    type Nonce = Nonce<B>;
+    fn nonce(block: &[B]) -> Self::Nonce {
+        let count = 0;
+        let made = Self::Nonce { count, first: block.first().copied() };
+        let Self::Nonce { first: Some(_), .. } = made else { return made };
+        Self::Nonce { count: 1, ..made }
+    }
+}
+
+pub fn offset() -> usize {
+    std::mem::offset_of!(Nonce<u8>, first) + std::mem::offset_of!((u8, u32), 1)
+}
+
+pub fn last_two(all: &[u8], [first, rest @ .., _]: [u16; 5]) -> Option<(u8, u16, [u16; 3])> {
+    match all.last_chunk() {
+        Some([a, b]) if a < b => Some((*a, first, rest)),
+        _ => None,
+    }
+}
+
+// The parameter of a trait that is `Self` unless something else is written.
+
+pub struct Name<T>(Vec<T>);
+pub struct NameRef<T>([T]);
+
+impl<T> std::ops::Deref for Name<T> {
+    type Target = NameRef<T>;
+    fn deref(&self) -> &NameRef<T> {
+        unsafe { &*(self.0.as_slice() as *const [T] as *const NameRef<T>) }
+    }
+}
+
+impl<T: PartialEq> PartialEq for NameRef<T> {
+    fn eq(&self, other: &NameRef<T>) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T: PartialEq> PartialEq<Name<T>> for NameRef<T> {
+    fn eq(&self, other: &Name<T>) -> bool {
+        <NameRef<T> as PartialEq>::eq(self, other)
+    }
+}
+
+// What is not known yet: the type of a function, an array, what a pointer points to, the parameters of a closure.
+
+pub fn defaults(n: usize) -> (Vec<u8>, String) {
+    let mut all = vec![<_>::default(); n];
+    all.push(1u8);
+    (all, <_>::default())
+}
+
+pub fn three(all: Vec<u32>) -> Result<u32, String> {
+    let [a, b, c] = all.try_into().map_err(|_| String::new())?;
+    Ok(a + b + c)
+}
+
+pub fn to_raw<'a, T>(of: Box<dyn Future<Output = T> + 'a>) -> *mut (dyn Future<Output = T> + 'a) {
+    let mut this = std::mem::ManuallyDrop::new(of);
+    unsafe { std::pin::Pin::new_unchecked(&mut **this).get_unchecked_mut() as *mut _ }
+}
+
+pub struct Whole;
+
+impl AsRef<dyn Debug + Send> for Whole {
+    fn as_ref(&self) -> &(dyn Debug + Send + 'static) {
+        &1
+    }
+}
+
+impl AsRef<dyn Debug> for Whole {
+    fn as_ref(&self) -> &(dyn Debug + 'static) {
+        &2
+    }
+}
+
+pub fn borrowed(of: &Whole) -> &(dyn Debug + 'static) {
+    of.as_ref()
+}
+
+pub struct Guard<T, D, F: FnMut(&D, &mut T)> {
+    pub value: T,
+    pub data: D,
+    pub at_end: F,
+}
+
+pub fn guarded(len: &mut u32) -> u32 {
+    let mut guard = Guard { value: len, data: 3usize, at_end: |&len, all| **all = len as u32 };
+    (guard.at_end)(&guard.data, &mut guard.value);
+    *guard.value
+}
+
+pub fn objects(name: &str) -> usize {
+    let all = [(1, Some(&1 as &dyn Debug)), (2, Some(&name)), (3, None)];
+    all.iter().filter(|one| one.1.is_some()).count()
+}
+
+unsafe fn quick(n: u32) -> u32 {
+    n
+}
+
+unsafe fn quicker(n: u32) -> u32 {
+    n + 1
+}
+
+fn slow(n: u32) -> u32 {
+    n + 2
+}
+
+pub fn chosen(n: u32) -> u32 {
+    let one = if n > 5 { quick } else { slow };
+    let two = if n > 3 { slow } else { quicker };
+    unsafe { one(n) + two(n) }
+}
+
+pub trait Radix {
+    type Base: Copy;
+}
+
+pub trait Digits<'a, D: 'a>: Iterator<Item = D> {}
+impl<'a, D: 'a, I: Iterator<Item = D>> Digits<'a, D> for I {}
+
+pub trait Order {
+    fn of<D>(all: &[D]) -> impl Digits<'_, &D>;
+}
+
+pub fn digits<R: Radix, O: Order>(all: &[R::Base]) -> impl Digits<'_, &R::Base> {
+    O::of(all)
+}
+
 // Futures.
+
+pub async fn countdown(n: u32) -> u32 {
+    if n == 0 { 0 } else { Box::pin(countdown(n - 1)).await + 1 }
+}
 
 pub async fn twice<F>(start: F) -> Result<u32, String>
 where

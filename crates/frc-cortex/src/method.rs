@@ -170,7 +170,8 @@ impl<L: Loader> Infer<'_, '_, L> {
 
     /// Finds the function or constant for `Type::name`.
     pub fn member(&mut self, ty: Term, search: Search<'_>) -> Checks<Pick> {
-        let on = self.demand(ty)?;
+        // For `<_>::default()` the traits in scope decide.
+        let on = self.known(ty)?;
         let mut inherent = Vec::new();
         self.inherent_candidates(on, search, false, &mut inherent)?;
         let in_traits = self.trait_candidates(search, false);

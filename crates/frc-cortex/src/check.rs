@@ -66,6 +66,8 @@ pub struct Checker<'w, 's, L> {
     returns: Merge,
     /// What `yield` returns, in a coroutine.
     resumes: Option<Term>,
+    /// The opaque types that this body defines, each with the type behind it.
+    hidden: Vec<(Def, Term)>,
     casts: Vec<(ExprId, Term, Term)>,
     /// Whether the code after this place is never reached.
     diverges: bool,
@@ -82,6 +84,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             frames: Vec::new(),
             returns: Merge::default(),
             resumes: None,
+            hidden: Vec::new(),
             casts: Vec::new(),
             diverges: false,
             at: ExprId(0),
@@ -105,6 +108,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         self.frames.clear();
         self.frames.resize_with(tree.targets as usize, || None);
         self.casts.clear();
+        self.hidden.clear();
         self.resumes = None;
         self.diverges = false;
         self.at = body.value;
@@ -189,14 +193,14 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         }
         for types in [&mut self.out.exprs, &mut self.out.adjusted, &mut self.out.pats] {
             for ty in types.iter_mut().flatten() {
-                *ty = self.infer.resolve(*ty);
+                *ty = self.infer.uncovered(*ty, &self.hidden);
                 if self.infer.types.has(*ty, Flags::INFER) {
                     return Err(Stop::Unknown("a type stays open"));
                 }
             }
         }
         for (expr, item) in &mut self.out.items {
-            *item = self.infer.resolve(*item);
+            *item = self.infer.uncovered(*item, &self.hidden);
             if self.infer.types.has(*item, Flags::INFER) {
                 self.at = *expr;
                 return Err(Stop::Unknown("a generic argument stays open"));
@@ -217,7 +221,10 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             let hidden = self.infer.variable();
             for &bound in self.infer.world.bounds(Def(data)) {
                 let bound = match bound {
-                    Clause::Trait(of) => Clause::Trait(self.about(of, &args, ty, hidden)),
+                    Clause::Trait(of) => {
+                        let of = self.about(of, &args, ty, hidden);
+                        Clause::Trait(self.infer.normalize(of)?)
+                    }
                     Clause::Projection(alias, value) => {
                         let value = self.about(value, &args, ty, hidden);
                         let value = self.infer.normalize(value)?;
@@ -226,6 +233,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 };
                 self.infer.register(Goal::Clause(bound));
             }
+            self.hidden.push((Def(data), hidden));
             return Ok(hidden);
         }
         let mut args = self.infer.types.args(ty);
@@ -532,6 +540,12 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     }
                     Ok(())
                 })?;
+                if self.infer.types.has(ty, Flags::INFER) {
+                    // They may say what the parameters of a closure in one of the fields are.
+                    let args = self.infer.types.args(ty);
+                    let clauses = self.infer.world.clauses(self.infer.types.def(ty));
+                    self.infer.register_clauses(clauses, &args)?;
+                }
                 for &(n, value) in fields {
                     self.coerced(body, value, types[n as usize])?;
                 }
@@ -575,6 +589,10 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
             Expr::Group(value) => self.expr(body, *value, expected),
             Expr::Closure(closure) => self.closure(body, closure, expected),
+            Expr::OffsetOf(of) => {
+                self.infer.written(*of)?;
+                Ok(common.usize)
+            }
             Expr::Yield(value) => {
                 self.coerced(body, *value, common.unit)?;
                 self.resumes.ok_or(Stop::Mismatch("yield outside of a coroutine"))
@@ -632,7 +650,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 self.infer.register_clauses(world.clauses(*def), &args)?;
                 Ok((self.infer.instance(world.type_of(*def), &args)?, None))
             }
-            Path::Static(def) => Ok((world.type_of(*def), None)),
+            Path::Static(def) => Ok((self.infer.normalize(world.type_of(*def))?, None)),
             Path::Param(ty) | Path::Unit(ty) => Ok((self.infer.written(*ty)?, None)),
             Path::Member { of, name, args, lookup } => {
                 let ty = self.infer.written(*of)?;
@@ -665,9 +683,15 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             None => None,
         };
         let mut merge = Merge::new(element);
+        let mut hint = element.map_or(Expected::Nothing, Expected::Type);
         for &value in all {
-            let ty = self.expr(body, value, element.map_or(Expected::Nothing, Expected::Type))?;
+            let ty = self.expr(body, value, hint)?;
             self.merge(&mut merge, value, ty)?;
+            if let Expected::Nothing = hint
+                && self.infer.types.kind(self.infer.shallow(ty)) != Kind::Never
+            {
+                hint = Expected::Type(ty);
+            }
         }
         let element = if all.is_empty() { self.infer.variable() } else { self.merged(merge) };
         let count = self.infer.types.length(all.len());

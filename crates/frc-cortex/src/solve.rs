@@ -78,12 +78,15 @@ impl<L: Loader> Infer<'_, '_, L> {
         }
         self.active.push(goal);
         let relied_on = std::mem::replace(&mut self.relied_on, usize::MAX);
+        // The answer is kept, so it must not depend on where the goal came up.
+        let choices = std::mem::replace(&mut self.choices, 0);
         let answer = self.probe(|this| {
             Ok(match this.candidates(goal)? {
                 Answer::Yes => this.finish(),
                 other => other,
             })
         });
+        self.choices = choices;
         self.active.pop();
         if self.relied_on >= at {
             if answer? == Answer::No {
@@ -533,12 +536,14 @@ impl<L: Loader> Infer<'_, '_, L> {
             return Err(Stop::Unsupported("types nested too deeply"));
         }
         self.active.push(alias);
+        let choices = std::mem::replace(&mut self.choices, 0);
         let known = self.probe(|this| {
             let Some(known) = this.project_open(alias)? else { return Ok(None) };
             // Something like `T` in `impl<I: Iterator<Item = T>, T> Trait for Type<I>` is known only now.
             this.select()?;
             Ok(Some(this.resolve(known)))
         });
+        self.choices = choices;
         self.active.pop();
         let known = known?;
         if let Some(known) = known {

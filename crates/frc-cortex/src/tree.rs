@@ -188,6 +188,8 @@ pub enum Expr {
     /// An expression that only ends the life of temporaries.
     Group(ExprId),
     Closure(Box<Closure>),
+    /// `offset_of!` for a field of this type.
+    OffsetOf(Term),
     /// `yield ()`, a part of `.await`.
     Yield(ExprId),
 }

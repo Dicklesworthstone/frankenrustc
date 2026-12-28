@@ -152,6 +152,14 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
                 self.infer.demand(expected)
             }
             Pat::Slice { before, middle, after } => {
+                let known = self.infer.known(expected)?;
+                if self.infer.types.kind(known) == Kind::Var && middle.is_none() {
+                    // `let [a, b] = all.try_into()?;` can only be about an array.
+                    let element = self.infer.variable();
+                    let count = self.infer.types.length(before.len());
+                    let array = self.infer.types.make(Kind::Array, 0, &[element, count]);
+                    self.infer.unify(known, array)?;
+                }
                 let ty = self.infer.demand(expected)?;
                 let element = match self.infer.types.kind(ty) {
                     Kind::Slice | Kind::Array => self.infer.types.arg(ty, 0),

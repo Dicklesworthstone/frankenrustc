@@ -97,7 +97,16 @@ impl<L: Loader> Checker<'_, '_, L> {
             if kinds.0 == kinds.1 && self.infer.attempt(|infer| infer.unify(before, ty)).is_ok() {
                 return Ok(before);
             }
-            let (one, two) = (self.infer.as_pointer(before)?, self.infer.as_pointer(ty)?);
+            let (mut one, mut two) = (self.infer.as_pointer(before)?, self.infer.as_pointer(ty)?);
+            let (sort, other) = (self.infer.types.data(one), self.infer.types.data(two));
+            // One `unsafe` function makes all of them `unsafe`.
+            if may_become(sort, other) {
+                let args = self.infer.types.args(one);
+                one = self.infer.types.make(Kind::FnPtr, other, &args);
+            } else if may_become(other, sort) {
+                let args = self.infer.types.args(two);
+                two = self.infer.types.make(Kind::FnPtr, sort, &args);
+            }
             self.infer.unify(one, two)?;
             for &expr in exprs.iter().chain([&expr]) {
                 self.adjust(expr, before, one);
@@ -255,6 +264,8 @@ impl<L: Loader> Infer<'_, '_, L> {
         match (self.types.kind(from), self.types.kind(to)) {
             (Kind::Array, Kind::Slice) => self.unify(self.types.arg(from, 0), self.types.arg(to, 0)),
             (Kind::Str | Kind::Slice, Kind::Dyn) => Err(MISMATCH),
+            // It could still become the trait object itself.
+            (Kind::Var, Kind::Dyn) if !self.is_sized(from) => Err(MISMATCH),
             (Kind::Dyn, Kind::Dyn) => self.upcast(from, to),
             (_, Kind::Dyn) => {
                 let shape = self.world.shape(self.types.data(to));
@@ -289,6 +300,17 @@ impl<L: Loader> Infer<'_, '_, L> {
             }
             _ => Err(MISMATCH),
         }
+    }
+
+    /// Whether something has asked for a variable to be `Sized`.
+    fn is_sized(&self, var: Term) -> bool {
+        let sized = self.world.known(Known::Sized);
+        self.pending().any(|goal| match goal {
+            Goal::Clause(Clause::Trait(of)) => {
+                Some(self.types.def(of)) == sized && self.shallow(self.types.arg(of, 0)) == var
+            }
+            _ => false,
+        })
     }
 
     /// Takes the arguments that a type mentions from `others`.

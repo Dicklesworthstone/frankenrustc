@@ -6,7 +6,7 @@ use frc_base::{Flags, Interner, Term};
 
 use crate::facts::{Clause, Fast, Loader, World};
 use crate::solve::Answer;
-use crate::types::{ALIAS, Kind, Types};
+use crate::types::{ALIAS, Def, Kind, Types};
 
 /// Why a body was not checked to its end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,6 +332,26 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         })
     }
 
+    /// A type with everything that is known about it, and with the types behind opaque ones. A recursive call mentions the
+    /// opaque type of its own function.
+    pub fn uncovered(&mut self, ty: Term, hidden: &[(Def, Term)]) -> Term {
+        let ty = self.resolve(ty);
+        if hidden.is_empty() {
+            return ty;
+        }
+        let view = self.types.view(ty);
+        let (kind, data) = (Kind::of(&view), view.data());
+        let old = self.types.args(ty);
+        if kind == Kind::Opaque
+            && let Some(&(_, behind)) = hidden.iter().find(|(of, _)| of.0 == data)
+        {
+            let behind = self.resolve(behind);
+            return self.types.instantiate(behind, &old);
+        }
+        let new: Vec<_> = old.iter().map(|&arg| self.uncovered(arg, hidden)).collect();
+        if new == old { ty } else { self.types.make(kind, data, &new) }
+    }
+
     /// Goals that wait for something, for the search of what is expected of a closure.
     pub fn pending(&self) -> impl Iterator<Item = Goal> + '_ {
         self.goals.iter().map(|pending| pending.goal)
@@ -467,22 +487,26 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
 
     /// A written type, with a variable for each hole.
     pub fn written(&mut self, ty: Term) -> Checks<Term> {
-        let hole = self.types.common.hole;
-        let ty = self.fill(ty, hole);
+        let ty = self.fill(ty, &mut Vec::new());
         self.normalize(ty)
     }
 
-    fn fill(&mut self, ty: Term, hole: Term) -> Term {
-        if ty == hole {
-            return self.variable();
-        }
+    fn fill(&mut self, ty: Term, holes: &mut Vec<(u32, Term)>) -> Term {
         let view = self.types.view(ty);
+        let (kind, data) = (Kind::of(&view), view.data());
+        if kind == Kind::Hole {
+            if let Some(&(_, known)) = holes.iter().find(|(number, _)| *number == data) {
+                return known;
+            }
+            let new = self.variable();
+            holes.push((data, new));
+            return new;
+        }
         if view.is_empty() || !view.flags().has_any(Flags::PARAM) {
             return ty;
         }
-        let (kind, data) = (Kind::of(&view), view.data());
         let old = self.types.args(ty);
-        let new: Vec<_> = old.iter().map(|&arg| self.fill(arg, hole)).collect();
+        let new: Vec<_> = old.iter().map(|&arg| self.fill(arg, holes)).collect();
         if new == old { ty } else { self.types.make(kind, data, &new) }
     }
 

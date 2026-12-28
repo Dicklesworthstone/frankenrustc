@@ -127,7 +127,6 @@ pub struct Common {
     pub i32: Term,
     pub f64: Term,
     pub erased: Term,
-    pub hole: Term,
 }
 
 fn leaf(terms: &mut Interner<'_>, kind: Kind, data: u32) -> Term {
@@ -154,7 +153,6 @@ impl<'s> Types<'s> {
             i32: one(Kind::Int, 4),
             f64: one(Kind::Float, 8),
             erased: one(Kind::Erased, 0),
-            hole: one(Kind::Hole, 0),
         };
         Types { terms, common }
     }
