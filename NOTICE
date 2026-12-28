@@ -28,6 +28,16 @@ crates/frc-cortex/src/coerce.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     Which coercions are tried, and in which order. Works on our own types, without messages.
 
+crates/frc-cortex/src/collect.rs
+    from compiler/rustc_hir_analysis/src/collect.rs
+    from compiler/rustc_hir_analysis/src/collect/clauses_of.rs
+    from compiler/rustc_hir_analysis/src/collect/item_bounds.rs
+    from compiler/rustc_hir_analysis/src/collect/resolve_bound_vars.rs
+    from compiler/rustc_hir_analysis/src/hir_ty_lowering/mod.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What a written type, clause or lifetime means, and which clauses nobody has to write. Works on
+    our own input and types, keeps lifetimes in a list next to each type, and has no messages.
+
 crates/frc-cortex/src/infer.rs
     from compiler/rustc_hir_typeck/src/fallback.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
@@ -52,6 +62,18 @@ crates/frc-cortex/src/solve.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     When a cycle of goals holds, and the cache for goals inside open cycles. The cache keeps only
     the answer yes, and goals are interned terms without regions.
+
+crates/frc-cortex/src/wellformed.rs
+    from compiler/rustc_hir_analysis/src/check/check.rs
+    from compiler/rustc_hir_analysis/src/check/compare_impl_item.rs
+    from compiler/rustc_hir_analysis/src/check/wfcheck.rs
+    from compiler/rustc_hir_analysis/src/impl_wf_check.rs
+    from compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs
+    from compiler/rustc_trait_selection/src/traits/wf.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What has to hold for an item, and what an item of an `impl` may differ in from the trait's.
+    Works on our own types and solver, without lifetimes and messages, and leaves to rustc what it
+    does not decide.
 
 crates/frc-custody/src/live.rs
     from compiler/rustc_borrowck/src/type_check/liveness/trace.rs

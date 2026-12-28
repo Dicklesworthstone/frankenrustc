@@ -119,6 +119,7 @@ pub struct Supers {
     /// What `Self` outlives.
     pub outlives: Vec<Region>,
     pub is_auto: bool,
+    pub is_unsafe: bool,
     /// Whether there may be a `dyn` type for the trait. Nobody knows it yet for one of this crate.
     pub fits_dyn: Option<bool>,
 }
@@ -977,7 +978,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     fn local_supers(&mut self, id: ItemId) -> Collects<Supers> {
         let written = self.written;
         let item = written.item(id);
-        let ItemKind::Trait { supers, members, is_auto } = item.kind else { return Err("a trait of another sort") };
+        let ItemKind::Trait { supers, members, is_auto, is_unsafe } = item.kind else {
+            return Err("a trait of another sort");
+        };
         self.number(id)?;
         let mut direct = Vec::new();
         self.of_trait(id, supers, is_auto, &mut direct)?;
@@ -1014,6 +1017,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             outlives: outlives.collect(),
             clauses: Clauses::new(list, self.now.regions.clone()),
             is_auto,
+            is_unsafe,
             fits_dyn: None,
         })
     }

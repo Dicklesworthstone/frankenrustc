@@ -5,8 +5,8 @@ use std::fmt::Write;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::OpaqueTyOrigin;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::LocalDefId;
-use rustc_middle::ty::{self, TyCtxt};
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
 
 use crate::clock::{self, Class, Spent};
 use crate::outline;
@@ -101,7 +101,8 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         .collect();
 
     clock::calibrate();
-    let ((signatures, rows, coherence), _, share) = clock::with_share(|| spend(tcx, &all));
+    let mut rejected = FxHashSet::default();
+    let ((signatures, rows, coherence), _, share) = clock::with_share(|| spend(tcx, &all, &mut rejected));
 
     let mut out = format!("crate\t{crate_name}");
     for class in Class::ALL {
@@ -120,12 +121,17 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         line(&format!("{:?}", Sort::ALL[n]), row);
     }
     line("Overlap", &coherence);
-    outline::collect(tcx).write(&mut out);
+    outline::collect(tcx, &rejected).write(&mut out);
     out
 }
 
-/// Has rustc work out all signatures, then look for overlaps, then check each item twice.
-fn spend(tcx: TyCtxt<'_>, all: &[LocalDefId]) -> (Spent, [Row; Sort::ALL.len()], Row) {
+/// Has rustc work out all signatures, then look for overlaps, then check each item twice. The items with errors are
+/// `rejected`. Not every error is in the result of a check, so this also looks at which item was checked when it came.
+fn spend(
+    tcx: TyCtxt<'_>,
+    all: &[LocalDefId],
+    rejected: &mut FxHashSet<LocalDefId>,
+) -> (Spent, [Row; Sort::ALL.len()], Row) {
     let (_, signatures) = clock::measure(|| {
         for &item in all {
             tcx.ensure_ok().generics_of(item);
@@ -161,6 +167,11 @@ fn spend(tcx: TyCtxt<'_>, all: &[LocalDefId]) -> (Spent, [Row; Sort::ALL.len()],
         }
     });
 
+    let errors = || tcx.dcx().err_count();
+    if errors() > 0 {
+        rejected.extend(all.iter().filter(|&&item| has_error(tcx, item)));
+    }
+
     let mut rows = [Row::default(); Sort::ALL.len()];
     let mut coherence = Row::default();
     let traits = tcx.all_local_trait_impls(());
@@ -176,11 +187,38 @@ fn spend(tcx: TyCtxt<'_>, all: &[LocalDefId]) -> (Spent, [Row; Sort::ALL.len()],
     for &item in all {
         let row = &mut rows[Sort::of(tcx, item) as usize];
         row.items += 1;
-        let check = || {
-            let _ = tcx.ensure_result().check_well_formed(item);
-        };
-        add(&mut row.times[0], clock::measure(check).1);
+        let before = errors();
+        let (result, time) = clock::measure(|| tcx.ensure_result().check_well_formed(item));
+        if result.is_err() || errors() != before {
+            rejected.insert(item);
+        }
+        add(&mut row.times[0], time);
         add(&mut row.times[1], clock::measure(|| clock::check_again(tcx, item)).1);
     }
+    // The errors in these came while their `impl` was checked.
+    rejected.extend(all.iter().filter(|&&item| {
+        let is_in_impl = |of: ty::AssocItem| matches!(of.container, ty::AssocContainer::TraitImpl(_));
+        tcx.opt_associated_item(item.to_def_id()).is_some_and(is_in_impl)
+            && tcx.ensure_result().compare_impl_item(item).is_err()
+    }));
     (signatures, rows, coherence)
+}
+
+/// Whether rustc has put an error in the place of something in a signature.
+fn has_error(tcx: TyCtxt<'_>, item: LocalDefId) -> bool {
+    let has_error = |of: DefId| tcx.type_of(of).skip_binder().references_error();
+    let is_wrong = match tcx.def_kind(item) {
+        DefKind::Fn | DefKind::AssocFn => tcx.fn_sig(item).skip_binder().references_error(),
+        DefKind::Struct | DefKind::Enum | DefKind::Union => {
+            tcx.adt_def(item).all_fields().any(|field| has_error(field.did))
+        }
+        DefKind::Impl { of_trait } => {
+            has_error(item.to_def_id())
+                || of_trait && tcx.impl_trait_header(item).trait_ref.skip_binder().references_error()
+        }
+        DefKind::Const | DefKind::Static { .. } | DefKind::AssocConst | DefKind::TyAlias => has_error(item.to_def_id()),
+        DefKind::AssocTy => tcx.associated_item(item).defaultness(tcx).has_value() && has_error(item.to_def_id()),
+        _ => false,
+    };
+    is_wrong || tcx.clauses_of(item).clauses.iter().any(|(clause, _)| clause.references_error())
 }

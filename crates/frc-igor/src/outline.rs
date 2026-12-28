@@ -18,7 +18,7 @@ use frc_cortex::infer::Stop;
 use frc_cortex::types::{Def, Name, Types};
 use frc_cortex::wellformed::{Checker, Rooms};
 use frc_cortex::written::ItemId;
-use rustc_data_structures::fx::FxIndexMap;
+use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::middle::resolve_bound_vars::ObjectLifetimeDefault;
@@ -154,6 +154,7 @@ fn supers(items: &Items<'_, '_>, of: DefId) -> Supers {
         outlives: outlives.collect(),
         clauses: Clauses::new(list, pool.regions),
         is_auto: tcx.trait_is_auto(of),
+        is_unsafe: tcx.trait_def(of).safety.is_unsafe(),
         fits_dyn: Some(tcx.is_dyn_compatible(of)),
     }
 }
@@ -191,6 +192,8 @@ impl<'a, 'tcx, 's> Pool<'a, 'tcx, 's> {
             ty::ReBound(_, ty::BoundRegion { kind: ty::BoundRegionKind::Named(def), .. }) => {
                 Region::Bound(self.items.def(def))
             }
+            // Its item is rejected, so it does not matter that this is equal to another one.
+            ty::ReError(_) => Region::Static,
             other => unreachable!("{other:?} in the outline of an item"),
         }
     }
@@ -460,7 +463,8 @@ impl Step {
     }
 }
 
-pub fn collect(tcx: TyCtxt<'_>) -> Found {
+/// `rejected` are the items with errors.
+pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
     let mut found = Found::default();
     let terms = Terms::new(None);
     let items = Items::new(tcx, &terms);
@@ -523,11 +527,15 @@ pub fn collect(tcx: TyCtxt<'_>) -> Found {
         });
         *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;
     }
-    for ((&item, failed), result) in defs.iter().zip(&failed).zip(&results) {
-        let is_right = tcx.ensure_result().check_well_formed(item).is_ok();
-        let result = match (result, failed) {
+    // rustc reports what is wrong with an item of an `impl` when it checks the `impl`.
+    let is_refused = |place: usize| results[place].is_err() || failed[place].is_some();
+    let refused = (0..ids.len()).filter(|&place| is_refused(place)).filter_map(|place| written.items[place].parent);
+    let around: FxHashSet<_> = refused.map(|parent| parent.0 as usize).collect();
+    for (place, (&item, result)) in defs.iter().zip(&results).enumerate() {
+        let is_right = !rejected.contains(&item);
+        let result = match (result, failed[place]) {
             (_, Some(why)) => Err(format!("left out: {why}")),
-            (Ok(()), None) if is_right => Ok(()),
+            (Ok(()), None) if is_right || around.contains(&place) => Ok(()),
             (Ok(()), None) => Err("accepted, and not by rustc".to_owned()),
             // rustc decides about it, and so it is rejected for the right reason.
             (Err(_), None) if !is_right => Ok(()),

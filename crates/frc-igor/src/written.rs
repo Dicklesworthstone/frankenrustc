@@ -12,7 +12,7 @@ use frc_cortex::written::{
     Needed, Param, ParamId, Says, Ty, TyId, Where, Written,
 };
 use rustc_abi::ExternAbi;
-use rustc_ast::LitKind;
+use rustc_ast::{LitKind, TraitObjectSyntax};
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, PrimTy, QPath};
@@ -133,11 +133,12 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                 let fields = data.variants.iter().flat_map(|variant| variant.data.fields());
                 self.adt(def, AdtSort::Enum, generics, fields);
             }
-            hir::ItemKind::Trait { is_auto, generics, bounds, .. } => self.add(def, None, generics, |this| {
+            hir::ItemKind::Trait { is_auto, safety, generics, bounds, .. } => self.add(def, None, generics, |this| {
                 let supers = this.bounds(bounds);
                 let members = members(this.items, def.to_def_id());
                 let members = this.written.members.add(members);
-                ItemKind::Trait { supers, members, is_auto: is_auto == hir::IsAuto::Yes }
+                let is_auto = is_auto == hir::IsAuto::Yes;
+                ItemKind::Trait { supers, members, is_auto, is_unsafe: safety.is_unsafe() }
             }),
             hir::ItemKind::Impl(of) => self.add(def, None, of.generics, |this| {
                 let mut ty = this.ty(of.self_ty);
@@ -145,8 +146,10 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                 let members = this.written.members.add(members);
                 let mut of_trait = None;
                 let mut is_negative = false;
+                let mut is_unsafe = false;
                 if let Some(header) = of.of_trait {
                     is_negative = matches!(header.polarity, hir::ImplPolarity::Negative(_));
+                    is_unsafe = header.safety.is_unsafe();
                     let path = header.trait_ref.path;
                     let found = path.res.opt_def_id().ok_or("an `impl` for something else");
                     match found.and_then(|of| Ok((this.items.def(of), this.last_args(path, of)?))) {
@@ -154,7 +157,10 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                         Err(why) => ty = this.written.add_type(Ty::Other(why)),
                     }
                 }
-                ItemKind::Impl { of_trait, ty, members, is_negative }
+                if let hir::Constness::Const { .. } = of.constness {
+                    ty = this.written.add_type(Ty::Other("a `const` implementation"));
+                }
+                ItemKind::Impl { of_trait, ty, members, is_negative, is_unsafe }
             }),
             _ => {}
         }
@@ -306,6 +312,9 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
         if is_wrong {
             self.spoil(&mut all);
         }
+        if abi == ExternAbi::RustCall {
+            all.push(self.written.add_type(Ty::Other("the `rust-call` ABI")));
+        }
         ItemKind::Function {
             types: self.written.lists.add(all),
             sort: sort(abi, sig.decl.c_variadic(), sig.header.safety()),
@@ -362,6 +371,11 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             hir::TyKind::Tup(parts) => {
                 let parts: Vec<_> = parts.iter().map(|part| self.ty(part)).collect();
                 Ty::Tuple(self.written.lists.add(parts))
+            }
+            hir::TyKind::TraitObject(_, lifetime)
+                if lifetime.tag() == TraitObjectSyntax::None && ty.span.edition().at_least_rust_2021() =>
+            {
+                return Err("a trait in the place of a type");
             }
             hir::TyKind::TraitObject(bounds, lifetime) => {
                 let bounds: Vec<_> = bounds.iter().map(|bound| self.poly(bound)).collect();

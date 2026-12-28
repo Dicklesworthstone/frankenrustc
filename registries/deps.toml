@@ -48,6 +48,11 @@ why = "Which characters a name may have. It has to be the version that rustc's l
 exit = "Tables of our own, made from the Unicode version of the pinned rustc."
 
 [[crate]]
+name = "rustix"
+why = "The CPU time of a thread, which std does not give. Igor measures rustc and frc with it. asupersync has the same version in its graph already."
+exit = "The spikes are over, or asupersync has such a clock."
+
+[[crate]]
 name = "loom"
 why = "Tries the interleavings of the deques, the sleep protocol and the interner's table. Only the feature `loom-tests` of frc-unsafe-sync and of frc-base turns it on."
 exit = "The deques move to asupersync (UCR-01)."

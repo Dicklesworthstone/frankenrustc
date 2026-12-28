@@ -10,44 +10,71 @@ struct Compared {
     others: Vec<String>,
 }
 
-fn compare(program: &str, run: &str, with: &[(&str, &str)]) -> Compared {
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("items-{run}"));
+struct Run {
+    signatures: Compared,
+    checks: Compared,
+    messages: String,
+}
+
+fn run(program: &str, folder: &str, with: &[(&str, &str)]) -> Run {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("items-{folder}"));
     std::fs::create_dir_all(&out).unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "items");
     igor.envs(with.iter().copied());
     igor.arg(format!("tests/items/{program}.rs")).args(["--edition=2024", "--crate-type=rlib", "--emit=metadata"]);
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
-    let messages = String::from_utf8_lossy(&done.stderr);
-    assert!(done.status.success(), "{messages}");
+    let messages = String::from_utf8_lossy(&done.stderr).into_owned();
 
     let mut files = std::fs::read_dir(&out).unwrap().map(|file| file.unwrap().path());
     let file = files.find(|path| path.extension().is_some_and(|ending| ending == "items"));
     let text = std::fs::read_to_string(file.unwrap_or_else(|| panic!("Igor wrote nothing: {messages}"))).unwrap();
-    let ours: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("Cortex: signatures\t")).collect();
-    let [ours] = ours[..] else { panic!("{text}") };
-    let mut numbers = ours.split('\t').map(|number| number.parse().unwrap());
-    let mut number = || numbers.next().unwrap();
-    let others = text.lines().filter(|line| line.starts_with("?\t")).map(str::to_owned).collect();
-    Compared { items: number(), equal: number(), others }
+    let step = |name: &str| {
+        let head = format!("Cortex: {name}\t");
+        let ours: Vec<_> = text.lines().filter_map(|line| line.strip_prefix(&head)).collect();
+        let [ours] = ours[..] else { panic!("{text}") };
+        let mut numbers = ours.split('\t').map(|number| number.parse().unwrap());
+        let mut number = || numbers.next().unwrap();
+        let is_here = |line: &&str| line.starts_with("?\t") && line.contains(&format!("\t{name}: "));
+        let others = text.lines().filter(is_here).map(str::to_owned).collect();
+        Compared { items: number(), equal: number(), others }
+    };
+    Run { signatures: step("signatures"), checks: step("checks"), messages }
 }
 
 #[test]
 fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
-    let result = compare("outline", "outline", &[]);
-    assert!(result.others.is_empty(), "{:#?}", result.others);
-    assert_eq!(result.equal, result.items);
-    // All that the program declares.
-    assert_eq!(result.items, 44);
+    let run = run("outline", "outline", &[]);
+    for step in [run.signatures, run.checks] {
+        assert!(step.others.is_empty(), "{:#?}", step.others);
+        assert_eq!(step.equal, step.items);
+        // All that the program declares.
+        assert_eq!(step.items, 44);
+    }
+    assert!(!run.messages.contains("error"), "{}", run.messages);
 }
 
 /// One type and one lifetime that are read wrongly are enough to be noticed.
 #[test]
 fn a_wrong_type_and_a_wrong_lifetime_are_noticed() {
     for wrong in ["type", "lifetime"] {
-        let result = compare("outline", wrong, &[("FRC_IGOR_WRONG_ITEMS", wrong)]);
+        let result = run("outline", wrong, &[("FRC_IGOR_WRONG_ITEMS", wrong)]).signatures;
         let [other] = &result.others[..] else { panic!("{:#?}", result.others) };
         assert!(other.contains("signature: ") || other.contains("generics: "), "{other}");
         assert_eq!(result.equal, result.items - 1);
     }
+}
+
+/// rustc rejects each of these, so that none counts as equal because Cortex and rustc both accept it.
+#[test]
+fn what_rustc_rejects_is_not_accepted() {
+    let run = run("wrong", "wrong", &[]);
+    let codes = ["E0038", "E0046", "E0049", "E0053", "E0186", "E0191", "E0207", "E0276", "E0277", "E0307", "E0326"];
+    for code in codes {
+        assert!(run.messages.contains(code), "no {code} in {}", run.messages);
+    }
+    // One for each comment in the program.
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 17 + 1, "{}", run.messages);
+    assert!(run.checks.others.is_empty(), "{:#?}", run.checks.others);
+    assert_eq!(run.checks.equal, run.checks.items);
 }

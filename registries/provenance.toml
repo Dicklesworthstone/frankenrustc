@@ -115,6 +115,13 @@ paths = ["compiler/rustc_hir_typeck/src/coercion.rs"]
 changes = "Which coercions are tried, and in which order. Works on our own types, without messages."
 
 [[port]]
+file = "crates/frc-cortex/src/collect.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/collect.rs", "compiler/rustc_hir_analysis/src/collect/clauses_of.rs", "compiler/rustc_hir_analysis/src/collect/item_bounds.rs", "compiler/rustc_hir_analysis/src/collect/resolve_bound_vars.rs", "compiler/rustc_hir_analysis/src/hir_ty_lowering/mod.rs"]
+changes = "What a written type, clause or lifetime means, and which clauses nobody has to write. Works on our own input and types, keeps lifetimes in a list next to each type, and has no messages."
+
+[[port]]
 file = "crates/frc-cortex/src/infer.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -141,6 +148,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs", "compiler/rustc_type_ir/src/search_graph/mod.rs"]
 changes = "When a cycle of goals holds, and the cache for goals inside open cycles. The cache keeps only the answer yes, and goals are interned terms without regions."
+
+[[port]]
+file = "crates/frc-cortex/src/wellformed.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/check/check.rs", "compiler/rustc_hir_analysis/src/check/compare_impl_item.rs", "compiler/rustc_hir_analysis/src/check/wfcheck.rs", "compiler/rustc_hir_analysis/src/impl_wf_check.rs", "compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs", "compiler/rustc_trait_selection/src/traits/wf.rs"]
+changes = "What has to hold for an item, and what an item of an `impl` may differ in from the trait's. Works on our own types and solver, without lifetimes and messages, and leaves to rustc what it does not decide."
 
 [[port]]
 file = "crates/frc-custody/src/live.rs"

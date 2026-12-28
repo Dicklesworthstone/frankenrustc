@@ -259,12 +259,14 @@ pub enum ItemKind {
         supers: Many<Bound>,
         members: Many<Member>,
         is_auto: bool,
+        is_unsafe: bool,
     },
     Impl {
         of_trait: Option<(Def, Args)>,
         ty: TyId,
         members: Many<Member>,
         is_negative: bool,
+        is_unsafe: bool,
     },
     Const {
         ty: TyId,
