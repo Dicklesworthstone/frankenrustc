@@ -142,6 +142,9 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-isa/`](./crates/frc-isa/) | Machine-code encoders for x86-64 and AArch64, generated from one table each |
 | [`crates/frc-reflex/`](./crates/frc-reflex/) | A first code generator for dev builds. It turns Igor's exports into object files for Linux on x86-64 and, so far tested only with small programs, AArch64. With `FRC_IGOR_CODEGEN=1`, Igor uses it inside an ordinary `cargo build`, so far without variables and types in the debug information. Functions that it cannot do go to LLVM |
 | [`crates/frc-scalpel/`](./crates/frc-scalpel/) | The lexer, and a pass that finds the items of a file and steps over their bodies. It does not parse signatures or bodies, expand macros or resolve names |
+| [`crates/frc-cortex/`](./crates/frc-cortex/) | A prototype of the type checker for function bodies, with a trait solver. It works on what Igor writes down, not on source code |
+| [`crates/frc-spark/`](./crates/frc-spark/) | The compute lane: compile tasks on every core, inside one CPU scope of asupersync |
+| [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, and reads ELF objects and archives. It is not a linker yet |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
 | [`scripts/check.py`](./scripts/check.py) | Runs every check on an exported commit and says for each whether it passed, failed or did not run |
 | [`registries/`](./registries/) | The projects frc is measured on, the crates that may contain `unsafe`, and outside dependencies with their reasons. [`scripts/registry_check.py`](./scripts/registry_check.py) compares them with the workspace |
