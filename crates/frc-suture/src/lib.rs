@@ -7,11 +7,15 @@
 //! 4. [`patch`] changes some bytes of an executable by way of a clone, so that running copies are not affected.
 //!
 //! The bytes of the output depend on the input alone, and not on the number of workers.
+//!
+//! [`object`] and [`archive`] read what other compilers made. Nothing links it yet.
 
+pub mod archive;
 pub mod elf;
 mod image;
 mod layout;
 pub mod mach_o;
+pub mod object;
 mod output;
 mod sign;
 
