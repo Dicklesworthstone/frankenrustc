@@ -530,6 +530,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "frc-custody"
+version = "0.0.0"
+
+[[package]]
 name = "frc-export"
 version = "0.0.0"
 
@@ -540,6 +544,7 @@ dependencies = [
  "asupersync",
  "frc-base",
  "frc-cortex",
+ "frc-custody",
  "frc-export",
  "frc-reflex",
  "frc-spark",

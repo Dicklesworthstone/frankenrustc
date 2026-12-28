@@ -20,7 +20,7 @@ use asupersync::cx::Cx;
 use asupersync::cx::scoped_cpu::ScopedCpuError;
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
-use frc_base::{Interner, Term, Terms};
+use frc_base::{Flags, Interner, Term, Terms};
 use frc_cortex::check::{Checker, Output};
 use frc_cortex::facts::{
     Adt, Clause, DynShape, Fast, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait, TypeHead, World,
@@ -46,13 +46,16 @@ const WORKERS: [usize; 4] = [1, 8, 36, 64];
 /// busy machine, so both sides have the same number.
 const TRIES: usize = 5;
 
+/// After how many bodies the run in reverse order starts again with empty caches, as each worker of a team does.
+const FRESH_AFTER: usize = 500;
+
 /// A guess at the nanoseconds for an expression. It tells the lane when bodies are worth sharing, and nothing else.
 const EXPR_COST: u32 = 400;
 
-/// Set for the control that has to be noticed: numbers without a type then become `i64`. With the value `replay`, only
-/// the workers of the replay do this.
-fn wrong(in_replay: bool) -> bool {
-    std::env::var("FRC_IGOR_WRONG_TYPES").is_ok_and(|value| in_replay || value != "replay")
+/// Set for the control that has to be noticed: numbers without a type then become `i64`. The value says in which run:
+/// `backwards`, `replay`, or `1` for all of them.
+fn wrong(run: &str) -> bool {
+    std::env::var("FRC_IGOR_WRONG_TYPES").is_ok_and(|value| value == "1" || value == run)
 }
 
 /// How many rounds the replay has, if there is one.
@@ -90,7 +93,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     }
 
     // The first run asks for all facts.
-    let mut first = checker(&world, &terms, wrong(false));
+    let mut first = checker(&world, &terms, wrong("first"));
     let mut compared = 0;
     let mut right = Vec::new();
     for (def, converted) in &bodies {
@@ -115,10 +118,21 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         }
     }
     drop(first);
+    let shown = Types::new(Interner::new(&terms));
+
+    // What a body gets must not depend on the bodies before it.
+    for some in right.rchunks(FRESH_AFTER) {
+        let mut backwards = checker(&world, &terms, wrong("backwards"));
+        for (def, body, expected) in some.iter().rev() {
+            if let Some(change) = change(&mut backwards, body, expected) {
+                leave_out("another type in reverse order".into(), change.text(tcx, items, &shown, *def));
+            }
+        }
+    }
 
     let mut shortest = vec![[u64::MAX; 2]; right.len()];
     for _ in 0..TRIES {
-        let mut checker = checker(&world, &terms, wrong(false));
+        let mut checker = checker(&world, &terms, wrong("first"));
         for pass in 0..2 {
             for ((_, body, _), shortest) in right.iter().zip(&mut shortest) {
                 let start = Instant::now();
@@ -131,6 +145,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let theirs = time_rustc(tcx, &right.iter().map(|(def, _, _)| *def).collect::<Vec<_>>());
     let whole = time_rustc(tcx, &all);
 
+    let defs: Vec<_> = right.iter().map(|(def, _, _)| *def).collect();
     let (bodies, expected): (Vec<_>, Vec<_>) = right.into_iter().map(|(_, body, found)| (body, found)).unzip();
     let exprs: usize = bodies.iter().map(|body| body.tree.exprs.len()).sum();
     let mut out = format!("{crate_name}\t{} bodies\t{} compared\t{exprs} expressions", all.len(), bodies.len());
@@ -142,7 +157,11 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     if let Some(rounds) = rounds() {
         // The items have the numbers of all definitions, so the replay needs these and no new ones.
         let items = std::mem::replace(&mut world.loader, Items::new(tcx, &terms));
-        out.push_str(&replay(world, &items, &Work { terms: &terms, bodies, expected, rounds }));
+        let Replayed { lines, changes } = replay(world, &items, &Work { terms: &terms, bodies, expected, rounds });
+        out.push_str(&lines);
+        for (n, change) in changes {
+            leave_out("another type in the replay".into(), change.text(tcx, &items, &shown, defs[n]));
+        }
     }
     for (why, examples) in left_out {
         for (n, example) in examples.iter().enumerate().take(20) {
@@ -180,6 +199,56 @@ fn found(out: &Output) -> Found {
     (out.exprs.clone(), out.adjusted.clone(), out.pats.clone(), out.items.clone())
 }
 
+/// Where a check of a body first differs from the first run.
+#[derive(Clone, Copy)]
+enum Change {
+    Stopped(Stop),
+    /// The type now and the type in the first run. It is missing if it has open variables, which only their body knows.
+    Term(&'static str, [Option<Term>; 2]),
+    Number(&'static str),
+}
+
+/// Checks a body and compares the result with that of the first run.
+fn change<'w, L: Loader>(checker: &mut Checker<'w, '_, L>, body: &'w Body, expected: &Found) -> Option<Change> {
+    if let Err((stop, _)) = checker.check(body) {
+        return Some(Change::Stopped(stop));
+    }
+    let now = found(checker.output());
+    if now == *expected {
+        return None;
+    }
+    let closed = |term: Option<Term>| term.filter(|&term| !checker.types().has(term, Flags::INFER));
+    let first = |what, now: &[Option<Term>], expected: &[Option<Term>]| {
+        let (now, expected) = now.iter().zip(expected).find(|(now, expected)| now != expected)?;
+        Some(Change::Term(what, [closed(*now), closed(*expected)]))
+    };
+    let items = |all: &[(ExprId, Term)]| all.iter().map(|&(_, item)| Some(item)).collect::<Vec<_>>();
+    first("type", &now.0, &expected.0)
+        .or_else(|| first("adjusted type", &now.1, &expected.1))
+        .or_else(|| first("type of a pattern", &now.2, &expected.2))
+        .or_else(|| first("item", &items(&now.3), &items(&expected.3)))
+        .or(Some(Change::Number("other items")))
+}
+
+impl Change {
+    fn text(self, tcx: TyCtxt<'_>, items: &Items<'_, '_>, types: &Types<'_>, def: LocalDefId) -> String {
+        let show = |term: Option<Term>| term.map_or("something open".into(), |term| items.show(types, term));
+        let what = match self {
+            Change::Stopped(stop) => format!("{stop:?}"),
+            Change::Term(what, [now, expected]) => format!("{what}: {} and not {}", show(now), show(expected)),
+            Change::Number(what) => what.into(),
+        };
+        format!("{}: {what}", tcx.def_path_str(def))
+    }
+}
+
+/// What the replay found out: a line for each measurement, and the bodies that got other types, by their number.
+#[derive(Default)]
+struct Replayed {
+    lines: String,
+    changes: Vec<(usize, Change)>,
+}
+
 /// What the replay does.
 struct Work<'a> {
     terms: &'a Terms,
@@ -204,9 +273,9 @@ struct Work<'a> {
 ///
 /// If something goes wrong, the last line says `replay`, `failed` and why.
 #[expect(clippy::result_large_err, reason = "asupersync chose the size of its error type")]
-fn replay(world: World<Items<'_, '_>>, items: &Items<'_, '_>, work: &Work<'_>) -> String {
+fn replay(world: World<Items<'_, '_>>, items: &Items<'_, '_>, work: &Work<'_>) -> Replayed {
     if work.bodies.is_empty() {
-        return String::new();
+        return Replayed::default();
     }
     let cores = Topology::detect().choose(None).len();
     // One more for the thread that measures.
@@ -215,8 +284,8 @@ fn replay(world: World<Items<'_, '_>>, items: &Items<'_, '_>, work: &Work<'_>) -
     let cx = runtime.handle().request_cx_with_budget(Budget::INFINITE);
     let (questions, inbox) = channel();
     let world = world.with_loader(Remote { questions, asked: AtomicUsize::new(0) });
-    let lines = Mutex::new(String::new());
-    let (cx, slot) = (&cx, &lines);
+    let replayed = Mutex::new(Replayed::default());
+    let (cx, slot) = (&cx, &replayed);
     let result = cx.scoped_cpu(1, |threads| {
         threads.spawn(move |_| measure(cx, &world, work, cores, slot))?;
         // Ends when the other thread is done with the world, or has panicked.
@@ -225,12 +294,12 @@ fn replay(world: World<Items<'_, '_>>, items: &Items<'_, '_>, work: &Work<'_>) -
         }
         Ok(())
     });
-    let mut lines = lines.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut replayed = replayed.into_inner().unwrap_or_else(PoisonError::into_inner);
     let result: Result<(), ScopedCpuError> = result.and_then(|started| started);
     if let Err(error) = result {
-        let _ = writeln!(lines, "replay\tfailed\t{}", error.to_string().replace(['\t', '\n'], " "));
+        let _ = writeln!(replayed.lines, "replay\tfailed\t{}", error.to_string().replace(['\t', '\n'], " "));
     }
-    lines
+    replayed
 }
 
 fn measure<Caps: Send + Sync + 'static>(
@@ -238,7 +307,7 @@ fn measure<Caps: Send + Sync + 'static>(
     world: &World<Remote>,
     work: &Work<'_>,
     cores: usize,
-    lines: &Mutex<String>,
+    replayed: &Mutex<Replayed>,
 ) {
     let Work { terms, bodies, expected, rounds } = work;
     let teams = WORKERS.into_iter().filter(|&team| team <= cores);
@@ -256,7 +325,7 @@ fn measure<Caps: Send + Sync + 'static>(
             let config = Config { workers: Some(team), unpinned: false };
             let asked = world.loader.asked.load(Ordering::Relaxed);
             let measured = session(cx, &config, |w| {
-                let checkers: Vec<_> = (0..team).map(|_| Mutex::new(checker(world, terms, wrong(true)))).collect();
+                let checkers: Vec<_> = (0..team).map(|_| Mutex::new(checker(world, terms, wrong("replay")))).collect();
                 let own = |w: &Worker| checkers[w.index()].lock().expect("no check panics");
                 let check = |w: &Worker, &n: &usize| {
                     let mut checker = own(w);
@@ -273,11 +342,11 @@ fn measure<Caps: Send + Sync + 'static>(
                 };
                 start_all(w, team);
                 let [empty, full] = [pass(&once), pass(&many)];
-                let same =
-                    par_map(w, &once, cost, |w, &n| own(w).check(bodies[n]).is_ok_and(|out| found(out) == expected[n]));
-                (empty, full, same.into_iter().filter(|same| !same).count())
+                let changes = par_map(w, &once, cost, |w, &n| Some((n, change(&mut own(w), bodies[n], &expected[n])?)));
+                (empty, full, changes.into_iter().flatten().collect::<Vec<_>>())
             });
-            let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut replayed = replayed.lock().unwrap_or_else(PoisonError::into_inner);
+            let Replayed { lines, changes } = &mut *replayed;
             let ((empty, full, different), report) = match measured {
                 Ok(measured) => measured,
                 Err(error) => {
@@ -290,7 +359,8 @@ fn measure<Caps: Send + Sync + 'static>(
             for nanoseconds in empty.into_iter().chain(full) {
                 let _ = write!(lines, "\t{nanoseconds}");
             }
-            let _ = writeln!(lines, "\t{different}\t{asked}");
+            let _ = writeln!(lines, "\t{}\t{asked}", different.len());
+            changes.extend(different);
         }
     }
 }

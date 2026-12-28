@@ -13,6 +13,7 @@ publish = false
 asupersync = { version = "0.7.0", default-features = false, features = ["proc-macros"] }
 frc-base = { path = "../frc-base" }
 frc-cortex = { path = "../frc-cortex" }
+frc-custody = { path = "../frc-custody" }
 frc-export = { path = "../frc-export" }
 frc-reflex = { path = "../frc-reflex" }
 frc-spark = { path = "../frc-spark" }

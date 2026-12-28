@@ -1582,6 +1582,17 @@ fn a_wrong_type_of_cortex_is_noticed() {
     assert!(found, "{left_out:#?}");
 }
 
+/// The bodies are checked in reverse order as well, and get the same types. If only that run is wrong, it is noticed.
+#[test]
+fn another_order_is_compared() {
+    let mut igor = igor_program();
+    igor.env("FRC_IGOR_WRONG_TYPES", "backwards");
+    let (all, same, left_out) = types("types", "backwards", igor);
+    assert_eq!(same, all, "{left_out:#?}");
+    let named = |line: &String| line.contains("another type in reverse order") && line.ends_with("i64 and not i32");
+    assert!(!left_out.is_empty() && left_out.iter().any(named), "{left_out:#?}");
+}
+
 /// Workers of the compute lane find the same types as the run that was compared with rustc. If only they are wrong,
 /// every measurement says so.
 #[test]
@@ -1594,8 +1605,15 @@ fn the_replay_notices_other_types() {
         }
         let (all, same, lines) = types("types", name, igor);
         assert_eq!(same, all, "{lines:#?}");
-        let replay: Vec<Vec<&str>> = lines.iter().map(|line| line.split('\t').collect()).collect();
-        assert!(replay.iter().all(|columns| columns[0] == "replay" && columns.len() == 13), "{lines:#?}");
+        let columns = lines.iter().map(|line| line.split('\t').collect::<Vec<_>>());
+        let (replay, others): (Vec<_>, Vec<_>) = columns.partition(|columns| columns[0] == "replay");
+        assert!(replay.iter().all(|columns| columns.len() == 13), "{lines:#?}");
+        // It says which body it is and what differs.
+        let named = |columns: &Vec<&str>| {
+            columns[1] == "another type in the replay" && columns[2].ends_with("type: i64 and not i32")
+        };
+        assert_eq!(others.iter().any(named), wrong.is_some(), "{lines:#?}");
+        assert_eq!(others.is_empty(), wrong.is_none(), "{lines:#?}");
         // Two rounds, and in each of them one worker twice at least.
         assert!(replay.len() >= 4, "{lines:#?}");
         for columns in replay {
