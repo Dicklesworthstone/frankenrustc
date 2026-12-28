@@ -1,0 +1,162 @@
+//! What rustc spends on the items of a crate, without their bodies. This is the first half of spike K10 (plan §26.3).
+
+use std::fmt::Write;
+
+use rustc_hir::def::DefKind;
+use rustc_middle::ty::{self, TyCtxt};
+
+use crate::clock::{self, Spent};
+
+/// The kinds of items that have rules of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sort {
+    Function,
+    Method,
+    /// Of an `impl` of a trait.
+    Member,
+    Adt,
+    Trait,
+    TraitItem,
+    Impl,
+    TraitImpl,
+    Opaque,
+    Value,
+    Other,
+}
+
+impl Sort {
+    const ALL: [Sort; 11] = [
+        Sort::Function,
+        Sort::Method,
+        Sort::Member,
+        Sort::Adt,
+        Sort::Trait,
+        Sort::TraitItem,
+        Sort::Impl,
+        Sort::TraitImpl,
+        Sort::Opaque,
+        Sort::Value,
+        Sort::Other,
+    ];
+
+    fn of(tcx: TyCtxt<'_>, item: rustc_hir::def_id::LocalDefId) -> Sort {
+        let of_container = |inherent| match tcx.associated_item(item).container {
+            ty::AssocContainer::InherentImpl => inherent,
+            ty::AssocContainer::TraitImpl(_) => Sort::Member,
+            ty::AssocContainer::Trait => Sort::TraitItem,
+        };
+        match tcx.def_kind(item) {
+            DefKind::Fn => Sort::Function,
+            DefKind::AssocFn => of_container(Sort::Method),
+            DefKind::AssocTy | DefKind::AssocConst => of_container(Sort::Value),
+            DefKind::Struct | DefKind::Enum | DefKind::Union => Sort::Adt,
+            DefKind::Trait | DefKind::TraitAlias => Sort::Trait,
+            DefKind::Impl { of_trait: false } => Sort::Impl,
+            DefKind::Impl { of_trait: true } => Sort::TraitImpl,
+            DefKind::OpaqueTy => Sort::Opaque,
+            DefKind::Const | DefKind::Static { .. } => Sort::Value,
+            _ => Sort::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Row {
+    items: u64,
+    /// Empty caches, then everything that the check asks for in rustc's caches.
+    times: [Spent; 2],
+}
+
+fn add(to: &mut Spent, what: Spent) {
+    for (to, what) in to.iter_mut().zip(what) {
+        *to += what;
+    }
+}
+
+/// The text of a file with tabs between columns: the name, the number of items and the nanoseconds by [`clock::Class`]
+/// with empty and with full caches. The lines are for signatures, for each kind of item, and for the search for
+/// overlapping `impl`s.
+pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
+    let items = tcx.hir_crate_items(());
+    let all: Vec<_> = items
+        .definitions()
+        .filter(|&item| {
+            !matches!(
+                tcx.def_kind(item),
+                DefKind::Mod | DefKind::Use | DefKind::ExternCrate | DefKind::Macro(..) | DefKind::GlobalAsm
+            )
+        })
+        .collect();
+
+    let (_, signatures) = clock::measure(|| {
+        for &item in &all {
+            tcx.ensure_ok().generics_of(item);
+            tcx.ensure_ok().clauses_of(item);
+            tcx.ensure_ok().param_env(item);
+            match tcx.def_kind(item) {
+                DefKind::Fn | DefKind::AssocFn => tcx.ensure_ok().fn_sig(item),
+                DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                    for field in tcx.adt_def(item).all_fields() {
+                        tcx.ensure_ok().type_of(field.did);
+                    }
+                    tcx.ensure_ok().variances_of(item);
+                }
+                DefKind::Impl { of_trait } => {
+                    tcx.ensure_ok().type_of(item);
+                    tcx.ensure_ok().associated_items(item);
+                    if of_trait {
+                        tcx.ensure_ok().impl_trait_header(item);
+                    }
+                }
+                DefKind::Trait => tcx.ensure_ok().associated_items(item),
+                DefKind::Const | DefKind::Static { .. } | DefKind::AssocConst => tcx.ensure_ok().type_of(item),
+                DefKind::AssocTy => {
+                    let of = tcx.associated_item(item);
+                    if of.container == ty::AssocContainer::Trait {
+                        tcx.ensure_ok().item_bounds(item);
+                    } else {
+                        tcx.ensure_ok().type_of(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut rows = [Row::default(); Sort::ALL.len()];
+    let mut coherence = Row::default();
+    let traits = tcx.all_local_trait_impls(());
+    let overlap = || {
+        for &of in traits.keys() {
+            let _ = tcx.ensure_result().coherent_trait(of);
+        }
+        let _ = tcx.ensure_result().crate_inherent_impls_validity_check(());
+        let _ = tcx.ensure_result().crate_inherent_impls_overlap_check(());
+    };
+    coherence.items = traits.len() as u64;
+    add(&mut coherence.times[0], clock::measure(overlap).1);
+    for &item in &all {
+        let row = &mut rows[Sort::of(tcx, item) as usize];
+        row.items += 1;
+        let check = || {
+            let _ = tcx.ensure_result().check_well_formed(item);
+        };
+        add(&mut row.times[0], clock::measure(check).1);
+        add(&mut row.times[1], clock::measure(|| clock::check_again(tcx, item)).1);
+    }
+
+    let mut out = format!("crate\t{crate_name}\n");
+    let mut line = |name: &str, row: &Row| {
+        let _ = write!(out, "{name}\t{}", row.items);
+        for time in row.times.iter().flatten() {
+            let _ = write!(out, "\t{time}");
+        }
+        out.push('\n');
+    };
+    line("Signatures", &Row { items: all.len() as u64, times: [signatures, Spent::default()] });
+    for (n, row) in rows.iter().enumerate() {
+        line(&format!("{:?}", Sort::ALL[n]), row);
+    }
+    line("Overlap", &coherence);
+    out
+}

@@ -17,7 +17,8 @@
 //!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking. `types`
 //!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's. `borrows` leaves one ending
 //!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`. `names`
-//!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files.
+//!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items` leaves
+//!   one ending in `.items`, with what rustc spends on signatures and on checking items.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
 //!   caches of rustc's solver as empty as rustc finds them otherwise.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
@@ -53,9 +54,11 @@ extern crate rustc_type_ir;
 
 mod backend;
 mod borrows;
+mod clock;
 mod collect;
 mod facts;
 mod goals;
+mod items;
 mod lower;
 mod names;
 mod plans;
@@ -149,6 +152,7 @@ struct Phases {
     types: bool,
     borrows: bool,
     names: bool,
+    items: bool,
 }
 
 impl Phases {
@@ -157,7 +161,7 @@ impl Phases {
     }
 
     fn any(self) -> bool {
-        self.bodies() || self.goals || self.types || self.borrows || self.names
+        self.bodies() || self.goals || self.types || self.borrows || self.names || self.items
     }
 }
 
@@ -175,6 +179,7 @@ fn phases() -> Phases {
             types: has("types"),
             borrows: has("borrows"),
             names: has("names"),
+            items: has("items"),
         }
     })
 }
@@ -235,6 +240,9 @@ fn override_queries(_: &Session, providers: &mut Providers) {
     if phases().goals {
         providers.queries.typeck_root = goals::typeck_root;
     }
+    if phases().items || phases().borrows {
+        clock::install(providers);
+    }
 }
 
 #[derive(Default)]
@@ -294,6 +302,10 @@ impl rustc_driver::Callbacks for Igor {
         if let Some(path) = self.path.as_ref().filter(|_| phases().names) {
             let since_root = self.root_parsed.expect("the first file is parsed before the others").elapsed();
             write(&path.with_extension("names"), names::text(tcx, &self.crate_name, since_root).as_bytes());
+        }
+        if let Some(path) = self.path.as_ref().filter(|_| phases().items) {
+            let text = with_no_trimmed_paths!(items::text(tcx, &self.crate_name));
+            write(&path.with_extension("items"), text.as_bytes());
         }
         if let Some(path) = self.path.as_ref().filter(|_| phases().borrows) {
             let provider = *BORROWCK.get().expect("set together with the other queries");

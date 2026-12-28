@@ -37,6 +37,7 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::type_op::TypeOp;
 
+use crate::clock::{self, Class, Spent};
 use crate::plans::{Demands, Named, Planner, Result, Root, Work, regions, says_same};
 use crate::structure::{Spelled, Web, count};
 
@@ -77,6 +78,8 @@ struct Same {
     accepted: [u64; 4],
     /// Nanoseconds: Custody, rustc for the first time, and rustc with everything it asked for in its caches.
     times: [u64; 3],
+    /// Where rustc's first time goes.
+    first: Spent,
 }
 
 fn nanoseconds(start: Instant) -> u64 {
@@ -114,6 +117,7 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
                 total.tiers.by_flow += same.tiers.by_flow;
                 total.accepted = std::array::from_fn(|n| total.accepted[n] + same.accepted[n]);
                 total.times = std::array::from_fn(|n| total.times[n] + same.times[n]);
+                total.first = std::array::from_fn(|n| total.first[n] + same.first[n]);
                 continue;
             }
             Outcome::LeftOut(why) => (format!("left out: {why}"), name),
@@ -123,7 +127,7 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
         reasons.entry(reason).or_default().push(example);
     }
 
-    let Same { bodies, points, loans, tiers, accepted, times } = total;
+    let Same { bodies, points, loans, tiers, accepted, times, first } = total;
     let facts = &planner.facts;
     let mut out = format!("{crate_name}\t{} functions\t{} compared\t{bodies} bodies", functions[0], functions[1]);
     let _ = write!(out, "\t{points} points\t{loans} loans\t{}", tiers.ignored);
@@ -136,6 +140,9 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
     let _ = write!(out, "\t{} asked", planner.asked.iter().sum::<u64>());
     for (count, tier) in accepted.into_iter().zip(["no tier", "classes", "directions", "flow"]) {
         let _ = write!(out, "\t{count} bodies by {tier}");
+    }
+    for (class, time) in Class::ALL.into_iter().zip(first) {
+        let _ = write!(out, "\t{time} of the first time for {class:?}");
     }
     out.push('\n');
     for (why, examples) in reasons {
@@ -179,7 +186,8 @@ fn function<'tcx>(
 
     let rustc = || {
         let start = Instant::now();
-        (provider(tcx, def).is_ok(), nanoseconds(start))
+        let (is_right, spent) = clock::measure(|| provider(tcx, def).is_ok());
+        (is_right, nanoseconds(start), spent)
     };
     // Whoever goes first fills the caches of rustc's solver for the other one.
     let is_second = std::env::var_os("FRC_IGOR_BORROWS_FIRST").is_some();
@@ -190,7 +198,7 @@ fn function<'tcx>(
         Ok::<_, String>((check(root, checker, &bodies)?, bodies))
     };
     let (checked, _) = root.spend(Work::Bodies, act);
-    let (is_right, first) = before.unwrap_or_else(rustc);
+    let (is_right, first, spent) = before.unwrap_or_else(rustc);
     let ((accepted, needs), bodies) = match checked {
         Ok(checked) => checked,
         Err(why) => return Outcome::LeftOut(why),
@@ -248,6 +256,7 @@ fn function<'tcx>(
         let needed = [tiers.by_class, tiers.by_direction, tiers.by_flow].iter().rposition(|&count| count > 0);
         same.accepted[needed.map_or(0, |tier| tier + 1)] += 1;
     }
+    same.first = spent;
     same.times = [u64::MAX, first, u64::MAX];
     for _ in 0..TRIES {
         let start = Instant::now();

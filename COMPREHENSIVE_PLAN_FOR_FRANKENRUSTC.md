@@ -2603,7 +2603,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 
 *What was left out,* on both sides: 2,339 coroutines, 215 functions with a hidden type of their own signature, 108 inline constants, 94 constants that `rustc` had already used up, 75 functions with inline assembly, and 48 others. So nothing here is about `async` bodies.
 
-*What the factor leaves out.* Custody gets its bodies from `rustc`'s MIR. That conversion takes 31 to 47 µs per body and is not counted, because frc's own bodies will have this form from the start (K10 measures that). Facts that have nothing to do with regions, such as what a projection stands for, are not counted either: type checking already knows them. They would cost 5.9 µs per body, and with them the factors are 4.8 and 5.8. `rustc` also prepares messages and the lint for unused `mut` in its time.
+*What the factor leaves out.* Custody gets its bodies from `rustc`'s MIR. That conversion takes 31 to 47 µs per body and is not counted, because frc's own bodies will have this form from the start (K10 measures that). Facts that have nothing to do with regions, such as what a projection stands for, are not counted either: type checking already knows them. They would cost 5.9 µs per body, and with them the factors are 4.8 and 5.8. `rustc` also prepares messages and the lint for unused `mut` in its time. Of `rustc`'s first time on ripgrep, 3% goes into signatures and metadata of other crates that nobody had asked for before. Without that the factor is 5.4 where it was 5.6 in the same run.
 
 *What follows.* P1 to P3 come down to 45×, 40× and 30× (§23.2), by the sum in §0.8. Most of the time is now in signatures and plans. Type checking has signatures in the same form and has already chosen the `impl` behind each plan, so `CTX.15` hands both over (§12.10). How much that saves is for `CUS.01` to measure, and until then it changes no target.
 
@@ -2688,7 +2688,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | CTX.15 | The body task: from tokens to verdict, trace and generic body | CTX.06, CTX.07, CUS.02, CUS.05, CUS.06, CUS.07, SNW.02, MRG.03, SCL.05, SCL.06, SCL.08, CTX.05, CTX.18 | G2 | L |
 | CTX.17 | Privacy, stability and item-level passes | CTX.04 | G2 | M |
 | CTX.18 | Layout and argument conventions | CTX.01, CEV.02 | G2 | M |
-| CTX.19 | Spike K10: signatures, item checks and building bodies | IGR.01, CTX.10 | G0 | L |
+| CTX.19 | Spike K10: signatures, item checks and building bodies | IGR.01 | G0 | L |
 | CEV.01 | Sinew interpreter | SNW.01 | G1 | L |
 | CEV.02 | Constants, statics and promotion with rustc's rules | CEV.01, CTX.01, SNW.02 | G2 | L |
 | CUS.01 | Acceptance tiers 0 to 2, measured on Igor's MIR | IGR.03, CUS.08 | G1 | M |
