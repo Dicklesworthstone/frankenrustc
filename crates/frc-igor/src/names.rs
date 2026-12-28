@@ -6,12 +6,14 @@
 //! The two do not do the same. rustc's interval also holds the expansion of macros and the loading of other crates. So the
 //! text says how many files call macros where items stand: what these stand for, Scalpel does not know.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use frc_scalpel::item::{self, ItemKind, Items};
 use frc_scalpel::lex::{self, Edition};
-use frc_scalpel::text::Text;
+use frc_scalpel::text::{PADDING, Text};
 use frc_scalpel::token::Tokens;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{FileName, edition};
@@ -95,10 +97,17 @@ fn files(tcx: TyCtxt<'_>) -> Vec<PathBuf> {
     paths.filter(|path| path.extension().is_some_and(|extension| extension == "rs")).collect()
 }
 
+/// The bytes of a file, with room behind them for what the lexer wants there.
+fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize + PADDING);
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn round(files: &[PathBuf], edition: Edition) -> (Round, Vec<(Text, Tokens, Items)>) {
     let start = Instant::now();
-    let texts: Vec<Text> =
-        files.iter().filter_map(|file| std::fs::read(file).ok().and_then(|bytes| Text::new(bytes).ok())).collect();
+    let texts: Vec<Text> = files.iter().filter_map(|file| Text::new(read(file).ok()?).ok()).collect();
     let after_read = Instant::now();
     let tokens: Vec<Tokens> = texts.iter().map(|text| lex::lex(text, edition)).collect();
     let after_lex = Instant::now();

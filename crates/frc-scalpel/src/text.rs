@@ -13,10 +13,14 @@ pub struct Text {
 }
 
 impl Text {
-    /// Fails if the file is not UTF-8.
+    /// Fails if the file is not UTF-8. Nearly every file can stay where it is, if there is room for [`PADDING`] behind it.
     pub fn new(file: Vec<u8>) -> Result<Text, Utf8Error> {
-        let file = String::from_utf8(file).map_err(|why| why.utf8_error())?;
-        Ok(Text::from_str(&file))
+        let mut file = String::from_utf8(file).map_err(|why| why.utf8_error())?;
+        if file.starts_with('\u{feff}') || file.as_bytes().contains(&b'\r') {
+            return Ok(Text::from_str(&file));
+        }
+        file.extend([0 as char; PADDING]);
+        Ok(Text { padded: file })
     }
 
     #[expect(clippy::should_implement_trait, reason = "it never fails")]
@@ -64,7 +68,10 @@ mod tests {
         for (file, text) in
             [("", ""), ("\u{feff}a\r\nb\r\n", "a\nb\n"), ("a\rb\r\r\nc\r", "a\rb\r\nc\r"), ("a\u{feff}b", "a\u{feff}b")]
         {
-            assert_eq!(Text::from_str(file).as_str(), text, "{file:?}");
+            for found in [Text::from_str(file), Text::new(file.into()).unwrap()] {
+                assert_eq!(found.as_str(), text, "{file:?}");
+                assert_eq!(found.padded()[text.len()..], "\0".repeat(PADDING), "{file:?}");
+            }
         }
         assert!(Text::new(vec![b'a', 0xff]).is_err());
     }

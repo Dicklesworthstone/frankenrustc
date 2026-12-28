@@ -66,7 +66,7 @@ pub struct Item {
 #[derive(Default)]
 pub struct Items {
     pub list: Vec<Item>,
-    /// The first thing that is not an item of a kind we know. The list ends there.
+    /// The first thing that is not an item of a kind we know. The list has the items of the file that end before it.
     pub fault: Option<Fault>,
 }
 
@@ -189,7 +189,8 @@ impl Finder<'_> {
         }
         let slot = self.out.list.len();
         self.out.list.push(Item { kind: ItemKind::MacroCall, first, start, name: NONE, body: NONE, end: at, next: 0 });
-        let (kind, name, body, end) = self.rest(at)?;
+        // What stopped in the middle does not stay in the list, and neither does what is inside of it.
+        let (kind, name, body, end) = self.rest(at).inspect_err(|_| self.out.list.truncate(slot))?;
         let next = self.out.list.len() as u32;
         self.out.list[slot] = Item { kind, first, start, name, body, end, next };
         Ok(end)
@@ -639,5 +640,25 @@ mod tests {
             assert_eq!(outline(source).unwrap_err(), rest, "{source}");
         }
         assert!(outline(&format!("{}{}", "mod a {".repeat(5000), "}".repeat(5000))).is_err());
+    }
+
+    #[test]
+    fn a_fault_leaves_no_half_item() {
+        for (source, whole) in [
+            ("[1, 2]", 0),
+            ("a::b", 0),
+            ("fn a() {} mod b { fn c() {} struct }", 1),
+            ("mod a { fn b() {} } enum C { D, E F }", 2),
+            ("fn a() {} trait B { fn c(); let }", 1),
+        ] {
+            let text = Text::from_str(source);
+            let tokens = lex(&text, Edition::E2024);
+            let found = items(&text, &tokens);
+            assert!(found.fault.is_some(), "{source}");
+            assert_eq!(found.list.len(), whole, "{source}");
+            for (n, item) in found.list.iter().enumerate() {
+                assert!(item.first < item.end && item.next as usize > n && item.next as usize <= whole, "{source}");
+            }
+        }
     }
 }

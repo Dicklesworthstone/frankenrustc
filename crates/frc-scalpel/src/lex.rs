@@ -91,6 +91,15 @@ struct Keywords {
     words: [u8; 256],
 }
 
+impl Keywords {
+    /// The number of the [`Word`] with these bytes, or 0. `hash` is that of a name of up to eight bytes.
+    #[inline]
+    fn word(&self, hash: u64, bytes: u64) -> u8 {
+        let slot = (hash >> 56) as usize;
+        if self.texts[slot] == bytes { self.words[slot] } else { 0 }
+    }
+}
+
 static KEYWORD_TABLE: Keywords = KEYWORDS;
 const MULTIPLIER: u64 = KEYWORDS.multiplier;
 
@@ -268,10 +277,8 @@ impl Lexer<'_> {
         let run = name_run(word);
         if run < 8 && self.byte(at + run) < 0x80 {
             let word = word & !(u64::MAX << (8 * run));
-            let product = word.wrapping_mul(MULTIPLIER);
-            let slot = (product >> 56) as usize;
-            let known = if KEYWORD_TABLE.texts[slot] == word { KEYWORD_TABLE.words[slot] } else { 0 };
-            return Name { end: at + run, hash: (product >> 32) as u32, word: known };
+            let hash = mix(0, word);
+            return Name { end: at + run, hash: (hash >> 32) as u32, word: KEYWORD_TABLE.word(hash, word) };
         }
         self.long_name(at)
     }
@@ -291,15 +298,18 @@ impl Lexer<'_> {
             }
             break;
         }
-        if self.char_at(at).is_some_and(|next| !next.is_ascii() && unicode_ident::is_xid_continue(next)) {
+        if self.byte(at) >= 0x80 && self.char_at(at).is_some_and(unicode_ident::is_xid_continue) {
             let rest = self.text[at..self.end].find(|c| !unicode_ident::is_xid_continue(c));
             let end = rest.map_or(self.end, |len| at + len);
             return Name { end, hash: hash_of(&self.text[start..end]), word: Word::Unicode as u8 };
         }
-        let name = &self.text[start..at];
-        let word =
-            WORDS.iter().find(|(text, _)| at - start <= 8 && *text == name).map_or(Word::None, |&(_, word)| word);
-        Name { end: at, hash: (hash >> 32) as u32, word: word as u8 }
+        // The parser knows no longer words.
+        let word = match at - start {
+            len @ 0..8 => KEYWORD_TABLE.word(hash, self.word_at(start) & !(u64::MAX << (8 * len))),
+            8 => KEYWORD_TABLE.word(hash, self.word_at(start)),
+            _ => 0,
+        };
+        Name { end: at, hash: (hash >> 32) as u32, word }
     }
 
     fn starts_name(&self, at: usize) -> bool {
