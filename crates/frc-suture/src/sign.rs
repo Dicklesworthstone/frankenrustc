@@ -52,9 +52,9 @@ impl Signature<'_> {
     /// The signature for pages with these hashes.
     pub fn bytes<'h>(&self, hashes: impl IntoIterator<Item = &'h [u8; 32]>) -> Vec<u8> {
         let directory = (self.exact_size() - 20) as u32;
-        let words = [
+        let words: [&[u32]; 4] = [
             // `CS_SuperBlob`: what it is, its length, how many parts, and the kind and place of the only part.
-            [0xfade_0cc0, directory + 20, 1, 0, 20].as_slice(),
+            &[0xfade_0cc0, directory + 20, 1, 0, 20],
             // `CS_CodeDirectory`: what it is, its length, version, flags, and where hashes and name start.
             &[0xfade_0c02, directory, 0x2_0400, FLAGS, (self.hashes() - 20) as u32, DIRECTORY as u32],
             // No special hashes, and how many pages and bytes are hashed. Beyond 4 GiB, a later field has the length.
