@@ -185,6 +185,7 @@ So the back end does not need a code generator ten times faster than LLVM. It ne
 | One process | Start-up, metadata encoding and decoding, and repeated interning, once per crate | `[HYPOTHESIS]`. K1 reads the share from self-profiles. |
 | No query system on hot paths (DEC-06) | Hashing, locking and dependency recording per query | `[HYPOTHESIS]`, K1 |
 | Verdict only (DEC-14) | Diagnostic data that is built and never printed, blame tracking in borrow checking | `[HYPOTHESIS]`, `CUS.01` |
+| Region constraints without types (§12.10) | Most of the 72 to 77% of borrow checking that collects them. Borrow checking is 23 and 27% of a `check` build in two crates. | `[OBSERVED, busy host]` for the shares, `[HYPOTHESIS]` for the design, K8 (`CUS.08`) |
 | Fast answers for common trait goals (§11.13) | 96 to 97% of trait goals, but only 18 to 28% of the time in `rustc`'s solver. With the redesign of §11.13 more than half of that time. | `[OBSERVED, busy host]` for the first part, K6. `[MODEL]` for the second. |
 | Compact data, one arena per body | Cache misses and page faults | `[HYPOTHESIS]`, `CTX.10` |
 | Check bodies that differ only in names once (§11.8) | At most 30 to 41% of the tokens after expansion, so a factor of at most 1.4 to 1.7 | `[OBSERVED]` upper bound, K2. `CTX.15` measures how much of it is left. |
@@ -1328,7 +1329,7 @@ Most bodies are easy. `rustc`'s own source notes that the number of borrows in a
 | **2** | NLL's scopes: directed subset relation, no locations | accept |
 | **3** | Port of Polonius alpha, as in the pinned `rustc` | accept or reject |
 
-§12.5 gives the algorithm and §12.7 the argument. Moves, initialization, mutability and region errors are not loan conflicts and have their own checks (§12.6).
+§12.5 gives the algorithm and §12.7 the argument. Both start from region constraints, and §12.10 is about their cost, which is most of the cost of borrow checking in `rustc`. Moves, initialization, mutability and region errors are not loan conflicts and have their own checks (§12.6).
 
 ### 12.3 Following rustc
 
@@ -1394,6 +1395,29 @@ The second step depends on the pinned code creating no edge without an NLL count
 
 The argument in §12.7 is a sketch until `CUS.03` is done. It covers loan conflicts only. It says nothing about whether Polonius alpha itself is sound: we follow `rustc`, including where it is wrong (§22.7).
 
+### 12.10 Where rustc's time goes, and constraints without types
+
+The tiers of §12.5 make the second half of borrow checking cheaper: whether a loan is still alive when something touches the place. The first half finds out which region must outlive which, and that is where the time goes `[OBSERVED, busy host]`. These are samples of the pinned `rustc` in `cargo check`, three runs each:
+
+| Share of `mir_borrowck` | `regex-automata` | `serde_core` |
+|---|---|---|
+| Collecting the region constraints | 72% | 77% |
+| Solving them, loans in scope, moves, conflicts | 19% | 15% |
+| MIR that is built only because borrow checking asks for it | 8% | 6% |
+
+`mir_borrowck` is 23 and 27% of all samples. Tiers that cost nothing would therefore save less than a fifth of it.
+
+To collect the constraints, `rustc` checks the types of the MIR a second time. It first gives every region in every type of the body a new variable. So each of these types is new and has to be interned, and each goal runs through a query with its own copy of the types.
+
+**The design to test** `[HYPOTHESIS]`:
+
+- **A type in a body is an erased type and a run of slots.** Cortex already knows the erased type. The slots are consecutive small numbers, one for each place in the type where a region stands. No type with a region is ever interned.
+- **A plan says what an operation demands.** What a call, a field access or a constant demands from regions depends on its erased types and on nothing else, because trait selection ignores regions, in `rustc` as well. So it is worked out once per erased type, as a list of pairs of slots. Using it in a body means adding an offset to each number.
+- **Tier 1 needs no list of constraints.** Using a plan merges classes of slots. Only bodies that tier 1 does not accept need the directions, and they come from the same plan.
+- **A closure passes the merges among its captured regions to its parent,** which applies them like a plan.
+
+Spike K8 (`CUS.08`) measures this design and counts the bodies that each tier accepts.
+
 **Work items**
 
 | Task | Deliverable | Accepted when (first criterion) | If it fails |
@@ -1405,6 +1429,7 @@ The argument in §12.7 is a sketch until `CUS.03` is done. It covers loan confli
 | **CUS.05** (G2) Moves, initialization, mutability | Move paths, forward dataflow for maybe-initialized and maybe-moved places, assignment and `mut` rules, partial moves, moves out of borrows and arrays, drop flags for elaboration. | Errors equal rustc's by code and place on `tests/ui/moves` and `tests/ui/borrowck`. | Igor's verdict. |
 | **CUS.06** (G2) Universal regions, type tests, closure requirements | Region errors for universal and placeholder regions, implied bounds, `T: 'a` tests, member constraints of opaque types, requirements passed from closures to parents, and the cheap acceptance of §12.6. | Verdicts equal rustc's on `tests/ui/regions`, `tests/ui/lifetimes`, `tests/ui/higher-ranked` and `tests/ui/implied-bounds`. | Igor's verdict. |
 | **CUS.07** (G2) Unsafety checker and rules for const bodies | Operations that need `unsafe`, `unsafe_op_in_unsafe_fn` by edition, unsafe fields and attributes, target-feature calls, and the operations allowed in `const` bodies. | `tests/ui/unsafe` and `tests/ui/consts/const-eval` agree on accept or reject. | Igor's verdict. |
+| **CUS.08** (G0) Spike K8: borrow-check real bodies with slots and plans | A success-only borrow checker over `rustc`'s MIR for the bodies of `regex-automata`, `serde_core` and an async crate with their libraries: slots and plans (§12.10), tiers 1 and 2, moves and mutability. Igor supplies bodies and plans. | CPU time per body is compared with `rustc`'s `mir_borrowck` for the same bodies, with empty and with full caches. | `rustc`'s cost for this part goes into the budget, and the cold targets come down. |
 
 ---
 
@@ -2375,7 +2400,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 
 **G0, Numbers.** The plan's assumptions are tested before the compiler is built.
 1. Baselines exist for all lanes on both machines under §23.1.
-2. The seven spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
+2. The eight spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
 3. `scripts/check.py` runs, and the registries have readers.
 
 **G1, Complete.** Every program builds.
@@ -2410,6 +2435,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned. **Met on x86-64 at 10.8×, see below.** AArch64 is still to come. |
 | **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts. **Missed, see below.** |
 | **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. |
+| **K8 borrow checking** | 72 to 77% of `rustc`'s borrow checking collects region constraints. How cheap does that become with slots and plans (§12.10)? Which share of bodies does tier 1 accept, and which tier 2? | ≥ 7× less CPU time than `rustc`'s `mir_borrowck` for the same bodies, with the cost of new plans included. No loan that `rustc` keeps alive at a point may be missing there | Take `rustc`'s cost for this part into the budget, and lower the cold targets P1 to P3 at G0 |
 
 K1 and K2 need only `rustc` and its exports, so they start first.
 
@@ -2576,7 +2602,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | MAR.05 | Compile macros with Reflex, reachable part first | MAR.01, RFX.03, CLI.10 | G2 | M |
 | MAR.06 | Answer `$RUSTC` probes from build scripts | MAR.04, CLI.02 | G2 | M |
 | MAR.07 | Run C compilers beside the build instead of in front of it | MAR.04, SUT.03 | G3 | L |
-| CTX.01 | Type tables and rustc's `Interner` interface | MEM.02, IGR.02, CTX.11, CTX.10, BAS.03 | G2 | L |
+| CTX.01 | Type tables and rustc's `Interner` interface | MEM.02, IGR.02, CTX.11, CTX.10, BAS.03, CUS.08 | G2 | L |
 | CTX.02 | Port of the shared trait solver | CTX.01, CTX.11, GOV.04 | G2 | L |
 | CTX.03 | Impl index, fast answers, shared answer cache | CTX.02, MRG.03, SPK.02 | G2 | L |
 | CTX.04 | Signatures, generics, variances, inferred bounds | CTX.01, SCL.04, INQ.03 | G2 | L |
@@ -2595,13 +2621,14 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | CTX.18 | Layout and argument conventions | CTX.01, CEV.02 | G2 | M |
 | CEV.01 | Sinew interpreter | SNW.01 | G1 | L |
 | CEV.02 | Constants, statics and promotion with rustc's rules | CEV.01, CTX.01, SNW.02 | G2 | L |
-| CUS.01 | Acceptance tiers 0 to 2, measured on Igor's MIR | IGR.03 | G1 | M |
+| CUS.01 | Acceptance tiers 0 to 2, measured on Igor's MIR | IGR.03, CUS.08 | G1 | M |
 | CUS.02 | Tier 3: port of Polonius alpha | CUS.01, CTX.06 | G2 | L |
 | CUS.03 | Proof that the tiers are sound | CUS.01, CUS.02 | G3 | L |
 | CUS.04 | Corpus of programs that must be rejected | CUS.01 | G2 | M |
 | CUS.05 | Moves, initialization, mutability | CUS.01 | G2 | M |
 | CUS.06 | Universal regions, type tests, closure requirements | CUS.02, CTX.02 | G2 | L |
 | CUS.07 | Unsafety checker and rules for const bodies | CTX.06 | G2 | S |
+| CUS.08 | Spike K8: borrow-check real bodies with slots and plans | IGR.01, MEM.02 | G0 | L |
 | SNW.01 | IR definition, builder, verifier, text form | MEM.01 | G1 | M |
 | SNW.02 | Lowering from checked bodies, drop elaboration | SNW.01, CTX.06, CTX.07, CEV.01 | G2 | L |
 | SNW.03 | Parallel instance discovery | SNW.01, SPK.02 | G1 | M |
