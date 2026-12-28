@@ -388,7 +388,8 @@ fn closure_type<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Ty<'tcx> {
     tcx.erase_and_anonymize_regions(tcx.type_of(def).instantiate_identity().skip_norm_wip())
 }
 
-/// The regions that a caller chooses for each call of an item, as in `rustc_borrowck/src/universal_regions.rs`.
+/// The regions that a caller chooses for each call of an item, as in `rustc_borrowck/src/universal_regions.rs` at the same
+/// commit as [`Signature`].
 fn late_bound<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<ty::Region<'tcx>> {
     let bound = match tcx.def_kind(def) {
         DefKind::Fn | DefKind::AssocFn => tcx.fn_sig(def).skip_binder().bound_vars(),
@@ -410,7 +411,7 @@ fn late_bound<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<ty::Region<'tcx>>
 }
 
 /// The regions of a signature and what the caller promises about them, as in
-/// `rustc_borrowck/src/type_check/free_region_relations.rs`.
+/// `rustc_borrowck/src/type_check/free_region_relations.rs` at 6f5af70d5 (MIT or Apache-2.0).
 #[derive(Debug)]
 struct Signature<'tcx> {
     /// Without any code.

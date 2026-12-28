@@ -481,7 +481,8 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         if self.types.kind(ty) == Kind::Var { Err(Stop::Unknown("type annotations needed")) } else { Ok(ty) }
     }
 
-    /// What is left open becomes `!` for expressions that never end, `i32` and `f64`.
+    /// What is left open becomes `!` for expressions that never end, `i32` and `f64`, as in
+    /// `rustc_hir_typeck/src/fallback.rs` at 6f5af70d5 (MIT or Apache-2.0).
     pub fn fall_back(&mut self) -> Checks<()> {
         self.select()?;
         for ty in std::mem::take(&mut self.diverging) {

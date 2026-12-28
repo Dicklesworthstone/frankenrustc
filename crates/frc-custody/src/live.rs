@@ -1,7 +1,7 @@
 //! At which points a later action may still look at the regions of a variable.
 //!
-//! This follows `rustc_borrowck/src/type_check/liveness/trace.rs`. A plain use needs all regions of the type. A drop needs
-//! only those that a destructor can reach, and only where the variable may have a value.
+//! This follows `rustc_borrowck/src/type_check/liveness/trace.rs` at 6f5af70d5 (MIT or Apache-2.0). A plain use needs all
+//! regions of the type. A drop needs only those that a destructor can reach, and only where the variable may have a value.
 
 use crate::body::{Body, Point};
 use crate::collect::{Use, UseKind};

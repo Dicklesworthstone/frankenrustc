@@ -1,4 +1,7 @@
 //! What `x.name()` and `Type::name` mean (plan §11.5).
+//!
+//! The order of candidates follows `rustc_hir_typeck/src/method/probe.rs`, and what happens to the receiver follows
+//! `rustc_hir_typeck/src/method/confirm.rs`, both at 6f5af70d5 (MIT or Apache-2.0).
 
 use frc_base::Term;
 

@@ -4,7 +4,8 @@
 //! Types stay erased here, and next to a type stands what each of its slots means. Putting arguments into a signature
 //! writes down both at once. Most demands follow from declarations: variances, bounds, and what a type is made of. The
 //! solver is asked only for clauses about traits and for associated types, if they can have to do with regions, and once
-//! for each erased one. When a type exists is decided as in `rustc_trait_selection/src/traits/wf.rs`.
+//! for each erased one. When a type exists is decided as in `rustc_trait_selection/src/traits/wf.rs`. All files of rustc
+//! that are named here are meant at 6f5af70d5 (MIT or Apache-2.0).
 
 use std::rc::Rc;
 

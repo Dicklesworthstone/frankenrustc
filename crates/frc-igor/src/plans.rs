@@ -3,7 +3,7 @@
 //!
 //! rustc's borrow checker asks the solver for every operation of every body. Here a type gets a region variable for each
 //! slot, the solver is asked once, and what it says about all other variables is folded into pairs of slots. The questions
-//! are those of `rustc_borrowck/src/type_check/mod.rs`.
+//! are those of `rustc_borrowck/src/type_check/mod.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use std::cell::OnceCell;
 use std::collections::HashSet;

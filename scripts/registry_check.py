@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the workspace with the registries (plan section 25). Prints file:line for each violation, and exits with 1 if there is one.
 
-usage: registry_check.py [root of the workspace]
+usage: registry_check.py [--write-notice] [root of the workspace]
 
 The rules are those that neither the compiler nor clippy can check:
 
@@ -11,16 +11,28 @@ The rules are those that neither the compiler nor clippy can check:
            does not cover shipped code. What these crates need in turn is in the list `indirect` there, so that nothing new comes in unseen.
   never    Tokio is not in the graph, not even below another crate.
   pin      Everything that names a dated nightly names the one in rust-toolchain.toml, and Igor expects the rustc of that nightly.
+  origin   A file that says it was ported, or that names a source file of rustc such as `rustc_lexer/src/lib.rs`, has a row in
+           registries/provenance.toml with that origin, and says itself at which commit. A comment that only points somewhere has
+           "see" before the name and needs no row.
+  licence  What we port from has a licence that we may use.
+  notice   NOTICE is what `--write-notice` makes from that registry.
   stale    Every row belongs to something that exists.
 """
 import os
 import re
 import sys
+import textwrap
 import tomllib
 
 NEVER = re.compile(r"tokio(-.+)?")
 # Records of what was, which keep their dates.
 HISTORY = {"CHANGELOG.md", "COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md", "corpora.toml", "registry_check.py", "test_registry_check.py"}
+PROVENANCE = "registries/provenance.toml"
+# A project may offer several licences. One of these is enough.
+LICENCES = {"MIT", "Apache-2.0"}
+UPSTREAM = re.compile(r"\b(?:compiler/)?((?:rustc_\w+|library/\w+)/src/[\w/]+(?:\.rs)?)")
+POINTS = re.compile(r"\bsee\b[^()]*$", re.I)
+PORTED = re.compile(r"\bported\s+(?:[/!#*]+\s+)?from\b", re.I)
 
 
 class Tree:
@@ -28,12 +40,23 @@ class Tree:
         self.root = root
         self.found = []
 
+    def exists(self, path):
+        return os.path.exists(os.path.join(self.root, path))
+
     def text(self, path):
         with open(os.path.join(self.root, path), encoding="utf-8") as f:
             return f.read()
 
     def toml(self, path):
-        return tomllib.loads(self.text(path)) if os.path.exists(os.path.join(self.root, path)) else {}
+        return tomllib.loads(self.text(path)) if self.exists(path) else {}
+
+    def files(self, top, endings):
+        """The paths of our files below a folder, without records and without what a build made."""
+        found = []
+        for folder, folders, files in os.walk(os.path.join(self.root, top)):
+            folders[:] = [name for name in folders if not name.startswith((".", "target", "__"))]
+            found += [os.path.relpath(os.path.join(folder, name), self.root) for name in files if name not in HISTORY and name.endswith(endings)]
+        return sorted(found)
 
     def violation(self, rule, path, text, needle=None):
         """Notes a violation at the first line that contains `needle`."""
@@ -46,7 +69,7 @@ class Tree:
         found = {}
         for folder in sorted(os.listdir(os.path.join(self.root, "crates"))):
             path = f"crates/{folder}/Cargo.toml"
-            if os.path.exists(os.path.join(self.root, path)):
+            if self.exists(path):
                 manifest = self.toml(path)
                 found[manifest["package"]["name"]] = path, manifest
         return found
@@ -124,22 +147,75 @@ def check_pin(tree):
     pin = tree.toml("rust-toolchain.toml")["toolchain"]["channel"]
     if not re.fullmatch(r"nightly-\d{4}-\d\d-\d\d", pin):
         return tree.violation("pin", "rust-toolchain.toml", f"{pin} is not one dated nightly", "channel")
-    for folder, folders, files in os.walk(tree.root):
-        folders[:] = [name for name in folders if not name.startswith((".", "target", "__"))]
-        for name in files:
-            path = os.path.relpath(os.path.join(folder, name), tree.root)
-            if name in HISTORY or not name.endswith((".rs", ".py", ".sh", ".toml", ".md")):
-                continue
-            for other in sorted(set(re.findall(r"nightly-\d{4}-\d\d-\d\d", tree.text(path))) - {pin}):
-                tree.violation("pin", path, f"{other}, but the pin is {pin}", other)
+    for path in tree.files("", (".rs", ".py", ".sh", ".toml", ".md")):
+        for other in sorted(set(re.findall(r"nightly-\d{4}-\d\d-\d\d", tree.text(path))) - {pin}):
+            tree.violation("pin", path, f"{other}, but the pin is {pin}", other)
     # rust-toolchain.toml says in a comment which rustc the nightly has.
     said = re.search(re.escape(pin) + r" is rustc (\S+) \((\w+) ", tree.text("rust-toolchain.toml"))
     igor = "crates/frc-igor/src/main.rs"
-    expected = re.search(r'const PIN: &str = "(\S+) \((\w+)\)"', tree.text(igor)) if os.path.exists(os.path.join(tree.root, igor)) else None
+    expected = re.search(r'const PIN: &str = "(\S+) \((\w+)\)"', tree.text(igor)) if tree.exists(igor) else None
     if not said:
         tree.violation("pin", "rust-toolchain.toml", f"no comment says which rustc {pin} is", "channel")
     elif expected and not (said[1] == expected[1] and expected[2].startswith(said[2])):
         tree.violation("pin", igor, f"Igor expects {expected[1]} ({expected[2][:9]}), and {pin} is {said[1]} ({said[2]})", "const PIN")
+
+
+def check_origin(tree):
+    registry = tree.toml(PROVENANCE)
+    sources, ports = {row["name"]: row for row in registry.get("source", [])}, registry.get("port", [])
+    for file in tree.files("crates", (".rs",)) + tree.files("scripts", (".py", ".sh")):
+        text, rows = tree.text(file), [row for row in ports if row["file"] == file]
+        known = {path.removeprefix("compiler/") for row in rows for path in row.get("paths", [])}
+        named = [match[1] for line in text.split("\n") for match in UPSTREAM.finditer(line) if not POINTS.search(line[:match.start()])]
+        for path in dict.fromkeys(path for path in named if path not in known):
+            tree.violation("origin", file, f"no row in {PROVENANCE} says what comes from {path}", path)
+        ported = PORTED.search(text)
+        if ported and not rows and not named:
+            tree.violation("origin", file, f"it was ported, and has no row in {PROVENANCE}", ported[0].split("\n")[0])
+    for row in ports:
+        file, name, needle = row["file"], row["from"], f'file = "{row["file"]}"'
+        for key in ("commit", "paths", "changes"):
+            if not row.get(key):
+                tree.violation("rows", PROVENANCE, f"the row of {file} does not say `{key}`", needle)
+        if name not in sources:
+            tree.violation("rows", PROVENANCE, f"{file} comes from {name}, which is no source here", needle)
+        if not tree.exists(file):
+            tree.violation("stale", PROVENANCE, f"there is no file {file}", needle)
+            continue
+        text = tree.text(file)
+        # Files of other projects than rustc look like any path, so there the name of the project has to do.
+        said = [path.removeprefix("compiler/") for path in row.get("paths", []) if UPSTREAM.fullmatch(path)] or [name]
+        for one in said:
+            if one not in text:
+                tree.violation("stale", PROVENANCE, f"{file} does not mention {one}", needle)
+        at = row.get("version") or row.get("commit", "")[:7]
+        if at not in text:
+            tree.violation("origin", file, f"it does not say that it follows {name} at {at}", said[0])
+    for name, row in sources.items():
+        if not LICENCES & set(row.get("licence", "").split(" OR ")):
+            tree.violation("licence", PROVENANCE, f"{name} has the licence {row.get('licence')}, and we may use {' and '.join(sorted(LICENCES))}", f'"{name}"')
+        if name not in {row["from"] for row in ports}:
+            tree.violation("stale", PROVENANCE, f"nothing comes from {name}", f'"{name}"')
+    check_rows(tree, PROVENANCE, sources, ("url", "licence", "notice"))
+    if (tree.text("NOTICE") if tree.exists("NOTICE") else "") != notice(registry):
+        tree.violation("notice", PROVENANCE, "NOTICE does not agree. Run: python3 scripts/registry_check.py --write-notice")
+
+
+def notice(registry):
+    """The text of NOTICE: which files have parts from other projects, and the notices of these projects."""
+    if not registry.get("port"):
+        return ""
+    parts = [textwrap.fill("The licence of frankenrustc is in the file LICENSE. The files below have parts that were ported from other "
+                           "projects, or that follow their code closely. Those parts keep the licence and the notice of the project that "
+                           "they come from.", 100),
+             "Made from registries/provenance.toml by: python3 scripts/registry_check.py --write-notice"]
+    for source in registry.get("source", []):
+        parts.append(f"{'=' * 100}\n{source['name']}, {source.get('url')}\nLicence: {source.get('licence')}")
+        for row in sorted((row for row in registry["port"] if row["from"] == source["name"]), key=lambda row: row["file"]):
+            lines = [f"from {path}" for path in row.get("paths", [])] + [f"at commit {row.get('commit')}"]
+            parts.append("\n    ".join([row["file"], *lines, *textwrap.wrap(row.get("changes", ""), 96)]))
+        parts.append(source.get("notice", "").strip("\n"))
+    return "\n\n".join(parts) + "\n"
 
 
 def check(root):
@@ -148,11 +224,16 @@ def check(root):
     check_lints(tree, manifests)
     check_deps(tree, manifests)
     check_pin(tree)
+    check_origin(tree)
     return tree.found, len(manifests)
 
 
 def main():
-    root = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    args = [arg for arg in sys.argv[1:] if arg != "--write-notice"]
+    root = args[0] if args else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if "--write-notice" in sys.argv:
+        with open(os.path.join(root, "NOTICE"), "w", encoding="utf-8") as f:
+            f.write(notice(Tree(root).toml(PROVENANCE)))
     found, crates = check(root)
     print("\n".join(found) or f"{crates} crates agree with the registries")
     sys.exit(bool(found))

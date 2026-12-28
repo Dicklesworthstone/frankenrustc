@@ -1,0 +1,249 @@
+# What we ported from other projects (plan section 25.4). A file has a row here for each project whose code it contains in
+# our words, or whose decisions it follows step by step. Reading a project for ideas needs no row.
+#
+# The file itself says which files it follows and at which commit. scripts/registry_check.py compares both, and makes
+# NOTICE from this file. How our licence and these parts are presented together is for the owner to decide (OQ-01).
+# Until then the default of the plan holds: their notices are kept and listed in NOTICE.
+
+[[source]]
+name = "rustc"
+url = "https://github.com/rust-lang/rust"
+licence = "MIT OR Apache-2.0"
+# LICENSE-MIT at 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf.
+notice = """
+Copyright (c) The Rust Project Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+"""
+
+[[source]]
+name = "rustc-literal-escaper"
+url = "https://github.com/rust-lang/literal-escaper"
+licence = "Apache-2.0 OR MIT"
+# LICENSE-MIT of version 0.0.8. It names no copyright holder.
+notice = """
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+"""
+
+[[source]]
+name = "measureme"
+url = "https://github.com/rust-lang/measureme"
+licence = "MIT OR Apache-2.0"
+# LICENSE-MIT at d3d4cac8b18d53b55e6d5425371a4422c9d83c86. It names no copyright holder.
+notice = """
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+"""
+
+[[port]]
+file = "crates/frc-cortex/src/check.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_typeck/src/_match.rs", "compiler/rustc_hir_typeck/src/cast.rs", "compiler/rustc_hir_typeck/src/check.rs", "compiler/rustc_hir_typeck/src/closure.rs", "compiler/rustc_hir_typeck/src/expectation.rs", "compiler/rustc_hir_typeck/src/expr.rs", "compiler/rustc_hir_typeck/src/fn_ctxt/checks.rs", "compiler/rustc_hir_typeck/src/lib.rs", "compiler/rustc_hir_typeck/src/op.rs", "compiler/rustc_hir_typeck/src/place_op.rs"]
+changes = "In which order expressions get their types, what is expected where, and when goals are tried again. The same decisions over a tree and types of our own, without regions, lints and messages."
+
+[[port]]
+file = "crates/frc-cortex/src/coerce.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_typeck/src/coercion.rs"]
+changes = "Which coercions are tried, and in which order. Works on our own types, without messages."
+
+[[port]]
+file = "crates/frc-cortex/src/infer.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_typeck/src/fallback.rs"]
+changes = "What a variable becomes that nothing decides. Only `fall_back` follows that file."
+
+[[port]]
+file = "crates/frc-cortex/src/method.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_typeck/src/method/confirm.rs", "compiler/rustc_hir_typeck/src/method/probe.rs"]
+changes = "In which order candidates for a method are tried, and what happens to the receiver. Works on our own tables of members, without messages."
+
+[[port]]
+file = "crates/frc-cortex/src/pattern.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_typeck/src/pat.rs"]
+changes = "How patterns look through references, and what types their parts have. Works on our own tree, without messages."
+
+[[port]]
+file = "crates/frc-cortex/src/solve.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs", "compiler/rustc_type_ir/src/search_graph/mod.rs"]
+changes = "When a cycle of goals holds, and the cache for goals inside open cycles. The cache keeps only the answer yes, and goals are interned terms without regions."
+
+[[port]]
+file = "crates/frc-custody/src/live.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/type_check/liveness/trace.rs"]
+changes = "Which regions of a variable a later use or drop needs. Sets of points are dense, and a variable is worked out only when somebody asks for it."
+
+[[port]]
+file = "crates/frc-custody/src/loans.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/polonius/constraints.rs"]
+changes = "How a loan gets from one region to the next along the control flow. Only for loans that two cheaper tiers do not accept, with sets of points in place of a graph."
+
+[[port]]
+file = "crates/frc-custody/src/moves.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/lib.rs", "compiler/rustc_mir_dataflow/src/move_paths"]
+changes = "Which parts of variables are moved on their own, and which uses need a value. Paths are made only for places that are moved or assigned, and one pass finds both kinds of state."
+
+[[port]]
+file = "crates/frc-custody/src/places.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/lib.rs", "compiler/rustc_borrowck/src/places_conflict.rs"]
+changes = "When two places overlap, and what may be moved or changed. The same decisions over our own places and types, without messages."
+
+[[port]]
+file = "crates/frc-export/src/record.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_middle/src/mir/mod.rs"]
+changes = "Which place a call hands on to functions with #[track_caller], from `Body::caller_location_span`. Works on exported bodies."
+
+[[port]]
+file = "crates/frc-igor/src/borrows.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/type_check/free_region_relations.rs", "compiler/rustc_borrowck/src/universal_regions.rs"]
+changes = "The regions of a signature, and what the caller promises about them. Written down once per item, as facts for Custody."
+
+[[port]]
+file = "crates/frc-igor/src/collect.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_middle/src/mir/consts.rs", "compiler/rustc_monomorphize/src/collector.rs"]
+changes = "Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place looks like, from `span_as_caller_location`. Writes records in place of items and constants."
+
+[[port]]
+file = "crates/frc-igor/src/plans.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/type_check/mod.rs"]
+changes = "What each operation demands from the types in it. Asked once per type with a variable for each region, and not for every operation of every body."
+
+[[port]]
+file = "crates/frc-igor/src/structure.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_trait_selection/src/traits/outlives_for_liveness.rs", "compiler/rustc_trait_selection/src/traits/wf.rs", "compiler/rustc_type_ir/src/outlives.rs", "compiler/rustc_type_ir/src/relate.rs"]
+changes = "When a type is well formed, outlives a region, is alive, or fits another type. Read off erased types with numbered regions, without the solver where the declarations are enough."
+
+[[port]]
+file = "crates/frc-reflex/src/program.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_llvm/src/debuginfo/mod.rs", "compiler/rustc_span/src/hygiene.rs"]
+changes = "Where a debugger shows code that came out of a macro, from `walk_chain_collapsed` and `lookup_debug_loc`. Works on exported spans."
+
+[[port]]
+file = "crates/frc-scalpel/src/item.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_parse/src/parser/item.rs"]
+changes = "In which order it is decided what an item is, from `parse_item_kind`. Finds items and their names only: walks over signatures, skips bodies, and makes no syntax tree."
+
+[[port]]
+file = "crates/frc-scalpel/src/lex.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast/src/token.rs", "compiler/rustc_lexer/src/lib.rs", "compiler/rustc_parse/src/lexer/mod.rs"]
+changes = "Where a token ends, what editions change, which literals are wrong, and which signs belong together. One pass in place of three, eight bytes at a time, with hashes in place of symbols."
+
+[[port]]
+file = "crates/frc-scalpel/src/lex.rs"
+from = "rustc-literal-escaper"
+version = "0.0.8"
+commit = "ccd015ab0b388fb5e1c0c1085307aedd8210c7c8"
+paths = ["src/lib.rs"]
+changes = "Which escapes are allowed in which literal. Only says whether they are right, and makes no text."
+
+[[port]]
+file = "crates/frc-scalpel/src/text.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_span/src/lib.rs"]
+changes = "What happens to a byte-order mark and to line ends, from `normalize_src`. Adds zero bytes after the text."
+
+[[port]]
+file = "scripts/baseline/attribute_work.py"
+from = "measureme"
+commit = "d3d4cac8b18d53b55e6d5425371a4422c9d83c86"
+paths = ["analyzeme/src/analysis.rs", "decodeme/src/stringtable.rs", "measureme/src/raw_event.rs", "measureme/src/serialization.rs"]
+changes = "How a self-profile is laid out, and how nested events share their time, from `split_streams`, `RawEvent`, `StringTable` and `perform_analysis`. In Python, and reads the whole file at once."

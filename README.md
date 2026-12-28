@@ -147,7 +147,7 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, and reads ELF objects and archives. It is not a linker yet |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
 | [`scripts/check.py`](./scripts/check.py) | Runs every check on an exported commit and says for each whether it passed, failed or did not run |
-| [`registries/`](./registries/) | The projects frc is measured on, the crates that may contain `unsafe`, and outside dependencies with their reasons. [`scripts/registry_check.py`](./scripts/registry_check.py) compares them with the workspace |
+| [`registries/`](./registries/) | The projects frc is measured on, the crates that may contain `unsafe`, outside dependencies with their reasons, and the files that follow code of other projects. [`scripts/registry_check.py`](./scripts/registry_check.py) compares them with the workspace |
 | `.beads/` | The task graph, for [beads_rust](https://github.com/Dicklesworthstone/beads_rust) |
 
 ## About Contributions
@@ -156,4 +156,4 @@ Please don't take this the wrong way, but I do not accept outside contributions 
 
 ## License
 
-[MIT with an OpenAI/Anthropic rider](./LICENSE), the same as FrankenOS. Parts ported from other projects will keep their own licences and notices.
+[MIT with an OpenAI/Anthropic rider](./LICENSE), the same as FrankenOS. Parts that were ported from other projects, or that follow their code closely, keep the licence and the notice of those projects. [`NOTICE`](./NOTICE) lists them file by file. Today that is mostly `rustc` itself, which is available under MIT or Apache-2.0.

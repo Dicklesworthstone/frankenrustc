@@ -415,9 +415,10 @@ fn add_region(
     ty.variances[slot as usize]
 }
 
-/// The points where the loan is in a region that is alive, as in `rustc_borrowck/src/polonius/constraints.rs`. A region
-/// hands it to those that it has to outlive only at the points where something demands that, and to itself at the next
-/// point only if it is alive there. If its type can also be written through, it hands it to the point before as well.
+/// The points where the loan is in a region that is alive, as in `rustc_borrowck/src/polonius/constraints.rs` at 6f5af70d5
+/// (MIT or Apache-2.0). A region hands it to those that it has to outlive only at the points where something demands that,
+/// and to itself at the next point only if it is alive there. If its type can also be written through, it hands it to the
+/// point before as well.
 ///
 /// `'static` hands on nothing here, because [`crate::collect`] leaves out what it has to outlive. It is alive everywhere.
 fn flow(

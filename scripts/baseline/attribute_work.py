@@ -42,7 +42,7 @@ from rustc_meter import codegen, flag  # noqa: E402
 
 # The first class whose pattern matches the whole name of an activity gets it.
 CLASSES = [(name, re.compile(pattern)) for name, pattern in (
-    # One thread is inside of these while others do the work (rustc_codegen_ssa/src/back/write.rs, rustc_interface/src/passes.rs).
+    # One thread is inside of these while others do the work: see rustc_codegen_ssa/src/back/write.rs, rustc_interface/src/passes.rs.
     ("waiting", r"LLVM_passes|LLVM_thinlto|codegen_crate|finish_ongoing_codegen|join_worker_thread"),
     ("profiler", r"self_profile_\w+"),
     ("macros", r"expand_proc_macro|derive_macro_expansion|metadata_load_macro"),

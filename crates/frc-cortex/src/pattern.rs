@@ -1,4 +1,6 @@
 //! The types of patterns, with the references that patterns look through.
+//!
+//! This follows `rustc_hir_typeck/src/pat.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use frc_base::Term;
 

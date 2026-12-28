@@ -1,6 +1,6 @@
 //! Rules about places that need nothing but their types: when two of them overlap, and what may be moved or changed.
 //!
-//! They follow `rustc_borrowck/src/places_conflict.rs` and `rustc_borrowck/src/lib.rs`.
+//! They follow `rustc_borrowck/src/places_conflict.rs` and `rustc_borrowck/src/lib.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use crate::body::{Action, Body, Borrow, Facts, Place, Point, Pointer, Shape, Step, Ty};
 use crate::collect::What;

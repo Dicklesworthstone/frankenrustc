@@ -1,4 +1,6 @@
 //! Coercions: what may happen to a value on its way to a place of another type.
+//!
+//! What is tried, and in which order, follows `rustc_hir_typeck/src/coercion.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use frc_base::Term;
 

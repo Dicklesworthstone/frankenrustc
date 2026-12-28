@@ -1,7 +1,11 @@
 //! Finds the types of all expressions and patterns of a body.
 //!
 //! The order in which things are looked at, what is expected where, and when goals are tried again follow
-//! `rustc_hir_typeck` of the pinned compiler, because programs depend on it.
+//! `rustc_hir_typeck` at 6f5af70d5 (MIT or Apache-2.0), because programs depend on it:
+//! `rustc_hir_typeck/src/lib.rs`, `rustc_hir_typeck/src/check.rs`, `rustc_hir_typeck/src/expr.rs`,
+//! `rustc_hir_typeck/src/expectation.rs`, `rustc_hir_typeck/src/_match.rs`, `rustc_hir_typeck/src/op.rs`,
+//! `rustc_hir_typeck/src/place_op.rs`, `rustc_hir_typeck/src/closure.rs`, `rustc_hir_typeck/src/cast.rs` and
+//! `rustc_hir_typeck/src/fn_ctxt/checks.rs`.
 
 use frc_base::{Flags, Interner, Term};
 

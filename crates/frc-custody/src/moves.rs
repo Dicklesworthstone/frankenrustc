@@ -1,7 +1,7 @@
 //! Which variables and parts of them have a value at which point, and whether every use finds one.
 //!
-//! The rules are those of `rustc_mir_dataflow/src/move_paths` and `rustc_borrowck/src/lib.rs`. A *path* is a variable or a
-//! part of one that is moved or assigned on its own somewhere in the body.
+//! The rules are those of `rustc_mir_dataflow/src/move_paths` and `rustc_borrowck/src/lib.rs` at 6f5af70d5 (MIT or
+//! Apache-2.0). A *path* is a variable or a part of one that is moved or assigned on its own somewhere in the body.
 
 use std::collections::HashMap;
 
