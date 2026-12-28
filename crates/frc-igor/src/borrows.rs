@@ -691,7 +691,7 @@ impl<'tcx> Known<'_, '_, 'tcx> {
     }
 
     fn infcx(&self) -> &InferCtxt<'tcx> {
-        &self.root.infcx()
+        self.root.infcx()
     }
 
     /// What has to hold for a type to exist.

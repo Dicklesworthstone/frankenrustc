@@ -1069,13 +1069,16 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
                 let types = |call: &Call| (call.inputs.clone(), call.output, call.alive.clone());
                 types(one) == types(other) && says_same(&one.plan, &other.plan)
             };
-            let read = |this: &mut Self| this.call_from_structure(callee, with_callee);
+            let read = |this: &mut Self| {
+                let mut call = this.call_from_structure(callee, with_callee)?;
+                if wrong() {
+                    call.plan.outlives.pop();
+                }
+                Ok(call)
+            };
             this.derive("call", &callee, read, |this| this.call_by_solver(callee, with_callee), is_same)
         });
-        let mut call = call?;
-        if wrong() {
-            call.plan.outlives.pop();
-        }
+        let call = call?;
         let slots = |ty: &Number| !self.planner.facts.types[ty.0 as usize].variances.is_empty();
         let has_slots = callee.has_erased_regions() || call.inputs.iter().chain([&call.output]).any(slots);
         let name = (self.key(callee.has_param(), callee), with_callee);

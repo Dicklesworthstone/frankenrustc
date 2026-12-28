@@ -9,16 +9,16 @@ struct Compared {
     functions: usize,
     compared: usize,
     others: Vec<String>,
+    /// What Igor could not read off the types, so that it asked rustc's solver. That is slow, but no disagreement.
+    asked: Vec<String>,
 }
 
-fn compare(program: &str, run: &str, wrong: bool) -> Compared {
+fn compare(program: &str, run: &str, with: &[(&str, &str)]) -> Compared {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("borrows-{run}"));
     std::fs::create_dir_all(&out).unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "borrows");
-    if wrong {
-        igor.env("FRC_IGOR_WRONG_BORROWS", "1");
-    }
+    igor.envs(with.iter().copied());
     igor.arg(format!("tests/borrows/{program}.rs")).args(["--edition=2024", "--crate-type=rlib", "--emit=metadata"]);
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
     let messages = String::from_utf8_lossy(&done.stderr);
@@ -30,26 +30,45 @@ fn compare(program: &str, run: &str, wrong: bool) -> Compared {
     let mut lines = text.lines();
     let first: Vec<_> = lines.next().unwrap().split('\t').collect();
     let number = |column: usize| first[column].split(' ').next().unwrap().parse().unwrap();
+    let is_question =
+        |line: &&str| line.split('\t').nth(1).is_some_and(|why| why.starts_with("the solver was asked about a "));
+    let (asked, others): (Vec<_>, Vec<_>) = lines.partition(is_question);
+    let owned = |lines: Vec<&str>| lines.into_iter().map(str::to_owned).collect();
     Compared {
         accepted_by_rustc: done.status.success(),
         functions: number(1),
         compared: number(2),
-        others: lines.map(str::to_owned).collect(),
+        others: owned(others),
+        asked: owned(asked),
     }
 }
 
 #[test]
 fn loans_end_where_those_of_rustc_do() {
-    let result = compare("accept", "accept", false);
+    let result = compare("accept", "accept", &[]);
     assert!(result.accepted_by_rustc);
     assert!(result.others.is_empty(), "{:#?}", result.others);
     assert_eq!(result.compared, result.functions);
     assert!(result.compared >= 18, "only {} functions", result.compared);
+    // Only an associated type with a region of its own that need not be alive is still a question.
+    let is_known = |line: &String| line.contains("::Lender::Item");
+    assert!(result.asked.iter().all(is_known), "{:#?}", result.asked);
+}
+
+/// Every fact that is read off the structure of types is also asked from rustc's solver, and has to be the same.
+#[test]
+fn the_solver_says_what_the_structure_says() {
+    for program in ["accept", "reject"] {
+        let result = compare(program, &format!("both-{program}"), &[("FRC_IGOR_PLANS", "both")]);
+        let is_same = |line: &String| line.contains("rejected by both");
+        assert!(result.others.iter().all(is_same), "{:#?}", result.others);
+        assert!(result.compared > 0, "nothing of {program} was compared");
+    }
 }
 
 #[test]
 fn what_rustc_rejects_is_rejected() {
-    let result = compare("reject", "reject", false);
+    let result = compare("reject", "reject", &[]);
     assert!(!result.accepted_by_rustc);
     let (rejected, others): (Vec<_>, Vec<_>) = result.others.iter().partition(|line| line.contains("rejected by both"));
     assert!(others.is_empty(), "{others:#?}");
@@ -61,9 +80,11 @@ fn what_rustc_rejects_is_rejected() {
     assert_eq!(rejected.len(), faults, "{rejected:#?}");
 }
 
-/// If the plan of every call lacks one demand, some loans end elsewhere.
+/// If the plan of every call lacks one demand, some loans end elsewhere, and the solver says something else.
 #[test]
 fn a_missing_demand_is_noticed() {
-    let result = compare("accept", "wrong", true);
-    assert!(result.others.iter().any(|line| line.contains("another end of a loan")), "{:#?}", result.others);
+    let result = compare("accept", "wrong", &[("FRC_IGOR_WRONG_BORROWS", "1"), ("FRC_IGOR_PLANS", "both")]);
+    for sign in ["another end of a loan", "different: the solver says something else about a call"] {
+        assert!(result.others.iter().any(|line| line.contains(sign)), "no {sign}: {:#?}", result.others);
+    }
 }
