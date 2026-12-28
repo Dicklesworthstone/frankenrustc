@@ -16,6 +16,8 @@ pub enum Class {
     Rest,
     /// From written types to types, generics and clauses.
     Signatures,
+    /// What follows from those: variances, bounds that nobody wrote, and the clauses that hold inside an item.
+    Consequences,
     /// Whether an item is well formed.
     Items,
     /// The items of an `impl` against those of the trait.
@@ -29,9 +31,10 @@ pub enum Class {
 }
 
 impl Class {
-    pub const ALL: [Class; 7] = [
+    pub const ALL: [Class; 8] = [
         Class::Rest,
         Class::Signatures,
+        Class::Consequences,
         Class::Items,
         Class::Members,
         Class::Coherence,
@@ -46,6 +49,8 @@ pub type Spent = [u64; Class::ALL.len()];
 thread_local! {
     static NOW: Cell<Option<(Class, Instant)>> = const { Cell::new(None) };
     static SPENT: Cell<Spent> = const { Cell::new([0; Class::ALL.len()]) };
+    /// What the clock itself adds to the time between two changes, in nanoseconds.
+    static COST: Cell<u64> = const { Cell::new(0) };
 }
 
 fn change(to: Option<Class>) -> Option<Class> {
@@ -53,10 +58,32 @@ fn change(to: Option<Class>) -> Option<Class> {
     let before = NOW.replace(to.map(|class| (class, time)));
     if let Some((class, since)) = before {
         let mut spent = SPENT.get();
-        spent[class as usize] += (time - since).as_nanos() as u64;
+        spent[class as usize] += ((time - since).as_nanos() as u64).saturating_sub(COST.get());
         SPENT.set(spent);
     }
     before.map(|(class, _)| class)
+}
+
+/// Finds out what the clock costs on this machine, so that it is not booked for rustc.
+pub fn calibrate() {
+    const CHANGES: u64 = 20_000;
+    COST.set(0);
+    let ((), spent) = measure(|| (0..CHANGES / 2).for_each(|_| during(Class::Rest, || ())));
+    COST.set(spent.iter().sum::<u64>() / CHANGES);
+}
+
+/// Nanoseconds that this thread has really run.
+fn running() -> u64 {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
+/// The time that an action takes, and how much of it this thread was really running: 1 on a host with free cores.
+pub fn with_share<T>(act: impl FnOnce() -> T) -> (T, u64, f64) {
+    let (start, ran) = (Instant::now(), running());
+    let result = act();
+    let (ran, time) = (running() - ran, start.elapsed().as_nanos() as u64);
+    (result, time, (ran as f64 / time.max(1) as f64).min(1.0))
 }
 
 /// Runs something that counts for a class, except for the parts that have a class themselves.
@@ -100,11 +127,13 @@ pub fn install(providers: &mut Providers) {
     ORIGINAL.get_or_init(|| *providers);
     clocked! { providers:
         queries Signatures {
-            generics_of type_of fn_sig explicit_clauses_of clauses_of explicit_super_clauses_of
-            explicit_implied_clauses_of type_param_clauses explicit_item_bounds explicit_item_self_bounds item_bounds
-            item_self_bounds inferred_outlives_of inferred_outlives_crate variances_of crate_variances param_env
-            assumed_wf_types impl_trait_header adt_def trait_def associated_item associated_items
-            associated_item_def_ids const_param_default adt_sizedness_constraint resolve_bound_vars
+            generics_of type_of fn_sig explicit_clauses_of explicit_super_clauses_of explicit_implied_clauses_of
+            type_param_clauses explicit_item_bounds explicit_item_self_bounds impl_trait_header adt_def trait_def
+            associated_item associated_items associated_item_def_ids const_param_default resolve_bound_vars
+        }
+        queries Consequences {
+            clauses_of inferred_outlives_of inferred_outlives_crate variances_of crate_variances item_bounds
+            item_self_bounds param_env assumed_wf_types adt_sizedness_constraint
         }
         queries Items { check_well_formed }
         queries Members { compare_impl_item }

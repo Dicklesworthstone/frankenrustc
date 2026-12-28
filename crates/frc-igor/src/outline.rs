@@ -1,0 +1,563 @@
+//! Collects the outline of a crate with Cortex, and compares it with rustc's. For spike K10, see [`crate::items`].
+
+use std::cell::{Cell, OnceCell};
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::time::Instant;
+
+use frc_base::{Interner, Term, Terms};
+use frc_cortex::collect::{
+    Abroad, Clauses, Collector, Fact, ObjectDefault, Outline, Param, Part, Region, Sizes, Supers, Whole,
+};
+use frc_cortex::facts::{
+    Adt, Clause, DynShape, Fast, Generics, Impl, Impls, Known, Loader, Lookup, Member, ParamKind, Signature, Trait,
+    TypeHead, World,
+};
+use frc_cortex::home::Home;
+use frc_cortex::infer::Stop;
+use frc_cortex::types::{Def, Name, Types};
+use frc_cortex::wellformed::{Checker, Rooms};
+use frc_cortex::written::ItemId;
+use rustc_data_structures::fx::FxIndexMap;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_middle::middle::resolve_bound_vars::ObjectLifetimeDefault;
+use rustc_middle::ty::elaborate::elaborate;
+use rustc_middle::ty::{self, Ty, TyCtxt, Upcast};
+
+use crate::clock;
+use crate::facts::{Aliases, Items, known};
+use crate::written::{self, Read};
+
+/// Tells Cortex about other crates, and how long that took. rustc's time for the same is not counted either.
+struct Elsewhere<'a, 'tcx, 's> {
+    items: &'a Items<'tcx, 's>,
+    spent: Cell<u64>,
+}
+
+impl Elsewhere<'_, '_, '_> {
+    fn clocked<T>(&self, act: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = act();
+        self.spent.set(self.spent.get() + start.elapsed().as_nanos() as u64);
+        result
+    }
+}
+
+impl Abroad for Elsewhere<'_, '_, '_> {
+    fn params(&self, item: Def) -> Vec<Param> {
+        self.clocked(|| params(self.items, self.items.def_id(item)))
+    }
+
+    fn whole(&self, item: Def) -> Whole {
+        self.clocked(|| type_of(self.items, self.items.def_id(item)))
+    }
+
+    fn supers(&self, of: Def) -> Supers {
+        self.clocked(|| supers(self.items, self.items.def_id(of)))
+    }
+
+    fn dynamic(&self, shape: DynShape) -> u32 {
+        self.items.shape_number(shape)
+    }
+}
+
+/// The same for the checks of items. Cortex adds the implementations of this crate itself.
+impl Loader for Elsewhere<'_, '_, '_> {
+    fn generics(&self, item: Def) -> Generics {
+        self.clocked(|| self.items.generics(item))
+    }
+
+    fn clauses(&self, item: Def) -> Vec<Clause> {
+        self.clocked(|| self.items.clauses(item))
+    }
+
+    fn signature(&self, function: Def) -> Signature {
+        self.clocked(|| self.items.signature(function))
+    }
+
+    fn type_of(&self, item: Def) -> Term {
+        self.clocked(|| self.items.type_of(item))
+    }
+
+    fn adt(&self, adt: Def) -> Adt {
+        self.clocked(|| self.items.adt(adt))
+    }
+
+    fn a_trait(&self, of: Def) -> Trait {
+        self.clocked(|| self.items.a_trait(of))
+    }
+
+    fn implementation(&self, of: Def) -> Impl {
+        self.clocked(|| self.items.implementation(of))
+    }
+
+    fn impls(&self, of: Def) -> Impls {
+        self.clocked(|| self.items.impls_from(of, |one| !one.is_local()))
+    }
+
+    fn inherent(&self, head: TypeHead) -> HashMap<Name, Vec<Member>, Fast> {
+        self.clocked(|| self.items.inherent(head))
+    }
+
+    fn in_scope(&self, lookup: Lookup) -> Vec<Member> {
+        self.clocked(|| self.items.in_scope(lookup))
+    }
+
+    fn bounds(&self, item: Def) -> Vec<Clause> {
+        self.clocked(|| self.items.bounds(item))
+    }
+
+    fn shape(&self, dynamic: u32) -> DynShape {
+        self.items.shape(dynamic)
+    }
+}
+
+fn params(items: &Items<'_, '_>, item: DefId) -> Vec<Param> {
+    let generics = items.tcx.generics_of(item);
+    let own_self = usize::from(generics.has_own_self());
+    let param = |param: &ty::GenericParamDef| {
+        let (kind, has_default) = match param.kind {
+            ty::GenericParamDefKind::Lifetime => (ParamKind::Region, false),
+            ty::GenericParamDefKind::Type { has_default, .. } => (ParamKind::Type, has_default),
+            ty::GenericParamDefKind::Const { has_default, .. } => (ParamKind::Const, has_default),
+        };
+        let object = match kind {
+            ParamKind::Type => match items.tcx.object_lifetime_default(param.def_id) {
+                ObjectLifetimeDefault::Empty | ObjectLifetimeDefault::Static => ObjectDefault::Static,
+                ObjectLifetimeDefault::Ambiguous => ObjectDefault::Ambiguous,
+                ObjectLifetimeDefault::Param(of) => {
+                    let place = generics.own_params[own_self..].iter().position(|one| one.def_id == of);
+                    place.map_or(ObjectDefault::Ambiguous, |place| ObjectDefault::Arg(place as u32))
+                }
+            },
+            _ => ObjectDefault::Static,
+        };
+        Param { def: items.def(param.def_id), kind, has_default, object }
+    };
+    generics.own_params.iter().map(param).collect()
+}
+
+fn supers(items: &Items<'_, '_>, of: DefId) -> Supers {
+    let tcx = items.tcx;
+    let itself: ty::Clause<'_> = ty::TraitRef::identity(tcx, of).upcast(tcx);
+    let mut pool = Pool::new(items);
+    // The first one is the trait itself.
+    let list: Vec<_> = elaborate(tcx, [itself]).skip(1).filter_map(|clause| pool.fact(clause)).collect();
+    let self_param = items.ty(tcx.types.self_param, Aliases::Open);
+    let outlives = list.iter().filter_map(|fact| match *fact {
+        Fact::Outlives(part, region) if part.term == self_param => Some(region),
+        _ => None,
+    });
+    Supers {
+        members: written::members(items, of),
+        outlives: outlives.collect(),
+        clauses: Clauses::new(list, pool.regions),
+        is_auto: tcx.trait_is_auto(of),
+        fits_dyn: Some(tcx.is_dyn_compatible(of)),
+    }
+}
+
+fn type_of(items: &Items<'_, '_>, item: DefId) -> Whole {
+    let tcx = items.tcx;
+    if let DefKind::ConstParam = tcx.def_kind(item) {
+        let value = tcx.const_param_default(item).instantiate_identity().skip_norm_wip();
+        return Whole { term: items.constant(value), regions: Vec::new() };
+    }
+    whole(items, tcx.type_of(item).instantiate_identity().skip_norm_wip())
+}
+
+fn whole<'tcx>(items: &Items<'tcx, '_>, ty: Ty<'tcx>) -> Whole {
+    let mut pool = Pool::new(items);
+    pool.ty(ty);
+    Whole { term: items.ty(ty, Aliases::Open), regions: pool.regions }
+}
+
+/// Lifetimes in the order that [`Whole`] describes.
+struct Pool<'a, 'tcx, 's> {
+    items: &'a Items<'tcx, 's>,
+    regions: Vec<Region>,
+}
+
+impl<'a, 'tcx, 's> Pool<'a, 'tcx, 's> {
+    fn new(items: &'a Items<'tcx, 's>) -> Self {
+        Pool { items, regions: Vec::new() }
+    }
+
+    fn region(&self, region: ty::Region<'tcx>) -> Region {
+        match region.kind() {
+            ty::ReStatic => Region::Static,
+            ty::ReEarlyParam(param) => Region::Param(param.index),
+            ty::ReBound(_, ty::BoundRegion { kind: ty::BoundRegionKind::Named(def), .. }) => {
+                Region::Bound(self.items.def(def))
+            }
+            other => unreachable!("{other:?} in the outline of an item"),
+        }
+    }
+
+    fn args(&mut self, args: ty::GenericArgs<'tcx>) {
+        for arg in args {
+            match arg.kind() {
+                ty::GenericArgKind::Lifetime(region) => self.regions.push(self.region(region)),
+                ty::GenericArgKind::Type(ty) => self.ty(ty),
+                ty::GenericArgKind::Const(_) => {}
+            }
+        }
+    }
+
+    fn ty(&mut self, ty: Ty<'tcx>) {
+        match ty.kind() {
+            ty::Ref(region, to, _) => {
+                self.regions.push(self.region(region));
+                self.ty(to);
+            }
+            ty::Adt(_, args) => self.args(args),
+            ty::RawPtr(of, _) | ty::Slice(of) | ty::Array(of, _) | ty::Pat(of, _) => self.ty(of),
+            ty::Tuple(parts) => parts.iter().for_each(|part| self.ty(part)),
+            ty::FnPtr(tys, _) => tys.skip_binder().inputs_and_output.iter().for_each(|ty| self.ty(ty)),
+            ty::Dynamic(bounds, region) => {
+                let mut types = Vec::new();
+                for bound in bounds {
+                    match bound.skip_binder() {
+                        ty::ExistentialPredicate::Trait(of) => self.args(of.args),
+                        ty::ExistentialPredicate::Projection(of) => types.push((self.items.def(of.def_id), of.term)),
+                        ty::ExistentialPredicate::AutoTrait(_) => {}
+                    }
+                }
+                types.sort_by_key(|one| one.0);
+                types.into_iter().filter_map(|one| one.1.as_type()).for_each(|ty| self.ty(ty));
+                self.regions.push(self.region(region));
+            }
+            ty::Alias(_, alias) => match alias.kind {
+                ty::AliasTyKind::Projection { .. } | ty::AliasTyKind::Opaque { .. } => self.args(alias.args),
+                ty::AliasTyKind::Free { def_id } => {
+                    let tcx = self.items.tcx;
+                    self.ty(tcx.type_of(def_id).instantiate(tcx, alias.args).skip_norm_wip());
+                }
+                ty::AliasTyKind::Inherent { .. } => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn part(&mut self, term: Term, add: impl FnOnce(&mut Self)) -> Part {
+        let start = self.regions.len();
+        add(self);
+        Part::new(term, start, self.regions.len())
+    }
+
+    /// Nothing for a clause that Cortex does not have. Those are only for features.
+    fn fact(&mut self, clause: ty::Clause<'tcx>) -> Option<Fact> {
+        let items = self.items;
+        Some(match clause.kind().skip_binder() {
+            ty::ClauseKind::Trait(of) if of.polarity == ty::ClausePolarity::Positive => {
+                let term = items.trait_ref(of.trait_ref, Aliases::Open);
+                Fact::Trait(self.part(term, |this| this.args(of.trait_ref.args)))
+            }
+            ty::ClauseKind::Projection(of) => {
+                let to = of.term.as_type()?;
+                let alias = of.projection_term.expect_ty();
+                let alias = Ty::new_alias(items.tcx, ty::IsRigid::No, alias);
+                let of = self.part(items.ty(alias, Aliases::Open), |this| this.ty(alias));
+                Fact::Projection(of, self.part(items.ty(to, Aliases::Open), |this| this.ty(to)))
+            }
+            ty::ClauseKind::TypeOutlives(ty::OutlivesClause(of, region)) => {
+                let of = self.part(items.ty(of, Aliases::Open), |this| this.ty(of));
+                Fact::Outlives(of, self.region(region))
+            }
+            ty::ClauseKind::RegionOutlives(ty::OutlivesClause(one, other)) => {
+                Fact::Longer(self.region(one), self.region(other))
+            }
+            ty::ClauseKind::WellFormed(term) => {
+                let ty = term.as_type()?;
+                Fact::WellFormed(self.part(items.ty(ty, Aliases::Open), |this| this.ty(ty)))
+            }
+            ty::ClauseKind::ConstArgHasType(value, ty) => {
+                let ty::ConstKind::Param(param) = value.kind() else { return None };
+                Fact::ConstType(param.index, items.ty(ty, Aliases::Open))
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// What one side says about something, ready to be compared.
+type Said = Vec<(String, Whole)>;
+
+struct Comparison<'a, 'tcx, 's> {
+    items: &'a Items<'tcx, 's>,
+    types: &'a Types<'s>,
+}
+
+impl Comparison<'_, '_, '_> {
+    fn show(&self, whole: &Whole) -> String {
+        format!("{} {:?}", self.items.show(self.types, whole.term), whole.regions)
+    }
+
+    fn whole(&self, what: &str, ours: Option<&Whole>, theirs: &Whole) -> Result<(), String> {
+        match ours {
+            Some(ours) if ours == theirs => Ok(()),
+            Some(ours) => Err(format!("{what}: {} instead of {}", self.show(ours), self.show(theirs))),
+            None => Err(format!("{what}: nothing")),
+        }
+    }
+
+    /// Each fact with its lifetimes, as terms that can be compared.
+    fn said(&self, clauses: &Clauses, facts: &[Fact]) -> Said {
+        let whole = |part: Part| Whole { term: part.term, regions: clauses.regions(part).to_vec() };
+        let unit = self.types.common.unit;
+        let all = facts.iter().flat_map(|fact| match *fact {
+            Fact::Trait(of) => vec![("trait".to_owned(), whole(of))],
+            Fact::Projection(of, to) => {
+                let (of, mut to) = (whole(of), whole(to));
+                // Both together are one statement.
+                to.regions.extend(&of.regions);
+                vec![(format!("{:?} is", of.term), to)]
+            }
+            Fact::Outlives(of, region) => vec![(format!("outlives {region:?}"), whole(of))],
+            Fact::Longer(one, other) => {
+                vec![("longer".to_owned(), Whole { term: unit, regions: vec![one, other] })]
+            }
+            Fact::WellFormed(of) => vec![("well-formed".to_owned(), whole(of))],
+            Fact::ConstType(number, ty) => vec![(format!("#{number} has"), Whole { term: ty, regions: Vec::new() })],
+        });
+        all.collect()
+    }
+
+    /// The order does not matter, and neither does how often something is said.
+    fn clauses(&self, what: &str, ours: &Said, theirs: &Said) -> Result<(), String> {
+        let missing = theirs.iter().find(|one| !ours.contains(one));
+        let extra = ours.iter().find(|one| !theirs.contains(one));
+        let show = |one: Option<&(String, Whole)>| one.map(|(sort, whole)| format!("{sort} {}", self.show(whole)));
+        match (show(missing), show(extra)) {
+            (None, None) => Ok(()),
+            (missing, extra) => Err(format!("{what}: missing {missing:?}, extra {extra:?}")),
+        }
+    }
+
+    fn item<A: Abroad>(&self, outline: &Outline<A>, item: LocalDefId) -> Result<(), String> {
+        let (items, tcx) = (self.items, self.items.tcx);
+        let def = items.def(item.to_def_id());
+        let expected = Loader::generics(items, def);
+        let generics = outline.generics(def).ok_or("generics: nothing")?;
+        if (generics.parent, generics.outer, &generics.params) != (expected.parent, expected.outer, &expected.params) {
+            return Err(format!("generics: {generics:?} instead of {expected:?}"));
+        }
+
+        let kind = tcx.def_kind(item);
+        let mut pool = Pool::new(items);
+        let mut facts: Vec<_> =
+            tcx.explicit_clauses_of(item).clauses.iter().filter_map(|&(clause, _)| pool.fact(clause)).collect();
+        if kind == DefKind::Trait {
+            facts.extend(pool.fact(ty::TraitRef::identity(tcx, item.to_def_id()).upcast(tcx)));
+        }
+        let expected = Clauses::new(facts, pool.regions);
+        let ours = outline.clauses(def).ok_or("clauses: nothing")?;
+        self.clauses("clauses", &self.said(ours, &ours.list), &self.said(&expected, &expected.list))?;
+
+        for param in tcx.generics_of(item).own_params.iter().filter(|param| param.kind.is_ty_or_const()) {
+            if param.default_value(tcx).is_some() {
+                self.whole("default", outline.whole(items.def(param.def_id)), &type_of(items, param.def_id))?;
+            }
+        }
+        match kind {
+            DefKind::Fn | DefKind::AssocFn => {
+                let signature = tcx.fn_sig(item).instantiate_identity().skip_norm_wip();
+                let ours = outline.function(def).ok_or("signature: nothing")?;
+                let expected = whole(items, Ty::new_fn_ptr(tcx, signature));
+                self.whole("signature", Some(&ours.pointer), &expected)?;
+                let late = signature.bound_vars().iter().map(|one| match one {
+                    ty::BoundVariableKind::Region(ty::BoundRegionKind::Named(def)) => items.def(def),
+                    other => unreachable!("{other:?} is a parameter of a function"),
+                });
+                let late: Vec<_> = late.collect();
+                if ours.late != late {
+                    return Err(format!("late lifetimes: {:?} instead of {late:?}", ours.late));
+                }
+            }
+            DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                let ours = outline.fields(def).ok_or("fields: nothing")?;
+                let fields = tcx.adt_def(item).all_fields().map(|field| type_of(items, field.did));
+                let fields: Vec<_> = fields.collect();
+                if fields.len() != ours.list.len() {
+                    return Err("another number of fields".to_owned());
+                }
+                for (&ours_part, expected) in ours.list.iter().zip(&fields) {
+                    let ours = Whole { term: ours_part.term, regions: ours.regions(ours_part).to_vec() };
+                    self.whole("field", Some(&ours), expected)?;
+                }
+            }
+            DefKind::Trait => {
+                let ours = outline.supers(def).ok_or("supertraits: nothing")?;
+                let expected = supers(items, item.to_def_id());
+                let list = self.said(&ours.clauses, &ours.clauses.list);
+                self.clauses("supertraits", &list, &self.said(&expected.clauses, &expected.clauses.list))?;
+                if ours.members != expected.members {
+                    return Err("another list of members".to_owned());
+                }
+            }
+            DefKind::Impl { .. } => {
+                self.whole("self type", outline.whole(def), &type_of(items, item.to_def_id()))?;
+                let ours = outline.header(def).ok_or("header: nothing")?;
+                match (ours, tcx.impl_opt_trait_ref(item)) {
+                    (None, None) => {}
+                    (ours, Some(expected)) => {
+                        let expected = expected.instantiate_identity().skip_norm_wip();
+                        let mut pool = Pool::new(items);
+                        pool.args(expected.args);
+                        let term = items.trait_ref(expected, Aliases::Open);
+                        self.whole("header", ours.as_ref(), &Whole { term, regions: pool.regions })?;
+                    }
+                    (Some(_), None) => return Err("a trait that nobody wrote".to_owned()),
+                }
+            }
+            DefKind::AssocTy if outline.bounds(def).is_some() => {
+                let ours = outline.bounds(def).expect("it was just there");
+                let mut pool = Pool::new(items);
+                let expected = tcx.explicit_item_bounds(item).skip_binder();
+                let facts: Vec<_> = expected.iter().filter_map(|&(clause, _)| pool.fact(clause)).collect();
+                let expected = Clauses::new(facts, pool.regions);
+                self.clauses("bounds", &self.said(ours, &ours.list), &self.said(&expected, &expected.list))?;
+            }
+            _ => self.whole("type", outline.whole(def), &type_of(items, item.to_def_id()))?,
+        }
+        Ok(())
+    }
+}
+
+/// What Cortex found, and what it cost.
+#[derive(Default)]
+pub struct Found {
+    /// Signatures, generics, clauses and bounds against rustc's.
+    pub signatures: Step,
+    /// Whether items are well formed. For those that Cortex cannot accept, rustc would have to decide.
+    pub checks: Step,
+}
+
+#[derive(Default)]
+pub struct Step {
+    pub items: usize,
+    /// How many of them have the same result as in rustc.
+    pub equal: usize,
+    /// CPU time in nanoseconds with nothing known, and again with everything that stays from the first time. Each is one
+    /// run, as for rustc.
+    pub times: [u64; 2],
+    /// Why items were left out or differ, with examples.
+    pub reasons: FxIndexMap<String, Vec<String>>,
+}
+
+impl Step {
+    fn add(&mut self, tcx: TyCtxt<'_>, item: LocalDefId, result: Result<(), String>) {
+        self.items += 1;
+        let Err(why) = result else {
+            self.equal += 1;
+            return;
+        };
+        let (sort, _) = why.split_once(": ").filter(|(sort, _)| *sort != "left out").unwrap_or((&why, ""));
+        let place = tcx.sess.source_map().span_to_diagnostic_string(tcx.def_span(item));
+        let example = format!("{} at {place}: {why}", tcx.def_path_str(item));
+        self.reasons.entry(sort.to_owned()).or_default().push(example);
+    }
+}
+
+pub fn collect(tcx: TyCtxt<'_>) -> Found {
+    let mut found = Found::default();
+    let terms = Terms::new(None);
+    let items = Items::new(tcx, &terms);
+    let Read { written, items: defs } = written::read(&items);
+    let trait_of = |one| known(tcx, one).map(|def| items.def(def));
+    let [Some(sized), Some(meta_sized), Some(pointee_sized)] =
+        [Known::Sized, Known::MetaSized, Known::PointeeSized].map(trait_of)
+    else {
+        found.signatures.reasons.insert("a crate without `Sized`".to_owned(), vec![String::new()]);
+        return found;
+    };
+    let elsewhere = Elsewhere { items: &items, spent: Cell::new(0) };
+    let mut outline = Outline::new(elsewhere, Sizes { sized, meta_sized, pointee_sized });
+    let ids: Vec<_> = (0..written.items.len() as u32).map(ItemId).collect();
+    let mut failed = Vec::with_capacity(ids.len());
+    for full in [false, true] {
+        if full {
+            for item in &written.items {
+                outline.forget(item.def);
+                written.params[item.params].iter().for_each(|param| outline.forget(param.def));
+            }
+        }
+        outline.abroad.spent.set(0);
+        failed.clear();
+        let ((), time, share) = clock::with_share(|| {
+            let mut collector = Collector::new(&written, &outline, Interner::new(&terms));
+            failed.extend(ids.iter().map(|&id| collector.collect(id).err()));
+        });
+        found.signatures.times[usize::from(full)] = ((time - outline.abroad.spent.get()) as f64 * share) as u64;
+    }
+
+    let types = Types::new(Interner::new(&terms));
+    let comparison = Comparison { items: &items, types: &types };
+    for (&item, failed) in defs.iter().zip(&failed) {
+        let result = match *failed {
+            Some(why) => Err(format!("left out: {why}")),
+            None => comparison.item(&outline, item),
+        };
+        found.signatures.add(tcx, item, result);
+    }
+
+    let all_known: Vec<_> = Known::ALL.iter().map(|&one| trait_of(one)).collect();
+    // As for bodies.
+    let depth = 2 * tcx.recursion_limit().0;
+    let rooms = Rooms::default();
+    let world = OnceCell::new();
+    let mut checker = None;
+    let mut results = Vec::with_capacity(ids.len());
+    for time in &mut found.checks.times {
+        outline.abroad.spent.set(0);
+        results.clear();
+        let ((), all, share) = clock::with_share(|| {
+            let world = world.get_or_init(|| {
+                let home = Home::new(&written, &outline, Interner::new(&terms));
+                World::new(home, depth, |_, one| all_known[one as usize])
+            });
+            let checker =
+                checker.get_or_insert_with(|| Checker::new(&written, &outline, world, &rooms, Interner::new(&terms)));
+            results.extend(ids.iter().map(|&id| checker.check(id).map_err(|stop| (stop, checker.refused()))));
+        });
+        *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;
+    }
+    for ((&item, failed), result) in defs.iter().zip(&failed).zip(&results) {
+        let is_right = tcx.ensure_result().check_well_formed(item).is_ok();
+        let result = match (result, failed) {
+            (_, Some(why)) => Err(format!("left out: {why}")),
+            (Ok(()), None) if is_right => Ok(()),
+            (Ok(()), None) => Err("accepted, and not by rustc".to_owned()),
+            // rustc decides about it, and so it is rejected for the right reason.
+            (Err(_), None) if !is_right => Ok(()),
+            (Err((stop, refused)), None) => {
+                let what = refused.map_or_else(String::new, |term| items.show(&types, term));
+                Err(match stop {
+                    Stop::Mismatch(why) => format!("refused, {why}: {what}"),
+                    Stop::Unknown(why) => format!("unknown, {why}: {what}"),
+                    Stop::Unsupported(why) => format!("unsupported, {why}: {what}"),
+                })
+            }
+        };
+        found.checks.add(tcx, item, result);
+    }
+    found
+}
+
+impl Found {
+    /// For each step one line with its numbers, then up to twenty examples for each reason. The first one of a reason has
+    /// their number.
+    pub fn write(&self, out: &mut String) {
+        for (name, step) in [("signatures", &self.signatures), ("checks", &self.checks)] {
+            let [empty, full] = step.times;
+            let _ = writeln!(out, "Cortex: {name}\t{}\t{}\t{empty}\t{full}", step.items, step.equal);
+            for (why, examples) in &step.reasons {
+                for (n, example) in examples.iter().enumerate().take(20) {
+                    let count = if n == 0 { examples.len() } else { 0 };
+                    let _ = writeln!(out, "?\t{count}\t{name}: {why}\t{}", example.replace(['\t', '\n'], " "));
+                }
+            }
+        }
+    }
+}

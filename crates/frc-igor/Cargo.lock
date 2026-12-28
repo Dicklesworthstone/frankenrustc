@@ -549,6 +549,7 @@ dependencies = [
  "frc-reflex",
  "frc-scalpel",
  "frc-spark",
+ "rustix",
 ]
 
 [[package]]

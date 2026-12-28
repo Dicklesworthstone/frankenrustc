@@ -2,10 +2,14 @@
 
 use std::fmt::Write;
 
+use rustc_data_structures::fx::FxHashSet;
+use rustc_hir::OpaqueTyOrigin;
 use rustc_hir::def::DefKind;
+use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty::{self, TyCtxt};
 
-use crate::clock::{self, Spent};
+use crate::clock::{self, Class, Spent};
+use crate::outline;
 
 /// The kinds of items that have rules of their own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,7 +43,7 @@ impl Sort {
         Sort::Other,
     ];
 
-    fn of(tcx: TyCtxt<'_>, item: rustc_hir::def_id::LocalDefId) -> Sort {
+    fn of(tcx: TyCtxt<'_>, item: LocalDefId) -> Sort {
         let of_container = |inherent| match tcx.associated_item(item).container {
             ty::AssocContainer::InherentImpl => inherent,
             ty::AssocContainer::TraitImpl(_) => Sort::Member,
@@ -73,23 +77,57 @@ fn add(to: &mut Spent, what: Spent) {
     }
 }
 
-/// The text of a file with tabs between columns: the name, the number of items and the nanoseconds by [`clock::Class`]
-/// with empty and with full caches. The lines are for signatures, for each kind of item, and for the search for
+/// The text of a file with tabs between columns: the name, the number of items and the CPU time by [`clock::Class`] in
+/// nanoseconds, with empty and with full caches. The lines are for signatures, for each kind of item, and for the search for
 /// overlapping `impl`s.
 pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let items = tcx.hir_crate_items(());
+    // Cortex does not have hidden types yet, so whatever declares one is left out on both sides.
+    let hidden = items.opaques().map(|of| match tcx.local_opaque_ty_origin(of) {
+        OpaqueTyOrigin::FnReturn { parent, .. }
+        | OpaqueTyOrigin::AsyncFn { parent, .. }
+        | OpaqueTyOrigin::TyAlias { parent, .. } => parent,
+    });
+    let hidden: FxHashSet<_> = hidden.collect();
     let all: Vec<_> = items
         .definitions()
         .filter(|&item| {
-            !matches!(
+            let is_other = matches!(
                 tcx.def_kind(item),
                 DefKind::Mod | DefKind::Use | DefKind::ExternCrate | DefKind::Macro(..) | DefKind::GlobalAsm
-            )
+            );
+            !is_other && !hidden.contains(&item) && tcx.def_kind(item) != DefKind::OpaqueTy
         })
         .collect();
 
+    clock::calibrate();
+    let ((signatures, rows, coherence), _, share) = clock::with_share(|| spend(tcx, &all));
+
+    let mut out = format!("crate\t{crate_name}");
+    for class in Class::ALL {
+        let _ = write!(out, "\t{class:?}");
+    }
+    out.push('\n');
+    let mut line = |name: &str, row: &Row| {
+        let _ = write!(out, "{name}\t{}", row.items);
+        for &time in row.times.iter().flatten() {
+            let _ = write!(out, "\t{}", (time as f64 * share) as u64);
+        }
+        out.push('\n');
+    };
+    line("Signatures", &Row { items: all.len() as u64, times: [signatures, Spent::default()] });
+    for (n, row) in rows.iter().enumerate() {
+        line(&format!("{:?}", Sort::ALL[n]), row);
+    }
+    line("Overlap", &coherence);
+    outline::collect(tcx).write(&mut out);
+    out
+}
+
+/// Has rustc work out all signatures, then look for overlaps, then check each item twice.
+fn spend(tcx: TyCtxt<'_>, all: &[LocalDefId]) -> (Spent, [Row; Sort::ALL.len()], Row) {
     let (_, signatures) = clock::measure(|| {
-        for &item in &all {
+        for &item in all {
             tcx.ensure_ok().generics_of(item);
             tcx.ensure_ok().clauses_of(item);
             tcx.ensure_ok().param_env(item);
@@ -135,7 +173,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     };
     coherence.items = traits.len() as u64;
     add(&mut coherence.times[0], clock::measure(overlap).1);
-    for &item in &all {
+    for &item in all {
         let row = &mut rows[Sort::of(tcx, item) as usize];
         row.items += 1;
         let check = || {
@@ -144,19 +182,5 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         add(&mut row.times[0], clock::measure(check).1);
         add(&mut row.times[1], clock::measure(|| clock::check_again(tcx, item)).1);
     }
-
-    let mut out = format!("crate\t{crate_name}\n");
-    let mut line = |name: &str, row: &Row| {
-        let _ = write!(out, "{name}\t{}", row.items);
-        for time in row.times.iter().flatten() {
-            let _ = write!(out, "\t{time}");
-        }
-        out.push('\n');
-    };
-    line("Signatures", &Row { items: all.len() as u64, times: [signatures, Spent::default()] });
-    for (n, row) in rows.iter().enumerate() {
-        line(&format!("{:?}", Sort::ALL[n]), row);
-    }
-    line("Overlap", &coherence);
-    out
+    (signatures, rows, coherence)
 }

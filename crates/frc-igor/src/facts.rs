@@ -33,7 +33,7 @@ struct Numbers<'tcx> {
     items: FxIndexSet<Item<'tcx>>,
     names: FxIndexSet<Symbol>,
     values: FxIndexSet<ty::Const<'tcx>>,
-    shapes: FxIndexSet<Shape>,
+    shapes: FxIndexSet<DynShape>,
     lookups: FxIndexSet<(Symbol, Vec<DefId>)>,
 }
 
@@ -43,14 +43,6 @@ enum Item<'tcx> {
     /// A type that the checker does not take apart, such as a coroutine.
     Whole(Ty<'tcx>),
     Pattern(ty::Pattern<'tcx>),
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Shape {
-    principal: Option<DefId>,
-    args: usize,
-    types: Vec<DefId>,
-    autos: Vec<DefId>,
 }
 
 /// What an associated type is that rustc has not marked as normalized.
@@ -139,6 +131,7 @@ pub fn known(tcx: TyCtxt<'_>, one: Known) -> Option<DefId> {
         Known::Future => item(LangItem::Future),
         Known::FutureOutput => item(LangItem::FutureOutput),
         Known::DynMetadata => item(LangItem::DynMetadata),
+        Known::LegacyReceiver => item(LangItem::LegacyReceiver),
     }
 }
 
@@ -287,24 +280,30 @@ impl<'tcx, 's> Items<'tcx, 's> {
     fn dynamic(&self, bounds: &ty::List<ty::PolyExistentialPredicate<'tcx>>, aliases: Aliases) -> Term {
         let mut args = Vec::new();
         let mut types = Vec::new();
-        let mut shape = Shape { principal: None, args: 0, types: Vec::new(), autos: Vec::new() };
+        let mut shape = DynShape { principal: None, args: 0, types: Vec::new(), autos: Vec::new() };
         for bound in bounds {
             match bound.skip_binder() {
                 ty::ExistentialPredicate::Trait(of) => {
-                    shape.principal = Some(of.def_id);
+                    shape.principal = Some(self.def(of.def_id));
                     args = self.args(of.args, aliases);
                     shape.args = args.len();
                 }
                 ty::ExistentialPredicate::Projection(of) => {
-                    shape.types.push(of.def_id);
-                    types.push(self.term(of.term, aliases));
+                    types.push((self.def(of.def_id), self.term(of.term, aliases)));
                 }
-                ty::ExistentialPredicate::AutoTrait(of) => shape.autos.push(of),
+                ty::ExistentialPredicate::AutoTrait(of) => shape.autos.push(self.def(of)),
             }
         }
-        args.append(&mut types);
-        let number = number(self.numbers.borrow_mut().shapes.insert_full(shape).0);
+        types.sort_by_key(|one| one.0);
+        shape.autos.sort_unstable();
+        shape.types.extend(types.iter().map(|one| one.0));
+        args.extend(types.into_iter().map(|one| one.1));
+        let number = self.shape_number(shape);
         self.make(Kind::Dyn, number, &args)
+    }
+
+    pub fn shape_number(&self, shape: DynShape) -> u32 {
+        number(self.numbers.borrow_mut().shapes.insert_full(shape).0)
     }
 
     fn term(&self, term: ty::Term<'tcx>, aliases: Aliases) -> Term {
@@ -346,6 +345,17 @@ impl<'tcx, 's> Items<'tcx, 's> {
         let clauses = self.tcx.param_env(item).caller_bounds().all_clauses(self.tcx);
         let clauses = clauses.iter().map(|clause| clause.skip_binder()).filter(|clause| clause.has_param());
         clauses.filter_map(|clause| self.clause_kind(clause, Aliases::Rigid)).collect()
+    }
+
+    /// The implementations of a trait, without those that are not wanted.
+    pub fn impls_from(&self, of: Def, wanted: impl Fn(DefId) -> bool) -> Impls {
+        let mut impls = Impls::default();
+        for of in self.tcx.all_impls(self.def_id(of)).filter(|&of| wanted(of)) {
+            let ty = self.ty(self.tcx.type_of(of).instantiate_identity().skip_norm_wip(), Aliases::Open);
+            let head = self.with_types(|types| types.head(ty));
+            impls.add(head, self.def(of));
+        }
+        impls
     }
 
     fn visible_in(&self, item: DefId) -> Option<Def> {
@@ -532,15 +542,7 @@ impl Loader for Items<'_, '_> {
     }
 
     fn impls(&self, of: Def) -> Impls {
-        let mut impls = Impls::default();
-        for of in self.tcx.all_impls(self.def_id(of)) {
-            let ty = self.ty(self.tcx.type_of(of).instantiate_identity().skip_norm_wip(), Aliases::Open);
-            match self.with_types(|types| types.head(ty)) {
-                Some(head) => impls.by_head.entry(head).or_default().push(self.def(of)),
-                None => impls.blanket.push(self.def(of)),
-            }
-        }
-        impls
+        self.impls_from(of, |_| true)
     }
 
     fn inherent(&self, head: TypeHead) -> HashMap<Name, Vec<Member>, Fast> {
@@ -557,10 +559,13 @@ impl Loader for Items<'_, '_> {
                     if head.kind == Kind::Adt { SimplifiedType::Adt(def) } else { SimplifiedType::Foreign(def) },
                 )
             }
-            Kind::Dyn => match self.numbers.borrow().shapes[head.data as usize].principal {
-                Some(principal) => (Some(principal), SimplifiedType::Trait(principal)),
-                None => (None, SimplifiedType::MarkerTraitObject),
-            },
+            Kind::Dyn => {
+                let principal = self.numbers.borrow().shapes[head.data as usize].principal;
+                match principal.map(|of| self.def_id(of)) {
+                    Some(principal) => (Some(principal), SimplifiedType::Trait(principal)),
+                    None => (None, SimplifiedType::MarkerTraitObject),
+                }
+            }
             Kind::Bool => (None, SimplifiedType::Bool),
             Kind::Char => (None, SimplifiedType::Char),
             Kind::Str => (None, SimplifiedType::Str),
@@ -637,9 +642,9 @@ impl Loader for Items<'_, '_> {
         let mut found = Vec::new();
         for bound in bounds.iter().filter_map(|bound| self.clause(bound, Aliases::Open)) {
             found.push(self.with_types(|types| match bound {
-                Clause::Trait(of) => Clause::Trait(exchange(types, of, itself, rigid)),
+                Clause::Trait(of) => Clause::Trait(types.exchange(of, itself, rigid)),
                 Clause::Projection(of, to) => {
-                    Clause::Projection(exchange(types, of, itself, rigid), exchange(types, to, itself, rigid))
+                    Clause::Projection(types.exchange(of, itself, rigid), types.exchange(to, itself, rigid))
                 }
             }));
         }
@@ -647,20 +652,6 @@ impl Loader for Items<'_, '_> {
     }
 
     fn shape(&self, dynamic: u32) -> DynShape {
-        let Shape { principal, args, types, autos } = self.numbers.borrow().shapes[dynamic as usize].clone();
-        let defs = |all: Vec<DefId>| all.into_iter().map(|of| self.def(of)).collect();
-        DynShape { principal: principal.map(|of| self.def(of)), args, types: defs(types), autos: defs(autos) }
+        self.numbers.borrow().shapes[dynamic as usize].clone()
     }
-}
-
-fn exchange(types: &mut Types<'_>, term: Term, old: Term, new: Term) -> Term {
-    if term == old {
-        return new;
-    }
-    let args = types.args(term);
-    if args.is_empty() {
-        return term;
-    }
-    let args: Vec<_> = args.into_iter().map(|arg| exchange(types, arg, old, new)).collect();
-    types.make(types.kind(term), types.data(term), &args)
 }

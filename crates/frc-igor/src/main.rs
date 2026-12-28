@@ -61,11 +61,13 @@ mod goals;
 mod items;
 mod lower;
 mod names;
+mod outline;
 mod plans;
 mod structure;
 mod table;
 mod tree;
 mod types;
+mod written;
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
