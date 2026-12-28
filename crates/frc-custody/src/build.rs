@@ -91,6 +91,8 @@ pub trait Types {
     fn of(&mut self, ty: Ty) -> Type;
     fn needs_drop(&mut self, ty: Ty) -> bool;
     fn is_copy(&mut self, ty: Ty) -> bool;
+    /// Asked only about arguments, and only if [`tree::Tree::has_unsized_arguments`].
+    fn is_sized(&mut self, ty: Ty) -> bool;
     fn common(&mut self) -> Common;
     /// `&T`.
     fn reference(&mut self, ty: Ty) -> Ty;

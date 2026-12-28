@@ -4,7 +4,8 @@
 //! [`body::Facts`], which say once per type what an operation demands from them. It accepts or gives a reason, and leaves
 //! messages for users to others. Spike K8 measures what it costs and compares it with `rustc` (plan §12.10).
 //!
-//! [`build`] makes such a body out of a type-checked function. Spike K10 compares the result with `rustc`'s.
+//! [`patterns`] looks whether the patterns of a type-checked function fit every value, and [`build`] makes such a body out
+//! of it. Spike K10 compares both results with `rustc`'s.
 
 pub mod body;
 pub mod build;
@@ -12,6 +13,7 @@ mod collect;
 mod live;
 mod loans;
 mod moves;
+pub mod patterns;
 mod places;
 mod regions;
 

@@ -174,8 +174,8 @@ impl Walk<'_> {
             }
             Kind::Loop(body) => self.block(body, context, true, false),
             Kind::Group(on) => self.expr(on, context, true, false),
-            Kind::Match(on, arms) => {
-                self.expr(on, context, false, false);
+            Kind::Match { value, arms, .. } => {
+                self.expr(value, context, false, false);
                 arms.numbers().for_each(|arm| self.arm(ArmId(arm), context));
             }
             Kind::Let(_, value) => {
@@ -267,7 +267,7 @@ impl Walk<'_> {
             PatKind::Variant(_, fields) | PatKind::Fields(fields) => {
                 fields.of(&tree.pat_fields).iter().any(|&(_, field)| self.borrows(field))
             }
-            PatKind::Slice { before, middle, after } => {
+            PatKind::Slice { before, middle, after, .. } => {
                 let mut ends = before.of(&tree.pat_list).iter().chain(after.of(&tree.pat_list));
                 ends.any(|&pat| self.borrows(pat)) || middle.flatten().is_some_and(|pat| self.borrows(pat))
             }

@@ -5,15 +5,21 @@ use std::time::Instant;
 
 use frc_custody::body::{self, Constant, Pointer};
 use frc_custody::build::{Common, Length, Limits, Number, Shift, Type, Types};
+use frc_custody::patterns::{Rest, Shape, Values};
+use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
+use rustc_hir::def::CtorKind;
 use rustc_hir::def_id::{DefId, LocalDefId, LocalModId};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{self, CastKind, ConstValue};
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::inhabitedness::InhabitedPredicate;
 use rustc_middle::ty::util::IntTypeExt;
-use rustc_middle::ty::{self, CanonicalUserType, GenericArg, Ty, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{
+    self, CallerBoundsIterator, CanonicalUserType, GenericArg, OpaqueTypeKey, Ty, TyCtxt, TypeVisitableExt,
+    Unnormalized,
+};
 use rustc_span::{DUMMY_SP, Symbol, sym};
 
 /// No type.
@@ -47,6 +53,14 @@ struct Entry<'tcx> {
     length: Option<Option<Length>>,
     limits: Option<Limits>,
     discriminants: Vec<u128>,
+    // What only patterns need.
+    /// An `impl Trait` of this crate, which some bodies can look into.
+    is_opaque: bool,
+    /// Whether it has values for whoever looks into them.
+    has_values: Answer,
+    shape: Option<Shape>,
+    /// What the variants without fields are called, if this is an enum, maybe behind references.
+    plain_variants: Option<Box<[u32]>>,
 }
 
 /// One for a crate.
@@ -64,9 +78,20 @@ pub struct Table<'tcx> {
     str_equal: Option<Constant>,
     compare_bytes: Option<Constant>,
     common: Option<Common>,
+    /// The type of a field, by type, variant and field, and in which body that is so.
+    fields: FxHashMap<(u32, u32, u32), (body::Ty, u32)>,
+    /// Whether a variant of a type has values.
+    variants: FxHashMap<(u32, u32), Answer>,
     body: u32,
     env: ty::TypingEnv<'tcx>,
-    module: Option<LocalModId>,
+    /// The one in which rustc asks whether a value needs a drop or has a size. With the new trait solver it looks into
+    /// fewer types than `env`.
+    outer_env: ty::TypingEnv<'tcx>,
+    /// The body has a clause about types without parameters, such as `String: Copy`. What it says about them counts
+    /// nowhere else, and what others say does not count here.
+    has_own_facts: bool,
+    /// The body and its module.
+    within: Option<(LocalDefId, LocalModId)>,
     asked: Asked,
 }
 
@@ -120,9 +145,13 @@ impl<'tcx> Table<'tcx> {
             str_equal: None,
             compare_bytes: None,
             common: None,
+            fields: FxHashMap::default(),
+            variants: FxHashMap::default(),
             body: 0,
             env: ty::TypingEnv::fully_monomorphized(),
-            module: None,
+            outer_env: ty::TypingEnv::fully_monomorphized(),
+            has_own_facts: false,
+            within: None,
             asked: Asked::default(),
         }
     }
@@ -141,8 +170,19 @@ impl<'tcx> Table<'tcx> {
     /// The next questions are about another body.
     pub fn enter(&mut self, def: LocalDefId) {
         self.body += 1;
+        let clauses_before = self.env.param_env;
         self.env = ty::TypingEnv::post_typeck_through_borrowck_for_mir_build(self.tcx, def);
-        self.module = Some(self.tcx.parent_module_from_def_id(def));
+        let clauses = self.env.param_env;
+        self.outer_env = ty::TypingEnv::new(clauses, ty::TypingMode::non_body_analysis());
+        if clauses != clauses_before {
+            let mut all = clauses.caller_bounds().trait_clauses(self.tcx).iter();
+            self.has_own_facts = !clauses.is_empty() && all.any(|clause| !clause.has_non_region_param());
+        }
+        self.within = Some((def, self.tcx.parent_module_from_def_id(def)));
+    }
+
+    fn within(&self) -> (LocalDefId, LocalModId) {
+        self.within.expect("a body is entered")
     }
 
     pub fn len(&self) -> usize {
@@ -175,6 +215,10 @@ impl<'tcx> Table<'tcx> {
                     length: None,
                     limits: None,
                     discriminants: Vec::new(),
+                    is_opaque: opaque(erased).is_some(),
+                    has_values: Answer::default(),
+                    shape: None,
+                    plain_variants: None,
                 });
                 self.numbers.insert(erased, number);
                 number
@@ -229,34 +273,44 @@ impl<'tcx> Table<'tcx> {
     /// What rustc has said and what still counts in this body.
     #[inline]
     fn known(&self, answer: Answer) -> Option<bool> {
-        (answer.given_in == ALWAYS || answer.given_in == self.body).then_some(answer.is_so)
+        self.counts(answer.given_in).then_some(answer.is_so)
     }
 
-    /// An answer that is about this body only if the type depends on it.
-    fn answer(&self, ty: body::Ty, is_so: bool) -> Answer {
-        Answer { is_so, given_in: if self.entry(ty).depends_on_body { self.body } else { ALWAYS } }
+    #[inline]
+    fn counts(&self, given_in: u32) -> bool {
+        given_in == self.body || given_in == ALWAYS && !self.has_own_facts
     }
 
-    /// `needs_drop_raw` passes over whatever is `Copy`, so one of the two answers can save the other question.
+    /// Where an answer about this type counts.
+    fn given_in(&self, ty: body::Ty) -> u32 {
+        if self.has_own_facts || self.entry(ty).depends_on_body { self.body } else { ALWAYS }
+    }
+
+    /// `needs_drop_raw` passes over whatever is `Copy`, so one of the two answers can save the other question. That is
+    /// so only if both are asked in the same environment.
+    fn saves(&self, entry: &Entry<'tcx>, answer: Answer) -> bool {
+        entry.is_nominal && self.known(answer) == Some(true) && self.env == self.outer_env
+    }
+
     #[cold]
     fn find_whether_it_needs_drop(&mut self, ty: body::Ty) -> bool {
         let entry = self.entry(ty);
-        let needs_drop = if entry.is_nominal && self.known(entry.is_copy) == Some(true) {
+        let needs_drop = if self.saves(entry, entry.is_copy) {
             false
         } else {
             let start = Instant::now();
-            let needs_drop = entry.ty.needs_drop(self.tcx, self.env);
+            let needs_drop = entry.ty.needs_drop(self.tcx, self.outer_env);
             self.answered(start);
             needs_drop
         };
-        self.entry_mut(ty).needs_drop = self.answer(ty, needs_drop);
+        self.entry_mut(ty).needs_drop = Answer { is_so: needs_drop, given_in: self.given_in(ty) };
         needs_drop
     }
 
     #[cold]
     fn find_whether_it_is_copy(&mut self, ty: body::Ty) -> bool {
         let entry = self.entry(ty);
-        let is_copy = if entry.is_nominal && self.known(entry.needs_drop) == Some(true) {
+        let is_copy = if self.saves(entry, entry.needs_drop) {
             false
         } else {
             let start = Instant::now();
@@ -264,7 +318,7 @@ impl<'tcx> Table<'tcx> {
             self.answered(start);
             is_copy
         };
-        self.entry_mut(ty).is_copy = self.answer(ty, is_copy);
+        self.entry_mut(ty).is_copy = Answer { is_so: is_copy, given_in: self.given_in(ty) };
         is_copy
     }
 
@@ -302,11 +356,113 @@ impl<'tcx> Table<'tcx> {
             InhabitedPredicate::True => (true, ALWAYS),
             InhabitedPredicate::False => (false, ALWAYS),
             // It depends on parameters, or on whether this module can see a private field.
-            other => (other.apply(tcx, self.env, self.module.expect("a body is entered")), body),
+            other => (other.apply(tcx, self.env, self.within().1), body),
         };
         self.entry_mut(ty).can_exist = Answer { is_so: can_exist, given_in };
         self.answered(start);
         can_exist
+    }
+
+    // What only patterns need.
+
+    /// What this body knows an `impl Trait` to be.
+    fn hidden(&self, key: OpaqueTypeKey<'tcx>) -> Option<Ty<'tcx>> {
+        let hidden = self.tcx.typeck(self.within().0).hidden_types.get(&key.def_id)?;
+        Some(hidden.ty.instantiate(self.tcx, key.args).skip_norm_wip())
+    }
+
+    /// The same as `can_exist`, but it looks into each `impl Trait` that this body knows.
+    fn apply(&self, predicate: InhabitedPredicate<'tcx>) -> Answer {
+        match predicate {
+            InhabitedPredicate::True => Answer { is_so: true, given_in: ALWAYS },
+            InhabitedPredicate::False => Answer { is_so: false, given_in: ALWAYS },
+            other => {
+                let module = self.within().1;
+                let is_so = other.apply_revealing_opaque(self.tcx, self.env, module, &|key| self.hidden(key));
+                Answer { is_so, given_in: self.body }
+            }
+        }
+    }
+
+    #[cold]
+    fn find_whether_it_has_values(&mut self, ty: body::Ty) -> bool {
+        let start = Instant::now();
+        let answer = self.apply(self.type_of(ty).inhabited_predicate(self.tcx));
+        self.entry_mut(ty).has_values = answer;
+        self.answered(start);
+        answer.is_so
+    }
+
+    fn variant_has_values(&mut self, ty: body::Ty, variant: VariantIdx) -> bool {
+        let key = (ty.0, variant.as_u32());
+        if let Some(is_so) = self.variants.get(&key).and_then(|&answer| self.known(answer)) {
+            return is_so;
+        }
+        let start = Instant::now();
+        let ty::Adt(adt, args) = self.type_of(ty).kind() else { unreachable!("only enums have variants") };
+        let predicate = adt.variant(variant).inhabited_predicate(self.tcx).instantiate(self.tcx, args);
+        let answer = self.apply(predicate);
+        self.variants.insert(key, answer);
+        self.answered(start);
+        answer.is_so
+    }
+
+    /// Without the names that this body can look through, such as `<Vec<T> as Deref>::Target`.
+    pub fn normal(&self, ty: Unnormalized<'tcx, Ty<'tcx>>) -> Ty<'tcx> {
+        self.tcx.try_normalize_erasing_regions(self.env, ty).unwrap_or_else(|_| ty.skip_norm_wip())
+    }
+
+    fn field(&mut self, ty: body::Ty, variant: u32, field: u32) -> body::Ty {
+        let key = (ty.0, variant, field);
+        if let Some(&(number, given_in)) = self.fields.get(&key)
+            && self.counts(given_in)
+        {
+            return number;
+        }
+        let found = match self.type_of(ty).kind() {
+            ty::Tuple(types) => types[field as usize],
+            ty::Adt(adt, args) => {
+                let start = Instant::now();
+                let field = &adt.variant(VariantIdx::from_u32(variant)).fields[FieldIdx::from_u32(field)];
+                let found = self.normal(field.ty(self.tcx, args));
+                self.answered(start);
+                found
+            }
+            _ => unreachable!("it has fields"),
+        };
+        let number = self.number(found);
+        self.fields.insert(key, (number, self.given_in(ty)));
+        number
+    }
+
+    /// See `ctors_for_ty` in `compiler/rustc_pattern_analysis/src/rustc.rs`.
+    #[cold]
+    fn find_shape(&mut self, ty: body::Ty) -> Shape {
+        let of = self.type_of(ty);
+        let integer = |is_signed| Shape::Integer {
+            bits: of.primitive_size(self.tcx).bits() as u32,
+            has_ends: !of.is_ptr_sized_integral(),
+            is_signed,
+        };
+        let shape = match of.kind() {
+            ty::Bool => Shape::Bool,
+            ty::Char => Shape::Char,
+            ty::Int(_) => integer(true),
+            ty::Uint(_) => integer(false),
+            ty::Slice(_) => Shape::List(None),
+            ty::Array(_, len) => Shape::List(len.try_to_target_usize(self.tcx)),
+            ty::Adt(adt, _) if adt.is_enum() => Shape::Enum {
+                variants: adt.variants().len() as u32,
+                is_open: adt.variant_list_has_applicable_non_exhaustive(),
+            },
+            ty::Adt(adt, _) if adt.is_union() => Shape::Union,
+            ty::Adt(..) | ty::Tuple(_) => Shape::Struct,
+            ty::Ref(..) => Shape::Reference,
+            ty::Never => Shape::Never,
+            _ => Shape::Other,
+        };
+        self.entry_mut(ty).shape = Some(shape);
+        shape
     }
 
     /// Another type that belongs to this one. It is looked up once.
@@ -342,6 +498,14 @@ impl<'tcx> Types for Table<'tcx> {
     #[inline]
     fn is_copy(&mut self, ty: body::Ty) -> bool {
         self.known(self.entry(ty).is_copy).unwrap_or_else(|| self.find_whether_it_is_copy(ty))
+    }
+
+    /// Only bodies with `#![feature(unsized_fn_params)]` ask this.
+    fn is_sized(&mut self, ty: body::Ty) -> bool {
+        let start = Instant::now();
+        let is_sized = self.type_of(ty).is_sized(self.tcx, self.outer_env);
+        self.answered(start);
+        is_sized
     }
 
     fn common(&mut self) -> Common {
@@ -512,6 +676,91 @@ impl<'tcx> Types for Table<'tcx> {
         self.compare_bytes = Some(constant);
         constant
     }
+}
+
+impl<'tcx> Values for Table<'tcx> {
+    #[inline]
+    fn reveal(&mut self, ty: body::Ty) -> body::Ty {
+        if !self.entry(ty).is_opaque {
+            return ty;
+        }
+        let hidden = opaque(self.type_of(ty)).and_then(|key| self.hidden(key));
+        hidden.map_or(ty, |hidden| self.number(hidden))
+    }
+
+    #[inline]
+    fn shape(&mut self, ty: body::Ty) -> Shape {
+        self.entry(ty).shape.unwrap_or_else(|| self.find_shape(ty))
+    }
+
+    #[inline]
+    fn has_values(&mut self, ty: body::Ty) -> bool {
+        self.known(self.entry(ty).has_values).unwrap_or_else(|| self.find_whether_it_has_values(ty))
+    }
+
+    fn fields(&mut self, ty: body::Ty, variant: u32) -> u32 {
+        let len = match self.type_of(ty).kind() {
+            ty::Tuple(types) => types.len(),
+            ty::Adt(adt, _) => adt.variant(VariantIdx::from_u32(variant)).fields.len(),
+            _ => unreachable!("it has fields"),
+        };
+        len as u32
+    }
+
+    fn field_has_values(&mut self, ty: body::Ty, variant: u32, field: u32) -> bool {
+        let of = self.field(ty, variant, field);
+        if self.has_values(of) {
+            return true;
+        }
+        match self.type_of(ty).kind() {
+            ty::Adt(adt, _) if !adt.is_enum() => {
+                let field = &adt.non_enum_variant().fields[FieldIdx::from_u32(field)];
+                !field.vis.is_accessible_from(self.within().1, self.tcx)
+            }
+            _ => false,
+        }
+    }
+
+    fn rest(&mut self, ty: body::Ty, seen: &[u64]) -> Rest {
+        let ty::Adt(adt, _) = self.type_of(ty).kind() else { unreachable!("only enums have variants") };
+        let is_unseen = |n: VariantIdx| seen[n.as_usize() / 64] >> (n.as_usize() % 64) & 1 == 0;
+        let unseen = || adt.variants().iter_enumerated().filter(|&(n, _)| is_unseen(n));
+        if unseen().any(|(_, variant)| variant.fields.is_empty()) {
+            return Rest::Values;
+        }
+        let mut rest = Rest::Nothing;
+        for (n, _) in unseen() {
+            if self.variant_has_values(ty, n) {
+                return Rest::Values;
+            }
+            rest = Rest::Empty;
+        }
+        rest
+    }
+
+    fn has_variant(&mut self, ty: body::Ty, name: u32) -> bool {
+        if let Some(names) = &self.entry(ty).plain_variants {
+            return names.contains(&name);
+        }
+        let names: Box<[u32]> = match self.type_of(ty).peel_refs().kind() {
+            ty::Adt(adt, _) if adt.is_enum() => {
+                let plain = adt.variants().iter().filter(|variant| variant.ctor_kind() == Some(CtorKind::Const));
+                plain.map(|variant| variant.name.as_u32()).collect()
+            }
+            _ => Box::default(),
+        };
+        let has_variant = names.contains(&name);
+        self.entry_mut(ty).plain_variants = Some(names);
+        has_variant
+    }
+}
+
+/// An `impl Trait` that some bodies can look into.
+fn opaque(ty: Ty<'_>) -> Option<OpaqueTypeKey<'_>> {
+    let ty::Alias(ty::IsRigid::No, ty::AliasTy { kind: ty::Opaque { def_id }, args, .. }) = ty.kind() else {
+        return None;
+    };
+    Some(OpaqueTypeKey { def_id: def_id.as_local()?, args })
 }
 
 fn method(tcx: TyCtxt<'_>, item: DefId, name: Symbol) -> DefId {

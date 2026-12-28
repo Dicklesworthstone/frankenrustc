@@ -16,7 +16,7 @@ use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::{CtorKind, DefKind, Res};
 use rustc_hir::def_id::LocalDefId;
-use rustc_hir::{self as hir, HirId, ItemLocalId};
+use rustc_hir::{self as hir, HirId, ItemLocalId, MatchSource};
 use rustc_middle::hir::place::{Place as HirPlace, PlaceBase, ProjectionKind};
 use rustc_middle::middle::region;
 use rustc_middle::mir::interpret::Scalar;
@@ -26,7 +26,7 @@ use rustc_middle::ty::adjustment::{self, AutoBorrow, DerefAdjustKind};
 use rustc_middle::ty::cast::mir_cast_kind;
 use rustc_middle::ty::consts::lit_to_mir_constant;
 use rustc_middle::ty::{self, CanonicalUserType, LitToConstInput, Ty, TyCtxt};
-use rustc_span::sym;
+use rustc_span::{Span, sym};
 
 use super::table::{self, Table};
 
@@ -40,9 +40,22 @@ struct Converter<'a, 'tcx> {
     thir: &'a Thir<'tcx>,
     table: &'a mut Table<'tcx>,
     tree: &'a mut Tree,
+    origins: Origins<'tcx>,
     vars: FxHashMap<HirId, Var>,
     /// Loops and blocks, by the scope that `break` and `continue` name.
     targets: FxHashMap<ItemLocalId, ExprId>,
+}
+
+/// Which things in THIR became which patterns and `match` expressions of the tree, and where the program has them.
+#[derive(Default)]
+pub struct Origins<'tcx> {
+    pub pats: FxHashMap<*const thir::Pat<'tcx>, PatId>,
+    /// By [`PatId`].
+    pub places: Vec<Span>,
+    /// With the code and the place of the error if a value is left over.
+    pub matches: FxHashMap<thir::ExprId, (ExprId, &'static str, Span)>,
+    /// For the pattern of a `let`, the place of the message that it always fits.
+    pub lets: FxHashMap<PatId, Span>,
 }
 
 fn left_out<T>(why: &str) -> Result<T> {
@@ -113,11 +126,13 @@ pub fn convert<'tcx>(
     (thir, value): (&Thir<'tcx>, thir::ExprId),
     table: &mut Table<'tcx>,
     tree: &mut Tree,
-) -> Result<()> {
+) -> Result<Origins<'tcx>> {
     let results = tcx.typeck(def);
     let (vars, targets) = (FxHashMap::default(), FxHashMap::default());
-    let mut converter = Converter { tcx, def, results, thir, table, tree, vars, targets };
-    converter.body(value)
+    let origins = Origins::default();
+    let mut converter = Converter { tcx, def, results, thir, table, tree, origins, vars, targets };
+    converter.body(value)?;
+    Ok(converter.origins)
 }
 
 impl<'tcx> Converter<'_, 'tcx> {
@@ -134,6 +149,7 @@ impl<'tcx> Converter<'_, 'tcx> {
         self.tree.checks_overflow = find_attr!(tcx, owner, RustcInheritOverflowChecks)
             || tcx.sess.overflow_checks()
             || !kind.is_fn_or_closure();
+        self.tree.has_unsized_arguments = tcx.features().unsized_fn_params();
         let result = match thir.body_type {
             BodyTy::Fn(signature) => signature.output(),
             BodyTy::Const(ty) => ty,
@@ -164,7 +180,12 @@ impl<'tcx> Converter<'_, 'tcx> {
 
     fn var(&mut self, id: HirId) -> Var {
         let next = Var(self.vars.len() as u32);
-        *self.vars.entry(id).or_insert(next)
+        let var = *self.vars.entry(id).or_insert(next);
+        if var == next {
+            // Its pattern says what it is called. No pattern of this body declares those of a function around a closure.
+            self.tree.names.push(sym::empty.as_u32());
+        }
+        var
     }
 
     fn written(&mut self, written: &Option<Box<CanonicalUserType<'tcx>>>, inferred: Ty<'tcx>) -> Option<u32> {
@@ -338,7 +359,9 @@ impl<'tcx> Converter<'_, 'tcx> {
             ExprKind::RawBorrow { mutability, arg } => Kind::RawBorrow(mutability.is_mut(), self.expr(arg)?),
             ExprKind::Let { expr, ref pat } => {
                 let value = self.expr(expr)?;
-                Kind::Let(self.pat(pat)?, value)
+                let pat = self.pat(pat)?;
+                self.origins.lets.insert(pat, thir.exprs[id].span);
+                Kind::Let(pat, value)
             }
             ExprKind::If { if_then_scope, cond, then, else_opt } => Kind::If {
                 condition: self.expr(cond)?,
@@ -354,10 +377,24 @@ impl<'tcx> Converter<'_, 'tcx> {
                 };
                 Kind::Loop(self.block(block)?)
             }
-            ExprKind::Match { scrutinee, ref arms, .. } => {
-                let on = self.expr(scrutinee)?;
+            ExprKind::Match { scrutinee, ref arms, match_source } => {
+                let is_quiet = match match_source {
+                    MatchSource::ForLoopDesugar => arms.len() == 1,
+                    MatchSource::AwaitDesugar | MatchSource::TryDesugar(_) => true,
+                    MatchSource::Normal | MatchSource::Postfix | MatchSource::FormatArgs => false,
+                };
+                let (code, place) = match (match_source, &arms[..]) {
+                    // The second arm is `Some(pattern of the loop)`.
+                    (MatchSource::ForLoopDesugar, &[_, some]) => match &thir.arms[some].pattern.kind {
+                        thir::PatKind::Variant { subpatterns, .. } => ("E0005", subpatterns[0].pattern.span),
+                        _ => return left_out("a loop that is not in THIR as expected"),
+                    },
+                    _ => ("E0004", thir.exprs[scrutinee].span),
+                };
+                self.origins.matches.insert(id, (own, code, place));
+                let value = self.expr(scrutinee)?;
                 let arms = arms.iter().map(|&arm| self.arm(arm)).collect::<Result<Vec<_>>>()?;
-                Kind::Match(on, list(&mut self.tree.arms, arms))
+                Kind::Match { value, arms: list(&mut self.tree.arms, arms), is_quiet }
             }
             ExprKind::Block { block } => {
                 self.targets.insert(thir.blocks[block].region_scope.local_id, own);
@@ -419,8 +456,12 @@ impl<'tcx> Converter<'_, 'tcx> {
             ExprKind::ConstBlock { did, args } => {
                 (mir::Const::Unevaluated(mir::UnevaluatedConst::new(did, args), ty), &none)
             }
-            ExprKind::StaticRef { alloc_id, ty, .. } => {
-                (mir::Const::Val(ConstValue::Scalar(Scalar::from_pointer(alloc_id.into(), &tcx)), ty), &none)
+            ExprKind::StaticRef { alloc_id, ty, def_id } => {
+                let constant = match def_id.as_local().map_or(Ok(()), |def| tcx.check_well_formed(def)) {
+                    Ok(()) => mir::Const::Val(ConstValue::Scalar(Scalar::from_pointer(alloc_id.into(), &tcx)), ty),
+                    Err(told) => mir::Const::Ty(ty, ty::Const::new_error(tcx, told)),
+                };
+                (constant, &none)
             }
             _ => return left_out("a constant that is not in THIR as expected"),
         };
@@ -514,13 +555,22 @@ impl<'tcx> Converter<'_, 'tcx> {
         for &statement in &block.stmts {
             statements.push(match &thir.stmts[statement].kind {
                 &StmtKind::Expr { expr, .. } => Statement::Expr(self.expr(expr)?),
-                StmtKind::Let { pattern, initializer, else_block, hir_id, .. } => {
+                StmtKind::Let { pattern, initializer, else_block, hir_id, span, .. } => {
                     let hir::Node::LetStmt(origin) = self.tcx.hir_node(*hir_id) else {
                         return left_out("a `let` that is not in THIR as expected");
                     };
+                    let pat = self.pat(pattern)?;
+                    let mut place = *span;
+                    if else_block.is_some() && !place.from_expansion() {
+                        // Like `check_let` in rustc: the word behind, which is `else`.
+                        let map = self.tcx.sess.source_map();
+                        let behind = map.span_extend_while_whitespace(place).hi();
+                        place = map.span_until_whitespace(map.span_extend_to_line(place).with_lo(behind));
+                    }
+                    self.origins.lets.insert(pat, place);
                     Statement::Let {
                         otherwise: else_block.map(|otherwise| self.block(otherwise)).transpose()?,
-                        pat: self.pat(pattern)?,
+                        pat,
                         value: initializer.map(|value| self.expr(value)).transpose()?,
                         is_super: origin.super_.is_some(),
                     }
@@ -621,7 +671,7 @@ impl<'tcx> Converter<'_, 'tcx> {
         let kind = match &pat.kind {
             thir::PatKind::Missing | thir::PatKind::Wild => PatKind::Wild,
             thir::PatKind::Never => PatKind::Never,
-            thir::PatKind::Binding { mode, var, ty, subpattern, is_primary, .. } => {
+            thir::PatKind::Binding { name, mode, var, ty, subpattern, is_primary, .. } => {
                 let by_reference = match mode.0 {
                     hir::ByRef::No => None,
                     hir::ByRef::Yes(hir::Pinnedness::Not, mutability) => {
@@ -635,8 +685,10 @@ impl<'tcx> Converter<'_, 'tcx> {
                     }
                     _ => return left_out("a variable that no pattern declares"),
                 };
+                let var = self.var(var.0);
+                self.tree.names[var.index()] = name.as_u32();
                 PatKind::Bind {
-                    var: self.var(var.0),
+                    var,
                     ty: self.table.number(*ty),
                     is_mutable: mode.1.is_mut(),
                     by_reference,
@@ -658,19 +710,15 @@ impl<'tcx> Converter<'_, 'tcx> {
             thir::PatKind::Constant { value } => self.known(value.ty, value.valtree),
             thir::PatKind::Range(range) => self.range(range),
             thir::PatKind::Slice { prefix, slice, suffix } | thir::PatKind::Array { prefix, slice, suffix } => {
-                match self.known_elements(pat, prefix.len()) {
-                    Some(kind) => kind,
-                    None => PatKind::Slice {
-                        before: self.pats(prefix)?,
-                        middle: match slice {
-                            None => None,
-                            Some(slice) if matches!(slice.kind, thir::PatKind::Wild) && slice.extra.is_none() => {
-                                Some(None)
-                            }
-                            Some(slice) => Some(Some(self.pat(slice)?)),
-                        },
-                        after: self.pats(suffix)?,
+                PatKind::Slice {
+                    before: self.pats(prefix)?,
+                    middle: match slice {
+                        None => None,
+                        Some(slice) if matches!(slice.kind, thir::PatKind::Wild) && slice.extra.is_none() => Some(None),
+                        Some(slice) => Some(Some(self.pat(slice)?)),
                     },
+                    after: self.pats(suffix)?,
+                    whole: self.known_elements(pat, prefix.len()),
                 }
             }
             thir::PatKind::Or { pats } => PatKind::Or(self.pats(pats)?),
@@ -685,8 +733,11 @@ impl<'tcx> Converter<'_, 'tcx> {
             })
             .collect();
         let written = list(&mut self.tree.written, written);
+        let id = PatId(self.tree.pats.len() as u32);
         self.tree.pats.push(Pat { kind, ty: self.table.number(pat.ty), written });
-        Ok(PatId(self.tree.pats.len() as u32 - 1))
+        self.origins.places.push(pat.span);
+        self.origins.pats.insert(pat, id);
+        Ok(id)
     }
 
     fn valtree(&mut self, ty: Ty<'tcx>, valtree: ty::ValTree<'tcx>) -> Constant {
@@ -698,15 +749,15 @@ impl<'tcx> Converter<'_, 'tcx> {
         self.valtree(Ty::new_imm_ref(self.tcx, self.tcx.lifetimes.re_erased, ty), valtree)
     }
 
-    fn know(&mut self, compare: Compare, constant: Constant, bits: u128, order: u128) -> PatKind {
+    fn know(&mut self, constant: Constant, bits: u128, order: u128) -> KnownId {
         self.tree.knowns.push(Known { constant, bits, order });
-        PatKind::Constant(compare, KnownId(self.tree.knowns.len() as u32 - 1))
+        KnownId(self.tree.knowns.len() as u32 - 1)
     }
 
     fn known(&mut self, ty: Ty<'tcx>, valtree: ty::ValTree<'tcx>) -> PatKind {
         if ty.is_str() {
             let constant = self.reference(ty, valtree);
-            return self.know(Compare::Str, constant, 0, 0);
+            return PatKind::Constant(Compare::Str, self.know(constant, 0, 0));
         }
         let compare = match ty.kind() {
             ty::Bool => Compare::Bool,
@@ -716,11 +767,11 @@ impl<'tcx> Converter<'_, 'tcx> {
         };
         let bits = if compare == Compare::Other { 0 } else { valtree.to_leaf().to_bits_unchecked() };
         let constant = self.valtree(ty, valtree);
-        self.know(compare, constant, bits, self.order(ty, bits))
+        PatKind::Constant(compare, self.know(constant, bits, self.order(ty, bits)))
     }
 
     /// See `aggregate_const_value` in `compiler/rustc_mir_build/src/builder/matches/match_pair.rs`.
-    fn known_elements(&mut self, pat: &thir::Pat<'tcx>, len: usize) -> Option<PatKind> {
+    fn known_elements(&mut self, pat: &thir::Pat<'tcx>, len: usize) -> Option<KnownId> {
         const LEAST: usize = 4;
         let tcx = self.tcx;
         let value = pat.extra.as_deref()?.expanded_const_value?;
@@ -734,13 +785,10 @@ impl<'tcx> Converter<'_, 'tcx> {
         }
         let bytes = len as u128 * u128::from(element.primitive_size(tcx).bytes());
         let constant = self.reference(value.ty, value.valtree);
-        Some(self.know(Compare::Bytes, constant, len as u128, bytes))
+        Some(self.know(constant, len as u128, bytes))
     }
 
     fn range(&mut self, range: &thir::PatRange<'tcx>) -> PatKind {
-        if range.is_full_range(self.tcx) == Some(true) {
-            return PatKind::Wild;
-        }
         let [least, most] = self.least_and_most(range.ty);
         let mut end = |end: PatRangeBoundary<'tcx>| match end {
             PatRangeBoundary::NegInfinity => (None, least),
@@ -755,6 +803,7 @@ impl<'tcx> Converter<'_, 'tcx> {
             ends: [low.0, high.0],
             order: [low.1, high.1],
             is_closed: range.end == hir::RangeEnd::Included,
+            is_everything: range.is_full_range(self.tcx) == Some(true),
         });
         PatKind::Range(IntervalId(self.tree.intervals.len() as u32 - 1))
     }
@@ -777,8 +826,17 @@ impl<'tcx> Converter<'_, 'tcx> {
         let size = ty.primitive_size(self.tcx);
         match ty.kind() {
             ty::Char => [0, char::MAX as u128],
-            // Nothing else is beyond infinity, except for what is no number.
-            ty::Float(_) => [0, u128::MAX],
+            // Nothing is beyond infinity, except for what is no number, and that is in no range.
+            ty::Float(float) => {
+                let infinity = match float {
+                    ty::FloatTy::F16 => 0x7C00,
+                    ty::FloatTy::F32 => f32::INFINITY.to_bits().into(),
+                    ty::FloatTy::F64 => f64::INFINITY.to_bits().into(),
+                    ty::FloatTy::F128 => 0x7FFF << 112,
+                };
+                let sign = 1 << (size.bits() - 1);
+                [self.order(ty, infinity | sign), self.order(ty, infinity)]
+            }
             _ => [0, size.unsigned_int_max()],
         }
     }

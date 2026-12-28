@@ -227,6 +227,13 @@ paths = ["compiler/rustc_borrowck/src/type_check/liveness/trace.rs"]
 changes = "Which regions of a variable a later use or drop needs. Sets of points are dense, and a variable is worked out only when somebody asks for it."
 
 [[port]]
+file = "crates/frc-custody/src/patterns.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/thir/pattern/check_match.rs", "compiler/rustc_pattern_analysis/src/constructor.rs", "compiler/rustc_pattern_analysis/src/pat.rs", "compiler/rustc_pattern_analysis/src/rustc.rs", "compiler/rustc_pattern_analysis/src/usefulness.rs"]
+changes = "Whether patterns fit every value, and which of them nothing reaches. The tables lie in lists that are used again, large ones are sorted, and whether a type has values is asked only if it matters. Without messages and without the values that are left over."
+
+[[port]]
 file = "crates/frc-custody/src/loans.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -253,6 +260,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_middle/src/mir/mod.rs"]
 changes = "Which place a call hands on to functions with #[track_caller], from `Body::caller_location_span`. Works on exported bodies."
+
+[[port]]
+file = "crates/frc-igor/src/bodies/patterns.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/thir/pattern/check_match.rs"]
+changes = "Which patterns of a body are checked, in which context, and which findings count. Gives the findings back in place of messages, to compare them with Custody's."
 
 [[port]]
 file = "crates/frc-igor/src/borrows.rs"

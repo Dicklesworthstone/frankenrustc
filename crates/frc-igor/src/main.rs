@@ -28,11 +28,13 @@
 //!   workers.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
 //! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
-//!   before the comparison, which has to notice it.
+//!   before the comparison, which has to notice it. With `arm` or `guard`, Custody does not see the last arm of a `match`
+//!   or its guards as it checks patterns.
 
 #![feature(rustc_private)]
 
 extern crate rustc_abi;
+extern crate rustc_arena;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_borrowck;
@@ -47,6 +49,7 @@ extern crate rustc_infer;
 extern crate rustc_interface;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+extern crate rustc_pattern_analysis;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;

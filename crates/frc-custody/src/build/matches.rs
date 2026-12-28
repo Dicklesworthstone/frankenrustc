@@ -319,7 +319,7 @@ fn each_variable(tree: &Tree, id: PatId, each: &mut impl FnMut(Var)) {
             fields.of(&tree.pat_fields).iter().for_each(|&(_, pat)| each_variable(tree, pat, each));
         }
         PatKind::Deref { inner, .. } => each_variable(tree, inner, each),
-        PatKind::Slice { before, middle, after } => {
+        PatKind::Slice { before, middle, after, .. } => {
             before.of(&tree.pat_list).iter().for_each(|&pat| each_variable(tree, pat, each));
             middle.flatten().into_iter().for_each(|pat| each_variable(tree, pat, each));
             after.of(&tree.pat_list).iter().for_each(|&pat| each_variable(tree, pat, each));
@@ -518,7 +518,7 @@ impl<T: Types> Builder<'_, T> {
                     self.declare_part(pat, scope, has_guard, &[Step::Field(field, tree.pat(pat).ty)]);
                 }
             }
-            PatKind::Slice { before, middle, after } => {
+            PatKind::Slice { before, middle, after, .. } => {
                 // Which element it is does not matter for a type.
                 let element = [Step::Element { offset: 0, least: 0, from_end: false }];
                 for &pat in before.of(&tree.pat_list) {
@@ -672,19 +672,25 @@ impl<T: Types> Builder<'_, T> {
             }
             PatKind::Deref { inner, .. } => self.part(inner, on, Step::Deref),
             PatKind::Constant(compare, known) => {
-                let first = self.matching.open_pairs.len();
                 self.pair(on, pat.ty, Case::Constant(compare, known), None);
-                if compare == Compare::Bytes && self.types.length(pat.ty).is_none() {
+                false
+            }
+            PatKind::Range(interval) => {
+                if !tree.intervals[interval.index()].is_everything {
+                    self.pair(on, pat.ty, Case::Range(interval), None);
+                }
+                false
+            }
+            PatKind::Slice { whole: Some(known), .. } => {
+                let first = self.matching.open_pairs.len();
+                self.pair(on, pat.ty, Case::Constant(Compare::Bytes, known), None);
+                if self.types.length(pat.ty).is_none() {
                     let len = tree.knowns[known.index()].bits as u64;
                     self.pair(on, pat.ty, Case::Length { len, is_least: false }, Some(first));
                 }
                 false
             }
-            PatKind::Range(interval) => {
-                self.pair(on, pat.ty, Case::Range(interval), None);
-                false
-            }
-            PatKind::Slice { before, middle, after } => {
+            PatKind::Slice { before, middle, after, whole: None } => {
                 let first = self.matching.open_pairs.len();
                 let len = u64::from(before.len + after.len);
                 let array =

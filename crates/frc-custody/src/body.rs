@@ -18,7 +18,7 @@ pub struct Ty(pub u32);
 pub struct Local(pub u32);
 
 /// The number of a constant in [`Facts::constants`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Constant(pub u32);
 
 /// The number of an action in [`Body::actions`].

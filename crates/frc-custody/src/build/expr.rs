@@ -89,7 +89,7 @@ fn category(view: &View) -> Category {
             | Kind::Let(..)
             | Kind::If { .. }
             | Kind::Loop(_)
-            | Kind::Match(..)
+            | Kind::Match { .. }
             | Kind::Block(_)
             | Kind::Break(..)
             | Kind::Continue(_)
@@ -192,7 +192,7 @@ impl<T: Types> Builder<'_, T> {
     fn kind_into(&mut self, at: &mut At, to: Target, node: Node, kind: Kind) {
         match kind {
             Kind::Block(block) => self.block(at, to, block),
-            Kind::Match(on, arms) => self.matches(at, to, on, arms),
+            Kind::Match { value, arms, .. } => self.matches(at, to, value, arms),
             Kind::If { condition, then, otherwise, .. } => {
                 let outer = self.scopes.top();
                 let scope = Scope::then(then);
@@ -246,7 +246,7 @@ impl<T: Types> Builder<'_, T> {
                 let first = self.pending.len();
                 let scope = self.scopes.top();
                 for argument in [Node::of(on), node.inside()] {
-                    let operand = self.operand(at, scope, argument, Needs::Maybe);
+                    let operand = self.argument(at, scope, argument);
                     self.pending.push(operand);
                 }
                 self.call(at, to, Operand::Constant(callee, None), first);
@@ -300,10 +300,35 @@ impl<T: Types> Builder<'_, T> {
         let first = self.pending.len();
         let scope = self.scopes.top();
         for &argument in arguments.of(&self.tree.values) {
-            let operand = self.operand(at, scope, Node::of(argument), Needs::Maybe);
+            let operand = self.argument(at, scope, Node::of(argument));
             self.pending.push(operand);
         }
         first
+    }
+
+    /// Without a size, a value cannot move to a variable. The call takes it from where it is.
+    fn argument(&mut self, at: &mut At, ends: Scope, node: Node) -> Operand {
+        if self.tree.has_unsized_arguments {
+            let below = match self.tree.view(node) {
+                View::Scope(inner) => {
+                    let scope = Scope::expr(node.expr);
+                    self.scopes.push(scope);
+                    let operand = self.argument(at, ends, inner);
+                    self.scopes.pop(&mut self.graph, scope, at);
+                    return operand;
+                }
+                View::Deref(on) => Some(on),
+                View::Is(Kind::Deref(on)) => Some(Node::of(on)),
+                _ => None,
+            };
+            if let Some(on) = below
+                && !self.types.is_sized(self.tree.type_at(node))
+            {
+                let pointer = self.temp(at, ends, on, true);
+                return Operand::Move(self.graph.place(pointer, &[Step::Deref]));
+            }
+        }
+        self.operand(at, ends, node, Needs::Maybe)
     }
 
     pub(super) fn call(&mut self, at: &mut At, to: Target, callee: Operand, first: usize) {

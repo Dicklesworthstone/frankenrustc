@@ -173,6 +173,17 @@ crates/frc-custody/src/moves.rs
     Which parts of variables are moved on their own, and which uses need a value. Paths are made
     only for places that are moved or assigned, and one pass finds both kinds of state.
 
+crates/frc-custody/src/patterns.rs
+    from compiler/rustc_mir_build/src/thir/pattern/check_match.rs
+    from compiler/rustc_pattern_analysis/src/constructor.rs
+    from compiler/rustc_pattern_analysis/src/pat.rs
+    from compiler/rustc_pattern_analysis/src/rustc.rs
+    from compiler/rustc_pattern_analysis/src/usefulness.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Whether patterns fit every value, and which of them nothing reaches. The tables lie in lists
+    that are used again, large ones are sorted, and whether a type has values is asked only if it
+    matters. Without messages and without the values that are left over.
+
 crates/frc-custody/src/places.rs
     from compiler/rustc_borrowck/src/lib.rs
     from compiler/rustc_borrowck/src/places_conflict.rs
@@ -185,6 +196,12 @@ crates/frc-export/src/record.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     Which place a call hands on to functions with #[track_caller], from
     `Body::caller_location_span`. Works on exported bodies.
+
+crates/frc-igor/src/bodies/patterns.rs
+    from compiler/rustc_mir_build/src/thir/pattern/check_match.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which patterns of a body are checked, in which context, and which findings count. Gives the
+    findings back in place of messages, to compare them with Custody's.
 
 crates/frc-igor/src/borrows.rs
     from compiler/rustc_borrowck/src/type_check/free_region_relations.rs

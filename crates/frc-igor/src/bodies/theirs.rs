@@ -91,7 +91,8 @@ impl<'tcx> Reader<'_, 'tcx> {
             let of = ty;
             ty = match *step {
                 mir::ProjectionElem::Field(field, ()) => {
-                    PlaceTy::from_ty(PlaceTy::field_ty(self.tcx, of.ty, of.variant_index, field).skip_norm_wip())
+                    let ty = PlaceTy::field_ty(self.tcx, of.ty, of.variant_index, field);
+                    PlaceTy::from_ty(self.table.normal(ty))
                 }
                 ref other => of.projection_ty_core(self.tcx, other, |ty, _, _, ()| ty, |()| of.ty),
             };

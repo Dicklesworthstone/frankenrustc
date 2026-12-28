@@ -60,7 +60,7 @@ impl List {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Tree {
     pub exprs: Vec<Expr>,
     pub adjustments: Vec<Adjustment>,
@@ -85,6 +85,8 @@ pub struct Tree {
     pub written: Vec<Written>,
     /// How many variables there are, with those of functions around a closure that it mentions.
     pub vars: u32,
+    /// What they are called, by numbers that mean something to [`crate::patterns::Values`].
+    pub names: Vec<u32>,
     /// With the closure itself in front, if it is one.
     pub parameters: Vec<Parameter>,
     pub result: Ty,
@@ -92,6 +94,8 @@ pub struct Tree {
     /// Otherwise a constant or static, whose extended temporaries live forever.
     pub is_function: bool,
     pub checks_overflow: bool,
+    /// `#![feature(unsized_fn_params)]`: a call may get a `[T]` or `dyn Trait` itself, out of a box.
+    pub has_unsized_arguments: bool,
     /// What this closure captured, some of [`Tree::captures`]. The variables are those of the function around it.
     pub captured: List,
     /// The closure reads what it captured through a reference to itself.
@@ -119,11 +123,13 @@ impl Default for Tree {
             capture_steps: Vec::new(),
             written: Vec::new(),
             vars: 0,
+            names: Vec::new(),
             parameters: Vec::new(),
             result: Ty(0),
             value: ExprId(0),
             is_function: true,
             checks_overflow: false,
+            has_unsized_arguments: false,
             captured: List::default(),
             is_captured_by_reference: false,
         }
@@ -151,6 +157,7 @@ impl Tree {
         self.capture_steps.clear();
         self.written.clear();
         self.vars = 0;
+        self.names.clear();
         self.parameters.clear();
         self.captured = List::default();
     }
@@ -338,8 +345,13 @@ pub enum Kind {
         ends_early: bool,
     },
     Loop(BlockId),
-    /// Some of [`Tree::arms`].
-    Match(ExprId, List),
+    Match {
+        value: ExprId,
+        /// Some of [`Tree::arms`].
+        arms: List,
+        /// The program did not write the arms, as for `?`, so one that nothing reaches is no news.
+        is_quiet: bool,
+    },
     Block(BlockId),
     /// The variant is that of an enum, which only [`std::mem::offset_of`] and captured places name.
     Field(ExprId, u32),
@@ -445,10 +457,12 @@ pub struct Known {
 pub struct Interval {
     /// The ends that the program wrote.
     pub ends: [Option<Constant>; 2],
-    /// See [`Known::order`]. An end that is not written is that of the type.
+    /// See [`Known::order`]. An end that is not written is that of the type, for floating-point numbers an infinity.
     pub order: [u128; 2],
     /// The last value belongs to it.
     pub is_closed: bool,
+    /// All values belong to it, so there is nothing to test.
+    pub is_everything: bool,
 }
 
 impl Interval {
@@ -504,13 +518,14 @@ pub enum PatKind {
         is_written: bool,
     },
     Constant(Compare, KnownId),
-    /// One with all values of its type is [`PatKind::Wild`].
     Range(IntervalId),
     /// Of an array or slice: some of [`Tree::pat_list`] in front of `..`, what is in the middle, and those behind.
     Slice {
         before: List,
         middle: Option<Option<PatId>>,
         after: List,
+        /// A constant, whose elements are compared all at once, as [`Compare::Bytes`].
+        whole: Option<KnownId>,
     },
     /// Some of [`Tree::pat_list`].
     Or(List),
