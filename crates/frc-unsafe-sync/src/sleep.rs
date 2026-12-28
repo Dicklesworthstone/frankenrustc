@@ -85,7 +85,7 @@ impl Sleep {
     pub fn published_urgent(&self) -> Option<usize> {
         store_load_fence();
         let counts = self.counts.0.load(Ordering::Relaxed);
-        if counts % ASLEEP != 0 && self.wake_urgent() {
+        if !counts.is_multiple_of(ASLEEP) && self.wake_urgent() {
             return None;
         }
         if (ASLEEP..SEARCHING).contains(&counts) { self.wake_any() } else { None }
