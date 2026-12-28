@@ -17,13 +17,15 @@ use frc_cortex::home::Home;
 use frc_cortex::infer::Stop;
 use frc_cortex::types::{Def, Name, Types};
 use frc_cortex::wellformed::{Checker, Rooms};
-use frc_cortex::written::ItemId;
+use frc_cortex::written::{Item, ItemId, ItemKind};
+use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::middle::resolve_bound_vars::ObjectLifetimeDefault;
 use rustc_middle::ty::elaborate::elaborate;
 use rustc_middle::ty::{self, Ty, TyCtxt, Upcast};
+use rustc_span::Symbol;
 
 use crate::clock;
 use crate::facts::{Aliases, Items, known};
@@ -110,6 +112,10 @@ impl Loader for Elsewhere<'_, '_, '_> {
 
     fn shape(&self, dynamic: u32) -> DynShape {
         self.items.shape(dynamic)
+    }
+
+    fn is_local(&self, item: Def) -> bool {
+        self.items.is_local(item)
     }
 }
 
@@ -463,6 +469,73 @@ impl Step {
     }
 }
 
+/// Whether rustc has rejected an item for the value of a constant, which it finds when it checks the item.
+fn has_wrong_body(tcx: TyCtxt<'_>, item: LocalDefId) -> bool {
+    let has_body = |item: LocalDefId| tcx.hir_maybe_body_owned_by(item).is_some();
+    match tcx.def_kind(item) {
+        DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } => {
+            has_body(item) && written::has_wrong_value(tcx, item)
+        }
+        DefKind::Enum => tcx.adt_def(item).variants().iter().any(|variant| match variant.discr {
+            ty::VariantDiscr::Explicit(value) => {
+                value.as_local().is_some_and(|value| written::has_wrong_value(tcx, value))
+            }
+            ty::VariantDiscr::Relative(_) => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Features that change which items are right. rustc decides about crates that use one of them.
+const FEATURES: [&str; 46] = [
+    "adt_const_params",
+    "arbitrary_self_types",
+    "arbitrary_self_types_pointers",
+    "associated_type_defaults",
+    "async_drop",
+    "auto_traits",
+    "checked_type_aliases",
+    "const_param_ty_unchecked",
+    "const_trait_impl",
+    "dropck_eyepatch",
+    "extern_item_default_impls",
+    "field_projections",
+    "freeze_impls",
+    "fundamental",
+    "gca_adts",
+    "gca_const_items",
+    "gca_macroless_args",
+    "gca_macroless_items",
+    "gca_min_const_items",
+    "generic_const_exprs",
+    "generic_const_items",
+    "generic_const_parameter_types",
+    "impl_restriction",
+    "impl_trait_in_assoc_type",
+    "inherent_associated_types",
+    "marker_trait_attr",
+    "min_adt_const_params",
+    "min_specialization",
+    "negative_impls",
+    "no_core",
+    "non_lifetime_binders",
+    "pin_ergonomics",
+    "reborrow",
+    "repr_simd",
+    "rustc_attrs",
+    "sized_hierarchy",
+    "specialization",
+    "splat",
+    "supertrait_item_shadowing",
+    "transparent_unions",
+    "trivial_bounds",
+    "type_alias_impl_trait",
+    "unsafe_fields",
+    "unsized_const_params",
+    "unsized_fn_params",
+    "with_negative_coherence",
+];
+
 /// `rejected` are the items with errors.
 pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
     let mut found = Found::default();
@@ -521,21 +594,40 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
                 let home = Home::new(&written, &outline, Interner::new(&terms));
                 World::new(home, depth, |_, one| all_known[one as usize])
             });
-            let checker =
-                checker.get_or_insert_with(|| Checker::new(&written, &outline, world, &rooms, Interner::new(&terms)));
+            let checker = checker.get_or_insert_with(|| Checker::new(&written, &outline, world, &rooms, &terms));
             results.extend(ids.iter().map(|&id| checker.check(id).map_err(|stop| (stop, checker.refused()))));
         });
         *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;
     }
-    // rustc reports what is wrong with an item of an `impl` when it checks the `impl`.
+    let feature = FEATURES.iter().find(|&&name| tcx.features().enabled(Symbol::intern(name)));
+    // rustc reports what is wrong with an item of an `impl` when it checks the `impl`, and rejects all implementations of a
+    // trait if one is wrong.
     let is_refused = |place: usize| results[place].is_err() || failed[place].is_some();
-    let refused = (0..ids.len()).filter(|&place| is_refused(place)).filter_map(|place| written.items[place].parent);
-    let around: FxHashSet<_> = refused.map(|parent| parent.0 as usize).collect();
+    let refused = || (0..ids.len()).filter(|&place| is_refused(place)).map(|place| &written.items[place]);
+    let around: FxHashSet<_> = refused().filter_map(|item| item.parent).map(|parent| parent.0 as usize).collect();
+    let of_trait = |item: &Item| match item.kind {
+        ItemKind::Impl { of_trait, .. } => Some(of_trait.map(|(of, _)| of)),
+        _ => None,
+    };
+    let traits: FxHashSet<_> = refused().filter_map(of_trait).collect();
     for (place, (&item, result)) in defs.iter().zip(&results).enumerate() {
         let is_right = !rejected.contains(&item);
+        // What is inside an `impl` of a trait is rejected with it, and so is what is inside the trait.
+        let parent =
+            written.items[place].parent.map(|parent| written.item(parent)).and_then(|parent| match parent.kind {
+                ItemKind::Trait { .. } => Some(Some(parent.def)),
+                _ => of_trait(parent),
+            });
+        let of = of_trait(&written.items[place]).or(parent.filter(Option::is_some));
+        let is_known = || around.contains(&place) || of.is_some_and(|of| traits.contains(&of));
         let result = match (result, failed[place]) {
             (_, Some(why)) => Err(format!("left out: {why}")),
-            (Ok(()), None) if is_right || around.contains(&place) => Ok(()),
+            _ if let Some(feature) = feature => Err(format!("left out: the feature `{feature}`")),
+            (Ok(()), None) if is_right || is_known() => Ok(()),
+            (Ok(()), None) if has_wrong_body(tcx, item) => Err("left out: a constant with an error in it".to_owned()),
+            (Ok(()), None) if find_attr!(tcx, item, TargetFeature { .. }) => {
+                Err("left out: names of features of the target".to_owned())
+            }
             (Ok(()), None) => Err("accepted, and not by rustc".to_owned()),
             // rustc decides about it, and so it is rejected for the right reason.
             (Err(_), None) if !is_right => Ok(()),

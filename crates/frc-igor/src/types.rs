@@ -29,7 +29,7 @@ use frc_cortex::infer::Stop;
 use frc_cortex::tree::{Body, Expr, ExprId, Unary};
 use frc_cortex::types::{Def, Kind, Name, Types};
 use frc_spark::{Config, Topology, Worker, par_map, session};
-use rustc_data_structures::fx::FxIndexMap;
+use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_hir::HirId;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty::adjustment::{Adjust, AutoBorrow};
@@ -37,6 +37,7 @@ use rustc_middle::ty::{self, TyCtxt};
 use rustc_type_ir::search_graph::Cx as _;
 
 use crate::facts::{Aliases, Items, known};
+use crate::nature;
 use crate::tree::{Converted, convert};
 
 /// The numbers of workers for the replay. Those that are more than the machine has cores are left out.
@@ -53,7 +54,7 @@ const FRESH_AFTER: usize = 500;
 const EXPR_COST: u32 = 400;
 
 /// Set for the control that has to be noticed: numbers without a type then become `i64`. The value says in which run:
-/// `backwards`, `replay`, or `1` for all of them.
+/// `backwards`, `replay`, or `1` for all of them. With `nature`, only the answers in [`nature`] become wrong.
 fn wrong(run: &str) -> bool {
     std::env::var("FRC_IGOR_WRONG_TYPES").is_ok_and(|value| value == "1" || value == run)
 }
@@ -152,6 +153,11 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let ours = sums(&shortest);
     let theirs = time_rustc(tcx, &right.iter().map(|(def, _, _)| *def).collect::<Vec<_>>());
     let whole = time_rustc(tcx, &all);
+    let asked = {
+        let is_right: FxHashSet<_> = right.iter().map(|(def, _, _)| *def).collect();
+        let bodies = bodies.iter().filter(|(def, _)| is_right.contains(def)).map(|(def, body)| (*def, body));
+        nature::compare(&world, &terms, &bodies.collect::<Vec<_>>(), wrong("nature"), &mut leave_out)
+    };
 
     let defs: Vec<_> = right.iter().map(|(def, _, _)| *def).collect();
     let (bodies, expected): (Vec<_>, Vec<_>) = right.into_iter().map(|(_, body, found)| (body, found)).unzip();
@@ -161,6 +167,8 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     for [empty, full] in [ours, theirs, whole] {
         let _ = write!(out, "\t{empty}\t{full}");
     }
+    let [first, second] = asked.ours;
+    let _ = write!(out, "\t{} questions\t{first}\t{second}\t{}", asked.questions, asked.theirs);
     out.push('\n');
     if let Some(rounds) = rounds() {
         if let [Some(ours), Some(theirs)] = memory(tcx, &defs) {
@@ -497,6 +505,10 @@ impl Loader for Remote {
 
     fn shape(&self, of: u32) -> DynShape {
         self.ask(move |items| items.shape(of))
+    }
+
+    fn is_local(&self, of: Def) -> bool {
+        self.ask(move |items| items.is_local(of))
     }
 }
 

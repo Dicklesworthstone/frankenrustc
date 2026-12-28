@@ -12,9 +12,10 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use frc_base::{Flags, Interner, Term};
+use frc_base::{Flags, Interner, Term, Terms};
 
-use crate::collect::{Abroad, Fact, Outline, is_identity};
+use crate::coherence::Coherence;
+use crate::collect::{Abroad, Fact, Outline, Part, Region, Whole, is_identity};
 use crate::facts::{Clause, Facts, Fast, Known, Loader, ParamKind, World};
 use crate::home::{Home, add_with_supers, clause, each, is_sized_by_kind};
 use crate::infer::{Checks, Goal, Infer, Stop};
@@ -42,17 +43,18 @@ impl Rooms {
     }
 }
 
-type Terms = HashSet<Term, Fast>;
+type Seen = HashSet<Term, Fast>;
 
 pub struct Checker<'w, 's, A> {
     infer: Infer<'w, 's, Home<'w, 's, A>>,
+    coherence: Coherence<'w, 's, A>,
     written: &'w Written,
     outline: &'w Outline<A>,
     rooms: &'w Rooms,
     /// By item.
     environments: Vec<Option<&'w [Clause]>>,
     /// Types that are well formed: everywhere, because they mention no parameters, and in the current item.
-    fine: [Terms; 2],
+    fine: [Seen; 2],
     /// The associated types that a `dyn` type for a trait has to give, or nothing if there may be no such type.
     dyns: HashMap<Def, Option<Vec<Def>>, Fast>,
     /// The item that is checked.
@@ -61,7 +63,7 @@ pub struct Checker<'w, 's, A> {
     refused: Option<Term>,
 }
 
-const NO_OUTLINE: Stop = Stop::Unsupported("an item without an outline");
+pub(crate) const NO_OUTLINE: Stop = Stop::Unsupported("an item without an outline");
 
 impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
     /// The outlines of all items are there already.
@@ -70,10 +72,11 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         outline: &'w Outline<A>,
         world: &'w World<Home<'w, 's, A>>,
         rooms: &'w Rooms,
-        terms: Interner<'s>,
+        terms: &'s Terms,
     ) -> Self {
         Checker {
-            infer: Infer::new(world, terms),
+            infer: Infer::new(world, Interner::new(terms)),
+            coherence: Coherence::new(written, outline, world, terms),
             written,
             outline,
             rooms,
@@ -247,20 +250,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
     }
 
     fn normal(&mut self, ty: Term) -> Checks<Term> {
-        if !self.infer.types.has(ty, ALIAS) {
-            return Ok(ty);
-        }
-        let ty = self.infer.normalize(ty)?;
-        if !self.infer.types.has(ty, Flags::INFER) {
-            return Ok(ty);
-        }
-        self.infer.select()?;
-        let ty = self.infer.resolve(ty);
-        if self.infer.types.has(ty, Flags::INFER) {
-            Err(Stop::Unknown("an associated type stays open"))
-        } else {
-            Ok(ty)
-        }
+        self.infer.normal(ty)
     }
 
     /// The type as written has to be normalized and well formed.
@@ -461,10 +451,25 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 ItemKind::Function { is_method, .. } => {
                     let pointer = outline.function(member.def).ok_or(NO_OUTLINE)?.pointer.term;
                     let is_general = own.iter().any(|param| param.kind != ParamKind::Region);
-                    // Whether the type of `self` is right for this is not asked. Every pointer in `core` and `alloc` that
-                    // a method may have for `self` is.
                     let mentions = |ty| self.mentions_self(ty, Some(&given));
-                    if !is_method || is_general || types.args(pointer).into_iter().skip(1).any(mentions) {
+                    let all = types.args(pointer);
+                    if !is_method
+                        || is_general
+                        || !self.leads_to_self(all[0])
+                        || all[1..].iter().any(|&ty| mentions(ty))
+                    {
+                        return Ok(false);
+                    }
+                    // A `dyn` type never has an auto trait unless every type behind it does.
+                    let is_auto =
+                        |of: Term| is_self(types, types.arg(of, 0)) && self.infer.world.a_trait(types.def(of)).is_auto;
+                    let asks = |fact: &Fact| match *fact {
+                        Fact::Trait(of) if is_auto(of.term) => false,
+                        Fact::Trait(of) => types.view(of.term).args().any(mentions),
+                        Fact::Projection(of, to) => types.view(of.term).args().any(mentions) || mentions(to.term),
+                        _ => false,
+                    };
+                    if outline.clauses(member.def).ok_or(NO_OUTLINE)?.list.iter().any(asks) {
                         return Ok(false);
                     }
                 }
@@ -478,6 +483,31 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a method with this type for `self` can be called through a `dyn` type: there is one pointer to `Self`, which
+    /// may be pinned. All pointers of `core` and `alloc` for which that is allowed have what they point to first.
+    fn leads_to_self(&self, mut ty: Term) -> bool {
+        let types = &self.infer.types;
+        if is_self(types, ty) {
+            return true;
+        }
+        loop {
+            let view = types.view(ty);
+            let Some(inner) = view.args().next() else { return false };
+            let is_pin = match Kind::of(&view) {
+                Kind::Ref => false,
+                Kind::Adt => {
+                    let facts = self.infer.world.adt(Def(view.data()));
+                    facts.is_fundamental && !facts.is_box
+                }
+                _ => return false,
+            };
+            if !is_pin {
+                return is_self(types, inner);
+            }
+            ty = inner;
+        }
     }
 
     /// Whether a clause has `Self` as an argument of a trait.
@@ -534,8 +564,12 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 }
                 self.clauses(id)
             }
-            ItemKind::Adt { sort, is_packed, .. } => {
+            ItemKind::Adt { sort, is_packed, is_transparent, .. } => {
                 let fields = outline.fields(item.def).ok_or(NO_OUTLINE)?;
+                let has_size = |field: &&Part| !self.is_nothing(field.term);
+                if is_transparent && (sort == AdtSort::Enum || fields.list.iter().filter(has_size).count() > 1) {
+                    return Err(Stop::Unsupported("a transparent type that may have several fields with a size"));
+                }
                 let sized = fields.list.len().saturating_sub(usize::from(sort == AdtSort::Struct));
                 for (n, field) in fields.list.iter().enumerate() {
                     let ty = self.normal_and_well(field.term)?;
@@ -543,6 +577,9 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                         self.sized(ty)?;
                     } else if is_packed && self.sized(ty).is_err() {
                         return Err(Stop::Unsupported("a packed type without a known size"));
+                    }
+                    if sort == AdtSort::Union {
+                        self.without_drop(ty)?;
                     }
                 }
                 self.clauses(id)
@@ -553,6 +590,8 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 let about = match outline.header(item.def).ok_or(NO_OUTLINE)? {
                     Some(header) => {
                         self.header(header.term, members)?;
+                        self.asks_for_itself(item.def, header.term)?;
+                        self.copy_or_drop(item.def, header)?;
                         header.term
                     }
                     None => {
@@ -564,6 +603,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 if !item.params.places().is_empty() {
                     self.constrained(item.def, about)?;
                 }
+                self.coherence.check(id)?;
                 self.clauses(id)
             }
             ItemKind::Const { has_value, .. } => {
@@ -581,8 +621,19 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             ItemKind::Alias(_) if item.parent.is_some() => {
                 self.normal_and_well(outline.whole(item.def).ok_or(NO_OUTLINE)?.term).map(|_| ())
             }
-            // Nobody checks an alias before it is used.
-            ItemKind::Alias(_) => Ok(()),
+            ItemKind::Alias(_) => {
+                let ty = outline.whole(item.def).ok_or(NO_OUTLINE)?.term;
+                // Whether what is written there is well formed counts only where the alias is used.
+                self.says_all(ty)?;
+                let mut used = Vec::new();
+                params_of(&self.infer.types, ty, &mut used);
+                let params = &outline.generics(item.def).ok_or(NO_OUTLINE)?.params;
+                let is_unused = |(&kind, number)| kind == ParamKind::Type && !used.contains(&number);
+                if params.iter().zip(0..).any(is_unused) {
+                    return Err(Stop::Mismatch("a parameter that an alias does not use"));
+                }
+                Ok(())
+            }
             ItemKind::AssocType { default, .. } => {
                 let bounds = outline.bounds(item.def).ok_or(NO_OUTLINE)?;
                 bounds.list.iter().try_for_each(|fact| self.fact(fact))?;
@@ -598,6 +649,42 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         }
     }
 
+    /// Whether a type takes no space and has no alignment, as far as that is plain to see.
+    fn is_nothing(&self, ty: Term) -> bool {
+        let types = &self.infer.types;
+        match types.kind(ty) {
+            Kind::Adt => self.infer.world.adt(types.def(ty)).is_phantom,
+            Kind::Tuple => types.view(ty).args().all(|part| self.is_nothing(part)),
+            _ => false,
+        }
+    }
+
+    /// Whether each `dyn` type in this one says what all associated types are.
+    fn says_all(&self, ty: Term) -> Checks<()> {
+        let types = &self.infer.types;
+        if types.kind(ty) == Kind::Dyn {
+            let shape = self.infer.world.shape(types.data(ty));
+            let needed = shape.principal.map_or_else(Vec::new, |principal| self.dyn_types(principal));
+            if !needed.iter().all(|one| shape.types.contains(one)) {
+                return Err(Stop::Mismatch("a `dyn` type without all associated types"));
+            }
+        }
+        types.view(ty).args().try_for_each(|arg| self.says_all(arg))
+    }
+
+    /// Whether nothing has to happen when a value of this type goes away, whatever is in it. Fields of a union are like
+    /// that.
+    fn without_drop(&mut self, ty: Term) -> Checks<()> {
+        let types = &self.infer.types;
+        match types.kind(ty) {
+            Kind::Ref => Ok(()),
+            Kind::Adt if self.infer.world.is(types.def(ty), Known::ManuallyDrop) => Ok(()),
+            Kind::Array => self.without_drop(types.arg(ty, 0)),
+            Kind::Tuple => types.args(ty).into_iter().try_for_each(|part| self.without_drop(part)),
+            _ => self.hold_known(Known::Copy, ty),
+        }
+    }
+
     /// The trait of an `impl` with its arguments, and what is in it.
     fn header(&mut self, header: Term, members: Many<Member>) -> Checks<()> {
         let world = self.infer.world;
@@ -605,7 +692,12 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         let args = self.infer.types.args(header);
         let mut normal = args;
         for arg in &mut normal {
-            *arg = self.normal_and_well(*arg)?;
+            let ty = self.normal_and_well(*arg)?;
+            if self.infer.types.has(*arg, ALIAS) && make_rigid(&mut self.infer.types, *arg) != ty {
+                // The `impl` that says what it is may need this one here.
+                return Err(Stop::Unsupported("an associated type in the header of an `impl`"));
+            }
+            *arg = ty;
         }
         self.constants(of, &normal)?;
         for &clause in world.clauses(of) {
@@ -618,6 +710,27 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             }
             let clause = self.infer.clause(clause, &normal)?;
             self.hold(clause)?;
+        }
+        // The supertraits of supertraits as well: an `impl` for one of these may rely on this one here.
+        for &clause in &world.a_trait(of).supers {
+            let clause = self.infer.clause(clause, &normal)?;
+            self.hold(clause)?;
+        }
+        for member in self.outline.any_supers(of).members.iter().filter(|one| one.kind == MemberKind::Type) {
+            let generics = world.generics(member.def);
+            if generics.outer < generics.params.len() {
+                continue;
+            }
+            // What the trait says about its associated types is asked now, and they are there under these clauses only.
+            for clause in self.own_clauses(member.def, of) {
+                let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
+                let about = self.infer.types.instantiate(about, &normal);
+                if self.mentions_type_of(about, header) {
+                    return Err(Stop::Unsupported("an associated type with clauses about itself"));
+                }
+                let clause = self.infer.clause(clause, &normal)?;
+                self.hold(clause)?;
+            }
         }
         let (given, wanted) = (&self.written.members[members], &self.outline.any_supers(of).members);
         let mut is_there = vec![false; wanted.len()];
@@ -633,6 +746,123 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         let has_one = one_of.peek().is_none() || one_of.any(|(_, &is_there)| is_there);
         if !has_one || wanted.iter().zip(&is_there).any(|(one, &is_there)| one.needed == Needed::Yes && !is_there) {
             return Err(Stop::Mismatch("an item of the trait is missing"));
+        }
+        Ok(())
+    }
+
+    /// An `impl` with clauses about its own associated types may need itself, which rustc has an error for.
+    fn asks_for_itself(&self, item: Def, header: Term) -> Checks<()> {
+        let mentions = |clause: &Clause| match *clause {
+            Clause::Trait(of) => self.mentions_type_of(of, header),
+            Clause::Projection(of, to) => self.mentions_type_of(of, header) || self.mentions_type_of(to, header),
+        };
+        if self.infer.world.clauses(item).iter().any(mentions) {
+            return Err(Stop::Unsupported("an `impl` with clauses about its own associated types"));
+        }
+        Ok(())
+    }
+
+    fn mentions_type_of(&self, term: Term, of: Term) -> bool {
+        let view = self.infer.types.view(term);
+        view.flags().has_any(ALIAS)
+            && (Kind::of(&view) == Kind::Alias && self.is_type_of(term, of)
+                || view.args().any(|arg| self.mentions_type_of(arg, of)))
+    }
+
+    /// `Copy` and `Drop` ask for more, as in `rustc_hir_analysis/src/coherence/builtin.rs` and
+    /// `rustc_hir_analysis/src/check/always_applicable.rs`.
+    fn copy_or_drop(&mut self, item: Def, header: &Whole) -> Checks<()> {
+        let world = self.infer.world;
+        let types = &self.infer.types;
+        let of = types.def(header.term);
+        let is_copy = world.is(of, Known::Copy);
+        if !is_copy && !world.is(of, Known::Drop) {
+            return Ok(());
+        }
+        let me = types.arg(header.term, 0);
+        let (adt, args) = (types.def(me), types.args(me));
+        if types.kind(me) != Kind::Adt || !world.loader.is_local(adt) {
+            return Err(Stop::Mismatch("`Copy` or `Drop` for something that is not a type of this crate"));
+        }
+        if !is_copy {
+            return self.drops_all(item, adt, &args, &header.regions);
+        }
+        let drops = world.known(Known::Drop).map(|of| world.impls(of));
+        if drops.is_some_and(|all| types.head(me).is_some_and(|head| all.by_head.contains_key(&head))) {
+            return Err(Stop::Mismatch("`Copy` next to `Drop`"));
+        }
+        for field in world.adt(adt).variants.iter().flat_map(|variant| &variant.fields) {
+            let ty = self.infer.instance(field.ty, &args)?;
+            self.hold_known(Known::Copy, ty)?;
+        }
+        Ok(())
+    }
+
+    /// A `Drop` has to be for every instance of its type, because nobody asks whether it is when a value goes away.
+    fn drops_all(&mut self, item: Def, adt: Def, args: &[Term], regions: &[Region]) -> Checks<()> {
+        const SOME: Stop = Stop::Mismatch("a `Drop` for some instances of a type only");
+        let outline = self.outline;
+        let types = &mut self.infer.types;
+        // The lifetimes by the number of the parameter of the type that they are for.
+        let mut places = vec![None; args.len()];
+        let mut all = regions.iter();
+        for (n, &arg) in args.iter().enumerate() {
+            let is_new = match types.kind(arg) {
+                Kind::Param => !args[..n].contains(&arg),
+                Kind::Erased => {
+                    let region = all.next().copied();
+                    let is_new = matches!(region, Some(Region::Param(_))) && !places.contains(&region);
+                    places[n] = region;
+                    is_new
+                }
+                _ => false,
+            };
+            if !is_new {
+                return Err(SOME);
+            }
+        }
+        let there = |region: &Region| match *region {
+            Region::Param(number) => places[number as usize],
+            region => Some(region),
+        };
+        let (own, theirs) = (outline.clauses(item).ok_or(NO_OUTLINE)?, outline.clauses(adt).ok_or(NO_OUTLINE)?);
+        let mut given = Vec::new();
+        for &clause in self.infer.world.clauses(adt) {
+            let clause = each(clause, |term| types.instantiate(term, args));
+            add_with_supers(&mut given, clause, types, |of| self.infer.world.a_trait(of).supers.iter().copied());
+        }
+        let mut same = |ours: Part, other: Part| {
+            ours.term == types.instantiate(other.term, args)
+                && own.regions(ours).iter().map(|&one| Some(one)).eq(theirs.regions(other).iter().map(there))
+        };
+        let has_none = |part| own.regions(part).is_empty();
+        for fact in &own.list {
+            let is_given = match *fact {
+                Fact::Trait(of) if has_none(of) => given.contains(&Clause::Trait(of.term)),
+                Fact::Projection(of, to) if has_none(of) && has_none(to) => {
+                    given.contains(&Clause::Projection(of.term, to.term))
+                }
+                // The type of a constant is that in the header, which was compared.
+                Fact::ConstType(..) => true,
+                _ => false,
+            };
+            let is_there = is_given
+                || theirs.list.iter().any(|other| match (*fact, *other) {
+                    (Fact::Trait(one), Fact::Trait(other)) => same(one, other),
+                    (Fact::Projection(one, to), Fact::Projection(other, other_to)) => {
+                        same(one, other) && same(to, other_to)
+                    }
+                    (Fact::Outlives(one, region), Fact::Outlives(other, other_region)) => {
+                        same(one, other) && Some(region) == there(&other_region)
+                    }
+                    (Fact::Longer(one, than), Fact::Longer(other, other_than)) => {
+                        Some(one) == there(&other) && Some(than) == there(&other_than)
+                    }
+                    _ => false,
+                });
+            if !is_there {
+                return Err(Stop::Unsupported("a `Drop` with clauses that its type may not have"));
+            }
         }
         Ok(())
     }
@@ -796,6 +1026,19 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 if !is_open {
                     let clause = self.infer.clause(clause, &[])?;
                     self.hold(clause)?;
+                } else if let Clause::Trait(of) = clause
+                    && !types.has(types.arg(of, 0), Flags::PARAM)
+                {
+                    let args = types.args(of);
+                    for &more in &self.infer.world.a_trait(types.def(of)).supers {
+                        let more = each(more, |term| self.infer.types.instantiate(term, &args));
+                        if let Clause::Trait(of) = more
+                            && !self.infer.types.has(of, Flags::PARAM)
+                        {
+                            let more = self.infer.clause(more, &[])?;
+                            self.hold(more)?;
+                        }
+                    }
                 }
             }
         }
@@ -863,6 +1106,12 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             Fact::Projection(of, to) => {
                 self.well(of.term)?;
                 self.well(to.term)
+            }
+            Fact::WellFormed(of)
+                if self.infer.types.kind(of.term) == Kind::Adt
+                    && world.loader.is_local(self.infer.types.def(of.term)) =>
+            {
+                Err(Stop::Unsupported("a clause that a type of this crate is well formed"))
             }
             Fact::Outlives(of, _) | Fact::WellFormed(of) => self.well(of.term),
             Fact::Longer(..) | Fact::ConstType(..) => Ok(()),

@@ -252,6 +252,7 @@ pub enum ItemKind {
         sort: AdtSort,
         fields: Many<TyId>,
         is_packed: bool,
+        is_transparent: bool,
         /// The type of its discriminant.
         discriminant: Term,
     },

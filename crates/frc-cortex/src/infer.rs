@@ -79,6 +79,9 @@ pub(crate) struct Infer<'w, 's, L> {
     pub projections: [HashMap<Term, Kept<Term>, Fast>; 2],
     /// Whether this body has clauses that mention no parameter.
     pub is_special: bool,
+    /// Whether "no" has to be right for all crates that there may be, and variables stand for every type. Such answers must
+    /// not be mixed with others, so this never changes.
+    pub in_coherence: bool,
     /// Goals and associated types without variables that are being answered, for cycles.
     pub active: Vec<Term>,
     /// The first active goal that an answer since then has relied on.
@@ -97,6 +100,8 @@ pub(crate) struct Infer<'w, 's, L> {
     pub unequal: Option<[Term; 2]>,
     /// How many choices between implementations are open around the current one.
     pub choices: u32,
+    /// What closures hold, for whoever asks after the types of the body are found.
+    pub captures: HashMap<Def, Vec<Term>, Fast>,
 }
 
 impl<'w, 's, L: Loader> Infer<'w, 's, L> {
@@ -114,6 +119,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             answers: Default::default(),
             projections: Default::default(),
             is_special: false,
+            in_coherence: false,
             active: Vec::new(),
             relied_on: usize::MAX,
             deepest: 0,
@@ -123,6 +129,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             refused: Vec::new(),
             unequal: None,
             choices: 0,
+            captures: HashMap::default(),
         }
     }
 
@@ -235,6 +242,9 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             _ => {}
         }
         if kind != other_kind || view.data() != other.data() || view.len() != other.len() || view.is_empty() {
+            if self.in_coherence && (kind == Kind::Opaque || other_kind == Kind::Opaque) {
+                return Err(Stop::Unsupported("a hidden type that may be equal to another type"));
+            }
             self.unequal = Some([a, b]);
             return Err(Stop::Mismatch("types differ"));
         }
@@ -325,6 +335,11 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.dirty = true;
     }
 
+    /// Whether a goal is still open.
+    pub fn waits(&self) -> bool {
+        !self.goals.is_empty()
+    }
+
     /// Notes that the clauses of an item have to hold for these arguments.
     pub fn register_clauses(&mut self, clauses: &[Clause], args: &[Term]) -> Checks<()> {
         for &clause in clauses {
@@ -374,6 +389,8 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
 
     /// Goes through the goals until none of them makes progress.
     pub fn select(&mut self) -> Checks<()> {
+        // An `impl` next to all others needs few, unless its clauses lead back to themselves.
+        let limit = if self.in_coherence { 10_000 } else { 200_000 };
         while self.dirty {
             self.dirty = false;
             let mut goals = std::mem::take(&mut self.goals);
@@ -382,7 +399,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
                 let mut pending = goals[n];
                 if !self.is_stalled(&pending) {
                     self.steps += 1;
-                    if self.steps > 200_000 {
+                    if self.steps > limit {
                         self.deepest = usize::MAX;
                         return Err(Stop::Unsupported("too many goals"));
                     }
@@ -531,6 +548,26 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
     pub fn instance(&mut self, term: Term, args: &[Term]) -> Checks<Term> {
         let term = self.types.instantiate(term, args);
         self.normalize(term)
+    }
+
+    /// A type without variables, with every associated type replaced by what it is.
+    pub fn normal(&mut self, ty: Term) -> Checks<Term> {
+        if !self.types.has(ty, ALIAS) {
+            return Ok(ty);
+        }
+        let ty = self.normalize(ty)?;
+        if !self.types.has(ty, Flags::INFER) {
+            return Ok(ty);
+        }
+        self.select()?;
+        let ty = self.resolve(ty);
+        if self.types.has(ty, Flags::INFER) { Err(Stop::Unknown("an associated type stays open")) } else { Ok(ty) }
+    }
+
+    /// After an error, for whoever goes on with another question about the same body.
+    pub fn forget_goals(&mut self) {
+        self.goals.clear();
+        self.dirty = false;
     }
 
     /// Replaces associated types by what they are.

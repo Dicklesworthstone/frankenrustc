@@ -65,6 +65,7 @@ mod goals;
 mod items;
 mod lower;
 mod names;
+mod nature;
 mod outline;
 mod plans;
 mod structure;

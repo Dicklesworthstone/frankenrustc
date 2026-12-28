@@ -28,6 +28,18 @@ crates/frc-cortex/src/coerce.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     Which coercions are tried, and in which order. Works on our own types, without messages.
 
+crates/frc-cortex/src/coherence.rs
+    from compiler/rustc_hir_analysis/src/coherence/inherent_impls.rs
+    from compiler/rustc_hir_analysis/src/coherence/inherent_impls_overlap.rs
+    from compiler/rustc_hir_analysis/src/coherence/mod.rs
+    from compiler/rustc_hir_analysis/src/coherence/orphan.rs
+    from compiler/rustc_hir_analysis/src/coherence/unsafety.rs
+    from compiler/rustc_next_trait_solver/src/coherence.rs
+    from compiler/rustc_trait_selection/src/traits/coherence.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which `impl`s a crate may have, and which of them overlap. The same rules on our own types and
+    solver. `impl`s that differ in lifetimes only are left to rustc.
+
 crates/frc-cortex/src/collect.rs
     from compiler/rustc_hir_analysis/src/collect.rs
     from compiler/rustc_hir_analysis/src/collect/clauses_of.rs
@@ -50,6 +62,15 @@ crates/frc-cortex/src/method.rs
     In which order candidates for a method are tried, and what happens to the receiver. Works on our
     own tables of members, without messages.
 
+crates/frc-cortex/src/nature.rs
+    from compiler/rustc_middle/src/ty/inhabitedness/inhabited_predicate.rs
+    from compiler/rustc_middle/src/ty/inhabitedness/mod.rs
+    from compiler/rustc_middle/src/ty/util.rs
+    from compiler/rustc_ty_utils/src/needs_drop.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Whether something happens when a value goes away, and whether there can be one. The same rules,
+    but what a definition says about all its instances is found once, and coroutines always need it.
+
 crates/frc-cortex/src/pattern.rs
     from compiler/rustc_hir_typeck/src/pat.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
@@ -64,9 +85,11 @@ crates/frc-cortex/src/solve.rs
     the answer yes, and goals are interned terms without regions.
 
 crates/frc-cortex/src/wellformed.rs
+    from compiler/rustc_hir_analysis/src/check/always_applicable.rs
     from compiler/rustc_hir_analysis/src/check/check.rs
     from compiler/rustc_hir_analysis/src/check/compare_impl_item.rs
     from compiler/rustc_hir_analysis/src/check/wfcheck.rs
+    from compiler/rustc_hir_analysis/src/coherence/builtin.rs
     from compiler/rustc_hir_analysis/src/impl_wf_check.rs
     from compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs
     from compiler/rustc_trait_selection/src/traits/wf.rs

@@ -261,6 +261,8 @@ impl<A: Abroad> Outline<A> {
 /// Why something has no answer here.
 pub type Collects<T> = Result<T, &'static str>;
 
+const AMBIGUOUS: &str = "an associated type that several bounds have";
+
 /// A parameter without a number in the generics of its item.
 const LATE: u32 = u32::MAX;
 
@@ -1245,6 +1247,19 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
 
     /// The arguments of `of` are the last ones. Leaves only those of the trait that has the type.
     fn found(&mut self, of: Def, base: usize, start: u32, name: Name) -> Collects<Def> {
+        let facts = self.supers(of)?;
+        let above = facts.clauses.list.iter().filter_map(|fact| match *fact {
+            Fact::Trait(part) => Some(self.types.def(part.term)),
+            _ => None,
+        });
+        // The same trait with other arguments has another type.
+        let mut count = usize::from(facts.named(name).is_some());
+        for def in above.collect::<Vec<_>>() {
+            count += usize::from(self.supers(def)?.named(name).is_some());
+        }
+        if count > 1 {
+            return Err(AMBIGUOUS);
+        }
         if let Some(item) = self.supers(of)?.named(name) {
             return Ok(item);
         }
@@ -1260,6 +1275,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let start = self.now.at();
         let inner = self.item;
         let itself = self.param(param)?;
+        let mut known = None;
         // The item around it comes first.
         for id in written.item(inner).parent.into_iter().chain([inner]) {
             let item = written.item(id);
@@ -1269,7 +1285,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             {
                 if let Some(found) = types_of(&written.members[members]).find(|one| one.name == name) {
                     self.identity(id)?;
-                    return Ok(found.def);
+                    known = Some(found.def);
                 }
                 supers = bounds;
             }
@@ -1277,14 +1293,27 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             let all: Vec<_> = [supers].into_iter().chain(wheres.map(|one| one.bounds)).collect();
             for &bound in all.into_iter().flat_map(|bounds| &written.bounds[bounds]) {
                 let Bound::Trait(def, args) = bound else { continue };
-                if self.defines(def, name)? {
-                    self.now.push(itself, start);
-                    self.own_args(def, args, base)?;
-                    return self.found(def, base, start, name);
+                if !self.defines(def, name)? {
+                    continue;
                 }
+                let (top, middle) = (self.now.args.len(), self.now.at());
+                self.now.push(itself, middle);
+                self.own_args(def, args, top)?;
+                let item = self.found(def, top, middle, name)?;
+                if let Some(known) = known {
+                    // Several bounds may lead to it, if it is the same one.
+                    let (args, regions) = (&self.now.args, &self.now.regions);
+                    let (start, split) = (start as usize, middle as usize);
+                    if known != item || args[base..top] != args[top..] || regions[start..split] != regions[split..] {
+                        return Err(AMBIGUOUS);
+                    }
+                    let (end, last) = (self.now.args.len(), self.now.at());
+                    self.now.settle(top..end, middle, last);
+                }
+                known = Some(item);
             }
         }
-        Err("no bound has this associated type")
+        known.ok_or("no bound has this associated type")
     }
 
     fn dynamic(&mut self, bounds: Many<Bound>, lifetime: Lifetime, object: Option<Region>) -> Collects<Term> {

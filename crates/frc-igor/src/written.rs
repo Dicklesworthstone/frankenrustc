@@ -13,11 +13,15 @@ use frc_cortex::written::{
 };
 use rustc_abi::ExternAbi;
 use rustc_ast::{LitKind, TraitObjectSyntax};
-use rustc_hir::def::{DefKind, Res};
+use rustc_attr_ir::{ReprAttr, find_attr};
+use rustc_hir::def::{CtorKind, DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, PrimTy, QPath};
+use rustc_middle::mir::interpret::ErrorHandled;
+use rustc_middle::ty::trait_def::TraitSpecializationKind;
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, TyCtxt};
+use rustc_span::{Span, sym};
 
 use crate::facts::{Aliases, Items, sort};
 
@@ -109,6 +113,39 @@ pub fn members(items: &Items<'_, '_>, of: DefId) -> Vec<Member> {
     all.map(member).collect()
 }
 
+/// Whether something is wrong in the body of a constant. That is a matter of bodies, and rustc still rejects the item that
+/// has it.
+pub fn has_wrong_value(tcx: TyCtxt<'_>, constant: LocalDefId) -> bool {
+    tcx.typeck(constant).tainted_by_errors.is_some()
+        || !matches!(tcx.def_kind(constant), DefKind::Static { .. })
+            && matches!(tcx.const_eval_poly(constant.to_def_id()), Err(ErrorHandled::Reported(..)))
+}
+
+/// Whether the hints for the layout of a type, or its discriminants, need rules that Cortex does not have.
+fn has_strange_layout(tcx: TyCtxt<'_>, adt: LocalDefId) -> bool {
+    let adt = tcx.adt_def(adt);
+    let repr = adt.repr();
+    let is_packed = |hint: &&(ReprAttr, Span)| matches!(hint.0, ReprAttr::ReprPacked(_));
+    let packed = find_attr!(tcx, adt.did(), Repr { reprs, .. } => reprs.iter().filter(is_packed).count());
+    if packed.unwrap_or(0) > usize::from(repr.align.is_none()) {
+        return true;
+    }
+    if !adt.is_enum() || repr.int.is_some() && !adt.variants().is_empty() {
+        return false;
+    }
+    let is_said = |variant: &ty::VariantDef| matches!(variant.discr, ty::VariantDiscr::Explicit(_));
+    let has_fields = |variant: &ty::VariantDef| variant.ctor_kind() != Some(CtorKind::Const);
+    repr.int.is_some() || adt.variants().iter().any(is_said) && adt.variants().iter().any(has_fields)
+}
+
+/// Some traits may be implemented only by code that `core` itself makes, such as `derive`.
+fn may_implement(tcx: TyCtxt<'_>, of: DefId, item: LocalDefId) -> bool {
+    let span = tcx.def_span(item);
+    tcx.trait_def(of).specialization_kind != TraitSpecializationKind::AlwaysApplicable
+        || span.allows_unstable(sym::specialization)
+        || span.allows_unstable(sym::min_specialization)
+}
+
 impl<'tcx> Reader<'_, 'tcx, '_> {
     fn free(&mut self, item: &'tcx hir::Item<'tcx>) {
         let def = item.owner_id.def_id;
@@ -152,6 +189,9 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                     is_unsafe = header.safety.is_unsafe();
                     let path = header.trait_ref.path;
                     let found = path.res.opt_def_id().ok_or("an `impl` for something else");
+                    if header.trait_ref.trait_def_id().is_some_and(|of| !may_implement(this.tcx, of, def)) {
+                        ty = this.written.add_type(Ty::Other("a trait that only `derive` may implement"));
+                    }
                     match found.and_then(|of| Ok((this.items.def(of), this.last_args(path, of)?))) {
                         Ok(found) => of_trait = Some(found),
                         Err(why) => ty = this.written.add_type(Ty::Other(why)),
@@ -177,8 +217,12 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
         let discriminant = if sort == AdtSort::Enum { repr.discr_type().to_ty(self.tcx) } else { self.tcx.types.u8 };
         let discriminant = self.items.ty(discriminant, Aliases::Open);
         self.add(def, None, generics, |this| {
-            let fields: Vec<_> = fields.into_iter().map(|field| this.ty(field.ty)).collect();
-            ItemKind::Adt { sort, fields: this.written.lists.add(fields), is_packed: repr.packed(), discriminant }
+            let mut fields: Vec<_> = fields.into_iter().map(|field| this.ty(field.ty)).collect();
+            if has_strange_layout(this.tcx, def) {
+                fields.push(this.written.add_type(Ty::Other("hints for a layout that may exclude each other")));
+            }
+            let (is_packed, is_transparent) = (repr.packed(), repr.transparent());
+            ItemKind::Adt { sort, fields: this.written.lists.add(fields), is_packed, is_transparent, discriminant }
         });
     }
 
@@ -532,6 +576,9 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             }
             hir::ConstArgKind::Literal { lit: LitKind::Bool(value), .. } => {
                 Const::Value(self.items.constant(ty::Const::from_bool(tcx, value)))
+            }
+            hir::ConstArgKind::Anon(of) if has_wrong_value(tcx, of.def_id) => {
+                Const::Other("a constant with an error in it")
             }
             hir::ConstArgKind::Anon(of) => {
                 let kind = ty::AliasConstKind::Anon { def_id: of.def_id.to_def_id() };

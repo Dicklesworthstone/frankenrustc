@@ -95,3 +95,113 @@ impl Shape for Circle {
     // E0049: without the parameter.
     fn name(&self, _: u8) {}
 }
+
+// E0119: every type that is `Clone` has it already.
+pub trait Marked {}
+impl<T: Clone> Marked for T {}
+impl Marked for Square2 {}
+#[derive(Clone)]
+pub struct Square2;
+
+// E0119: `String` may become `Copy` some day.
+pub trait Later {}
+impl<T: Copy> Later for T {}
+impl Later for String {}
+
+// E0117: neither the trait nor the type is from here.
+impl std::fmt::Display for Vec<u8> {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+// E0210: a parameter comes before the type of this crate.
+impl<T> PartialEq<Circle> for Box<T> {
+    fn eq(&self, _: &Circle) -> bool {
+        false
+    }
+}
+
+// E0204: a field that is not `Copy`.
+#[derive(Clone)]
+pub struct Named(pub String);
+impl Copy for Named {}
+
+// E0184: `Copy` next to `Drop`.
+#[derive(Clone, Copy)]
+pub struct Closed;
+impl Drop for Closed {
+    fn drop(&mut self) {}
+}
+
+// E0366: only for one type.
+pub struct Some1<T>(pub T);
+impl Drop for Some1<u8> {
+    fn drop(&mut self) {}
+}
+
+// E0367: only for types that are `Copy`.
+pub struct Some2<T>(pub T);
+impl<T: Copy> Drop for Some2<T> {
+    fn drop(&mut self) {}
+}
+
+// E0200: without `unsafe`.
+pub struct Shared(pub *const u8);
+impl Send for Shared {}
+
+// E0199: with `unsafe`.
+pub trait Safe {}
+unsafe impl Safe for Shared {}
+
+// E0371: the type has the trait already.
+pub trait Below {}
+pub trait Above: Below {}
+impl Below for dyn Above {}
+
+// E0116: a type of another crate.
+impl Vec<u8> {
+    pub fn first_byte(&self) {}
+}
+
+// E0592: the same name for the same types.
+pub struct Pair<A, B>(pub A, pub B);
+impl<A> Pair<A, u8> {
+    pub fn swap(&self) {}
+}
+impl<B> Pair<u8, B> {
+    pub fn swap(&self) {}
+}
+
+// E0740: a field of a union that has to be dropped.
+pub union Either {
+    pub left: u8,
+    pub right: String,
+}
+
+// E0091: a parameter without a use.
+pub type Unused<T> = u8;
+
+// E0191: what are the items?
+pub type Items = dyn Iterator;
+
+// E0221: both traits have such a type.
+pub trait One {
+    type Same;
+}
+pub trait Two {
+    type Same;
+}
+pub fn both<T: One + Two>(_: T::Same) {}
+
+// E0038: `&Rc<Self>` does not become `&Rc<dyn Held>`.
+pub trait Held {
+    fn held(self: &std::rc::Rc<Self>);
+}
+pub fn hold(_: &dyn Held) {}
+
+// E0277: every type is `Whole2`, and with that `Partial2`, but not `Copy`.
+pub trait Partial2: Copy {}
+pub trait Whole2: Partial2 {}
+impl<T> Partial2 for T where T: Whole2 {}
+impl<T> Whole2 for T {}

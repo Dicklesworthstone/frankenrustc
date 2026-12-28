@@ -8,15 +8,17 @@
 //! [`check::Checker`] takes a body as a [`tree::Body`], in which names are resolved, and asks [`facts::World`] for
 //! everything it has to know about items. It reports no errors to users yet, and does not look at lifetimes, at what a
 //! closure captures, or at whether a type is well formed. Spike K7 measures what it costs and compares its types with
-//! those of rustc (plan §26.3).
+//! those of rustc (plan §26.3). [`nature::Nature`] then says about these types what building the body asks.
 
 pub mod check;
 mod coerce;
+mod coherence;
 pub mod collect;
 pub mod facts;
 pub mod home;
 pub mod infer;
 mod method;
+pub mod nature;
 mod pattern;
 mod solve;
 pub mod tree;

@@ -57,6 +57,29 @@ fn number(index: usize) -> u32 {
     u32::try_from(index).expect("fewer than four billion items")
 }
 
+/// Whether rustc has more to say about implementations of a trait than about those of others, except for `Copy` and `Drop`.
+fn has_rules(tcx: TyCtxt<'_>, of: DefId) -> bool {
+    const RULES: [LangItem; 11] = [
+        LangItem::AsyncDrop,
+        LangItem::CoercePointeeValidated,
+        LangItem::CoerceShared,
+        LangItem::CoerceUnsized,
+        LangItem::ConstParamTy,
+        LangItem::DispatchFromDyn,
+        LangItem::Fn,
+        LangItem::FnMut,
+        LangItem::FnOnce,
+        LangItem::Freeze,
+        LangItem::Reborrow,
+    ];
+    let facts = tcx.trait_def(of);
+    facts.deny_explicit_impl
+        // Nothing that an implementation has may depend on which one it is.
+        || facts.is_marker && !tcx.associated_item_def_ids(of).is_empty()
+        || matches!(facts.impl_restriction, ty::RestrictionKind::Restricted(..))
+        || tcx.as_lang_item(of).is_some_and(|one| RULES.contains(&one))
+}
+
 pub fn known(tcx: TyCtxt<'_>, one: Known) -> Option<DefId> {
     let item = |item| tcx.lang_items().get(item);
     // The only associated type of an operator's trait.
@@ -132,6 +155,7 @@ pub fn known(tcx: TyCtxt<'_>, one: Known) -> Option<DefId> {
         Known::FutureOutput => item(LangItem::FutureOutput),
         Known::DynMetadata => item(LangItem::DynMetadata),
         Known::LegacyReceiver => item(LangItem::LegacyReceiver),
+        Known::ManuallyDrop => item(LangItem::ManuallyDrop),
     }
 }
 
@@ -503,8 +527,11 @@ impl Loader for Items<'_, '_> {
                 .map(|of| Variant { fields: of.fields.iter().map(field).collect() })
                 .collect(),
             is_enum: adt.is_enum(),
+            is_union: adt.is_union(),
+            may_grow: adt.variant_list_has_applicable_non_exhaustive(),
             is_box: adt.is_box(),
             is_phantom: adt.is_phantom_data(),
+            is_fundamental: adt.is_fundamental(),
             discriminant: self.ty(itself.discriminant_ty(tcx), Aliases::Open),
             sized_if: constraint.map(|ty| self.ty(ty.instantiate_identity().skip_norm_wip(), Aliases::Open)),
         }
@@ -521,6 +548,9 @@ impl Loader for Items<'_, '_> {
             known: Known::ALL.iter().copied().find(|&one| known(tcx, one) == Some(of)),
             is_auto: tcx.trait_is_auto(of),
             is_alias: tcx.trait_is_alias(of),
+            is_marker: tcx.trait_def(of).is_marker,
+            is_fundamental: tcx.trait_def(of).is_fundamental,
+            has_rules: has_rules(tcx, of),
         }
     }
 
@@ -653,5 +683,9 @@ impl Loader for Items<'_, '_> {
 
     fn shape(&self, dynamic: u32) -> DynShape {
         self.numbers.borrow().shapes[dynamic as usize].clone()
+    }
+
+    fn is_local(&self, item: Def) -> bool {
+        matches!(self.numbers.borrow().items[item.0 as usize], Item::Def(def) if def.is_local())
     }
 }

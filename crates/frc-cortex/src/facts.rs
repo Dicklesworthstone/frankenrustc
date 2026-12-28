@@ -32,6 +32,8 @@ pub trait Loader {
     /// What an associated or opaque type is declared to be, about the type with the generic parameters of the item.
     fn bounds(&self, item: Def) -> Vec<Clause>;
     fn shape(&self, dynamic: u32) -> DynShape;
+    /// Whether an item belongs to the crate that is checked. For a wrong "no", more is left to rustc.
+    fn is_local(&self, item: Def) -> bool;
 }
 
 /// The number of a pair: a name, and the traits that are in scope where it is used.
@@ -77,8 +79,13 @@ pub struct Signature {
 pub struct Adt {
     pub variants: Vec<Variant>,
     pub is_enum: bool,
+    pub is_union: bool,
+    /// Another crate may add variants to it.
+    pub may_grow: bool,
     pub is_box: bool,
     pub is_phantom: bool,
+    /// In questions about which crate may implement something, its arguments count and not the type itself.
+    pub is_fundamental: bool,
     /// The type that decides whether the ADT is `Sized`, if not every instance is.
     pub sized_if: Option<Term>,
     /// The type of its discriminant.
@@ -108,6 +115,12 @@ pub struct Trait {
     pub is_auto: bool,
     /// It holds if its clauses do, and has no implementations.
     pub is_alias: bool,
+    /// It has several implementations for some types.
+    pub is_marker: bool,
+    /// Its crate promises not to add implementations that others could notice.
+    pub is_fundamental: bool,
+    /// Who may implement it, or how, follows rules that Cortex does not have.
+    pub has_rules: bool,
 }
 
 /// Something in an impl or a trait that a path or a method call may name.
@@ -201,7 +214,7 @@ known! {
     Index, IndexOutput, IndexMut, Add, Sub, Mul, Div, Rem, BitXor, BitAnd, BitOr, Shl, Shr, AddOutput, SubOutput,
     MulOutput, DivOutput, RemOutput, BitXorOutput, BitAndOutput, BitOrOutput, ShlOutput, ShrOutput, AddAssign, SubAssign,
     MulAssign, DivAssign, RemAssign, BitXorAssign, BitAndAssign, BitOrAssign, ShlAssign, ShrAssign, PartialEq, PartialOrd,
-    Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata, LegacyReceiver,
+    Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata, LegacyReceiver, ManuallyDrop,
 }
 
 /// Hashes small keys that nobody chose to collide.

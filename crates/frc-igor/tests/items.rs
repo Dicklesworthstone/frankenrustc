@@ -69,12 +69,16 @@ fn a_wrong_type_and_a_wrong_lifetime_are_noticed() {
 #[test]
 fn what_rustc_rejects_is_not_accepted() {
     let run = run("wrong", "wrong", &[]);
-    let codes = ["E0038", "E0046", "E0049", "E0053", "E0186", "E0191", "E0207", "E0276", "E0277", "E0307", "E0326"];
-    for code in codes {
+    let of_types = ["E0038", "E0091", "E0191", "E0207", "E0221", "E0277", "E0307", "E0740"];
+    let of_members = ["E0046", "E0049", "E0053", "E0186", "E0276", "E0326"];
+    let of_impls = ["E0116", "E0117", "E0119", "E0184", "E0199", "E0200", "E0204", "E0210", "E0366", "E0367", "E0371"];
+    for code in of_types.iter().chain(&of_members).chain(&of_impls).chain(&["E0592"]) {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
     // One for each comment in the program.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 17 + 1, "{}", run.messages);
-    assert!(run.checks.others.is_empty(), "{:#?}", run.checks.others);
-    assert_eq!(run.checks.equal, run.checks.items);
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 36 + 1, "{}", run.messages);
+    // E0221: the signature of this one is not even made.
+    let [other] = &run.checks.others[..] else { panic!("{:#?}", run.checks.others) };
+    assert!(other.contains("both at ") && other.contains("left out: an associated type that several bounds have"));
+    assert_eq!(run.checks.equal, run.checks.items - 1);
 }

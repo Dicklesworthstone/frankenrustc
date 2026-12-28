@@ -458,3 +458,80 @@ pub fn boxed(text: String) -> Pin<Box<dyn Future<Output = usize> + Send>> {
         n as usize + text.len()
     })
 }
+
+// What happens to values: whether something happens when they go away, whether they are copied, and whether they can exist.
+
+pub union Bits {
+    pub whole: u32,
+    pub kept: std::mem::ManuallyDrop<String>,
+}
+
+pub enum Nothing {}
+
+mod hidden {
+    pub struct Locked {
+        inside: super::Nothing,
+    }
+
+    pub fn opened(locked: Result<u8, Locked>) -> u8 {
+        let Ok(value) = locked;
+        value
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Tagged<T, const N: usize>(pub [T; N], pub std::marker::PhantomData<String>);
+
+pub struct Ends<'a>(pub &'a mut u32);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        *self.0 += 1;
+    }
+}
+
+pub struct Around<T: Store>(pub T::Stored, pub Option<Box<Around<T>>>);
+
+pub fn outside(locked: Result<u8, hidden::Locked>) -> u8 {
+    match locked {
+        Ok(value) => value,
+        Err(_) => hidden::opened(Ok(1)),
+    }
+}
+
+pub fn natures<T: Copy, U, S: Store<Stored: Copy>, const N: usize>(
+    one: T,
+    two: U,
+    bits: Bits,
+    mut count: u32,
+) -> usize {
+    let copied = [Tagged([one; 2], std::marker::PhantomData); 2];
+    let none: [String; 0] = [];
+    let some = Tagged([two], std::marker::PhantomData);
+    let many: [Option<U>; N] = std::array::from_fn(|_| None);
+    let shown = |n: u32| n + count;
+    let twice = (shown, shown);
+    let seen = twice.0(1) + twice.1(2);
+    let mut counted = || count += 1;
+    counted();
+    let taken = move || some;
+    let first = taken();
+    let ends = (Ends(&mut count), 1_u8);
+    let around: Option<Around<u32>> = None;
+    let stored: Option<(S::Stored, S)> = None;
+    let whole = unsafe { bits.whole };
+    let never: Result<u8, Nothing> = Ok(1);
+    let Ok(value) = never;
+    drop((first, ends, around, stored));
+    copied.len() + none.len() + many.len() + (whole + seen) as usize + usize::from(value)
+}
+
+pub fn unnamed(text: String) -> (impl Fn() -> usize + Clone, impl Copy) {
+    (move || text.len(), 1)
+}
+
+pub fn named() -> usize {
+    let (length, one) = unnamed("text".into());
+    let again = (length.clone(), one, one);
+    again.0() + length()
+}

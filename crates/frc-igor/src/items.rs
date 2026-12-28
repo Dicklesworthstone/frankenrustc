@@ -175,15 +175,28 @@ fn spend(
     let mut rows = [Row::default(); Sort::ALL.len()];
     let mut coherence = Row::default();
     let traits = tcx.all_local_trait_impls(());
+    let drops = tcx.lang_items().drop_trait().and_then(|of| traits.get(&of)).map_or(&[][..], |all| all);
+    // rustc looks at a `Drop` when it checks its type, and says there what is wrong with it.
+    let is_drop = |item: LocalDefId| {
+        let adt = tcx.type_of(item).skip_binder().ty_adt_def();
+        adt.is_some_and(|adt| tcx.adt_destructor(adt.did()).is_some())
+    };
     let overlap = || {
         for &of in traits.keys() {
             let _ = tcx.ensure_result().coherent_trait(of);
         }
-        let _ = tcx.ensure_result().crate_inherent_impls_validity_check(());
-        let _ = tcx.ensure_result().crate_inherent_impls_overlap_check(());
+        drops.iter().for_each(|&item| _ = is_drop(item));
+        let result = tcx.ensure_result().crate_inherent_impls_validity_check(());
+        result.and(tcx.ensure_result().crate_inherent_impls_overlap_check(()))
     };
     coherence.items = traits.len() as u64;
-    add(&mut coherence.times[0], clock::measure(overlap).1);
+    let (inherent, time) = clock::measure(overlap);
+    add(&mut coherence.times[0], time);
+    rejected.extend(drops.iter().filter(|&&item| !is_drop(item)));
+    if inherent.is_err() {
+        // It does not say which ones.
+        rejected.extend(all.iter().filter(|&&item| matches!(tcx.def_kind(item), DefKind::Impl { of_trait: false })));
+    }
     for &item in all {
         let row = &mut rows[Sort::of(tcx, item) as usize];
         row.items += 1;

@@ -1582,6 +1582,20 @@ fn a_wrong_type_of_cortex_is_noticed() {
     assert!(found, "{left_out:#?}");
 }
 
+/// Cortex also says about each type whether something happens when a value goes away, whether it is copied and whether
+/// there can be one. If it does not hear of `T: Copy`, that is noticed.
+#[test]
+fn a_wrong_answer_about_a_type_is_noticed() {
+    let mut igor = igor_program();
+    igor.env("FRC_IGOR_WRONG_TYPES", "nature");
+    let (all, same, left_out) = types("types", "nature", igor);
+    assert_eq!(same, all, "{left_out:#?}");
+    for question in ["needs drop", "is copied"] {
+        let named = |line: &String| line.contains(&format!("\t{question}: another answer\tT in natures: "));
+        assert!(left_out.iter().any(named), "{left_out:#?}");
+    }
+}
+
 /// The bodies are checked in reverse order as well, and get the same types. If only that run is wrong, it is noticed.
 #[test]
 fn another_order_is_compared() {

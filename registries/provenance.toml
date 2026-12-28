@@ -115,6 +115,13 @@ paths = ["compiler/rustc_hir_typeck/src/coercion.rs"]
 changes = "Which coercions are tried, and in which order. Works on our own types, without messages."
 
 [[port]]
+file = "crates/frc-cortex/src/coherence.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/coherence/inherent_impls.rs", "compiler/rustc_hir_analysis/src/coherence/inherent_impls_overlap.rs", "compiler/rustc_hir_analysis/src/coherence/mod.rs", "compiler/rustc_hir_analysis/src/coherence/orphan.rs", "compiler/rustc_hir_analysis/src/coherence/unsafety.rs", "compiler/rustc_next_trait_solver/src/coherence.rs", "compiler/rustc_trait_selection/src/traits/coherence.rs"]
+changes = "Which `impl`s a crate may have, and which of them overlap. The same rules on our own types and solver. `impl`s that differ in lifetimes only are left to rustc."
+
+[[port]]
 file = "crates/frc-cortex/src/collect.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -136,6 +143,13 @@ paths = ["compiler/rustc_hir_typeck/src/method/confirm.rs", "compiler/rustc_hir_
 changes = "In which order candidates for a method are tried, and what happens to the receiver. Works on our own tables of members, without messages."
 
 [[port]]
+file = "crates/frc-cortex/src/nature.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_middle/src/ty/inhabitedness/inhabited_predicate.rs", "compiler/rustc_middle/src/ty/inhabitedness/mod.rs", "compiler/rustc_middle/src/ty/util.rs", "compiler/rustc_ty_utils/src/needs_drop.rs"]
+changes = "Whether something happens when a value goes away, and whether there can be one. The same rules, but what a definition says about all its instances is found once, and coroutines always need it."
+
+[[port]]
 file = "crates/frc-cortex/src/pattern.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -153,7 +167,7 @@ changes = "When a cycle of goals holds, and the cache for goals inside open cycl
 file = "crates/frc-cortex/src/wellformed.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_hir_analysis/src/check/check.rs", "compiler/rustc_hir_analysis/src/check/compare_impl_item.rs", "compiler/rustc_hir_analysis/src/check/wfcheck.rs", "compiler/rustc_hir_analysis/src/impl_wf_check.rs", "compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs", "compiler/rustc_trait_selection/src/traits/wf.rs"]
+paths = ["compiler/rustc_hir_analysis/src/check/always_applicable.rs", "compiler/rustc_hir_analysis/src/check/check.rs", "compiler/rustc_hir_analysis/src/check/compare_impl_item.rs", "compiler/rustc_hir_analysis/src/check/wfcheck.rs", "compiler/rustc_hir_analysis/src/coherence/builtin.rs", "compiler/rustc_hir_analysis/src/impl_wf_check.rs", "compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs", "compiler/rustc_trait_selection/src/traits/wf.rs"]
 changes = "What has to hold for an item, and what an item of an `impl` may differ in from the trait's. Works on our own types and solver, without lifetimes and messages, and leaves to rustc what it does not decide."
 
 [[port]]

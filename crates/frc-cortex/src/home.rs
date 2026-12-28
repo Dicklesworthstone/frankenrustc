@@ -109,8 +109,12 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
         Adt {
             variants: vec![Variant { fields: fields.collect() }],
             is_enum: sort == AdtSort::Enum,
+            is_union: sort == AdtSort::Union,
+            may_grow: false,
             is_box: false,
             is_phantom: false,
+            // As for `has_rules` below, whoever wants that needs a feature that is left to rustc.
+            is_fundamental: false,
             sized_if: last.and_then(|last| self.sized_if(adt, last.term)),
             discriminant,
         }
@@ -128,6 +132,9 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
             known: None,
             is_auto: facts.is_auto,
             is_alias: false,
+            is_marker: false,
+            is_fundamental: false,
+            has_rules: false,
         }
     }
 
@@ -188,6 +195,10 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
 
     fn shape(&self, dynamic: u32) -> DynShape {
         self.outline.abroad.shape(dynamic)
+    }
+
+    fn is_local(&self, item: Def) -> bool {
+        self.written.find(item).is_some()
     }
 }
 

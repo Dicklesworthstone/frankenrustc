@@ -151,7 +151,7 @@ impl<L: Loader> Infer<'_, '_, L> {
 
     /// Which cache is right for a term: what mentions no parameter means the same in all bodies, unless a clause of this
     /// body does not either, as in `where u32: Trait`.
-    fn cache(&self, term: Term) -> usize {
+    pub(crate) fn cache(&self, term: Term) -> usize {
         usize::from(self.is_special || self.types.has(term, Flags::PARAM))
     }
 
@@ -278,6 +278,9 @@ impl<L: Loader> Infer<'_, '_, L> {
         let facts = world.a_trait(of);
         let me = self.types.arg(goal, 0);
         let kind = self.types.kind(me);
+        if self.in_coherence && (kind == Kind::Opaque || !self.is_knowable(goal)) {
+            return Ok(Answer::Maybe);
+        }
         // Clauses come before the structure of a type: `where (A, B): Clone` holds whatever `A` is.
         if kind == Kind::Tuple
             && let Some(answer) = self.by_clauses(self.environment, None, goal)?
@@ -322,12 +325,18 @@ impl<L: Loader> Infer<'_, '_, L> {
                     return Ok(Answer::Yes);
                 }
                 if let Some(principal) = shape.principal {
-                    let args = self.principal_args(me, shape.args);
-                    if principal == of {
-                        let itself = self.types.make(Kind::Trait, of.0, &args);
-                        return Ok(self.equal(itself, goal));
+                    if self.in_coherence && self.types.has(goal, Flags::INFER) {
+                        // The type itself and an `impl` for it may have different answers.
+                        return Ok(Answer::Maybe);
                     }
-                    if let Some(answer) = self.by_clauses(&world.a_trait(principal).supers, Some(&args), goal)? {
+                    let args = self.principal_args(me, shape.args);
+                    let answer = if principal == of {
+                        let itself = self.types.make(Kind::Trait, of.0, &args);
+                        self.by_clauses(&[Clause::Trait(itself)], None, goal)?
+                    } else {
+                        self.by_clauses(&world.a_trait(principal).supers, Some(&args), goal)?
+                    };
+                    if let Some(answer) = answer {
                         return Ok(answer);
                     }
                 }
@@ -422,6 +431,7 @@ impl<L: Loader> Infer<'_, '_, L> {
         let (view, other) = (self.types.view(a), self.types.view(b));
         match (Kind::of(&view), Kind::of(&other)) {
             (Kind::Var | Kind::Alias, _) | (_, Kind::Var | Kind::Alias) => true,
+            (Kind::Opaque, _) | (_, Kind::Opaque) if self.in_coherence => true,
             (Kind::IntVar, kind) | (kind, Kind::IntVar) => kind.is_integral(),
             (Kind::FloatVar, kind) | (kind, Kind::FloatVar) => kind.is_float(),
             (kind, other_kind) => {
@@ -440,6 +450,16 @@ impl<L: Loader> Infer<'_, '_, L> {
         let yes = Ok(Some(Answer::Yes));
         let no = Ok(Some(Answer::No));
         match known {
+            // Only `extern` types have no size at all.
+            Known::MetaSized if kind == Foreign => return no,
+            Known::MetaSized if kind == Adt => {
+                if let Some(last) = self.world.adt(self.types.def(me)).sized_if {
+                    let args = self.types.args(me);
+                    let last = self.instance(last, &args)?;
+                    self.parts(of, &[last]);
+                }
+                return yes;
+            }
             Known::MetaSized | Known::PointeeSized | Known::Destruct | Known::Pointee | Known::DiscriminantKind => {
                 return yes;
             }
@@ -467,7 +487,12 @@ impl<L: Loader> Infer<'_, '_, L> {
             }
             // What a closure captures is found out after its types.
             Array | Closure | Coroutine | Pattern if sized => yes,
-            Closure => yes,
+            Closure => {
+                if let Some(parts) = self.captures.get(&self.types.def(me)).cloned() {
+                    self.parts(of, &parts);
+                }
+                yes
+            }
             Pattern => {
                 let on = self.types.arg(me, 0);
                 self.parts(of, &[on]);
@@ -627,8 +652,14 @@ impl<L: Loader> Infer<'_, '_, L> {
         Ok(match found[..] {
             [] => Choice::None,
             [one] => Choice::One(one),
-            // One of them specializes the other.
-            [one, ..] if !self.types.has(goal, Flags::INFER) => Choice::One(one),
+            // One of them specializes the other. For coherence that is the question, and in this crate it is an error.
+            [one, ..]
+                if !self.in_coherence
+                    && !self.types.has(goal, Flags::INFER)
+                    && !found.iter().any(|&one| world.loader.is_local(one)) =>
+            {
+                Choice::One(one)
+            }
             _ => Choice::Many,
         })
     }
@@ -654,6 +685,7 @@ impl<L: Loader> Infer<'_, '_, L> {
                 }
             }
             (Kind::Alias, _) | (_, Kind::Var) => Fit::Open,
+            (Kind::Opaque, _) | (_, Kind::Opaque) if self.in_coherence => Fit::Open,
             (_, Kind::IntVar) if kind.is_integral() => Fit::Open,
             (_, Kind::FloatVar) if kind.is_float() => Fit::Open,
             _ if kind != other_kind || view.data() != other.data() || view.len() != other.len() => Fit::No,
@@ -722,7 +754,8 @@ impl<L: Loader> Infer<'_, '_, L> {
             let Some(known) = this.project_open(alias)? else { return Ok(None) };
             // Something like `T` in `impl<I: Iterator<Item = T>, T> Trait for Type<I>` is known only now.
             this.select()?;
-            Ok(Some(this.resolve(known)))
+            // If a clause of the implementation stays open, because of a cycle or the limit, so does this.
+            Ok(if this.waits() { None } else { Some(this.resolve(known)) })
         });
         let ground = self.ascend(level);
         match ground {
@@ -756,6 +789,12 @@ impl<L: Loader> Infer<'_, '_, L> {
         }
         let parent = generics.parent.expect("an associated type belongs to a trait");
         let goal = self.types.make(Kind::Trait, parent.0, &args[..generics.outer]);
+        if self.in_coherence {
+            let may_have_several = kind == Kind::Dyn && self.types.has(goal, Flags::INFER);
+            if kind == Kind::Opaque || may_have_several || !self.is_knowable(goal) {
+                return Ok(None);
+            }
+        }
         let is_given = match self.by_clauses(self.environment, None, goal)? {
             Some(Answer::Maybe) => return Ok(None),
             answer => answer == Some(Answer::Yes),
@@ -846,6 +885,8 @@ impl<L: Loader> Infer<'_, '_, L> {
             return Ok(Some(self.normalize(inner)?));
         }
         match self.choose(goal, parent, me, kind)? {
+            // Without clauses nobody promises that there is an implementation, so this is not a type of its own.
+            Choice::None if self.in_coherence => Ok(None),
             Choice::None => Ok(Some(self.types.make(Kind::Rigid, of.0, &args))),
             Choice::Many => Ok(None),
             Choice::One(found) => {
@@ -958,15 +999,31 @@ mod tests {
             Adt {
                 variants: vec![Variant { fields }],
                 is_enum: false,
+                is_union: false,
+                may_grow: false,
                 is_box: false,
                 is_phantom: false,
+                is_fundamental: false,
                 sized_if: None,
                 discriminant: self.unit,
             }
         }
 
         fn a_trait(&self, of: Def) -> Trait {
-            Trait { members: HashMap::default(), supers: vec![], known: None, is_auto: of == AUTO, is_alias: false }
+            Trait {
+                members: HashMap::default(),
+                supers: vec![],
+                known: None,
+                is_auto: of == AUTO,
+                is_alias: false,
+                is_marker: false,
+                is_fundamental: false,
+                has_rules: false,
+            }
+        }
+
+        fn is_local(&self, _: Def) -> bool {
+            true
         }
 
         fn implementation(&self, of: Def) -> Impl {
