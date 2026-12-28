@@ -1,0 +1,925 @@
+//! Checks the borrows of all bodies of a crate with Custody as well, and compares verdicts and loans with rustc's. This is
+//! spike K8 (plan §12.10).
+//!
+//! For each loan, rustc and Custody have to agree on every point where its region ends. Bodies with something that Custody
+//! cannot do yet are left out on both sides, with everything else in the same function, and counted by reason.
+//!
+//! The clock covers rustc's `mir_borrowck`, and Custody's check of the converted bodies. What it costs to make facts about
+//! types and to find out what a signature implies has columns of its own, by kind of [`Work`], because rustc does that
+//! work in the same time. A second file ending in `.facts` lists all facts, so that those that several crates need can be
+//! counted once.
+
+use std::fmt::Write;
+use std::hint::black_box;
+use std::time::Instant;
+
+use frc_custody::body::{
+    self, Action, Ascription, Block, Body, Borrow, Capture, Operand, Place, Point, STATIC, SUBTYPE, Slot, SlotKind,
+    Step, Value, Variable, Variance, Written,
+};
+use frc_custody::{Accepted, Checker, Fault, Needs, Tiers};
+use rustc_borrowck::consumers::{
+    BodyWithBorrowckFacts, ConsumerOptions, calculate_borrows_out_of_scope_at_location, get_bodies_with_borrowck_facts,
+};
+use rustc_data_structures::fx::{FxHashMap, FxIndexMap};
+use rustc_errors::ErrorGuaranteed;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::LocalDefId;
+use rustc_index::IndexVec;
+use rustc_infer::infer::InferCtxt;
+use rustc_infer::infer::outlives::env::RegionBoundPairs;
+use rustc_infer::infer::outlives::explicit_outlives_bounds;
+use rustc_infer::infer::region_constraints::GenericKind;
+use rustc_middle::mir::{self, PlaceTy, Rvalue, StatementKind, TerminatorKind};
+use rustc_middle::traits::query::OutlivesBound;
+use rustc_middle::traits::query::type_op::{ImpliedOutlivesBounds, Normalize};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
+use rustc_span::DUMMY_SP;
+use rustc_trait_selection::traits::query::type_op::TypeOp;
+
+use crate::plans::{Demands, Named, Planner, Result, Root, Work, regions};
+
+/// rustc's borrow check of a function and of the closures in it.
+pub type Provider = for<'tcx> fn(
+    TyCtxt<'tcx>,
+    LocalDefId,
+) -> std::result::Result<
+    &'tcx FxIndexMap<LocalDefId, ty::DefinitionSiteHiddenType<'tcx>>,
+    ErrorGuaranteed,
+>;
+
+/// How often each side checks a function. The shortest time counts.
+const TRIES: usize = 5;
+
+/// Set for the control that has to be noticed: the plan of every call then lacks one of its pairs.
+pub fn wrong() -> bool {
+    std::env::var_os("FRC_IGOR_WRONG_BORROWS").is_some()
+}
+
+/// What happened to a function with everything inside of it.
+enum Outcome {
+    LeftOut(String),
+    /// The reason and a place in the code.
+    Different(String, String),
+    /// Neither side accepts it.
+    Rejected(String),
+    Same(Same),
+}
+
+#[derive(Default)]
+struct Same {
+    bodies: u64,
+    points: u64,
+    loans: u64,
+    tiers: Tiers,
+    /// Nanoseconds: Custody, rustc for the first time, and rustc with everything it asked for in its caches.
+    times: [u64; 3],
+}
+
+fn nanoseconds(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+/// The texts of two files. In the second one, each line is a fact: its kind, its name, and nanoseconds. The first one has
+/// one line for the crate, then up to twenty examples for each reason why functions were left out or
+/// differ. The first one of a reason has their number. Columns are separated by tabs.
+pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 2] {
+    let mut planner = Planner::default();
+    let mut checker = Checker::default();
+    checker.is_flow_sensitive = tcx.sess.opts.unstable_opts.polonius.is_next_enabled();
+    let mut reasons: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
+    let mut total = Same::default();
+    let mut functions = [0_u64; 2];
+    for def in tcx.hir_body_owners().filter(|&def| !tcx.is_typeck_child(def.to_def_id())) {
+        // rustc lowers and computes a constant inside of a type together with the type, before it checks any body. Of a
+        // trivial constant it keeps only the value.
+        if tcx.def_kind(def) == DefKind::AnonConst || tcx.is_trivial_const(def) {
+            continue;
+        }
+        functions[0] += 1;
+        let name = tcx.def_path_str(def);
+        let (reason, example) = match function(tcx, def, &mut planner, &mut checker, provider) {
+            Outcome::Same(same) => {
+                functions[1] += 1;
+                total.bodies += same.bodies;
+                total.points += same.points;
+                total.loans += same.loans;
+                total.tiers.ignored += same.tiers.ignored;
+                total.tiers.untouched += same.tiers.untouched;
+                total.tiers.by_class += same.tiers.by_class;
+                total.tiers.by_direction += same.tiers.by_direction;
+                total.tiers.by_flow += same.tiers.by_flow;
+                total.times = std::array::from_fn(|n| total.times[n] + same.times[n]);
+                continue;
+            }
+            Outcome::LeftOut(why) => (format!("left out: {why}"), name),
+            Outcome::Different(why, place) => (format!("different: {why}"), format!("{name}: {place}")),
+            Outcome::Rejected(why) => (format!("rejected by both: {why}"), name),
+        };
+        reasons.entry(reason).or_default().push(example);
+    }
+
+    let Same { bodies, points, loans, tiers, times } = total;
+    let facts = &planner.facts;
+    let mut out = format!("{crate_name}\t{} functions\t{} compared\t{bodies} bodies", functions[0], functions[1]);
+    let _ = write!(out, "\t{points} points\t{loans} loans\t{}", tiers.ignored);
+    let _ = write!(out, "\t{}\t{}\t{}\t{}", tiers.untouched, tiers.by_class, tiers.by_direction, tiers.by_flow);
+    for time in times.into_iter().chain(planner.clock.spent) {
+        let _ = write!(out, "\t{time}");
+    }
+    let _ = write!(out, "\t{} types\t{} constants", facts.types.len(), facts.constants.len());
+    let _ = write!(out, "\t{} calls\t{} casts", facts.calls.len(), facts.casts.len());
+    let _ = writeln!(out, "\t{} asked", planner.asked.iter().sum::<u64>());
+    for (why, examples) in reasons {
+        for (n, example) in examples.iter().enumerate().take(20) {
+            let count = if n == 0 { examples.len() } else { 0 };
+            let _ = writeln!(out, "{count}\t{why}\t{}", example.replace(['\t', '\n'], " "));
+        }
+    }
+    let mut made = String::new();
+    for (work, name, time) in &planner.made {
+        let _ = writeln!(made, "{work:?}\t{name}\t{time}");
+    }
+    [out, made]
+}
+
+fn function<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    planner: &mut Planner<'tcx>,
+    checker: &mut Checker,
+    provider: Provider,
+) -> Outcome {
+    // Those inside come first.
+    let defs: Vec<_> = tcx.nested_bodies_within(def).iter().chain([def]).collect();
+    if defs.iter().any(|&def| tcx.mir_promoted(def).0.is_stolen()) {
+        return Outcome::LeftOut("rustc has consumed the body to compute a constant".into());
+    }
+    let is_tainted = |&def: &LocalDefId| {
+        let body = tcx.mir_promoted(def).0.borrow();
+        body.tainted_by_errors.is_some() || body.should_skip()
+    };
+    if defs.iter().any(is_tainted) || tcx.ensure_result().check_coroutine_obligations(def).is_err() {
+        return Outcome::LeftOut("a body that rustc does not check either".into());
+    }
+
+    let rustc = || {
+        let start = Instant::now();
+        (provider(tcx, def).is_ok(), nanoseconds(start))
+    };
+    // Whoever goes first fills the caches of rustc's solver for the other one.
+    let is_second = std::env::var_os("FRC_IGOR_BORROWS_FIRST").is_some();
+    let before = (!is_second).then(rustc);
+    let mut root = Root::new(tcx, def, planner);
+    let act = |root: &mut Root<'_, '_>| {
+        let bodies = convert(root, &defs)?;
+        Ok::<_, String>((check(root, checker, &bodies)?, bodies))
+    };
+    let (checked, _) = root.spend(Work::Bodies, act);
+    let (is_right, first) = before.unwrap_or_else(rustc);
+    let ((accepted, needs), bodies) = match checked {
+        Ok(checked) => checked,
+        Err(why) => return Outcome::LeftOut(why),
+    };
+    let place = |n: usize, point: Point| {
+        let (body, _) = tcx.mir_promoted(defs[n]);
+        let body = body.borrow();
+        let span = body.source_info(location(&bodies[n], point)).span;
+        tcx.sess.source_map().span_to_diagnostic_string(span)
+    };
+    let accepted = match (accepted, is_right) {
+        (Ok(accepted), true) => accepted,
+        (Ok(_), false) => return Outcome::Different("only rustc rejects it".into(), String::new()),
+        (Err((_, fault)), false) => return Outcome::Rejected(kind(fault).into()),
+        (Err((n, fault)), true) => {
+            let at = match fault {
+                Fault::Impossible(at) | Fault::Moved(at) | Fault::NotMovable(at) | Fault::NotMutable(at) => {
+                    place(n, at)
+                }
+                Fault::Conflict { loan, at } => format!("{} and {}", place(n, loan), place(n, at)),
+                _ => String::new(),
+            };
+            return Outcome::Different(format!("only Custody rejects it: {}", kind(fault)), format!("{at} {fault:?}"));
+        }
+    };
+
+    let facts = get_bodies_with_borrowck_facts(tcx, def, ConsumerOptions::RegionInferenceContext);
+    let planner = &*root.planner;
+    let mut same = Same::default();
+    for (n, body) in bodies.iter().enumerate() {
+        let ours = checker.scopes(&planner.facts, &needs, body).expect("it was accepted before");
+        let ours: FxHashMap<Point, Vec<Point>> = ours.into_iter().collect();
+        for (loan, theirs) in scopes(body, &facts[&defs[n]]) {
+            same.loans += 1;
+            let Some(ours) = ours.get(&loan) else {
+                return Outcome::Different("a loan that Custody does not know".into(), place(n, loan));
+            };
+            if *ours != theirs {
+                let show = |points: &[Point]| {
+                    points.iter().take(3).map(|&point| place(n, point)).collect::<Vec<_>>().join(", ")
+                };
+                let what = format!("{}: [{}] and not [{}]", place(n, loan), show(ours), show(&theirs));
+                return Outcome::Different("another end of a loan".into(), format!("{what} {:?}", (n, loan)));
+            }
+        }
+        same.points += body.actions.len() as u64;
+    }
+    same.bodies = bodies.len() as u64;
+    for Accepted { tiers, .. } in &accepted {
+        same.tiers.ignored += tiers.ignored;
+        same.tiers.untouched += tiers.untouched;
+        same.tiers.by_class += tiers.by_class;
+        same.tiers.by_direction += tiers.by_direction;
+        same.tiers.by_flow += tiers.by_flow;
+    }
+    same.times = [u64::MAX, first, u64::MAX];
+    for _ in 0..TRIES {
+        let start = Instant::now();
+        for body in &bodies {
+            let _ = black_box(checker.check(&planner.facts, &needs, body).is_ok());
+        }
+        same.times[0] = same.times[0].min(nanoseconds(start));
+        let start = Instant::now();
+        let _ = black_box(provider(tcx, def).is_ok());
+        same.times[2] = same.times[2].min(nanoseconds(start));
+    }
+    Outcome::Same(same)
+}
+
+fn kind(fault: Fault) -> &'static str {
+    match fault {
+        Fault::NotRelated(..) => "types that are not related",
+        Fault::NotCallable(_) => "something that cannot be called",
+        Fault::Impossible(_) => "types with regions that do not exist",
+        Fault::Moved(_) => "moved",
+        Fault::NotMovable(_) => "not movable",
+        Fault::NotMutable(_) => "not mutable",
+        Fault::Outlives(..) => "a region of the signature is too short",
+        Fault::Generic(..) => "a generic type may not live long enough",
+        Fault::Conflict { .. } => "a conflict with a loan",
+    }
+}
+
+/// The verdict on a function: what each body was accepted with, or the number of the first one with a fault.
+type Verdict = std::result::Result<Vec<Accepted>, (usize, Fault)>;
+
+/// Checks the bodies of a function. If a fact about types is missing that only this shows, it is made.
+fn check(root: &mut Root<'_, '_>, checker: &mut Checker, bodies: &[Body]) -> Result<(Verdict, Vec<Needs>)> {
+    let mut needs = Vec::new();
+    let mut accepted = Vec::new();
+    let mut last = None;
+    for (n, body) in bodies.iter().enumerate() {
+        loop {
+            match checker.check(&root.planner.facts, &needs, body) {
+                Ok(result) => {
+                    needs.push(result.needs.clone());
+                    accepted.push(result);
+                    break;
+                }
+                Err(Fault::NotRelated(SUBTYPE, from, to)) if last != Some((from, to)) => {
+                    root.subtype(from, to)?;
+                    last = Some((from, to));
+                }
+                Err(Fault::NotRelated(_, from, to)) => {
+                    let [from, to] = [from, to].map(|ty| root.type_of(ty));
+                    return Err(format!("types that differ in depth, such as {from} and {to}"));
+                }
+                Err(fault) => return Ok((Err((n, fault)), needs)),
+            }
+        }
+    }
+    Ok((Ok(accepted), needs))
+}
+
+fn location(body: &Body, point: Point) -> mir::Location {
+    let block = body.blocks.partition_point(|block| block.points.end <= point);
+    let statement_index = (point - body.blocks[block].points.start) as usize;
+    mir::Location { block: mir::BasicBlock::from_usize(block), statement_index }
+}
+
+fn point(body: &Body, location: mir::Location) -> Point {
+    body.blocks[location.block.as_usize()].points.start + location.statement_index as u32
+}
+
+/// Where rustc's loans end because of their regions, by the point where they begin.
+fn scopes(body: &Body, facts: &BodyWithBorrowckFacts<'_>) -> Vec<(Point, Vec<Point>)> {
+    let mut ends: FxHashMap<_, Vec<Point>> = FxHashMap::default();
+    let borrows = &facts.borrow_set;
+    let all = calculate_borrows_out_of_scope_at_location(&facts.body, &facts.region_inference_context, borrows);
+    for (at, borrows) in &all {
+        for &borrow in borrows {
+            ends.entry(borrow).or_default().push(point(body, *at));
+        }
+    }
+    let mut scopes = Vec::new();
+    for (borrow, data) in borrows.iter_enumerated() {
+        let mut ends = ends.remove(&borrow).unwrap_or_default();
+        ends.sort_unstable();
+        scopes.push((point(body, data.reserve_location()), ends));
+    }
+    scopes
+}
+
+fn convert<'tcx>(root: &mut Root<'_, 'tcx>, defs: &[LocalDefId]) -> Result<Vec<Body>> {
+    let numbers: FxHashMap<_, _> = (0..).zip(defs).map(|(n, &def)| (def, n)).collect();
+    let mut bodies = Vec::new();
+    for &def in defs {
+        let (body, promoted) = root.tcx.mir_promoted(def);
+        let (body, promoted) = (&*body.borrow(), &*promoted.borrow());
+        let mut out = Body::default();
+        let bounds = root.spend(Work::Signatures, |root| signature(root, def, body, &mut out)).0?;
+        let mut converter = Converter { root, numbers: &numbers, annotations: &body.user_type_annotations };
+        converter.body(body, &mut out)?;
+        out.promoted = promoted
+            .iter()
+            .map(|body| {
+                let mut out = Body::default();
+                converter.body(body, &mut out)?;
+                Ok(out)
+            })
+            .collect::<Result<_>>()?;
+        let is_known = |known, region| {
+            let is_same = known == Slot::universal(region);
+            is_same || known == STATIC || outlives(&out.universals, known, Slot::universal(region))
+        };
+        out.generics = root.spend(Work::Signatures, |root| root.known_generics(&bounds, is_known)).0;
+        bodies.push(out);
+    }
+    Ok(bodies)
+}
+
+fn outlives(universals: &[Vec<Slot>], longer: Slot, shorter: Slot) -> bool {
+    let SlotKind::Universal(longer) = longer.kind() else { return false };
+    let known = &universals[longer as usize];
+    known.contains(&shorter) || known.contains(&STATIC)
+}
+
+fn closure_type<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Ty<'tcx> {
+    tcx.erase_and_anonymize_regions(tcx.type_of(def).instantiate_identity().skip_norm_wip())
+}
+
+/// The regions that a caller chooses for each call of an item, as in `rustc_borrowck/src/universal_regions.rs`.
+fn late_bound<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<ty::Region<'tcx>> {
+    let bound = match tcx.def_kind(def) {
+        DefKind::Fn | DefKind::AssocFn => tcx.late_bound_vars(tcx.local_def_id_to_hir_id(def)),
+        // The names of these regions do not matter, and differ from those in the types of other closures.
+        DefKind::Closure => match closure_type(tcx, def).kind() {
+            ty::Closure(_, args) => args.as_closure().sig().bound_vars(),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let region = |(n, bound)| match bound {
+        ty::BoundVariableKind::Region(kind) => {
+            let kind = ty::LateParamRegionKind::from_bound(ty::BoundVar::from_usize(n), kind);
+            Some(ty::Region::new_late_param(tcx, def.to_def_id(), kind))
+        }
+        _ => None,
+    };
+    bound.iter().enumerate().filter_map(region).collect()
+}
+
+/// The regions of a signature and what the caller promises about them, as in
+/// `rustc_borrowck/src/type_check/free_region_relations.rs`. Returns what it promises about generic parameters.
+fn signature<'tcx>(
+    root: &mut Root<'_, 'tcx>,
+    def: LocalDefId,
+    mir: &mir::Body<'tcx>,
+    out: &mut Body,
+) -> Result<RegionBoundPairs<'tcx>> {
+    let tcx = root.tcx;
+    let kind = tcx.def_kind(def);
+    let ty = |ty: ty::EarlyBinder<'tcx, Ty<'tcx>>| ty.instantiate_identity().skip_norm_wip();
+    let mut own = late_bound(tcx, def);
+    let types: Vec<Ty<'tcx>> = match kind {
+        DefKind::Fn | DefKind::AssocFn => {
+            root.universals.clone_from(&root.early);
+            out.late = root.early.len() as u32;
+            let signature = tcx.fn_sig(def).instantiate_identity().skip_norm_wip();
+            if signature.c_variadic() {
+                return Err("a function with variable arguments".into());
+            }
+            tcx.liberate_late_bound_regions(def.to_def_id(), signature.inputs_and_output()).to_vec()
+        }
+        DefKind::Closure => {
+            let closure = root.marked(closure_type(tcx, def));
+            let ty::Closure(_, args) = closure.kind() else { return Err("a coroutine".into()) };
+            root.universals = regions(tcx, closure);
+            out.late = root.universals.len() as u32;
+            let mut around = def;
+            let mut outer = Vec::new();
+            while tcx.is_typeck_child(around.to_def_id()) {
+                around = tcx.local_parent(around);
+                outer.push(late_bound(tcx, around));
+            }
+            root.universals.extend(outer.into_iter().rev().flatten());
+            out.outer = root.universals.len() as u32;
+            let env = ty::Region::new_late_param(tcx, def.to_def_id(), ty::LateParamRegionKind::ClosureEnv);
+            own.push(env);
+            let args = args.as_closure();
+            let types = tcx.liberate_late_bound_regions(def.to_def_id(), args.sig().inputs_and_output());
+            let (&output, inputs) = types.split_last().expect("there is a result");
+            let inputs = inputs[0].tuple_fields();
+            let env = tcx.closure_env_ty(closure, args.kind(), env);
+            [env].into_iter().chain(inputs).chain([output]).collect()
+        }
+        _ if tcx.is_typeck_child(def.to_def_id()) => return Err("an inline constant".into()),
+        _ => {
+            root.universals.clone_from(&root.early);
+            out.late = root.early.len() as u32;
+            vec![ty(tcx.type_of(def))]
+        }
+    };
+    root.universals.extend(own);
+    out.inherited = root.early.len() as u32;
+    out.ends_locals = tcx.hir_body_owner_kind(def).is_fn_or_closure();
+
+    let mut known =
+        Known { root, demands: Demands::default(), required: Demands::default(), bounds: RegionBoundPairs::default() };
+    known.add(explicit_outlives_bounds(known.root.env));
+    let mut normalized = Vec::new();
+    for ty in types {
+        known.implied(ty)?;
+        let result = known.normalized(ty)?;
+        if result != ty {
+            known.implied(result)?;
+        }
+        normalized.push(result);
+    }
+    if matches!(kind, DefKind::AssocFn | DefKind::AssocConst) {
+        for &(ty, _) in tcx.assumed_wf_types(tcx.local_parent(def)) {
+            let ty = known.normalized(ty)?;
+            known.implied(ty)?;
+        }
+    }
+    let Known { demands, required, bounds, .. } = known;
+
+    out.universals = relations(root, &demands);
+    out.required = root.required(&required)?;
+    if kind == DefKind::Closure {
+        let plan = root.written_signature(def, &normalized[1..])?;
+        out.required.outlives.extend(plan.outlives);
+        out.required.generics.extend(plan.generics);
+        out.required.is_impossible |= plan.is_impossible;
+    }
+    let output = normalized.pop().expect("there is a result");
+    for (n, ty) in [output].into_iter().chain(normalized).enumerate() {
+        let local = mir.local_decls[mir::Local::from_usize(n)].ty;
+        if root.ty(local)? != root.ty(ty)? {
+            return Err("a signature with other types than the body".into());
+        }
+        out.signature.push((body::Local(n as u32), root.names(&[], ty, &demands)?));
+    }
+    Ok(bounds)
+}
+
+/// Collects what is known about the regions of a signature.
+struct Known<'a, 'p, 'tcx> {
+    root: &'a Root<'p, 'tcx>,
+    demands: Demands<'tcx>,
+    /// What has to hold for the signature to make sense.
+    required: Demands<'tcx>,
+    bounds: RegionBoundPairs<'tcx>,
+}
+
+impl<'tcx> Known<'_, '_, 'tcx> {
+    fn add(&mut self, bounds: impl IntoIterator<Item = OutlivesBound<'tcx>>) {
+        for bound in bounds {
+            match bound {
+                OutlivesBound::RegionSubRegion(shorter, longer) => self.demands.outlives.push((longer, shorter)),
+                OutlivesBound::RegionSubParam(region, param) => {
+                    self.bounds.insert(ty::OutlivesClause(GenericKind::Param(param), region));
+                }
+                OutlivesBound::RegionSubAlias(region, alias) => {
+                    self.bounds.insert(ty::OutlivesClause(GenericKind::Alias(alias), region));
+                }
+            }
+        }
+    }
+
+    fn infcx(&self) -> &InferCtxt<'tcx> {
+        &self.root.infcx
+    }
+
+    /// What has to hold for a type to exist.
+    fn implied(&mut self, ty: Ty<'tcx>) -> Result<()> {
+        if !ty.has_free_regions() && !ty.has_param() && !ty.has_aliases() {
+            return Ok(());
+        }
+        let question = self.root.env.and(ImpliedOutlivesBounds { ty });
+        let answer = question.fully_perform(self.infcx(), self.root.def, DUMMY_SP);
+        self.root.defines_nothing()?;
+        let answer = answer.map_err(|_| "a signature without implied bounds".to_owned())?;
+        self.add(answer.output.into_iter().filter(|bound| !bound.has_placeholders()));
+        self.equal(answer.constraints);
+        Ok(())
+    }
+
+    fn normalized(&mut self, ty: Ty<'tcx>) -> Result<Ty<'tcx>> {
+        let question = self.root.env.and(Normalize { value: Unnormalized::new_wip(ty) });
+        let answer = question.fully_perform(self.infcx(), self.root.def, DUMMY_SP);
+        self.root.defines_nothing()?;
+        let answer = answer.map_err(|_| "a signature that cannot be normalized".to_owned())?;
+        self.equal(answer.constraints);
+        Ok(answer.output)
+    }
+
+    /// Takes over which variables stand for the same region, and what has to hold but is not known.
+    fn equal(&mut self, constraints: Option<&rustc_infer::infer::canonical::QueryRegionConstraints<'tcx>>) {
+        let demands = constraints.map(|all| self.root.demands(all, &self.bounds)).unwrap_or_default();
+        for &(one, other) in &demands.outlives {
+            if demands.outlives.contains(&(other, one)) {
+                self.demands.outlives.push((one, other));
+            }
+        }
+        self.required.append(demands);
+    }
+}
+
+/// For each region of a signature, all others that it is known to outlive.
+fn relations<'tcx>(root: &Root<'_, 'tcx>, demands: &Demands<'tcx>) -> Vec<Vec<Slot>> {
+    let mut known: Vec<Vec<Slot>> = vec![Vec::new(); root.universals.len()];
+    let pairs: Vec<_> = demands
+        .outlives
+        .iter()
+        .filter_map(|&(longer, shorter)| Some((root.named(longer)?, root.named(shorter)?)))
+        .collect();
+    for (n, known) in known.iter_mut().enumerate() {
+        let own = Slot::universal(n);
+        let mut stack = vec![own];
+        while let Some(region) = stack.pop() {
+            for &(_, shorter) in pairs.iter().filter(|&&(longer, _)| longer == region) {
+                if shorter != own && !known.contains(&shorter) {
+                    known.push(shorter);
+                    stack.push(shorter);
+                }
+            }
+        }
+    }
+    known
+}
+
+struct Converter<'a, 'p, 'tcx> {
+    root: &'a mut Root<'p, 'tcx>,
+    /// The bodies of closures, in the order in which they are checked.
+    numbers: &'a FxHashMap<LocalDefId, u32>,
+    annotations: &'a IndexVec<ty::UserTypeAnnotationIndex, ty::CanonicalUserTypeAnnotation<'tcx>>,
+}
+
+fn variance(variance: ty::Variance) -> Variance {
+    match variance {
+        ty::Covariant => Variance::Covariant,
+        ty::Contravariant => Variance::Contravariant,
+        ty::Invariant => Variance::Invariant,
+        ty::Bivariant => Variance::Bivariant,
+    }
+}
+
+impl<'tcx> Converter<'_, '_, 'tcx> {
+    fn body(&mut self, mir: &mir::Body<'tcx>, out: &mut Body) -> Result<()> {
+        let tcx = self.root.tcx;
+        out.arguments = mir.arg_count as u32;
+        for local in &mir.local_decls {
+            out.locals.push(Variable {
+                ty: self.root.ty(local.ty)?,
+                is_mutable: local.mutability.is_mut(),
+                is_thread_local: local.is_ref_to_thread_local(),
+            });
+        }
+        if mir.source.promoted.is_none() {
+            for annotation in self.annotations {
+                let ty = self.root.ty(annotation.inferred_ty)?;
+                let plan = self.root.written(annotation.inferred_ty, &annotation.user_ty)?;
+                out.written.push(Written { ty, plan });
+            }
+            for (local, declaration) in mir.local_decls.iter_enumerated() {
+                for written in declaration.user_ty.iter().flat_map(|all| all.projections()) {
+                    let mut place = mir::Place::from(local);
+                    if !declaration.is_nonref_binding() {
+                        place = place.project_deeper(&[mir::ProjectionElem::Deref], tcx);
+                    }
+                    let ascription = self.ascription(mir, out, place, written, Variance::Invariant)?;
+                    out.ascriptions.push(ascription);
+                }
+            }
+            out.declared = out.ascriptions.len() as u32;
+            if let Some(def) = mir.source.def_id().as_local().filter(|&def| tcx.is_closure_like(def.to_def_id())) {
+                out.captures.extend(tcx.closure_captures(def).iter().map(|captured| Capture {
+                    is_mutable: captured.mutability.is_mut(),
+                    by_reference: captured.is_by_ref(),
+                }));
+            }
+        }
+        for data in mir.basic_blocks.iter() {
+            let (first, first_successor) = (out.actions.len() as u32, out.successors.len() as u32);
+            for statement in &data.statements {
+                let action = self.statement(mir, out, &statement.kind)?;
+                out.actions.push(action);
+            }
+            let action = self.terminator(mir, out, &data.terminator.kind)?;
+            out.actions.push(action);
+            out.blocks.push(Block {
+                points: first..out.actions.len() as u32,
+                successors: first_successor..out.successors.len() as u32,
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes a use of a type that the program wrote down.
+    fn ascription(
+        &mut self,
+        mir: &mir::Body<'tcx>,
+        out: &mut Body,
+        place: mir::Place<'tcx>,
+        written: &mir::UserTypeProjection<'tcx>,
+        variance: Variance,
+    ) -> Result<Ascription> {
+        let tcx = self.root.tcx;
+        let place = self.place(mir, out, place)?;
+        let mut ty = PlaceTy::from_ty(self.annotations[written.base].inferred_ty);
+        let first = out.steps.len() as u32;
+        for step in &written.projs {
+            let step = match *step {
+                mir::ProjectionElem::Field(field, ()) => {
+                    let number = self.root.field(ty.ty, ty.variant_index, field)?;
+                    ty = PlaceTy::from_ty(self.root.type_of(number));
+                    Step::Field(field.as_u32(), number)
+                }
+                ref other => {
+                    ty = ty.projection_ty_core(tcx, other, |ty, _, _, ()| ty, |()| unreachable!("no body has one"));
+                    self.root.ty(ty.ty)?;
+                    self.step(other, ty.ty)?
+                }
+            };
+            out.steps.push(step);
+        }
+        let len = out.steps.len() as u32 - first;
+        Ok(Ascription { place, variance, written: written.base.as_u32(), first, len })
+    }
+
+    /// A step that is no field, and the type behind it.
+    fn step<V, T>(&mut self, step: &mir::ProjectionElem<'tcx, V, T>, ty: Ty<'tcx>) -> Result<Step> {
+        Ok(match *step {
+            mir::ProjectionElem::Deref => Step::Deref,
+            mir::ProjectionElem::Downcast(_, variant) => Step::Variant(variant.as_u32()),
+            mir::ProjectionElem::ConstantIndex { offset, min_length, from_end } => {
+                Step::Element { offset, least: min_length, from_end }
+            }
+            mir::ProjectionElem::Subslice { from, to, from_end } => {
+                Step::Elements { from, to, from_end, ty: self.root.ty(ty)? }
+            }
+            _ => return Err("an unusual place".into()),
+        })
+    }
+
+    fn place(&mut self, mir: &mir::Body<'tcx>, out: &mut Body, place: mir::Place<'tcx>) -> Result<Place> {
+        let tcx = self.root.tcx;
+        let mut ty = PlaceTy::from_ty(mir.local_decls[place.local].ty);
+        // The steps of an index are not among those of a place, so nothing comes between these.
+        let first = out.steps.len() as u32;
+        for step in place.projection {
+            let of = ty;
+            ty = ty.projection_ty(tcx, step);
+            let step = match step {
+                mir::ProjectionElem::Field(field, wanted) => {
+                    let number = self.root.field(of.ty, of.variant_index, field)?;
+                    if number != self.root.ty(wanted)? {
+                        return Err("a field with another type than in the body".into());
+                    }
+                    Step::Field(field.as_u32(), number)
+                }
+                mir::ProjectionElem::Index(local) => Step::Index(body::Local(local.as_u32())),
+                ref other => self.step(other, ty.ty)?,
+            };
+            out.steps.push(step);
+        }
+        Ok(Place { local: body::Local(place.local.as_u32()), first, len: out.steps.len() as u32 - first })
+    }
+
+    fn operand(&mut self, mir: &mir::Body<'tcx>, out: &mut Body, operand: &mir::Operand<'tcx>) -> Result<Operand> {
+        let tcx = self.root.tcx;
+        let constant = match operand {
+            mir::Operand::Copy(place) => {
+                self.root.copied(place.ty(mir, tcx).ty)?;
+                return Ok(Operand::Copy(self.place(mir, out, *place)?));
+            }
+            mir::Operand::Move(place) => return Ok(Operand::Move(self.place(mir, out, *place)?)),
+            mir::Operand::RuntimeChecks(_) => {
+                return Ok(Operand::Constant(self.root.constant(Named::Value(tcx.types.bool))?, None));
+            }
+            mir::Operand::Constant(constant) => constant,
+        };
+        let ty = constant.const_.ty();
+        let written = self.written(constant);
+        let named = match constant.const_ {
+            mir::Const::Unevaluated(item, _) => match item.promoted {
+                Some(n) => return Ok(Operand::Promoted(n.as_u32())),
+                None => Named::Item(item.def, item.args, ty),
+            },
+            mir::Const::Ty(_, value) if matches!(value.kind(), ty::ConstKind::Alias(..)) => {
+                return Err("a constant in a type".into());
+            }
+            _ => match constant.check_static_ptr(tcx) {
+                Some(item) => Named::Static(item, ty),
+                None => Named::Value(ty),
+            },
+        };
+        if let Named::Item(item, ..) = named
+            && tcx.is_typeck_child(item)
+        {
+            return Err("an inline constant".into());
+        }
+        Ok(Operand::Constant(self.root.constant(named)?, written.map(|n| n.as_u32())))
+    }
+
+    /// The type that the program wrote for a constant, if it says more than the constant's own type.
+    fn written(&self, constant: &mir::ConstOperand<'tcx>) -> Option<ty::UserTypeAnnotationIndex> {
+        constant.user_ty.filter(|&n| {
+            let written = self.annotations[n].user_ty.value;
+            let has_self = matches!(written.kind, ty::UserTypeKind::TypeOf(_, args) if args.user_self_ty.is_some());
+            written.has_free_regions() || written.has_aliases() || has_self
+        })
+    }
+
+    fn operands<'o>(
+        &mut self,
+        mir: &mir::Body<'tcx>,
+        out: &mut Body,
+        operands: impl IntoIterator<Item = &'o mir::Operand<'tcx>>,
+    ) -> Result<body::Operands>
+    where
+        'tcx: 'o,
+    {
+        let first = out.operands.len() as u32;
+        for operand in operands {
+            let operand = self.operand(mir, out, operand)?;
+            out.operands.push(operand);
+        }
+        Ok((first, out.operands.len() as u32 - first))
+    }
+
+    fn statement(&mut self, mir: &mir::Body<'tcx>, out: &mut Body, statement: &StatementKind<'tcx>) -> Result<Action> {
+        Ok(match statement {
+            StatementKind::Assign(assignment) => {
+                let (to, value) = &**assignment;
+                let ty = to.ty(mir, self.root.tcx).ty;
+                let value = self.value(mir, out, value, ty)?;
+                Action::Assign(self.place(mir, out, *to)?, value)
+            }
+            StatementKind::FakeRead(read) => Action::Look(self.place(mir, out, read.1)?),
+            StatementKind::PlaceMention(place) => Action::Mention(self.place(mir, out, **place)?),
+            StatementKind::StorageLive(local) => Action::StorageLive(body::Local(local.as_u32())),
+            StatementKind::StorageDead(local) => Action::StorageDead(body::Local(local.as_u32())),
+            StatementKind::AscribeUserType(ascription, how) => {
+                let (place, written) = &**ascription;
+                let ascription = self.ascription(mir, out, *place, written, variance(*how))?;
+                out.ascriptions.push(ascription);
+                Action::Ascribe(out.ascriptions.len() as u32 - 1)
+            }
+            StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                mir::NonDivergingIntrinsic::Assume(operand) => Action::Consume(self.operand(mir, out, operand)?),
+                mir::NonDivergingIntrinsic::CopyNonOverlapping(_) => return Err("a copy of memory".into()),
+            },
+            StatementKind::Coverage(_)
+            | StatementKind::ConstEvalCounter
+            | StatementKind::Nop
+            | StatementKind::BackwardIncompatibleDropHint { .. } => Action::Nothing,
+            StatementKind::SetDiscriminant { .. } | StatementKind::StorageAlloc(_) => {
+                return Err("a statement of later forms".into());
+            }
+        })
+    }
+
+    fn value(&mut self, mir: &mir::Body<'tcx>, out: &mut Body, value: &Rvalue<'tcx>, to: Ty<'tcx>) -> Result<Value> {
+        let tcx = self.root.tcx;
+        Ok(match value {
+            Rvalue::Use(operand, _) => Value::Use(self.operand(mir, out, operand)?),
+            Rvalue::Repeat(operand, _) => Value::Repeat(self.operand(mir, out, operand)?),
+            Rvalue::Ref(_, kind, place) => {
+                let borrow = match kind {
+                    mir::BorrowKind::Shared => Borrow::Shared,
+                    mir::BorrowKind::Fake(kind) => Borrow::Fake { shallow: *kind == mir::FakeBorrowKind::Shallow },
+                    mir::BorrowKind::Mut { kind: mir::MutBorrowKind::Default } => Borrow::Unique,
+                    mir::BorrowKind::Mut { kind: mir::MutBorrowKind::TwoPhaseBorrow } => Borrow::TwoPhase,
+                    mir::BorrowKind::Mut { kind: mir::MutBorrowKind::ClosureCapture } => Borrow::Captured,
+                };
+                Value::Ref(borrow, self.place(mir, out, *place)?)
+            }
+            Rvalue::RawPtr(kind, place) => {
+                let place = self.place(mir, out, *place)?;
+                match kind {
+                    mir::RawPtrKind::Mut => Value::Raw(true, place),
+                    mir::RawPtrKind::Const => Value::Raw(false, place),
+                    mir::RawPtrKind::FakeForPtrMetadata => Value::Length(place),
+                }
+            }
+            Rvalue::ThreadLocalRef(_) => Value::ThreadLocal,
+            Rvalue::Cast(kind, operand, ty) => {
+                let kind = self.root.cast(*kind, operand.ty(mir, tcx), *ty)?;
+                Value::Cast(kind, self.operand(mir, out, operand)?, self.root.ty(*ty)?)
+            }
+            Rvalue::BinaryOp(_, operands) => Value::Compute(self.operands(mir, out, [&operands.0, &operands.1])?),
+            Rvalue::UnaryOp(_, operand) => Value::Compute(self.operands(mir, out, [operand])?),
+            Rvalue::Discriminant(place) => Value::Discriminant(self.place(mir, out, *place)?),
+            Rvalue::Aggregate(kind, operands) => return self.aggregate(mir, out, kind, operands, to),
+            Rvalue::CopyForDeref(_) | Rvalue::WrapUnsafeBinder(..) | Rvalue::Reborrow(..) => {
+                return Err("an unusual value".into());
+            }
+        })
+    }
+
+    fn aggregate(
+        &mut self,
+        mir: &mir::Body<'tcx>,
+        out: &mut Body,
+        kind: &mir::AggregateKind<'tcx>,
+        operands: &IndexVec<rustc_abi::FieldIdx, mir::Operand<'tcx>>,
+        to: Ty<'tcx>,
+    ) -> Result<Value> {
+        let tcx = self.root.tcx;
+        let (ty, variant, field, written) = match *kind {
+            mir::AggregateKind::Array(element) => {
+                (Ty::new_array(tcx, element, operands.len() as u64), None, None, None)
+            }
+            mir::AggregateKind::Tuple => (to, None, None, None),
+            mir::AggregateKind::Adt(item, variant, args, written, field) => {
+                let adt = tcx.adt_def(item);
+                let ty = Ty::new_adt(tcx, adt, args);
+                self.root.built(ty)?;
+                (ty, adt.is_enum().then_some(variant), field, written)
+            }
+            mir::AggregateKind::Closure(def, args) => (Ty::new_closure(tcx, def, args), None, None, None),
+            _ => return Err("a coroutine".into()),
+        };
+        if self.root.ty(ty)? != self.root.ty(to)? {
+            return Err("a value with another type than its place".into());
+        }
+        if !matches!(kind, mir::AggregateKind::Array(_)) {
+            for n in operands.indices() {
+                self.root.field(to, variant, field.unwrap_or(n))?;
+            }
+        }
+        let operands = self.operands(mir, out, operands)?;
+        Ok(match kind {
+            mir::AggregateKind::Closure(def, _) => Value::Closure { body: self.numbers[&def.expect_local()], operands },
+            _ => Value::Aggregate {
+                variant: variant.map_or(0, |variant| variant.as_u32()),
+                field: field.map(|field| field.as_u32()),
+                operands,
+                written: written.map(|n| n.as_u32()),
+            },
+        })
+    }
+
+    fn terminator(
+        &mut self,
+        mir: &mir::Body<'tcx>,
+        out: &mut Body,
+        terminator: &TerminatorKind<'tcx>,
+    ) -> Result<Action> {
+        let action = match terminator {
+            TerminatorKind::Goto { .. }
+            | TerminatorKind::Unreachable
+            | TerminatorKind::UnwindTerminate(_)
+            | TerminatorKind::FalseEdge { .. }
+            | TerminatorKind::FalseUnwind { .. } => Action::Nothing,
+            TerminatorKind::UnwindResume => Action::Resume,
+            TerminatorKind::Return => Action::Return,
+            TerminatorKind::SwitchInt { discr, .. } => Action::Switch(self.operand(mir, out, discr)?),
+            TerminatorKind::Drop { place, replace, .. } => {
+                if place.projection.is_empty() {
+                    self.root.dropped(mir.local_decls[place.local].ty)?;
+                }
+                Action::Drop { place: self.place(mir, out, *place)?, is_replaced: *replace }
+            }
+            TerminatorKind::Assert { cond, msg, .. } => Action::Assert(match &**msg {
+                mir::AssertKind::BoundsCheck { len, index } => self.operands(mir, out, [cond, len, index])?,
+                _ => self.operands(mir, out, [cond])?,
+            }),
+            TerminatorKind::Call { func, args, destination, target, unwind, .. } => {
+                let ty = func.ty(mir, self.root.tcx);
+                let is_named = matches!(ty.kind(), ty::FnDef(..))
+                    && func.constant().is_some_and(|callee| self.written(callee).is_none());
+                let callee = if is_named {
+                    Operand::Constant(self.root.constant(Named::Called(ty))?, None)
+                } else {
+                    self.operand(mir, out, func)?
+                };
+                self.root.call(ty, !is_named)?;
+                let arguments = self.operands(mir, out, args.iter().map(|argument| &argument.node))?;
+                let destination = self.place(mir, out, *destination)?;
+                out.successors.extend(target.map(|target| target.as_u32()));
+                if let mir::UnwindAction::Cleanup(target) = unwind {
+                    out.successors.push(target.as_u32());
+                }
+                return Ok(Action::Call { callee, arguments, destination, returns: target.is_some() });
+            }
+            TerminatorKind::InlineAsm { .. } => return Err("inline assembly".into()),
+            TerminatorKind::TailCall { .. } => return Err("a tail call".into()),
+            TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => return Err("a coroutine".into()),
+        };
+        out.successors.extend(terminator.successors().map(|block| block.as_u32()));
+        Ok(action)
+    }
+}

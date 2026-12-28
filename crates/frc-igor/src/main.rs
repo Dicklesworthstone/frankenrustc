@@ -15,7 +15,10 @@
 //! - `FRC_IGOR_PHASES`: which bodies to export, from `checked`, `elaborated` and `runtime`, separated by commas. The
 //!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
 //!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking. `types`
-//!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's.
+//!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's. `borrows` leaves one ending
+//!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`.
+//! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
+//!   caches of rustc's solver as empty as rustc finds them otherwise.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
 //!   `FRC_IGOR_PHASES` asks for one. Cargo does not notice that this changes, so use a target folder of its own.
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
@@ -27,6 +30,7 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_borrowck;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
@@ -47,10 +51,12 @@ extern crate rustc_trait_selection;
 extern crate rustc_type_ir;
 
 mod backend;
+mod borrows;
 mod collect;
 mod facts;
 mod goals;
 mod lower;
+mod plans;
 mod table;
 mod tree;
 mod types;
@@ -138,6 +144,7 @@ struct Phases {
     runtime: bool,
     goals: bool,
     types: bool,
+    borrows: bool,
 }
 
 impl Phases {
@@ -146,7 +153,7 @@ impl Phases {
     }
 
     fn any(self) -> bool {
-        self.bodies() || self.goals || self.types
+        self.bodies() || self.goals || self.types || self.borrows
     }
 }
 
@@ -162,6 +169,7 @@ fn phases() -> Phases {
             runtime: has("runtime"),
             goals: has("goals"),
             types: has("types"),
+            borrows: has("borrows"),
         }
     })
 }
@@ -192,6 +200,7 @@ type Bodies<'tcx> = (&'tcx Steal<mir::Body<'tcx>>, &'tcx Steal<rustc_index::Inde
 
 type Elaborate = for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> &'tcx Steal<mir::Body<'tcx>>;
 static ELABORATE: OnceLock<Elaborate> = OnceLock::new();
+static BORROWCK: OnceLock<borrows::Provider> = OnceLock::new();
 
 /// Stands in for rustc's drop elaboration, which consumes the checked body: converts the body first.
 fn elaborate(tcx: TyCtxt<'_>, def: LocalDefId) -> &Steal<mir::Body<'_>> {
@@ -216,6 +225,7 @@ fn elaborate(tcx: TyCtxt<'_>, def: LocalDefId) -> &Steal<mir::Body<'_>> {
 fn override_queries(_: &Session, providers: &mut Providers) {
     let original = providers.queries.mir_drops_elaborated_and_const_checked;
     ELABORATE.get_or_init(|| original);
+    BORROWCK.get_or_init(|| providers.queries.mir_borrowck);
     providers.queries.mir_drops_elaborated_and_const_checked = elaborate;
     if phases().goals {
         providers.queries.typeck_root = goals::typeck_root;
@@ -267,6 +277,17 @@ impl rustc_driver::Callbacks for Igor {
             let extra = &compiler.sess.opts.cg.extra_filename;
             path.set_file_name(format!("{name}{extra}.frcx"));
             self.crate_name = name.to_string();
+        }
+        Compilation::Continue
+    }
+
+    /// This early because the analysis computes constants, which consumes their bodies.
+    fn after_expansion<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if let Some(path) = self.path.as_ref().filter(|_| phases().borrows) {
+            let provider = *BORROWCK.get().expect("set together with the other queries");
+            let [text, facts] = with_no_trimmed_paths!(borrows::texts(tcx, &self.crate_name, provider));
+            write(&path.with_extension("borrows"), text.as_bytes());
+            write(&path.with_extension("facts"), facts.as_bytes());
         }
         Compilation::Continue
     }
