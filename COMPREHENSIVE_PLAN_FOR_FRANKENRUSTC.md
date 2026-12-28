@@ -192,6 +192,8 @@ So the back end does not need a code generator ten times faster than LLVM. It ne
 
 **Spike K7** (`CTX.10`) attacks the question directly. It checks real bodies from `regex-automata`, `serde_core` and an async crate with a minimal version of our design, with outlines supplied by Igor, and compares the CPU time with `rustc`'s for the same bodies. If K1, K6 and K7 together cannot make the factor plausible, the cold targets come down at G0, before the front end is written. The edit, second-checkout and test lanes rest on reuse and do not depend on this factor.
 
+**What K7 found, and what it does not cover.** On a busy host Cortex needs 8 to 12 times less CPU time than `rustc`'s type checker for the bodies of ripgrep and asupersync with all their libraries, and gives the same types for all 177,579 bodies without inline assembly `[OBSERVED, busy host]`. So the factor of 7 is met for type checking of bodies, and only there. `rustc` does more in that time: it converts written types, checks that types are well formed, finds what closures capture and runs lints. Nobody has measured how much that is, so the true factor is lower by an unknown amount. Type checking of bodies is 17, 20 and 28% of the CPU time of a `check` build of ripgrep, nushell and asupersync (K1). If it cost nothing, these builds would need 1.2, 1.2 and 1.4 times less. With a factor of 10 there, the rest of the front end must become 6 to 6.5 times cheaper for a factor of 7 in all. K8 measures borrow checking and K9 names. Signatures, item checks and building MIR have no spike yet.
+
 ### 0.9 What this section does not claim
 
 Nothing here has been built. The back-end factors are ratios of counts, some of them from one project, and are not independent of one another. The 30% share and the 7 busy cores are chosen to show the arithmetic. Two outside reviewers, both AI models, doubt the cold targets (§23.2). One expects 15 to 30× for cold release builds of pure Rust. The other would fund the experiment on selected Rust-heavy programs and would promise neither 50× nor 100× for complex projects. Both consider 50× plausible for body edits. The incumbent will also be faster by the time any lane runs, which is why every lane runs it live (§23.1).
@@ -980,6 +982,8 @@ Each token range carries its edition, because macros mix editions across crates.
 | Skeleton parsing | 10 M lines/s |
 | Full parsing | 5 M lines/s |
 | Outline of a 300-crate graph, from first read to last S2, on 64 cores | 120 ms excluding procedural macros |
+
+The prototype of the lexer reaches 0.23 to 0.36 GB/s `[OBSERVED, busy host]` (K9, §26.3).
 
 ### 9.8 Failure modes
 
@@ -2261,7 +2265,7 @@ frc is built by the pinned `rustc`, giving compiler A. A builds frc, giving B. B
 
 **Foreign work.** Some builds spend much of their time in a C compiler started by a build script, for example on SQLite. No Rust compiler can remove that from a cold build. So each project's report gives its *foreign floor*: the critical chain with all Rust work set to zero, counting only programs that frc cannot replace. Small build scripts matter too. Many only ask `rustc` what it supports, and on a small project a few such process starts can use up the whole 50× budget. frc must answer these probes itself, and they then no longer count as foreign. P1 to P3 are reported both as total time and with foreign compilers subtracted from both sides, always together. The targets of P1, P2, P3 and P7 apply to projects whose floor is at most 1/100 of `cargo`'s wall time. The geometric mean over **all** projects is always published beside it, and no headline omits the condition.
 
-**Outside estimates.** Two independent reviewers of this design, both different models from the authors, doubt the cold targets `[REPORTED: reviews, 2026-12-26 and 2026-12-27]`. The first estimates, against an idle machine with a tuned nightly, 15 to 30× for a cold release build of a pure-Rust project such as ripgrep, 10 to 25× for a cold dev build, and 1.4 to 12× for projects with much C code or many procedural macros. The second would fund an experiment on 50× for selected Rust-heavy programs but would not promise 50× for complex Cargo projects, and finds cold dev harder than cold release. Both consider 50× realistic for body edits. These are estimates, as is our own model in §0.5. K1 to K7 and the lanes decide, and G0 may lower the targets.
+**Outside estimates.** Two independent reviewers of this design, both different models from the authors, doubt the cold targets `[REPORTED: reviews, 2026-12-26 and 2026-12-27]`. The first estimates, against an idle machine with a tuned nightly, 15 to 30× for a cold release build of a pure-Rust project such as ripgrep, 10 to 25× for a cold dev build, and 1.4 to 12× for projects with much C code or many procedural macros. The second would fund an experiment on 50× for selected Rust-heavy programs but would not promise 50× for complex Cargo projects, and finds cold dev harder than cold release. Both consider 50× realistic for body edits. These are estimates, as is our own model in §0.5. K1 to K9 and the lanes decide, and G0 may lower the targets. K7 met its threshold for type checking of bodies, which is 17 to 28% of a `check` build (§0.8). That is no evidence for P3 as a whole.
 
 **The standard-library image.** `rustc` ships `std` prebuilt, and so does frc (DEC-16). Ours also holds machine code for common generic instances, which `rustc`'s does not. That goes further than `rustc`, so P1 and P2 are also published with those instances disabled. Lanes that use prebuilt images of other crates are separate and labelled.
 
@@ -2354,13 +2358,13 @@ No ordinary crate may depend on `frc-igor`. They share only the data format that
 
 Allowed: `core`, `alloc`, `std`, suite crates at the commits in `constellation.lock`, and registered ports. Any other crate needs a row in `registries/deps.toml` with a reason and an exit plan. Tokio is never admitted.
 
-`scripts/registry_check.py` compares the manifests and lock files with these two registries, and every dated nightly with the pin. A registry exists from the day something reads it, so `divergences.toml`, `features.toml` and `provenance.toml` come with the task that needs them first.
+`scripts/registry_check.py` compares the manifests and lock files with these two registries, and every dated nightly with the pin. A registry exists from the day something reads it, so `divergences.toml` and `features.toml` come with the task that needs them first.
 
 Two rows are proposed from the start. `loom` is for tests only; asupersync already uses it. `ra-ap-rustc_next_trait_solver` and its companion crates are pinned snapshots of `rustc`'s trait solver on crates.io, under MIT or Apache-2.0, for shadow mode while our port matures. Its exit is `CTX.02` reaching *qualified*.
 
 ### 25.4 Provenance and licences
 
-`rustc` is available under MIT or Apache-2.0. ftlc is MIT. Ported files keep their notices and get a row in `registries/provenance.toml`: upstream path, commit, licence, what changed. `NOTICE` is generated from that registry. Our own work carries the FrankenOS licence, MIT with a rider. How the rider and the ported files are presented together is for the owner (`OQ-01`).
+`rustc` is available under MIT or Apache-2.0. ftlc is MIT. Ported files keep their notices and get a row in `registries/provenance.toml`: upstream path, commit, licence, what changed. `NOTICE` is generated from that registry. The file itself names the upstream file and the commit, and `scripts/registry_check.py` refuses a file that names one without having a row, a row without a file, a licence that we may not use, and a `NOTICE` that does not agree. It finds only what a file says about itself: whether a file that names nothing follows somebody's code is a question for reviews. Until `OQ-01` has an answer, the default of §28 holds. Our own work carries the FrankenOS licence, MIT with a rider. How the rider and the ported files are presented together is for the owner (`OQ-01`).
 
 ### 25.5 Moving the pin
 
@@ -2400,7 +2404,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 
 **G0, Numbers.** The plan's assumptions are tested before the compiler is built.
 1. Baselines exist for all lanes on both machines under §23.1.
-2. The eight spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
+2. The nine spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
 3. `scripts/check.py` runs, and the registries have readers.
 
 **G1, Complete.** Every program builds.
@@ -2434,8 +2438,9 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | **K4 writing** | Lay out, copy, hash and sign 100 MB on both systems | ≤ 50 ms on 36 cores | Smaller pages of work, `pwrite`, or in-place patching only |
 | **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned. **Met on x86-64 at 10.8×, see below.** AArch64 is still to come. |
 | **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts. **Missed, see below.** |
-| **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. |
+| **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. **Met for type checking of bodies, on a busy host: 8 to 12×, see §0.8.** |
 | **K8 borrow checking** | 72 to 77% of `rustc`'s borrow checking collects region constraints. How cheap does that become with slots and plans (§12.10)? Which share of bodies does tier 1 accept, and which tier 2? | ≥ 7× less CPU time than `rustc`'s `mir_borrowck` for the same bodies, with the cost of new plans included. No loan that `rustc` keeps alive at a point may be missing there | Take `rustc`'s cost for this part into the budget, and lower the cold targets P1 to P3 at G0 |
+| **K9 names** | What does it cost to read a crate's files as far as its items, with every body skipped in one step? Scalpel's lexer and item skeletons run on each file that `rustc` loads, in Igor, next to `rustc`'s own lexer and parser in the same process | ≥ 28× less CPU time than `rustc`'s `parse_crate` and `expand_crate` for the same crates, in the first round and in the fastest, on every project of K1, and only if tokens and items equal `rustc`'s on every file that `rustc` accepts. That is a quarter of what a factor of 7 leaves. The rest is for macro calls at module level and for imports | Names have to be closed by module from the start (§5.3, §9.10). **Missed, see below.** |
 
 K1 and K2 need only `rustc` and its exports, so they start first.
 
@@ -2538,6 +2543,24 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 *What was not measured.* Two kinds of evaluations do not pass the place where Igor listens: the last check of a method candidate, and some normalizations. Their first evaluations are in the totals, their cached answers are not, which makes the solver's part too small. The clock around each cached answer makes it slightly too large. The first version of this table counted that clock in full, which added 4 to 5 µs per body to the solver. The numbers here are corrected. A goal is recorded after its evaluation. If that evaluation made a type known, the table was asked an easier question than `rustc`, and nobody has counted how often. With `rustc`'s own fast paths switched off, ripgrep has 721,684 decided goals, and the table answers 33,841 distinct ones without a difference. The control is a table that calls every shared reference `Send`. The comparison reports it.
 
 *What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts comes second and has to prove itself (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
+
+**K9 misses its threshold, and it is the lexer that misses it** `[OBSERVED, busy host]`. Each project was built three times with `cargo check -j 1`, and `compare_names.py` takes the smallest time of each compilation on both sides. The first round is what a process pays that reads every file once. The fastest of the later rounds finds the caches warm:
+
+| Project | Source | `rustc` | Scalpel, first round | Fastest round | Lexing alone, first / fastest |
+|---|---|---|---|---|---|
+| ripgrep | 13.9 MB | 1,472 ms | 73 ms, **20.1×** | 54 ms, **27.3×** | 0.25 / 0.36 GB/s |
+| just | 20.8 MB | 3,921 ms | 131 ms, 30.0× | 91 ms, 43.2× | 0.24 / 0.34 GB/s |
+| eza | 24.9 MB | 4,045 ms | 135 ms, 30.0× | 107 ms, 37.9× | 0.28 / 0.35 GB/s |
+| nushell | 157.8 MB | 25,494 ms | 907 ms, 28.1× | 682 ms, 37.4× | 0.26 / 0.34 GB/s |
+| asupersync | 60.0 MB | 9,867 ms | 392 ms, **25.2×** | 307 ms, 32.2× | 0.23 / 0.28 GB/s |
+
+*Verdict: missed*, by ripgrep in both rounds and by asupersync in the first. The other condition holds as far as it was tested: in 12,899 of 12,930 files tokens and items equal `rustc`'s, and no file was read differently. `rustc`'s parser rejects 2 files. The remaining 29 were made by build scripts and were gone when the comparison ran, so nothing was compared there.
+
+*Where the time goes.* 66 to 75% is lexing, 22 to 29% is reading the files, and finding the items is 3 to 8%. Skipping bodies therefore works, and nothing is left to gain there. A lexer that kept its budget of 1 GB/s (§9.7) would bring every project to 45× or more in both rounds `[MODEL]`. The prototype is 3 to 4 times slower than that. It looks at eight bytes at a time and has no SIMD kernels. Whether these are enough is open: a token has 6 to 7 bytes on average and costs 16 to 25 ns in the fastest round, and 1 GB/s leaves 6 to 7 ns for it.
+
+*What follows.* K1 has already closed S1 by module (§9.10), so this part of the consequence is in the design. It is now a condition for `SCL.04` and not an improvement for later. By §23.3 a miss of more than 2× also asks for a decision about the lexer: `SCL.01` is accepted only at its budget, measured with this comparison, and starts with the cost per token.
+
+*What it does not show.* Expansion of macros at module level and imports are in `rustc`'s time and not in ours. 15 to 19% of the files call macros where items stand, and these calls are 2 to 5% of the bytes. `rustc`'s time includes the bodies that it parses and expands, and Scalpel has to pay for them later, when somebody asks for them.
 
 ### 26.4 Tasks
 

@@ -27,11 +27,12 @@ def profile(*events):
     return b"MMPD" + (9).to_bytes(4, "little") + pages
 
 
-def record(run, process, times, events, key="a-1"):
-    (run / "target/debug/deps").mkdir(parents=True, exist_ok=True)
-    (run / "profiles").mkdir(exist_ok=True)
-    values = [process, 2, 1000, 200, 20, 0, 1, 250, 100, *times, 9]
-    (run / f"target/debug/deps/{key}.names").write_text("\t".join(("crate", *COLUMNS)) + "\n" + "\t".join(map(str, ("a", *values))) + "\n")
+def record(run, process, times, events, file="deps/a-1", crate="a", size=1000, tokens=200):
+    path = run / f"target/debug/{file}.names"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    (run / "profiles").mkdir(parents=True, exist_ok=True)
+    values = [process, 2, size, tokens, 20, 0, 1, 250, 100, *times, 9]
+    path.write_text("\t".join(("crate", *COLUMNS)) + "\n" + "\t".join(map(str, (crate, *values))) + "\n")
     if events is not None:
         (run / f"profiles/a-{process:07}.mm_profdata").write_bytes(profile(*events))
 
@@ -46,19 +47,35 @@ class Names(unittest.TestCase):
         # A procedural macro runs for 300 of the 1000 of expand_crate, and the profile holds other work as well.
         events = [("parse_crate", 0, 100), ("expand_proc_macro", 300, 600), ("expand_crate", 200, 1200), ("typeck", 1200, 9000)]
         record(self.run, 77, (10, 20, 10, 5, 10, 5), events)
-        unit = load(self.run)["a-1"]
+        [unit] = load(self.run).values()
         self.assertEqual(unit["rustc"], 100 + 700)
-        text = "\n".join(report({"a-1": unit}))
+        text = "\n".join(report({"a": unit}))
         self.assertIn("1 files (50.0%) call macros where items stand. They have 25.0% of the bytes, and the calls themselves 10.0%", text)
         self.assertIn("first round: 0.00 ms", text)
         self.assertIn("takes 20.0 times", text)
         self.assertIn("takes 40.0 times", text)
 
     def test_the_best_of_several_runs_counts_on_both_sides(self):
-        one = {"rustc": 100, "first_read": 1, "first_lex": 9, "first_items": 1, "fastest_read": 1, "fastest_lex": 5, "fastest_items": 1}
-        two = {"rustc": 90, "first_read": 2, "first_lex": 4, "first_items": 2, "fastest_read": 1, "fastest_lex": 7, "fastest_items": 1}
-        self.assertEqual(best([{"a": one}, {"a": two, "b": one}]),
-                         {"a": {"rustc": 90, "first_read": 2, "first_lex": 4, "first_items": 2, "fastest_read": 1, "fastest_lex": 5, "fastest_items": 1}, "b": one})
+        # Cargo's names differ, because the folders do. A build script wrote the time into a file, and all build scripts have the same name.
+        for run, times, rustc, size in (("one", (1, 9, 1, 1, 5, 1), 100, 1000), ("two", (2, 4, 2, 1, 7, 1), 90, 999)):
+            events = [("parse_crate", 0, rustc), ("expand_crate", rustc, 2 * rustc)]
+            record(self.run / run, 1, times, events, f"deps/a-{run}", size=size)
+            for process, package in ((2, "b"), (3, "c")):
+                record(self.run / run, process, times, events, f"build/{package}-{run}/build_script_build", "build_script_build", 500)
+        units = best([load(self.run / "one"), load(self.run / "two")])
+        self.assertEqual([(unit["crate"], unit["compilations"], unit["bytes"], unit["rustc"]) for unit in units.values()],
+                         [("a", 1, 1000, 180), ("build_script_build", 2, 1000, 360)])
+        text = "\n".join(report(units))
+        self.assertIn("3 compilations, 6 files, 2000 bytes", text)
+        # In the first round the second run was the faster one, in the fastest round the first.
+        self.assertIn("rustc takes 22.5 times", text)
+        self.assertIn("rustc takes 25.7 times", text)
+
+    def test_runs_that_compiled_something_else_are_no_result(self):
+        for run, tokens in (("one", 200), ("two", 201)):
+            record(self.run / run, 1, (1,) * 6, [("parse_crate", 0, 9), ("expand_crate", 9, 20)], tokens=tokens)
+        with self.assertRaisesRegex(LookupError, "not the same in all runs: a, a"):
+            best([load(self.run / "one"), load(self.run / "two")])
 
     def test_a_compilation_without_a_profile_is_no_result(self):
         record(self.run, 78, (1,) * 6, None)
