@@ -81,6 +81,8 @@ pub struct Nature<'w, 's, L> {
     infer: Infer<'w, 's, L>,
     /// The module of the body and those around it.
     modules: &'w [Def],
+    /// Whether a clause of the body says that something other than a parameter is `Copy`.
+    says_copy: bool,
     losses: HashMap<Def, Loss, Fast>,
     existences: HashMap<Def, Exists, Fast>,
     /// For instances: those that mean the same in all bodies, and those of this one.
@@ -96,6 +98,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         Nature {
             infer: Infer::new(world, Interner::new(terms)),
             modules: &[],
+            says_copy: false,
             losses: HashMap::default(),
             existences: HashMap::default(),
             lost: Default::default(),
@@ -110,6 +113,14 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         self.infer.next_body(environment);
         self.infer.captures.clear();
         self.modules = modules;
+        let types = &self.infer.types;
+        self.says_copy = environment.iter().any(|clause| match *clause {
+            Clause::Trait(of) => {
+                self.infer.world.is(types.def(of), Known::Copy)
+                    && !matches!(types.kind(types.arg(of, 0)), Kind::Param | Kind::Rigid | Kind::Opaque)
+            }
+            Clause::Projection(..) => false,
+        });
         for kept in [&mut self.lost, &mut self.copied, &mut self.existing] {
             kept[1].clear();
         }
@@ -160,7 +171,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
             Kind::Ptr | Kind::FnDef | Kind::FnPtr => Ok(true),
             Kind::Ref => Ok(types.data(ty) == 0),
             Kind::Str | Kind::Slice | Kind::Dyn => Ok(false),
-            Kind::Tuple => {
+            Kind::Tuple if !self.says_copy => {
                 for part in types.args(ty) {
                     if !self.copies(part, deeper(depth)?)? {
                         return Ok(false);
@@ -168,7 +179,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
                 }
                 Ok(true)
             }
-            Kind::Array => self.copies(types.arg(ty, 0), deeper(depth)?),
+            Kind::Array if !self.says_copy => self.copies(types.arg(ty, 0), deeper(depth)?),
             Kind::Closure if !self.infer.captures.contains_key(&types.def(ty)) => Err(UNKNOWN_CLOSURE),
             _ => {
                 let cache = self.infer.cache(ty);
@@ -210,6 +221,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
                 }
                 let (adt, args) = (types.def(ty), types.args(ty));
                 let is_lost = match self.loss(adt, depth)? {
+                    _ if self.says_copy => !self.copies(ty, depth)? && self.loses_directly(adt, &args, depth)?,
                     Loss::Always => true,
                     Loss::If(parts) => {
                         let mut is_lost = false;
@@ -231,6 +243,33 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         }
     }
 
+    /// The same field by field, for bodies in which a clause may say something about one of them.
+    fn loses_directly(&mut self, adt: Def, args: &[Term], depth: usize) -> Checks<bool> {
+        let world = self.infer.world;
+        let facts = world.adt(adt);
+        if self.has_drop(adt) {
+            return Ok(true);
+        }
+        if world.is(adt, Known::ManuallyDrop) || facts.is_union {
+            return Ok(false);
+        }
+        for field in facts.variants.iter().flat_map(|variant| &variant.fields) {
+            let field = self.instance(field.ty, args)?;
+            if self.loses(field, deeper(depth)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_drop(&self, adt: Def) -> bool {
+        let world = self.infer.world;
+        world.known(Known::Drop).is_some_and(|drop| {
+            let head = TypeHead { kind: Kind::Adt, data: adt.0 };
+            world.impls(drop).by_head.contains_key(&head)
+        })
+    }
+
     fn one_loses(&mut self, parts: Vec<Term>, depth: usize) -> Checks<bool> {
         for part in parts {
             if self.loses(part, deeper(depth)?)? {
@@ -247,10 +286,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         }
         let world = self.infer.world;
         let facts = world.adt(adt);
-        let has_drop = world.known(Known::Drop).is_some_and(|drop| {
-            let head = TypeHead { kind: Kind::Adt, data: adt.0 };
-            world.impls(drop).by_head.contains_key(&head)
-        });
+        let has_drop = self.has_drop(adt);
         let mut parts = Vec::new();
         let is_always = if world.is(adt, Known::ManuallyDrop) {
             false

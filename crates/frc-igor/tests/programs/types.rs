@@ -526,6 +526,15 @@ pub fn natures<T: Copy, U, S: Store<Stored: Copy>, const N: usize>(
     copied.len() + none.len() + many.len() + (whole + seen) as usize + usize::from(value)
 }
 
+/// A clause about a whole type says more than its parts do.
+pub fn copied<T, U>(one: Tagged<T, 2>, two: Option<Tagged<U, 3>>) -> (Tagged<T, 2>, Option<Tagged<U, 3>>)
+where
+    Tagged<T, 2>: Copy,
+{
+    let both = (one, one);
+    (both.0, two)
+}
+
 pub fn unnamed(text: String) -> (impl Fn() -> usize + Clone, impl Copy) {
     (move || text.len(), 1)
 }
