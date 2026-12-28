@@ -43,6 +43,11 @@ why = "macOS demands a SHA-256 of every page of a program. asupersync has the sa
 exit = "A kernel of our own in frc-unsafe-simd, if hashing shows on the critical chain."
 
 [[crate]]
+name = "unicode-ident"
+why = "Which characters a name may have. It has to be the version that rustc's lexer uses, or frc takes names that rustc rejects."
+exit = "Tables of our own, made from the Unicode version of the pinned rustc."
+
+[[crate]]
 name = "loom"
 why = "Tries the interleavings of the deques, the sleep protocol and the interner's table. Only the feature `loom-tests` of frc-unsafe-sync and of frc-base turns it on."
 exit = "The deques move to asupersync (UCR-01)."

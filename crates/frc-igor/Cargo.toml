@@ -16,6 +16,7 @@ frc-cortex = { path = "../frc-cortex" }
 frc-custody = { path = "../frc-custody" }
 frc-export = { path = "../frc-export" }
 frc-reflex = { path = "../frc-reflex" }
+frc-scalpel = { path = "../frc-scalpel" }
 frc-spark = { path = "../frc-spark" }
 
 [package.metadata.rust-analyzer]

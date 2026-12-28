@@ -13,6 +13,7 @@
 | `count_declaring_bodies.py` | How many function bodies might add an impl, an exported macro or a linker symbol to their crate, and how many do (spike K2). Also the `RUSTC_WRAPPER` that collects the sources for it. |
 | `compare_generators.py` | The CPU time for the machine code of one program: LLVM `-O0`, Cranelift and Reflex on the same functions, and the size of what they made (spike K5) |
 | `compare_goals.py` | Whether a fast table for trait goals agrees with `rustc` on the goals that Igor recorded, and what they cost (spike K6) |
+| `compare_names.py` | What Scalpel and `rustc` spend on the files of the same crates in the same processes, up to the items (spike K9) |
 | `count_source.py` | Packages, lines and bytes of Rust source in the build graph |
 | `rustc_meter.py` | The `RUSTC_WRAPPER` behind `measure_cargo.py` |
 

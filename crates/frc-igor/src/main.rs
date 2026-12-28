@@ -16,7 +16,8 @@
 //!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
 //!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking. `types`
 //!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's. `borrows` leaves one ending
-//!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`.
+//!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`. `names`
+//!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
 //!   caches of rustc's solver as empty as rustc finds them otherwise.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
@@ -56,6 +57,7 @@ mod collect;
 mod facts;
 mod goals;
 mod lower;
+mod names;
 mod plans;
 mod table;
 mod tree;
@@ -145,6 +147,7 @@ struct Phases {
     goals: bool,
     types: bool,
     borrows: bool,
+    names: bool,
 }
 
 impl Phases {
@@ -153,7 +156,7 @@ impl Phases {
     }
 
     fn any(self) -> bool {
-        self.bodies() || self.goals || self.types || self.borrows
+        self.bodies() || self.goals || self.types || self.borrows || self.names
     }
 }
 
@@ -170,6 +173,7 @@ fn phases() -> Phases {
             goals: has("goals"),
             types: has("types"),
             borrows: has("borrows"),
+            names: has("names"),
         }
     })
 }
@@ -237,6 +241,8 @@ struct Igor {
     /// Where the export goes. Absent for runs that only print something.
     path: Option<PathBuf>,
     crate_name: String,
+    /// When rustc had parsed the first file.
+    root_parsed: Option<Instant>,
 }
 
 impl rustc_driver::Callbacks for Igor {
@@ -278,11 +284,16 @@ impl rustc_driver::Callbacks for Igor {
             path.set_file_name(format!("{name}{extra}.frcx"));
             self.crate_name = name.to_string();
         }
+        self.root_parsed = Some(Instant::now());
         Compilation::Continue
     }
 
     /// This early because the analysis computes constants, which consumes their bodies.
     fn after_expansion<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if let Some(path) = self.path.as_ref().filter(|_| phases().names) {
+            let since_root = self.root_parsed.expect("the first file is parsed before the others").elapsed();
+            write(&path.with_extension("names"), names::text(tcx, &self.crate_name, since_root).as_bytes());
+        }
         if let Some(path) = self.path.as_ref().filter(|_| phases().borrows) {
             let provider = *BORROWCK.get().expect("set together with the other queries");
             let [text, facts] = with_no_trimmed_paths!(borrows::texts(tcx, &self.crate_name, provider));
