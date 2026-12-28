@@ -1,0 +1,815 @@
+//! Checks items without their bodies: whether every type in them satisfies what its definition asks for, and whether an
+//! `impl` has what its trait asks for (plan §11, and spike K10 in §26.3). Lifetimes are not looked at here.
+//!
+//! What has to hold follows rustc at 6f5af70d5 (MIT or Apache-2.0): `rustc_hir_analysis/src/check/wfcheck.rs`,
+//! `rustc_hir_analysis/src/check/check.rs`, `rustc_hir_analysis/src/check/compare_impl_item.rs`,
+//! `rustc_trait_selection/src/traits/wf.rs` and `rustc_trait_selection/src/traits/dyn_compatibility.rs`.
+//!
+//! An item is accepted, or rustc decides about it. rustc leaves out what mentions the lifetimes of a `for<'a>`, and this
+//! does not, so it may ask for more.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
+use frc_base::{Flags, Interner, Term};
+
+use crate::collect::{Abroad, Fact, Outline, is_identity};
+use crate::facts::{Clause, Facts, Fast, Known, Loader, ParamKind, World};
+use crate::home::{Home, add_with_supers, clause, each, is_sized_by_kind};
+use crate::infer::{Checks, Goal, Infer, Stop};
+use crate::solve::Answer;
+use crate::types::{ALIAS, Def, Kind, Types};
+use crate::written::{AdtSort, ItemId, ItemKind, Many, Member, Needed, Place, Written};
+
+/// What holds inside of items. Those that add nothing to the item around them share its clauses.
+pub struct Rooms {
+    lists: Facts<Vec<Clause>>,
+    count: Cell<u32>,
+}
+
+impl Default for Rooms {
+    fn default() -> Self {
+        Rooms { lists: Facts::new(), count: Cell::new(0) }
+    }
+}
+
+impl Rooms {
+    fn keep(&self, clauses: Vec<Clause>) -> &[Clause] {
+        let number = self.count.get();
+        self.count.set(number + 1);
+        self.lists.get(number, || clauses)
+    }
+}
+
+type Terms = HashSet<Term, Fast>;
+
+pub struct Checker<'w, 's, A> {
+    infer: Infer<'w, 's, Home<'w, 's, A>>,
+    written: &'w Written,
+    outline: &'w Outline<A>,
+    rooms: &'w Rooms,
+    /// By item.
+    environments: Vec<Option<&'w [Clause]>>,
+    /// Types that are well formed: everywhere, because they mention no parameters, and in the current item.
+    fine: [Terms; 2],
+    /// Whether there may be a `dyn` type for a trait.
+    dyns: HashMap<Def, bool, Fast>,
+    /// For messages: what does not hold.
+    refused: Option<Term>,
+}
+
+const NO_OUTLINE: Stop = Stop::Unsupported("an item without an outline");
+
+impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
+    /// The outlines of all items are there already.
+    pub fn new(
+        written: &'w Written,
+        outline: &'w Outline<A>,
+        world: &'w World<Home<'w, 's, A>>,
+        rooms: &'w Rooms,
+        terms: Interner<'s>,
+    ) -> Self {
+        Checker {
+            infer: Infer::new(world, terms),
+            written,
+            outline,
+            rooms,
+            environments: vec![None; written.items.len()],
+            fine: Default::default(),
+            dyns: HashMap::default(),
+            refused: None,
+        }
+    }
+
+    pub fn types(&self) -> &Types<'s> {
+        &self.infer.types
+    }
+
+    /// For messages: what did not hold in the last item that was not accepted.
+    pub fn refused(&self) -> Option<Term> {
+        self.refused
+    }
+
+    /// Whether an item is well formed. An error that is no mismatch means that this cannot decide it.
+    pub fn check(&mut self, id: ItemId) -> Checks<()> {
+        self.refused = None;
+        let result = self.enter(id).and_then(|()| self.item(id)).and_then(|()| self.compare(id));
+        let result = result.and_then(|()| self.close());
+        if result.is_err() {
+            self.fine[1].clear();
+            self.infer.next_body(self.infer.environment);
+        }
+        result
+    }
+
+    /// Makes the clauses of the item those that hold. What is known stays if they are the same as before.
+    fn enter(&mut self, id: ItemId) -> Checks<()> {
+        let environment = self.environment(id)?;
+        if !std::ptr::eq(environment, self.infer.environment) {
+            self.fine[1].clear();
+            self.infer.next_body(environment);
+        }
+        self.infer.steps = 0;
+        Ok(())
+    }
+
+    fn environment(&mut self, id: ItemId) -> Checks<&'w [Clause]> {
+        if let Some(known) = self.environments[id.0 as usize] {
+            return Ok(known);
+        }
+        let item = self.written.item(id);
+        let own = self.outline.clauses(item.def).ok_or(NO_OUTLINE)?;
+        let is_new = own.list.iter().any(|fact| matches!(fact, Fact::Trait(_) | Fact::Projection(..)));
+        let found = match item.parent {
+            Some(parent) if !is_new => self.environment(parent)?,
+            _ => self.close_over(self.infer.world.clauses(item.def))?,
+        };
+        self.environments[id.0 as usize] = Some(found);
+        Ok(found)
+    }
+
+    /// Clauses with what they imply, and with their associated types normalized. Those without parameters are left out,
+    /// because the `impl` that makes them true says more.
+    fn close_over(&mut self, clauses: &[Clause]) -> Checks<&'w [Clause]> {
+        let world = self.infer.world;
+        let mut all = Vec::new();
+        for &clause in clauses {
+            add_with_supers(&mut all, clause, &mut self.infer.types, |of| world.a_trait(of).supers.iter().copied());
+        }
+        let types = &self.infer.types;
+        all.retain(|&clause| match clause {
+            Clause::Trait(of) => {
+                let def = types.def(of);
+                // These two hold for every type that Cortex has.
+                types.has(of, Flags::PARAM) && !world.is(def, Known::MetaSized) && !world.is(def, Known::PointeeSized)
+            }
+            Clause::Projection(of, _) => types.has(of, Flags::PARAM),
+        });
+        let is_open = |clause: &Clause| match *clause {
+            Clause::Trait(of) => types.has(of, ALIAS),
+            Clause::Projection(of, to) => {
+                types.has(to, ALIAS) || types.view(of).args().any(|arg| types.has(arg, ALIAS))
+            }
+        };
+        if !all.iter().any(is_open) {
+            return Ok(self.rooms.keep(all));
+        }
+        // To normalize one clause takes the others. So it begins with all associated types as they are written, and is
+        // done when nothing changes any more.
+        let types = &mut self.infer.types;
+        let first = all.iter().map(|&clause| match clause {
+            Clause::Trait(of) => Clause::Trait(make_rigid(types, of)),
+            Clause::Projection(of, to) => {
+                let args: Vec<_> = types.args(of).into_iter().map(|arg| make_rigid(types, arg)).collect();
+                Clause::Projection(types.make(Kind::Alias, types.data(of), &args), make_rigid(types, to))
+            }
+        });
+        let mut known = self.rooms.keep(first.collect());
+        for _ in 0..4 {
+            self.fine[1].clear();
+            self.infer.next_body(known);
+            let mut next = Vec::with_capacity(all.len());
+            for &clause in &all {
+                let clause = match clause {
+                    Clause::Trait(of) => Clause::Trait(self.normal(of)?),
+                    Clause::Projection(of, to) => {
+                        let mut args = self.infer.types.args(of);
+                        for arg in &mut args {
+                            *arg = self.normal(*arg)?;
+                        }
+                        let of = self.infer.types.make(Kind::Alias, self.infer.types.data(of), &args);
+                        Clause::Projection(of, self.normal(to)?)
+                    }
+                };
+                if !next.contains(&clause) {
+                    next.push(clause);
+                }
+            }
+            if next == known {
+                return Ok(known);
+            }
+            known = self.rooms.keep(next);
+        }
+        Err(Stop::Unsupported("clauses that depend on each other"))
+    }
+
+    /// Whatever still waits has to hold now.
+    fn close(&mut self) -> Checks<()> {
+        match self.infer.finish()? {
+            Answer::Yes => Ok(()),
+            Answer::No => Err(Stop::Mismatch("a clause does not hold")),
+            Answer::Maybe => Err(Stop::Unknown("a clause stays open")),
+        }
+    }
+
+    /// Something has to hold here.
+    fn hold(&mut self, clause: Clause) -> Checks<()> {
+        if self.infer.environment.contains(&clause) {
+            return Ok(());
+        }
+        let goal = match clause {
+            Clause::Trait(goal) if !self.infer.types.has(goal, Flags::INFER) => goal,
+            _ => {
+                self.infer.register(Goal::Clause(clause));
+                return Ok(());
+            }
+        };
+        let answer = self.infer.prove(goal)?;
+        if answer != Answer::Yes {
+            self.refused = Some(goal);
+        }
+        match answer {
+            Answer::Yes => Ok(()),
+            Answer::No => Err(Stop::Mismatch("a clause does not hold")),
+            Answer::Maybe => Err(Stop::Unknown("a clause stays open")),
+        }
+    }
+
+    fn hold_known(&mut self, of: Known, ty: Term) -> Checks<()> {
+        let of = self.infer.world.known(of).ok_or(Stop::Unsupported("a trait that `core` does not have"))?;
+        let goal = self.infer.types.make(Kind::Trait, of.0, &[ty]);
+        self.hold(Clause::Trait(goal))
+    }
+
+    fn sized(&mut self, ty: Term) -> Checks<()> {
+        let ty = self.normal(ty)?;
+        let types = &self.infer.types;
+        let kind = types.kind(ty);
+        let is_sized = is_sized_by_kind(kind)
+            || kind == Kind::Adt && self.infer.world.adt(types.def(ty)).sized_if.is_none()
+            || kind == Kind::Tuple && types.view(ty).is_empty();
+        if is_sized { Ok(()) } else { self.hold_known(Known::Sized, ty) }
+    }
+
+    fn normal(&mut self, ty: Term) -> Checks<Term> {
+        if !self.infer.types.has(ty, ALIAS) {
+            return Ok(ty);
+        }
+        let ty = self.infer.normalize(ty)?;
+        if !self.infer.types.has(ty, Flags::INFER) {
+            return Ok(ty);
+        }
+        self.infer.select()?;
+        let ty = self.infer.resolve(ty);
+        if self.infer.types.has(ty, Flags::INFER) {
+            Err(Stop::Unknown("an associated type stays open"))
+        } else {
+            Ok(ty)
+        }
+    }
+
+    /// The type as written has to be normalized and well formed.
+    fn normal_and_well(&mut self, ty: Term) -> Checks<Term> {
+        let ty = self.normal(ty)?;
+        self.well(ty)?;
+        Ok(ty)
+    }
+
+    /// Whether the arguments in a type are what its definitions ask for. Associated types may be as they are written.
+    fn well(&mut self, ty: Term) -> Checks<()> {
+        let view = self.infer.types.view(ty);
+        // What asks for nothing, or for something without parameters, which is checked where that is written.
+        if view.is_empty() {
+            return Ok(());
+        }
+        let (kind, def) = (Kind::of(&view), Def(view.data()));
+        let list = usize::from(view.flags().has_any(Flags::PARAM));
+        if self.fine[list].contains(&ty) {
+            return Ok(());
+        }
+        let args = self.infer.types.args(ty);
+        let world = self.infer.world;
+        match kind {
+            Kind::Adt | Kind::Alias | Kind::Rigid | Kind::Opaque => self.fits(world.clauses(def), &args)?,
+            Kind::Slice | Kind::Array | Kind::Pattern => self.sized(args[0])?,
+            Kind::Tuple => {
+                for &part in &args[..args.len() - 1] {
+                    self.sized(part)?;
+                }
+            }
+            Kind::Dyn => {
+                if let Some(principal) = world.shape(def.0).principal {
+                    self.fits_dyn(principal)?;
+                }
+            }
+            _ => {}
+        }
+        for arg in args {
+            self.well(arg)?;
+        }
+        self.fine[list].insert(ty);
+        Ok(())
+    }
+
+    /// Whether clauses hold for these arguments.
+    fn fits(&mut self, clauses: &[Clause], args: &[Term]) -> Checks<()> {
+        let sized = self.outline.sizes.sized.0;
+        for &clause in clauses {
+            if let Clause::Trait(of) = clause {
+                let types = &self.infer.types;
+                let me = types.view(types.arg(of, 0));
+                if types.data(of) == sized && Kind::of(&me) == Kind::Param {
+                    self.sized(args[me.data() as usize])?;
+                    continue;
+                }
+            }
+            let clause = self.infer.clause(clause, args)?;
+            self.hold(clause)?;
+        }
+        Ok(())
+    }
+
+    /// Whether there may be a `dyn` type for a trait.
+    fn fits_dyn(&mut self, of: Def) -> Checks<()> {
+        let fits = match self.dyns.get(&of) {
+            Some(&known) => known,
+            None => {
+                let fits = match self.outline.any_supers(of).fits_dyn {
+                    Some(known) => known,
+                    None => self.find_fits_dyn(of)?,
+                };
+                self.dyns.insert(of, fits);
+                fits
+            }
+        };
+        if fits { Ok(()) } else { Err(Stop::Mismatch("a trait that no `dyn` type can have")) }
+    }
+
+    /// The same for a trait of this crate.
+    fn find_fits_dyn(&mut self, of: Def) -> Checks<bool> {
+        let (written, outline) = (self.written, self.outline);
+        let sized = outline.sizes.sized;
+        let facts = outline.any_supers(of);
+        // The trait itself and its supertraits. Associated types of these do not count as `Self`.
+        let mut given = Vec::new();
+        for fact in &facts.clauses.list {
+            let Fact::Trait(part) = *fact else { continue };
+            let types = &self.infer.types;
+            if !is_self(types, types.arg(part.term, 0)) {
+                continue;
+            }
+            let def = types.def(part.term);
+            if def == sized {
+                return Ok(false);
+            }
+            given.push(part.term);
+            match self.fits_dyn(def) {
+                Ok(()) => {}
+                Err(Stop::Mismatch(_)) => return Ok(false),
+                Err(stop) => return Err(stop),
+            }
+        }
+        let generics = outline.generics(of).ok_or(NO_OUTLINE)?;
+        let identity = self.infer.types.identity(&generics.params);
+        given.push(self.infer.types.make(Kind::Trait, of.0, &identity));
+
+        for fact in &outline.clauses(of).ok_or(NO_OUTLINE)?.list {
+            if self.passes_self(fact, None) {
+                return Ok(false);
+            }
+        }
+        for member in &facts.members {
+            let Some(Place::Item(id)) = written.find(member.def) else { return Err(NO_OUTLINE) };
+            let types = &self.infer.types;
+            let is_for_sized = |fact: &Fact| match *fact {
+                Fact::Trait(of) => types.def(of.term) == sized && is_self(types, types.arg(of.term, 0)),
+                _ => false,
+            };
+            if outline.clauses(member.def).ok_or(NO_OUTLINE)?.list.iter().any(is_for_sized) {
+                continue;
+            }
+            let own = &written.params[written.item(id).params];
+            match written.item(id).kind {
+                ItemKind::Function { is_method, .. } => {
+                    let pointer = outline.function(member.def).ok_or(NO_OUTLINE)?.pointer.term;
+                    let is_general = own.iter().any(|param| param.kind != ParamKind::Region);
+                    // Whether the type of `self` is right for this is not asked. Every pointer in `core` and `alloc` that
+                    // a method may have for `self` is.
+                    let mentions = |ty| self.mentions_self(ty, Some(&given));
+                    if !is_method || is_general || types.args(pointer).into_iter().skip(1).any(mentions) {
+                        return Ok(false);
+                    }
+                }
+                ItemKind::AssocType { .. } => {
+                    let bounds = outline.bounds(member.def).ok_or(NO_OUTLINE)?;
+                    if !own.is_empty() || bounds.list.iter().any(|fact| self.passes_self(fact, Some(&given))) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a clause has `Self` as an argument of a trait.
+    fn passes_self(&self, fact: &Fact, given: Option<&[Term]>) -> bool {
+        let (Fact::Trait(of) | Fact::Projection(of, _)) = *fact else { return false };
+        self.infer.types.view(of.term).args().skip(1).any(|arg| self.mentions_self(arg, given))
+    }
+
+    /// `given` has the traits whose associated types may be mentioned.
+    fn mentions_self(&self, ty: Term, given: Option<&[Term]>) -> bool {
+        let types = &self.infer.types;
+        let view = types.view(ty);
+        if !view.flags().has_any(Flags::PARAM) {
+            return false;
+        }
+        if Kind::of(&view) == Kind::Alias && given.is_some_and(|given| given.iter().any(|&of| self.is_type_of(ty, of)))
+        {
+            return false;
+        }
+        is_self(types, ty) || view.args().any(|arg| self.mentions_self(arg, given))
+    }
+
+    /// Whether an associated type is one of this trait with these arguments.
+    fn is_type_of(&self, alias: Term, of: Term) -> bool {
+        let (alias, of) = (self.infer.types.view(alias), self.infer.types.view(of));
+        let parent = self.infer.world.generics(Def(alias.data())).parent;
+        parent == Some(Def(of.data())) && of.args().zip(alias.args()).all(|(one, two)| one == two)
+    }
+
+    fn item(&mut self, id: ItemId) -> Checks<()> {
+        let (written, outline) = (self.written, self.outline);
+        let item = written.item(id);
+        if written.params[item.params].iter().any(|param| param.kind == ParamKind::Const) {
+            for fact in &outline.clauses(item.def).ok_or(NO_OUTLINE)?.list {
+                if let Fact::ConstType(_, ty) = *fact
+                    && !matches!(self.infer.types.kind(ty), Kind::Int | Kind::Uint | Kind::Bool | Kind::Char)
+                {
+                    return Err(Stop::Unsupported("a constant parameter of another type"));
+                }
+            }
+        }
+        match item.kind {
+            ItemKind::Function { has_body, is_method, .. } => {
+                let pointer = outline.function(item.def).ok_or(NO_OUTLINE)?.pointer.term;
+                let mut all = self.infer.types.args(pointer);
+                for ty in &mut all {
+                    *ty = self.normal_and_well(*ty)?;
+                }
+                if has_body {
+                    self.sized(*all.last().expect("a signature has an output"))?;
+                }
+                if is_method {
+                    self.receiver(id, all[0])?;
+                }
+                self.clauses(id)
+            }
+            ItemKind::Adt { sort, is_packed, .. } => {
+                let fields = outline.fields(item.def).ok_or(NO_OUTLINE)?;
+                let sized = fields.list.len().saturating_sub(usize::from(sort == AdtSort::Struct));
+                for (n, field) in fields.list.iter().enumerate() {
+                    let ty = self.normal_and_well(field.term)?;
+                    if n < sized {
+                        self.sized(ty)?;
+                    } else if is_packed && self.sized(ty).is_err() {
+                        return Err(Stop::Unsupported("a packed type without a known size"));
+                    }
+                }
+                self.clauses(id)
+            }
+            ItemKind::Trait { .. } => self.clauses(id),
+            // rustc does not look at these either.
+            ItemKind::Impl { is_negative: true, .. } => Ok(()),
+            ItemKind::Impl { members, .. } => {
+                match outline.header(item.def).ok_or(NO_OUTLINE)? {
+                    Some(header) => self.header(header.term, members)?,
+                    None => {
+                        let ty = outline.whole(item.def).ok_or(NO_OUTLINE)?;
+                        self.normal_and_well(ty.term)?;
+                    }
+                }
+                self.clauses(id)
+            }
+            ItemKind::Const { has_value, .. } => {
+                let ty = self.normal_and_well(outline.whole(item.def).ok_or(NO_OUTLINE)?.term)?;
+                if has_value {
+                    self.sized(ty)?;
+                }
+                self.clauses(id)
+            }
+            ItemKind::Static { is_shared, is_foreign, .. } => {
+                let ty = self.normal_and_well(outline.whole(item.def).ok_or(NO_OUTLINE)?.term)?;
+                if is_foreign {
+                    return Ok(());
+                }
+                self.sized(ty)?;
+                if is_shared { self.hold_known(Known::Sync, ty) } else { Ok(()) }
+            }
+            ItemKind::Alias(_) if item.parent.is_some() => {
+                self.normal_and_well(outline.whole(item.def).ok_or(NO_OUTLINE)?.term).map(|_| ())
+            }
+            // Nobody checks an alias before it is used.
+            ItemKind::Alias(_) => Ok(()),
+            ItemKind::AssocType { default, .. } => {
+                let bounds = outline.bounds(item.def).ok_or(NO_OUTLINE)?;
+                bounds.list.iter().try_for_each(|fact| self.fact(fact))?;
+                if default.is_some() {
+                    let ty = outline.whole(item.def).ok_or(NO_OUTLINE)?.term;
+                    self.normal_and_well(ty)?;
+                    let generics = outline.generics(item.def).ok_or(NO_OUTLINE)?;
+                    let identity = self.infer.types.identity(&generics.params);
+                    self.bounds(item.def, &identity, ty, &identity)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The trait of an `impl` with its arguments, and what is in it.
+    fn header(&mut self, header: Term, members: Many<Member>) -> Checks<()> {
+        let world = self.infer.world;
+        let of = self.infer.types.def(header);
+        let args = self.infer.types.args(header);
+        let mut normal = args;
+        for arg in &mut normal {
+            *arg = self.normal_and_well(*arg)?;
+        }
+        for &clause in world.clauses(of) {
+            if let Clause::Trait(one) = clause
+                && self.infer.types.def(one) == of
+                && is_identity(&self.infer.types, one, normal.len())
+            {
+                // That is this `impl`.
+                continue;
+            }
+            let clause = self.infer.clause(clause, &normal)?;
+            self.hold(clause)?;
+        }
+        let (given, wanted) = (&self.written.members[members], &self.outline.any_supers(of).members);
+        if given.iter().any(|one| !wanted.iter().any(|other| is_for(one, other))) {
+            return Err(Stop::Mismatch("the trait does not have such an item"));
+        }
+        let is_there = |one: &&Member| given.iter().any(|other| is_for(other, one));
+        let mut one_of = wanted.iter().filter(|one| one.needed == Needed::OneOf).peekable();
+        let has_one = one_of.peek().is_none() || one_of.any(|one| is_there(&one));
+        if !has_one || !wanted.iter().filter(|one| one.needed == Needed::Yes).all(|one| is_there(&one)) {
+            return Err(Stop::Mismatch("an item of the trait is missing"));
+        }
+        Ok(())
+    }
+
+    /// Compares an item of an `impl` with what the trait declares. Whoever knows the trait only may rely on the clauses
+    /// there, so those of the `impl` have to follow from them.
+    fn compare(&mut self, id: ItemId) -> Checks<()> {
+        let (written, outline, world) = (self.written, self.outline, self.infer.world);
+        let item = written.item(id);
+        let Some(parent) = item.parent else { return Ok(()) };
+        let parent = written.item(parent);
+        let ItemKind::Impl { of_trait: Some((of, _)), members, .. } = parent.kind else { return Ok(()) };
+        let Some(Some(header)) = outline.header(parent.def) else { return Err(NO_OUTLINE) };
+        let one = written.members[members].iter().find(|one| one.def == item.def).ok_or(NO_OUTLINE)?;
+        // Without it the `impl` itself is refused.
+        let Some(other) = outline.any_supers(of).members.iter().find(|other| is_for(one, other)) else { return Ok(()) };
+
+        let (ours, theirs) = (world.generics(item.def), world.generics(other.def));
+        let own = &ours.params[ours.outer..];
+        if *own != theirs.params[theirs.outer..] || one.impls != other.impls {
+            return Err(Stop::Mismatch("other parameters than in the trait"));
+        }
+        let identity = self.infer.types.identity(&ours.params);
+        let mut args = self.infer.types.args(header.term);
+        args.extend_from_slice(&identity[ours.outer..]);
+        if own.contains(&ParamKind::Const) {
+            for (ours, theirs) in self.const_types(item.def).into_iter().zip(self.const_types(other.def)) {
+                let theirs = self.infer.types.instantiate(theirs, &args);
+                self.same(ours, theirs)?;
+            }
+        }
+
+        if let ItemKind::Alias(_) = item.kind {
+            let ty = outline.whole(item.def).ok_or(NO_OUTLINE)?.term;
+            self.bounds(other.def, &args, ty, &identity)?;
+        }
+        let ours = self.own_clauses(item.def, parent.def);
+        let mut theirs = self.own_clauses(other.def, of);
+        for clause in &mut theirs {
+            *clause = each(*clause, |term| self.infer.types.instantiate(term, &args));
+        }
+        let is_known = ours.iter().all(|clause| theirs.contains(clause));
+        if !is_known {
+            self.close()?;
+            let mut all = world.clauses(parent.def).to_vec();
+            all.append(&mut theirs);
+            let environment = self.close_over(&all)?;
+            self.fine[1].clear();
+            self.infer.next_body(environment);
+            for clause in ours {
+                let clause = self.infer.clause(clause, &identity)?;
+                self.hold(clause)?;
+            }
+        }
+        match item.kind {
+            ItemKind::Function { .. } => {
+                let ours = outline.function(item.def).ok_or(NO_OUTLINE)?.pointer.term;
+                let theirs = self.infer.types.instantiate(world.signature(other.def).pointer, &args);
+                self.same(ours, theirs)?;
+                if !is_known {
+                    self.well(ours)?;
+                }
+                Ok(())
+            }
+            ItemKind::Const { .. } => {
+                let ours = outline.whole(item.def).ok_or(NO_OUTLINE)?.term;
+                let theirs = self.infer.types.instantiate(world.type_of(other.def), &args);
+                self.same(ours, theirs)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The clauses of an item without those of the trait or `impl` around it.
+    fn own_clauses(&self, item: Def, outer: Def) -> Vec<Clause> {
+        let world = self.infer.world;
+        match self.outline.clauses(item) {
+            Some(own) => own.list.iter().filter_map(clause).collect(),
+            None => world.clauses(item)[world.clauses(outer).len()..].to_vec(),
+        }
+    }
+
+    /// The types of the constant parameters that an item itself has.
+    fn const_types(&self, item: Def) -> Vec<Term> {
+        let abroad = &self.outline.abroad;
+        let of = |fact: &Fact| if let Fact::ConstType(_, ty) = *fact { Some(ty) } else { None };
+        match self.outline.clauses(item) {
+            Some(own) => own.list.iter().filter_map(of).collect(),
+            None => {
+                let params = abroad.params(item).into_iter().filter(|param| param.kind == ParamKind::Const);
+                params.map(|param| abroad.type_of(param.def)).collect()
+            }
+        }
+    }
+
+    /// Whether a type is what an associated type is declared to be. The arguments are those of the associated type, and
+    /// `identity` has those of the item where the type is written.
+    fn bounds(&mut self, of: Def, args: &[Term], ty: Term, identity: &[Term]) -> Checks<()> {
+        let itself = self.infer.types.make(Kind::Rigid, of.0, args);
+        for &clause in self.infer.world.bounds(of) {
+            let types = &mut self.infer.types;
+            let clause = each(clause, |term| {
+                let term = types.instantiate(term, args);
+                types.exchange(term, itself, ty)
+            });
+            let clause = self.infer.clause(clause, identity)?;
+            self.hold(clause)?;
+        }
+        Ok(())
+    }
+
+    fn same(&mut self, one: Term, other: Term) -> Checks<()> {
+        if one == other || self.normal(one)? == self.normal(other)? {
+            return Ok(());
+        }
+        self.refused = Some(one);
+        Err(Stop::Mismatch("another type than in the trait"))
+    }
+
+    /// Whether the clauses that an item itself has are well formed. Those of the item around it are checked there.
+    fn clauses(&mut self, id: ItemId) -> Checks<()> {
+        let (written, outline) = (self.written, self.outline);
+        let item = written.item(id);
+        let clauses = outline.clauses(item.def).ok_or(NO_OUTLINE)?;
+        for fact in &clauses.list {
+            self.fact(fact)?;
+            // Without parameters it is not something that a caller can make true.
+            if let Some(clause) = clause(fact) {
+                let (Clause::Trait(of) | Clause::Projection(of, _)) = clause;
+                if !self.infer.types.has(of, Flags::PARAM) {
+                    let clause = self.infer.clause(clause, &[])?;
+                    self.hold(clause)?;
+                }
+            }
+        }
+        let default = |param: Def| outline.whole(param).map(|whole| whole.term);
+        let mut args = None;
+        for (place, param) in item.params.places().zip(&written.params[item.params]) {
+            let Some(default) = param.default.and_then(|_| default(param.def)) else { continue };
+            // One that depends on another parameter may be right for some arguments only.
+            if self.infer.types.has(default, Flags::PARAM) {
+                continue;
+            }
+            self.well(default)?;
+            let generics = outline.generics(item.def).ok_or(NO_OUTLINE)?;
+            let args = args.get_or_insert_with(|| self.infer.types.identity(&generics.params));
+            // Lifetimes come first, and all of them have numbers where parameters may have defaults.
+            let number = generics.outer + (place - item.params.places().start) as usize;
+            args[number] = default;
+        }
+        if let Some(args) = args {
+            for fact in &clauses.list {
+                self.defaulted(fact, &args)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A clause about a single parameter has to hold for its default.
+    fn defaulted(&mut self, fact: &Fact, args: &[Term]) -> Checks<()> {
+        let Some(clause) = clause(fact) else { return Ok(()) };
+        let mut params = Vec::new();
+        let (Clause::Trait(of) | Clause::Projection(of, _)) = clause;
+        params_of(&self.infer.types, of, &mut params);
+        if let Clause::Projection(_, to) = clause {
+            params_of(&self.infer.types, to, &mut params);
+        }
+        if params.len() != 1 || self.infer.types.has(args[params[0] as usize], Flags::PARAM) {
+            return Ok(());
+        }
+        let clause = self.infer.clause(clause, args)?;
+        self.hold(clause)
+    }
+
+    /// Whether what a clause mentions is well formed. The clause itself is not proven.
+    fn fact(&mut self, fact: &Fact) -> Checks<()> {
+        let world = self.infer.world;
+        match *fact {
+            Fact::Trait(of) => {
+                let def = self.infer.types.def(of.term);
+                let args = self.infer.types.args(of.term);
+                for &clause in world.clauses(def) {
+                    let types = &self.infer.types;
+                    let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
+                    let mut about = types.arg(about, 0);
+                    while types.kind(about) == Kind::Alias {
+                        about = types.arg(about, 0);
+                    }
+                    // What the trait says about `Self` holds with the clause.
+                    if !is_self(types, about) {
+                        self.fits(&[clause], &args)?;
+                    }
+                }
+                args.into_iter().try_for_each(|arg| self.well(arg))
+            }
+            Fact::Projection(of, to) => {
+                self.well(of.term)?;
+                self.well(to.term)
+            }
+            Fact::Outlives(of, _) | Fact::WellFormed(of) => self.well(of.term),
+            Fact::Longer(..) | Fact::ConstType(..) => Ok(()),
+        }
+    }
+
+    /// Whether a method can be called on `self` of this type.
+    fn receiver(&mut self, id: ItemId, mut ty: Term) -> Checks<()> {
+        let item = self.written.item(id);
+        let parent = self.written.item(item.parent.ok_or(Stop::Unsupported("a method on its own"))?);
+        let itself = match parent.kind {
+            ItemKind::Trait { .. } => self.infer.types.leaf(Kind::Param, 0),
+            _ => self.normal(self.outline.whole(parent.def).ok_or(NO_OUTLINE)?.term)?,
+        };
+        let outer = self.outline.generics(item.def).ok_or(NO_OUTLINE)?.outer as u32;
+        for _ in 0..self.infer.world.depth {
+            if ty == itself {
+                return Ok(());
+            }
+            let kind = self.infer.types.kind(ty);
+            if kind == Kind::Param && self.infer.types.data(ty) >= outer {
+                break;
+            }
+            if kind == Kind::Ref {
+                ty = self.infer.types.arg(ty, 0);
+                continue;
+            }
+            self.hold_known(Known::LegacyReceiver, ty)?;
+            let target = self.infer.world.known(Known::DerefTarget);
+            let target = target.ok_or(Stop::Unsupported("a trait that `core` does not have"))?;
+            let inner = self.infer.types.make(Kind::Alias, target.0, &[ty]);
+            ty = self.normal(inner)?;
+        }
+        Err(Stop::Mismatch("a method on something else"))
+    }
+}
+
+/// Whether an item of an `impl` is for this one of the trait.
+fn is_for(one: &Member, other: &Member) -> bool {
+    one.name == other.name && one.kind == other.kind
+}
+
+/// Whether this is the `Self` of a trait.
+fn is_self(types: &Types<'_>, ty: Term) -> bool {
+    let view = types.view(ty);
+    Kind::of(&view) == Kind::Param && view.data() == 0
+}
+
+/// Every associated type as it is written.
+fn make_rigid(types: &mut Types<'_>, term: Term) -> Term {
+    if !types.has(term, ALIAS) {
+        return term;
+    }
+    let args: Vec<_> = types.args(term).into_iter().map(|arg| make_rigid(types, arg)).collect();
+    let kind = if types.kind(term) == Kind::Alias { Kind::Rigid } else { types.kind(term) };
+    types.make(kind, types.data(term), &args)
+}
+
+/// The numbers of all parameters that a term mentions, each once.
+fn params_of(types: &Types<'_>, term: Term, found: &mut Vec<u32>) {
+    let view = types.view(term);
+    if Kind::of(&view) == Kind::Param {
+        if !found.contains(&view.data()) {
+            found.push(view.data());
+        }
+    } else if view.flags().has_any(Flags::PARAM) {
+        view.args().for_each(|arg| params_of(types, arg, found));
+    }
+}

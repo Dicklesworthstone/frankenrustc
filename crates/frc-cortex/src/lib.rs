@@ -1,4 +1,9 @@
-//! Cortex, the front end: here the part that finds the types of a function body (plan §11).
+//! Cortex, the front end: here the parts that make signatures of written items and find the types of a function body (plan
+//! §11).
+//!
+//! [`collect::Collector`] takes the items of a crate as [`written::Written`] and makes their generics, clauses, signatures
+//! and bounds, with their lifetimes. [`wellformed::Checker`] checks what can be checked without bodies, and
+//! [`home::Home`] makes facts for the solver from what was collected. Spike K10 measures these.
 //!
 //! [`check::Checker`] takes a body as a [`tree::Body`], in which names are resolved, and asks [`facts::World`] for
 //! everything it has to know about items. It reports no errors to users yet, and does not look at lifetimes, at what a
@@ -7,10 +12,14 @@
 
 pub mod check;
 mod coerce;
+pub mod collect;
 pub mod facts;
+pub mod home;
 pub mod infer;
 mod method;
 mod pattern;
 mod solve;
 pub mod tree;
 pub mod types;
+pub mod wellformed;
+pub mod written;

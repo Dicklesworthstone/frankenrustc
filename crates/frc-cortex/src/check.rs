@@ -251,23 +251,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
     /// A term of an opaque type's declaration, about the type behind it.
     fn about(&mut self, term: Term, args: &[Term], opaque: Term, hidden: Term) -> Term {
         let term = self.infer.types.instantiate(term, args);
-        self.exchange(term, opaque, hidden)
-    }
-
-    fn exchange(&mut self, term: Term, old: Term, new: Term) -> Term {
-        if term == old {
-            return new;
-        }
-        let view = self.infer.types.view(term);
-        if view.is_empty() {
-            return term;
-        }
-        let (kind, data) = (Kind::of(&view), view.data());
-        let mut args = self.infer.types.args(term);
-        for arg in &mut args {
-            *arg = self.exchange(*arg, old, new);
-        }
-        self.infer.types.make(kind, data, &args)
+        self.infer.types.exchange(term, opaque, hidden)
     }
 
     /// Parameters and value of a function or closure.

@@ -365,6 +365,9 @@ impl<L: Loader> Infer<'_, '_, L> {
 
     /// Looks for the goal among clauses. No answer means that none of them is about it.
     fn by_clauses(&mut self, clauses: &[Clause], args: Option<&[Term]>, goal: Term) -> Checks<Option<Answer>> {
+        if args.is_none() && clauses.contains(&Clause::Trait(goal)) {
+            return Ok(Some(Answer::Yes));
+        }
         let of = self.types.data(goal);
         let mut found = None;
         let mut several = false;

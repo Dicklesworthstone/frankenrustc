@@ -2,7 +2,7 @@
 
 use frc_base::{Flags, Head, Interner, Term, View};
 
-use crate::facts::TypeHead;
+use crate::facts::{ParamKind, TypeHead};
 
 /// The number of a definition. Whoever loads the facts hands them out.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -242,6 +242,25 @@ impl<'s> Types<'s> {
             _ => view.data(),
         };
         Some(TypeHead { kind, data })
+    }
+
+    /// The generic parameters as arguments for the item itself.
+    pub fn identity(&mut self, params: &[ParamKind]) -> Vec<Term> {
+        let all = params.iter().zip(0..).map(|(&kind, number)| match kind {
+            ParamKind::Region => self.common.erased,
+            ParamKind::Type | ParamKind::Const => self.leaf(Kind::Param, number),
+        });
+        all.collect()
+    }
+
+    /// Puts another term in the place of one, wherever it appears.
+    pub fn exchange(&mut self, term: Term, old: Term, new: Term) -> Term {
+        if term == old {
+            return new;
+        }
+        let args = self.args(term);
+        let changed: Vec<_> = args.iter().map(|&arg| self.exchange(arg, old, new)).collect();
+        if changed == args { term } else { self.make(self.kind(term), self.data(term), &changed) }
     }
 
     /// Puts arguments in the place of the generic parameters. `args` may be longer than needed, never shorter.

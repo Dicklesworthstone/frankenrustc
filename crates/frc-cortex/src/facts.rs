@@ -1,6 +1,6 @@
 //! What the checker of a body knows about items: signatures, fields, impls, traits.
 //!
-//! Each fact is computed when it is first asked for (plan §5.3) and never changes afterwards. Reading one takes two loads
+//! Each fact is computed when it is first asked for (plan §5.3) and never changes afterwards. Reading one takes three loads
 //! and no lock. If two workers ask at the same time, one of them computes the fact and the other one waits.
 
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ pub enum ParamKind {
     Const,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Generics {
     /// The impl or trait around the item.
     pub parent: Option<Def>,
@@ -147,6 +147,16 @@ pub struct Impls {
     pub blanket: Vec<Def>,
 }
 
+impl Impls {
+    /// `head` is that of the type which the implementation is for.
+    pub fn add(&mut self, head: Option<TypeHead>, of: Def) {
+        match head {
+            Some(head) => self.by_head.entry(head).or_default().push(of),
+            None => self.blanket.push(of),
+        }
+    }
+}
+
 /// The outermost part of a type, as far as impls can differ in it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TypeHead {
@@ -162,13 +172,14 @@ impl TypeHead {
 }
 
 /// The parts of a `dyn` type. Its arguments are those of the principal trait without `Self`, then the types.
-#[derive(Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct DynShape {
     pub principal: Option<Def>,
     /// How many arguments the principal trait has without `Self`.
     pub args: usize,
-    /// The associated types that are given. Those with parameters of their own cannot be.
+    /// The associated types that are given, in the order of their numbers. Those with parameters of their own cannot be.
     pub types: Vec<Def>,
+    /// In the order of their numbers.
     pub autos: Vec<Def>,
 }
 
@@ -190,7 +201,7 @@ known! {
     Index, IndexOutput, IndexMut, Add, Sub, Mul, Div, Rem, BitXor, BitAnd, BitOr, Shl, Shr, AddOutput, SubOutput,
     MulOutput, DivOutput, RemOutput, BitXorOutput, BitAndOutput, BitOrOutput, ShlOutput, ShrOutput, AddAssign, SubAssign,
     MulAssign, DivAssign, RemAssign, BitXorAssign, BitAndAssign, BitOrAssign, ShlAssign, ShrAssign, PartialEq, PartialOrd,
-    Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata,
+    Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata, LegacyReceiver,
 }
 
 /// Hashes small keys that nobody chose to collide.
@@ -239,25 +250,74 @@ impl Hasher for FastHasher {
     }
 }
 
-type Chunk<T> = Box<[OnceLock<T>]>;
+type Page<T> = Box<[OnceLock<T>]>;
 
 /// Facts by number. The table grows without moving anything, so references into it stay valid.
-struct Facts<T> {
-    chunks: Box<[OnceLock<Chunk<T>>]>,
+///
+/// Numbers go into the tens of thousands even in a small crate, because definitions of other crates have some too, and
+/// few of them are asked for. So only pages that somebody uses are made. Each folder has twice as many pages as the one
+/// before it.
+pub(crate) struct Facts<T> {
+    folders: [OnceLock<Box<[OnceLock<Page<T>>]>>; 28 - FIRST.trailing_zeros() as usize],
 }
 
-const CHUNK: usize = 1 << 12;
+/// How many facts a page has.
+const PAGE: u32 = 32;
+
+/// How many pages the first folder has.
+const FIRST: u32 = 16;
+
+struct Place {
+    folder: usize,
+    /// How many pages the folder has, and which one it is.
+    pages: u32,
+    page: usize,
+    fact: usize,
+}
+
+impl Place {
+    #[inline]
+    fn of(number: u32) -> Place {
+        let page = number / PAGE + FIRST;
+        let pages = 1 << page.ilog2();
+        Place {
+            folder: (page.ilog2() - FIRST.ilog2()) as usize,
+            pages,
+            page: (page - pages) as usize,
+            fact: (number % PAGE) as usize,
+        }
+    }
+}
+
+fn empty<T>(count: u32) -> Box<[OnceLock<T>]> {
+    (0..count).map(|_| OnceLock::new()).collect()
+}
 
 impl<T> Facts<T> {
-    fn new() -> Self {
-        Facts { chunks: (0..CHUNK).map(|_| OnceLock::new()).collect() }
+    pub fn new() -> Self {
+        Facts { folders: [const { OnceLock::new() }; _] }
+    }
+
+    /// The fact, if somebody has asked for it already.
+    #[inline]
+    pub fn peek(&self, number: u32) -> Option<&T> {
+        let place = Place::of(number);
+        self.folders[place.folder].get()?[place.page].get()?[place.fact].get()
+    }
+
+    pub fn forget(&mut self, number: u32) {
+        let place = Place::of(number);
+        let folder = self.folders[place.folder].get_mut();
+        if let Some(page) = folder.and_then(|folder| folder[place.page].get_mut()) {
+            page[place.fact].take();
+        }
     }
 
     #[inline]
-    fn get(&self, number: u32, load: impl FnOnce() -> T) -> &T {
-        let number = number as usize;
-        let chunk = self.chunks[number / CHUNK].get_or_init(|| (0..CHUNK).map(|_| OnceLock::new()).collect());
-        chunk[number % CHUNK].get_or_init(load)
+    pub fn get(&self, number: u32, load: impl FnOnce() -> T) -> &T {
+        let place = Place::of(number);
+        let folder = self.folders[place.folder].get_or_init(|| empty(place.pages));
+        folder[place.page].get_or_init(|| empty(PAGE))[place.fact].get_or_init(load)
     }
 }
 
