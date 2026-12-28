@@ -7,7 +7,8 @@ pub const PADDING: usize = 32;
 
 /// A source file without its byte-order mark and with `\n` for every `\r\n`. A lone `\r` stays.
 ///
-/// These are the rules of `normalize_src` in `rustc_span/src/lib.rs`. All positions count bytes of this text.
+/// These are the rules of `normalize_src` in `rustc_span/src/lib.rs` at 6f5af70d5 (MIT or Apache-2.0). All positions count
+/// bytes of this text.
 pub struct Text {
     padded: String,
 }
