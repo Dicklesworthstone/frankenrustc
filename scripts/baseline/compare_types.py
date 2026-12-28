@@ -61,7 +61,7 @@ def report_types(crates, reasons, examples):
         print(f"{count:6} {reason}")
         for text in texts[reason][:examples]:
             print("         ", text[:400])
-    return counts["another type"]
+    return sum(count for reason, count in counts.items() if reason.startswith("another type"))
 
 
 def report_replay(crates):
