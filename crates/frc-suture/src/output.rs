@@ -1,10 +1,10 @@
-//! Files: a new one from an [`Image`], and a changed one from a clone of the old.
+//! Files: a new one from its [`Contents`], and a changed one from a clone of the old.
 //!
 //! These are plain calls of `std::fs`. asupersync's file operations hand the bytes to a thread of a blocking pool, but
 //! here the worker that made the bytes writes them, because they are still in its cache.
 
-use crate::sign::{PAGE, page_hashes};
-use crate::{Error, Image, Signature, Trying};
+use crate::sign::{PAGE, digest, page_hashes};
+use crate::{Contents, Error, Signature, Trying};
 use frc_spark::{Priority, Worker, scope};
 use frc_unsafe_map::NewFile;
 use std::ffi::OsString;
@@ -42,18 +42,25 @@ pub struct Costs {
     pub work: [Duration; 3],
 }
 
+/// What a file says about its own contents. It comes from the hashes of all pages.
+#[derive(Clone, Copy, Debug)]
+pub enum Seal<'a> {
+    /// Nothing.
+    None,
+    /// macOS: a signature behind the contents.
+    Signature(&'a Signature<'a>),
+    /// Linux: 20 bytes at this place in the file, which are zeros in the contents. They are a hash of the hashes.
+    Identifier(u64),
+}
+
 /// Writes an executable and gives it its name when it is complete. A file that had the name before is replaced then, and
 /// stays as it is if anything fails.
-pub fn write(
-    w: &Worker,
-    path: &Path,
-    image: &Image<'_>,
-    signature: Option<&Signature<'_>>,
-    way: Way,
-) -> Result<Costs, Error> {
+pub fn write(w: &Worker, path: &Path, image: &impl Contents, seal: Seal<'_>, way: Way) -> Result<Costs, Error> {
     let start = Instant::now();
     let unfinished = Unfinished::beside(path)?;
-    let len = image.len + signature.map_or(0, Signature::size);
+    let size = image.size();
+    let hash = !matches!(seal, Seal::None);
+    let len = size + if let Seal::Signature(signature) = seal { signature.size() } else { 0 };
     let mut target = match way {
         Way::Write => {
             let mut options = OpenOptions::new();
@@ -67,7 +74,7 @@ pub fn write(
     let created = Instant::now();
 
     let mut done: Vec<Option<Result<Done, Error>>> = Vec::new();
-    done.resize_with(image.len.div_ceil(UNIT as u64) as usize, || None);
+    done.resize_with(size.div_ceil(UNIT as u64) as usize, || None);
     let buffers = Mutex::new(Vec::new());
     scope(w, Priority::Bulk, |s| {
         let (mut map, file) = match &mut target {
@@ -75,7 +82,7 @@ pub fn write(
             Target::Map(map) => (Some(map.bytes()), None),
         };
         for (slot, offset) in done.iter_mut().zip((0..).step_by(UNIT)) {
-            let len = (image.len - offset).min(UNIT as u64) as usize;
+            let len = (size - offset).min(UNIT as u64) as usize;
             let memory = map.take().map(|bytes| {
                 let (unit, rest) = bytes.split_at_mut(len);
                 map = Some(rest);
@@ -85,10 +92,10 @@ pub fn write(
             s.spawn(w, move |w| {
                 w.checkpoint();
                 *slot = Some(match (memory, file) {
-                    (Some(memory), _) => make_unit(image, offset, memory, signature.is_some(), None),
+                    (Some(memory), _) => make_unit(image, offset, memory, hash, None),
                     (None, file) => {
                         let mut buffer = buffers.lock().unwrap().pop().unwrap_or_else(|| vec![0; UNIT]);
-                        let done = make_unit(image, offset, &mut buffer[..len], signature.is_some(), file);
+                        let done = make_unit(image, offset, &mut buffer[..len], hash, file);
                         buffers.lock().unwrap().push(buffer);
                         done
                     }
@@ -100,13 +107,18 @@ pub fn write(
     let done = done.collect::<Result<Vec<Done>, Error>>()?;
     let made = Instant::now();
 
-    if let Some(signature) = signature {
-        assert_eq!(signature.at, image.len, "a signature covers everything before it");
-        let bytes = signature.bytes(done.iter().flat_map(|unit| &unit.hashes));
-        match &mut target {
-            Target::File(file) => file.write_all_at(&bytes, image.len).trying_to("write a signature")?,
-            Target::Map(map) => map.bytes()[image.len as usize..].copy_from_slice(&bytes),
+    let hashes = done.iter().flat_map(|unit| &unit.hashes);
+    let (at, bytes) = match seal {
+        Seal::None => (0, Vec::new()),
+        Seal::Signature(signature) => {
+            assert_eq!(signature.at, size, "a signature covers everything before it");
+            (size, signature.bytes(hashes))
         }
+        Seal::Identifier(at) => (at, digest(hashes)[..20].to_vec()),
+    };
+    match &mut target {
+        Target::File(file) => file.write_all_at(&bytes, at).trying_to("write a signature")?,
+        Target::Map(map) => map.bytes()[at as usize..][..bytes.len()].copy_from_slice(&bytes),
     }
     let signed = Instant::now();
     drop(target);
@@ -130,7 +142,13 @@ struct Done {
     work: [Duration; 3],
 }
 
-fn make_unit(image: &Image<'_>, offset: u64, out: &mut [u8], hash: bool, file: Option<&File>) -> Result<Done, Error> {
+fn make_unit(
+    image: &impl Contents,
+    offset: u64,
+    out: &mut [u8],
+    hash: bool,
+    file: Option<&File>,
+) -> Result<Done, Error> {
     let start = Instant::now();
     image.fill(offset, out)?;
     let filled = Instant::now();

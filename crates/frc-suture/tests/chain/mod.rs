@@ -5,7 +5,7 @@ use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
 use frc_spark::{Config, SessionError, Worker, session};
 use frc_suture::elf::{self, Processor};
-use frc_suture::{Costs, Error, Image, Layout, Piece, Relocation, RelocationKind, Signature, Way, lay_out};
+use frc_suture::{Costs, Error, Image, Layout, Piece, Relocation, RelocationKind, Seal, Signature, Way, lay_out};
 use frc_suture::{mach_o, write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -196,7 +196,7 @@ impl Built {
             padding: if self.base == elf::BASE { 0xcc } else { 0 },
             len: self.len,
         };
-        write(w, path, &image, self.signature.as_ref(), way)
+        write(w, path, &image, self.signature.as_ref().map_or(Seal::None, Seal::Signature), way)
     }
 
     /// Where the first byte of a piece is in the file.

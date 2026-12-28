@@ -8,20 +8,32 @@
 //!
 //! The bytes of the output depend on the input alone, and not on the number of workers.
 //!
-//! [`object`] and [`archive`] read what other compilers made. Nothing links it yet.
+//! For what other compilers made there is a linker, so far for x86-64 Linux. [`object`], [`archive`], [`shared`] and
+//! [`script`] read the files, [`resolve()`] decides which of them a program needs, and [`link()`] makes a [`Program`] or
+//! a shared library, which [`write()`] writes. The command `frc-ld` takes the arguments of `ld`.
 
 pub mod archive;
 pub mod elf;
 mod image;
 mod layout;
+mod link;
 pub mod mach_o;
 pub mod object;
 mod output;
+mod parts;
+mod places;
+pub mod resolve;
+pub mod script;
+mod sections;
+pub mod shared;
 mod sign;
+mod tables;
 
-pub use image::{Image, Piece, Relocation, RelocationKind};
+pub use image::{Contents, Image, Piece, Relocation, RelocationKind};
 pub use layout::{Layout, lay_out};
-pub use output::{Costs, Edit, UNIT, Way, patch, write};
+pub use link::{Options, Product, Program, Strip, link};
+pub use output::{Costs, Edit, Seal, UNIT, Way, patch, write};
+pub use resolve::{Problem, resolve};
 pub use sign::{Signature, page_hashes};
 
 use std::{fmt, io};
@@ -45,6 +57,8 @@ pub enum Error {
         /// Why it fails.
         why: &'static str,
     },
+    /// The files do not make a program.
+    Link(Problem),
 }
 
 impl fmt::Display for Error {
@@ -52,6 +66,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io { what, error } => write!(f, "cannot {what}: {error}"),
             Error::Relocation { piece, at, why } => write!(f, "relocation at byte {at} of piece {piece}: {why}"),
+            Error::Link(problem) => problem.fmt(f),
         }
     }
 }
@@ -60,7 +75,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io { error, .. } => Some(error),
-            Error::Relocation { .. } => None,
+            Error::Relocation { .. } | Error::Link(_) => None,
         }
     }
 }

@@ -81,6 +81,13 @@ pub fn page_hashes(bytes: &[u8]) -> Vec<[u8; 32]> {
     bytes.chunks(PAGE).map(|page| Sha256::digest(page).into()).collect()
 }
 
+/// The hash of many hashes.
+pub(crate) fn digest<'h>(hashes: impl Iterator<Item = &'h [u8; 32]>) -> [u8; 32] {
+    let mut all = Sha256::new();
+    hashes.for_each(|hash| all.update(hash));
+    all.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

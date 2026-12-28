@@ -54,9 +54,21 @@ pub struct Image<'a> {
     pub len: u64,
 }
 
-impl Image<'_> {
-    /// Fills `out` with the contents of the file from `offset` on.
-    pub fn fill(&self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+/// The contents of a file, of which any part can be made without the rest.
+pub trait Contents: Sync {
+    /// How long the file is, without a signature.
+    fn size(&self) -> u64;
+
+    /// Fills `out` with what the file contains from `offset` on.
+    fn fill(&self, offset: u64, out: &mut [u8]) -> Result<(), Error>;
+}
+
+impl Contents for Image<'_> {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn fill(&self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
         out.fill(self.padding);
         overlay(0, self.head, offset, out);
         overlay(self.tail.0, self.tail.1, offset, out);
@@ -72,7 +84,9 @@ impl Image<'_> {
         }
         Ok(())
     }
+}
 
+impl Image<'_> {
     /// Writes the part of one piece that lies in `out`. The piece starts at `address`, and `out` at the address `from`.
     ///
     /// A piece can be much longer than `out`, such as a file that a program includes. So no more than the part is copied.
@@ -118,7 +132,7 @@ fn relocate(kind: RelocationKind, field: &mut [u8; 4], at: u64, to: u64) -> Opti
 
 /// Copies the part of `bytes`, which start at `at`, that lies in `out`, which starts at `offset`. Both are places in the
 /// file, or both are addresses.
-fn overlay(at: u64, bytes: &[u8], offset: u64, out: &mut [u8]) {
+pub(crate) fn overlay(at: u64, bytes: &[u8], offset: u64, out: &mut [u8]) {
     let from = at.max(offset);
     let to = (at + bytes.len() as u64).min(offset + out.len() as u64);
     if from < to {

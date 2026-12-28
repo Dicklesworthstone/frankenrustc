@@ -7,6 +7,8 @@
 #[allow(dead_code)]
 #[path = "../chain/mod.rs"]
 mod chain;
+#[path = "../tools/mod.rs"]
+mod tools;
 
 use chain::Random;
 use frc_suture::archive::{Member, members};
@@ -17,6 +19,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
+use tools::{run, sysroot, tool};
 
 const TRIPLES: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 
@@ -38,33 +41,8 @@ only_one: .long 1
 .asciz "x"
 "#;
 
-fn run(tool: &Path, args: &[&OsStr]) -> String {
-    let out = Command::new(tool).args(args).output(); // ubs:ignore[rust.security.command-executable]
-    let out = out.unwrap_or_else(|error| panic!("{}: {error}", tool.display()));
-    assert!(out.status.success(), "{}: {}", tool.display(), String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn sysroot() -> PathBuf {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    run(Path::new(&rustc), &["--print".as_ref(), "sysroot".as_ref()]).trim().into()
-}
-
-/// A tool of the toolchain. Without it nothing has been checked, so the test fails.
-fn tool(name: &str) -> PathBuf {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let version = run(Path::new(&rustc), &["-vV".as_ref()]);
-    let host = version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
-    let tool = sysroot().join("lib/rustlib").join(host).join("bin").join(name);
-    assert!(tool.exists(), "no {}: rustup component add llvm-tools", tool.display());
-    tool
-}
-
-/// A folder for one test. It may have files of an earlier run, so a test writes whatever it reads.
 fn folder(name: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("objects").join(name);
-    fs::create_dir_all(&folder).unwrap();
-    folder
+    tools::folder(&format!("objects/{name}"))
 }
 
 /// The object that `llc` makes of some IR and some lines for the assembler.

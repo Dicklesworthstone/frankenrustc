@@ -147,7 +147,7 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-cortex/`](./crates/frc-cortex/) | A prototype of the type checker for function bodies, with a trait solver. It works on what Igor writes down, not on source code |
 | [`crates/frc-custody/`](./crates/frc-custody/) | Prototypes of the borrow checker and of the step before it, which turns a type-checked function into blocks and actions. Igor gives them the functions, and says what types demand from lifetimes |
 | [`crates/frc-spark/`](./crates/frc-spark/) | The compute lane: compile tasks on every core, inside one CPU scope of asupersync |
-| [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, and reads ELF objects and archives. It is not a linker yet |
+| [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, reads ELF objects and archives, and links them. Its command `frc-ld` stands in for `ld` in an ordinary `cargo build` on x86-64 Linux, and hands over to the system's linker what it cannot do. It is not faster than `lld` yet |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
 | [`scripts/check.py`](./scripts/check.py) | Runs every check on an exported commit and says for each whether it passed, failed or did not run |
 | [`registries/`](./registries/) | The projects frc is measured on, the crates that may contain `unsafe`, outside dependencies with their reasons, and the files that follow code of other projects. [`scripts/registry_check.py`](./scripts/registry_check.py) compares them with the workspace |
