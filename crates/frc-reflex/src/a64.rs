@@ -365,14 +365,14 @@ impl Machine for A64 {
             ok(isa::b_rel26x4(&mut self.code, 0))?;
             self.aim(back, start + 8)?;
             // The first subtraction becomes a jump, and the second one is never reached.
-            let jump = 0x1400_0000 | (probe - start) / 4;
+            let jump = 0x1400_0000 | ((probe - start) / 4);
             self.code.bytes_mut()[start as usize..][..4].copy_from_slice(&jump.to_le_bytes());
         }
-        self.patch(start + 8, outgoing / 8 << 15);
+        self.patch(start + 8, (outgoing / 8) << 15);
         self.patch(start + 12, outgoing << 10);
         for index in 0..self.epilogues.len() {
             let at = self.epilogues[index];
-            self.patch(at, outgoing / 8 << 15);
+            self.patch(at, (outgoing / 8) << 15);
             self.patch_pair(at + 4, size);
         }
         for index in 0..self.incoming.len() {

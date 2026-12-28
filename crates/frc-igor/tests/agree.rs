@@ -1662,10 +1662,17 @@ fn built(mut compiler: Command, runner: Runner, program: &str, panic: &str, fold
     (out.join(program), messages)
 }
 
+/// The exit code or the signal. Whether the system dumped the memory of the process as well depends on how many others
+/// crash at that moment.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn end(status: std::process::ExitStatus) -> [Option<i32>; 2] {
+    [status.code(), std::os::unix::process::ExitStatusExt::signal(&status)]
+}
+
 /// How a program ends and what it prints, with backtraces. A crash leaves no core file, and an endless recursion ends
 /// after 8 MB.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn outcome(runner: Runner, program: &Path, args: &[String]) -> (std::process::ExitStatus, String, Vec<String>) {
+fn outcome(runner: Runner, program: &Path, args: &[String]) -> ([Option<i32>; 2], String, Vec<String>) {
     let mut command = Command::new("prlimit");
     command.env("RUST_BACKTRACE", "1").args(["--core=1", "--stack=8388608"]).args(runner.start).arg(program).args(args);
     let output = command.output().unwrap();
@@ -1684,7 +1691,7 @@ fn outcome(runner: Runner, program: &Path, args: &[String]) -> (std::process::Ex
         }
         _ => Some(line.to_string()),
     });
-    (output.status, String::from_utf8(output.stdout).unwrap(), lines.collect())
+    (end(output.status), String::from_utf8(output.stdout).unwrap(), lines.collect())
 }
 
 #[test]
@@ -1702,9 +1709,9 @@ fn programs_run_the_same_on_aarch64() {
 
 /// All that a program prints, with every frame of its backtraces.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn traces(runner: Runner, program: &Path, ending: u32) -> Vec<String> {
+fn traces(runner: Runner, program: &Path, ending: &str) -> Vec<String> {
     let mut command = Command::new("prlimit");
-    command.env("RUST_BACKTRACE", "1").arg("--core=1").args(runner.start).arg(program).arg(ending.to_string());
+    command.env("RUST_BACKTRACE", "1").arg("--core=1").args(runner.start).arg(program).arg(ending);
     let output = command.output().unwrap();
     let all = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
     let lines = all.lines().map(|line| {
@@ -1716,7 +1723,7 @@ fn traces(runner: Runner, program: &Path, ending: u32) -> Vec<String> {
         }
     });
     // LLVM needs one more function to catch panics.
-    lines.filter(|line| line != "__rust_try").chain([output.status.to_string()]).collect()
+    lines.filter(|line| line != "__rust_try").chain([format!("{:?}", end(output.status))]).collect()
 }
 
 /// Variables are the only difference between the two kinds of debug information that a backtrace could show.
@@ -1745,17 +1752,24 @@ fn trace_the_same(runner: Runner) {
                 let mut rustc = plain_rustc();
                 rustc.arg("-Cdebuginfo=2");
                 let (theirs, _) = built(rustc, runner, "lines", panic, &format!("rustc-{panic}"));
-                for ending in 0..=7 {
+                for_each(&numbers(7), 2, |_, ending| {
                     let (ours, theirs) = (traces(runner, &ours, ending), traces(runner, &theirs, ending));
                     assert!(theirs.len() > 400, "{theirs:?}");
                     let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
                     let near = |all: &[String]| first.map(|at| all[at.saturating_sub(3)..=at].join("\n"));
                     assert_eq!(near(&ours), near(&theirs), "{panic} {ending}");
                     assert_eq!(ours.len(), theirs.len(), "{panic} {ending}");
-                }
+                });
             });
         }
     });
+}
+
+/// The arguments that make a program end in each of its ways. Each program is run by two threads and no more: Linux may
+/// have a limit for processes that crash at the same time, and qemu always gets as far as the system's crash handler.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn numbers(last: u32) -> Vec<String> {
+    (0..=last).map(|number| number.to_string()).collect()
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1783,11 +1797,11 @@ fn run_the_same(runner: Runner) {
                     let count = count.and_then(|count| count.parse::<u32>().ok());
                     assert!(count.is_some_and(|n| n >= left && (n > 0) == (left > 0)), "{program}: {messages}");
                     let (theirs, _) = built(plain_rustc(), runner, program, panic, &format!("rustc-{panic}"));
-                    for ending in 0..=endings {
+                    for_each(&numbers(endings), 2, |_, ending| {
                         let args = [ending.to_string()];
                         let (ours, theirs) = (outcome(runner, &ours, &args), outcome(runner, &theirs, &args));
                         assert_eq!(ours, theirs, "{program} {panic} {ending}");
-                    }
+                    });
                 });
             }
         }
@@ -1802,7 +1816,7 @@ fn llvm_makes_the_code_that_reflex_cannot() {
     igor.arg("-Copt-level=1");
     let (program, messages) = built(igor, HERE, "ends", "unwind", "llvm");
     assert!(messages.contains("igor: ends llvm because of optimization"), "{messages}");
-    assert_eq!(outcome(HERE, &program, &["17".into()]).0.code(), Some(3));
+    assert_eq!(outcome(HERE, &program, &["17".into()]).0, [Some(3), None]);
 }
 
 /// Reflex knows nothing of these options. Whoever asks for one, often for protection, has to get it.
@@ -1848,6 +1862,6 @@ fn llvm_makes_the_code_for_options_that_reflex_does_not_know() {
     igor.env("FRC_IGOR_CODEGEN", "1").arg(format!("-Cprofile-generate={}", profiles.display()));
     let (program, messages) = built(igor, HERE, "maps", "unwind", "profile");
     assert!(messages.contains("igor: maps llvm because of a profile to write"), "{messages}");
-    assert!(outcome(HERE, &program, &[]).0.success());
+    assert_eq!(outcome(HERE, &program, &[]).0, [Some(0), None]);
     assert!(std::fs::read_dir(profiles).unwrap().count() > 0, "the program wrote no profile");
 }
