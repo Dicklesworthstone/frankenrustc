@@ -721,6 +721,11 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         let last = fields.last().ok_or(COUNT)?;
         self.grow(last.ty)?;
         let ([size, align], other) = (M::A.ints, M::B.ints[0]);
+        if let Some(pack) = self.p.pack(of) {
+            self.m.constant(other, pack)?;
+            self.m.compare(align, other, 8)?;
+            self.m.select(align, Cond::Below, align, other)?;
+        }
         // The last field starts at a multiple of its own alignment, and the whole ends at one of the largest.
         self.m.address(other, Mem { base: align, offset: -1 })?;
         self.m.binary_constant(Op::Add, other, last.offset, 8, false)?;

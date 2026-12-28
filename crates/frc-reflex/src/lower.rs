@@ -12,6 +12,9 @@ use crate::machine::{Cond, Distance, FloatOp, Label, Machine, Mem, Op, Result, S
 use crate::program::{Callee, Class, Prim, PrimKind, Program, Value};
 use crate::unwind::{self, Landing, Pad, Site};
 
+/// No limit for an alignment. All of them are powers of two.
+const ANY: u64 = 1 << 63;
+
 /// Where a local lives.
 #[derive(Clone, Copy, Debug)]
 pub enum Home<R> {
@@ -918,15 +921,16 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 }
                 Projection::Field { index, ty: slot } => {
                     let offset = self.field_offset(ty, within, *index)?;
+                    let pack = self.p.pack(ty).unwrap_or(ANY);
                     ty = self.slot_ty(*slot);
-                    let class = self.class(ty)?;
-                    mem = mem.plus(offset as i64)?;
-                    if class.sized {
+                    if self.class(ty)?.sized {
                         metadata = Metadata::None;
                     } else if offset != 0 && self.ends_in_object(ty) {
-                        self.align_field(registers, mem, class.align)?;
-                        mem = Mem { base: first, offset: 0 };
+                        let (least, most) = self.alignments(ty)?;
+                        mem = self.align_field(registers, mem, offset, (least.min(pack), most.min(pack)))?;
+                        continue;
                     }
+                    mem = mem.plus(offset as i64)?;
                 }
                 Projection::Index { local } => {
                     let (of, stride, _) = self.element(ty)?;
@@ -970,21 +974,51 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         Ok(At { mem, ty, metadata })
     }
 
-    /// The address of a field that ends in a trait object. It moves up to the alignment that the vtable in the second
-    /// register tells. The struct itself has at least that alignment, so rounding the address is enough.
-    fn align_field(&mut self, [first, table]: [M::Reg; 2], mem: Mem<M::Reg>, align: u64) -> Result {
-        let kept = self.m.slot(8, 8)?;
-        self.m.store(kept, table, 8)?;
-        self.m.address(first, mem)?;
-        self.m.load(table, Mem { base: table, offset: 16 }, 8, false)?;
-        self.m.address(table, Mem { base: table, offset: -1 })?;
-        if align > 1 {
-            self.m.binary_constant(Op::Or, table, align - 1, 8, false)?;
+    /// Where a field that ends in a trait object begins. Its offset moves up to the alignment that the vtable in the
+    /// second register tells, within the limits. The address does not say enough: a packed struct can lie anywhere.
+    fn align_field(
+        &mut self,
+        [first, table]: [M::Reg; 2],
+        start: Mem<M::Reg>,
+        offset: u64,
+        (least, most): (u64, u64),
+    ) -> Result<Mem<M::Reg>> {
+        if least == most {
+            return start.plus(offset.next_multiple_of(least) as i64);
         }
-        self.m.binary(Op::Add, first, table, 8, false)?;
+        let (kept, from) = (self.m.slot(8, 8)?, self.m.slot(8, 8)?);
+        self.m.store(kept, table, 8)?;
+        self.m.address(first, start)?;
+        self.m.store(from, first, 8)?;
+        self.m.load(table, Mem { base: table, offset: 16 }, 8, false)?;
+        // Powers of two less one: `or` gives the larger one, `and` the smaller one.
+        self.m.address(table, Mem { base: table, offset: -1 })?;
+        if least > 1 {
+            self.m.binary_constant(Op::Or, table, least - 1, 8, false)?;
+        }
+        if most < ANY {
+            self.m.binary_constant(Op::And, table, most - 1, 8, false)?;
+        }
+        self.m.address(first, Mem { base: table, offset: 0 }.plus(offset as i64)?)?;
         self.m.invert(table, 8)?;
         self.m.binary(Op::And, first, table, 8, false)?;
-        self.m.load(table, kept, 8, false)
+        self.m.load(table, from, 8, false)?;
+        self.m.binary(Op::Add, first, table, 8, false)?;
+        self.m.load(table, kept, 8, false)?;
+        Ok(Mem { base: first, offset: 0 })
+    }
+
+    /// The least and the largest alignment of a type that ends in a trait object. In between, it is that of the value
+    /// behind the object.
+    fn alignments(&self, ty: TyId) -> Result<(u64, u64)> {
+        if let Type::Dyn { .. } = self.p.types[ty.index()] {
+            return Ok((1, ANY));
+        }
+        let layout = self.layout(ty)?;
+        let Shape::Struct { fields } = &layout.shape else { return Err(Skip("the alignment of an unusual type")) };
+        let (least, most) = self.alignments(fields.last().ok_or(Skip("no such field"))?.ty)?;
+        let pack = self.p.pack(ty).unwrap_or(ANY);
+        Ok((least.min(pack).max(layout.align), most.min(pack).max(layout.align)))
     }
 
     /// Whether the last field of the last field, and so on, is a trait object.

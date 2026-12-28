@@ -162,6 +162,14 @@ impl<'a> Program<'a> {
         self.layouts[ty.index()].as_ref()
     }
 
+    /// The alignment that no field of a `repr(packed)` struct exceeds.
+    pub fn pack(&self, ty: TyId) -> Option<u64> {
+        match &self.types[ty.index()] {
+            Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.repr.pack),
+            _ => None,
+        }
+    }
+
     /// What a reference or raw pointer points to.
     pub fn pointee(&self, ty: TyId) -> Option<TyId> {
         match self.types[ty.index()] {

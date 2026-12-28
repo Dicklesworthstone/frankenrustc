@@ -1767,6 +1767,7 @@ fn run_the_same(runner: Runner) {
             ("floats", 0, 0),
             ("ints", 0, 0),
             ("maps", 0, 0),
+            ("packed", 0, 0),
             ("ends", 21, 0),
             ("panics", 7, 0),
             ("shared", 1, 3),
@@ -1802,4 +1803,51 @@ fn llvm_makes_the_code_that_reflex_cannot() {
     let (program, messages) = built(igor, HERE, "ends", "unwind", "llvm");
     assert!(messages.contains("igor: ends llvm because of optimization"), "{messages}");
     assert_eq!(outcome(HERE, &program, &["17".into()]).0.code(), Some(3));
+}
+
+/// Reflex knows nothing of these options. Whoever asks for one, often for protection, has to get it.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn llvm_makes_the_code_for_options_that_reflex_does_not_know() {
+    let library = |option: Option<&str>| {
+        let mut igor = igor_program();
+        igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0");
+        igor.envs([("FRC_IGOR_CODEGEN", "1"), ("FRC_IGOR_TIME", "1")]).args(option);
+        let name = option.unwrap_or("none").replace(['=', '/', ' '], "-");
+        let out = scratch("options").join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        igor.args(["tests/run/maps.rs", "--edition=2024", "--crate-type=rlib"]);
+        let messages = igor.arg("--out-dir").arg(out).output().unwrap().stderr;
+        String::from_utf8(messages).unwrap()
+    };
+    let options = [
+        ("-Zstack-protector=all", "a stack protector"),
+        ("-Zcf-protection=full", "control-flow protection"),
+        ("-Zfunction-return=thunk-extern", "another way to return"),
+        ("-Zinstrument-mcount", "calls of mcount"),
+        ("-Zinstrument-xray", "XRay"),
+        ("-Zpatchable-function-entry=8", "patchable functions"),
+        ("-Zmin-function-alignment=32", "an alignment of functions"),
+        ("-Zemit-stack-sizes", "a list of stack sizes"),
+        ("-Ccode-model=large", "another code model"),
+        ("-Cpasses=mem2reg", "passes of LLVM"),
+        ("-Cllvm-args=-enable-misched", "options of LLVM"),
+    ];
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(library(None).contains("igor: maps reflex ")));
+        for (option, why) in options {
+            scope.spawn(move || {
+                let messages = library(Some(option));
+                assert!(messages.contains(&format!("igor: maps llvm because of {why}\n")), "{option}: {messages}");
+            });
+        }
+    });
+
+    let profiles = scratch("options").join(format!("profiles-{}", std::process::id()));
+    let mut igor = igor_program();
+    igor.env("FRC_IGOR_CODEGEN", "1").arg(format!("-Cprofile-generate={}", profiles.display()));
+    let (program, messages) = built(igor, HERE, "maps", "unwind", "profile");
+    assert!(messages.contains("igor: maps llvm because of a profile to write"), "{messages}");
+    assert!(outcome(HERE, &program, &[]).0.success());
+    assert!(std::fs::read_dir(profiles).unwrap().count() > 0, "the program wrote no profile");
 }

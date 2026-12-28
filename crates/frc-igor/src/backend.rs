@@ -24,13 +24,16 @@ use rustc_middle::mono::{CodegenUnit, MonoItem, Visibility};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::util::Providers;
-use rustc_session::config::{DebugInfo, InstrumentCoverage, Lto, OptLevel, OutputFilenames, PrintRequest};
+use rustc_session::config::{
+    CFProtection, DebugInfo, FunctionReturn, InstrumentCoverage, InstrumentMcount, Lto, OptLevel, OutputFilenames,
+    PatchableFunctionEntry, PrintRequest,
+};
 use rustc_session::output::OutputType;
 use rustc_session::{CodegenBackendInit, EarlyDiagCtxt, EarlySession, Session};
 use rustc_span::Symbol;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
-use rustc_target::spec::{Env, Os, SplitDebuginfo};
+use rustc_target::spec::{CodeModel, Env, Os, SplitDebuginfo, StackProtector};
 
 use crate::Phases;
 
@@ -101,8 +104,10 @@ fn unit<'tcx>(tcx: TyCtxt<'tcx>, name: Symbol) -> &'tcx CodegenUnit<'tcx> {
 fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
     let session = tcx.sess;
     let (options, target) = (&session.opts, &session.target);
+    let (stable, unstable) = (&options.cg, &options.unstable_opts);
     let is_usual = |kind: &OutputType| matches!(kind, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo);
     let is_shared = |kind: &CrateType| matches!(kind, CrateType::Dylib | CrateType::Cdylib | CrateType::Sdylib);
+    let is_near = matches!(session.code_model(), None | Some(CodeModel::Small));
     let reasons = [
         // Other libraries may replace what such a library exports, so it needs other addresses.
         (tcx.crate_types().iter().any(is_shared), "a shared library"),
@@ -114,6 +119,26 @@ fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
         (!options.output_types.keys().all(is_usual), "other outputs than a library or program"),
         (options.cg.instrument_coverage != InstrumentCoverage::No, "coverage"),
         (!session.sanitizers().is_empty(), "a sanitizer"),
+        // The user has asked for something in every function, often for protection. Leaving it out would go unnoticed.
+        (session.stack_protector() != StackProtector::None, "a stack protector"),
+        (unstable.cf_protection != CFProtection::None, "control-flow protection"),
+        (session.branch_protection().is_some(), "branch protection"),
+        (unstable.retpoline || unstable.retpoline_external_thunk, "retpolines"),
+        (unstable.indirect_branch_cs_prefix, "prefixes for indirect branches"),
+        (unstable.function_return != FunctionReturn::Keep, "another way to return"),
+        (unstable.fixed_x18, "a reserved register"),
+        (unstable.instrument_mcount != InstrumentMcount::Disabled, "calls of mcount"),
+        (unstable.instrument_xray.is_some(), "XRay"),
+        (unstable.patchable_function_entry != PatchableFunctionEntry::default(), "patchable functions"),
+        (unstable.min_function_alignment.is_some(), "an alignment of functions"),
+        (unstable.emit_stack_sizes, "a list of stack sizes"),
+        (unstable.codegen_emit_retag.is_some(), "retags"),
+        (!is_near, "another code model"),
+        (stable.profile_generate.enabled(), "a profile to write"),
+        (stable.profile_use.is_some() || stable.profile_sample_use.is_some(), "a profile to use"),
+        (stable.linker_plugin_lto.enabled(), "optimization in the linker"),
+        (!stable.passes.is_empty() || !unstable.llvm_plugins.is_empty(), "passes of LLVM"),
+        (!stable.llvm_args.is_empty(), "options of LLVM"),
     ];
     reasons.iter().find(|(applies, _)| *applies).map(|(_, why)| *why)
 }
