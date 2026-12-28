@@ -49,7 +49,7 @@ def cost(recorded):
 
     All bodies were checked twice: starting with an empty cache of the solver, and with the full one. The difference is the
     price of first evaluations. To that comes a cached answer for each evaluation that Igor saw. It does not see all of
-    them, so the solver's part is a lower bound."""
+    them, which makes the solver's part too small, and the clock around each answer makes it slightly too large."""
     cached = sum(goal.count * goal.full for goal in recorded.goals)
     return recorded.empty - recorded.full, cached, recorded.full - cached
 

@@ -185,7 +185,7 @@ So the back end does not need a code generator ten times faster than LLVM. It ne
 | One process | Start-up, metadata encoding and decoding, and repeated interning, once per crate | `[HYPOTHESIS]`. K1 reads the share from self-profiles. |
 | No query system on hot paths (DEC-06) | Hashing, locking and dependency recording per query | `[HYPOTHESIS]`, K1 |
 | Verdict only (DEC-14) | Diagnostic data that is built and never printed, blame tracking in borrow checking | `[HYPOTHESIS]`, `CUS.01` |
-| Fast answers for common trait goals (§11.13) | 96 to 97% of trait goals, but only 19 to 27% of the time in `rustc`'s solver. With the redesign of §11.13 more than half of that time. | `[OBSERVED, busy host]` for the first part, K6. `[MODEL]` for the second. |
+| Fast answers for common trait goals (§11.13) | 96 to 97% of trait goals, but only 18 to 28% of the time in `rustc`'s solver. With the redesign of §11.13 more than half of that time. | `[OBSERVED, busy host]` for the first part, K6. `[MODEL]` for the second. |
 | Compact data, one arena per body | Cache misses and page faults | `[HYPOTHESIS]`, `CTX.10` |
 | Check bodies that differ only in names once (§11.8) | At most 30 to 41% of the tokens after expansion, so a factor of at most 1.4 to 1.7 | `[OBSERVED]` upper bound, K2. `CTX.15` measures how much of it is left. |
 
@@ -1279,15 +1279,15 @@ DEC-15 applies: a fast path answers yes with proof, answers "no candidate" only 
 
 **What the design does about cost.** The goals that the table answers are the cheap ones, so counting answers is not enough:
 
-1. *Well-formedness belongs to the type.* It is half of all goals and 20 to 28% of the price of first evaluations. nushell asks 5.3 million times about 0.4 million types. The interner has free bits for the answer.
-2. *A goal is a key of interned ids.* 50% of all goals repeat a closed goal of the same crate that the table does not answer. `rustc` pays about 600 ns for each cached answer, because it builds a canonical form first.
+1. *Well-formedness belongs to the type.* It is half of all goals and 20 to 26% of the price of first evaluations. nushell asks 5.3 million times about 0.4 million types. The interner has free bits for the answer.
+2. *A goal is a key of interned ids.* 50% of all goals repeat a closed goal of the same crate that the table does not answer. `rustc` pays about 460 ns for each cached answer, because it builds a canonical form first.
 3. *Auto traits get a summary per type definition.* It lists the parameters whose arguments must be `Send`, computed once over the graph of types. `Send` for a closure cost `rustc` up to 164 ms on the busy host.
 4. *Impls are indexed by the head of the first argument as well.* `Index`, `PartialEq`, `Shl` and `From` have hundreds of impls per type, and the second head leaves few of them.
-5. *Projections come next.* They are only 4% of the goals, but 23 to 31% of the price of first evaluations. Most belong to `Index`, `FnOnce`, `IntoIterator`, `Iterator` and `Try`, where one impl applies and names the type.
+5. *Projections come next.* They are only 4% of the goals, but 22 to 31% of the price of first evaluations. Most belong to `Index`, `FnOnce`, `IntoIterator`, `Iterator` and `Try`, where one impl applies and names the type.
 
 ### 11.14 What this section does not claim
 
-We do not claim that porting inference is quick. It is the largest risk to the schedule (R-08), though not to correctness. 0.4 M lines per second is a target without evidence. It implies a front end about 7 to 10 times cheaper than `rustc`'s (§0.8). K6 shows how the trait goals can fit into it, and that they are the smaller part: 68 to 73% of `rustc`'s type checking is something else. K7 tests that part.
+We do not claim that porting inference is quick. It is the largest risk to the schedule (R-08), though not to correctness. 0.4 M lines per second is a target without evidence. It implies a front end about 7 to 10 times cheaper than `rustc`'s (§0.8). K6 shows how the trait goals can fit into it, and that they are the smaller part: 70 to 75% of `rustc`'s type checking is something else. K7 tests that part.
 
 **Work items**
 
@@ -1680,6 +1680,7 @@ Reflex does not compete with Brawn on run time. The target is `-O0`, and the gai
 | **RFX.02** (G1) Reflex: shared one-pass core and the x86-64 target | The analysis and emission walks, register state fixed per block, fusion of compare and branch, addresses and checks, and all Sinew operations for x86-64: calls, foreign ABI, cleanup edges, atomics, 128-bit integers, thread-locals, and saturating float conversions. User-crate locals stay in stack slots for the debugger, as section 16.3 requires. | Every Sinew operation has an executed test on x86-64, shown by the coverage report of INQ.11. | Send a function with an unsupported operation to Brawn's emitter, and the build to R0 if both lack it. |
 | **RFX.03** (G2) Load code into the running process through frc-unsafe-exec | A small boundary crate that places code and data in memory that is never writable and executable at once, applies relocations, flushes the instruction cache, registers unwind tables, and frees everything when its owner ends. It runs inside the macro host, not in the compiler process. | A panic inside loaded code unwinds to its caller on both systems. | Write a shared library and load it with the system loader. |
 | **RFX.04** (G1) Reflex: the AArch64 target for Linux and macOS | AArch64 lowering for all Sinew operations: paired saves, scaled and pre- or post-indexed addresses, flag-setting arithmetic, literal pools, branch veneers, and atomics with and without LSE. The macOS rules are included: x18 reserved, packed small stack arguments, variadic arguments on the stack. | Every Sinew operation has an executed test on AArch64, on Linux and on macOS. | R0 on AArch64, stated in the README and in frc doctor, until this passes. |
+| **RFX.05** (G1) Reflex inside of cargo build, through Igor | `FRC_IGOR_CODEGEN=1 RUSTC=frc-igor cargo build` checks with rustc, generates code with Reflex and links as usual. What Reflex cannot do goes to LLVM, with the reason. The parts come in the order of their use: whole crates without unwinding, unwinding, line tables, and LLVM for single functions. | The tests of ripgrep and of two more projects of corpus M pass under plain `cargo test` with this compiler and the default dev profile. | LLVM for the crate, as today. |
 
 ---
 
@@ -2498,15 +2499,15 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | Trait goals that the table answers | 96.9% | 95.9% |
 | Its answers that differ from `rustc`'s, of all distinct ones | 0 of 27,433 | 0 of 611,770 |
 | All decided goals: table / repeats of a closed goal / rest | 44 / 50 / 6% | 42 / 51 / 6% |
-| `rustc`'s solver, per body: first evaluations + cached answers | 44 + 16 = 60 µs | 70 + 19 = 89 µs |
-| The rest of `rustc`'s type checking, per body | 164 µs | 192 µs |
-| Solver per line. The budget for all of inference is 2,500 ns | 3,125 ns | 7,813 ns |
+| `rustc`'s solver, per body: first evaluations + cached answers | 45 + 11 = 57 µs | 77 + 15 = 92 µs |
+| The rest of `rustc`'s type checking, per body | 174 µs | 212 µs |
+| Solver per line. The budget for all of inference is 2,500 ns | 2,954 ns | 8,047 ns |
 
-*Verdict: missed.* The table answers nearly all trait goals and saves only 27 and 19% of the solver's time, because the dear goals are others: the dearest hundredth takes 35 to 39% of the price of first evaluations. So even with a table that costs nothing, the solver needs 44 µs per body in ripgrep and 72 µs in nushell. The model allows 75 µs for all of inference. That would leave 31 and 3 µs for the rest, on which `rustc` spends 164 and 192. Counted per line, ripgrep (2,289 ns) stays just below the budget and nushell (6,319 ns) is 2.5 times above it. The lines here are source lines, and nushell has more derived code per line. A quiet host will give shorter times. It will not turn 3 µs into room for a type checker.
+*Verdict: missed.* The table answers nearly all trait goals and saves only 28 and 18% of the solver's time, because the dear goals are others: the dearest hundredth takes 34 to 45% of the price of first evaluations. So even with a table that costs nothing, `rustc`'s solver needs 41 µs per body in ripgrep and 75 µs in nushell. The model allows 75 µs for all of inference. That would leave 34 and 0 µs for the rest, on which `rustc` spends 174 and 212. Counted per line, ripgrep (2,120 ns) stays just below the budget and nushell (6,568 ns) is 2.6 times above it. The lines here are source lines, and nushell has more derived code per line. A quiet host will give shorter times. It will not turn 0 µs into room for a type checker. All of this is about `rustc`'s solver with a table in front of it. K7 below shows what a solver on other data structures needs.
 
-*What the redesign leaves* `[MODEL]`. Without the trait goals that the table answers, well-formedness and auto traits, 46 to 51% of the price of first evaluations remains. At `rustc`'s cost per goal that is 22 and 32 µs per body, and answers by id add 1 to 2 µs. That is where the 35 µs of §11.9 come from. `CTX.03` is accepted only if it stays below.
+*What the redesign leaves* `[MODEL]`. Without the trait goals that the table answers, well-formedness and auto traits, 47 to 50% of the price of first evaluations remains. At `rustc`'s cost per goal that is 23 and 36 µs per body, and answers by id add 1 to 2 µs. The 35 µs of §11.9 come from there. `CTX.03` is accepted only if it stays below.
 
-*What was not measured.* Two kinds of evaluations do not pass the place where Igor listens: the last check of a method candidate, and some normalizations. Their first evaluations are in the totals, their cached answers are not, so the solver's part is a lower bound. A goal is recorded after its evaluation. If that evaluation made a type known, the table was asked an easier question than `rustc`, and nobody has counted how often. With `rustc`'s own fast paths switched off, ripgrep has 721,684 decided goals, and the table answers 33,841 distinct ones without a difference. The control is a table that calls every shared reference `Send`. The comparison reports it.
+*What was not measured.* Two kinds of evaluations do not pass the place where Igor listens: the last check of a method candidate, and some normalizations. Their first evaluations are in the totals, their cached answers are not, which makes the solver's part too small. The clock around each cached answer makes it slightly too large. The first version of this table counted that clock in full, which added 4 to 5 µs per body to the solver. The numbers here are corrected. A goal is recorded after its evaluation. If that evaluation made a type known, the table was asked an easier question than `rustc`, and nobody has counted how often. With `rustc`'s own fast paths switched off, ripgrep has 721,684 decided goals, and the table answers 33,841 distinct ones without a difference. The control is a table that calls every shared reference `Send`. The comparison reports it.
 
 *What changed.* Sharing by observation is replaced by the merge of equal bodies (§15.4), one body for many layouts comes second and has to prove itself (§15.9), and checking repeated bodies once is new (§11.8, `CTX.15`).
 
@@ -2582,7 +2583,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | CTX.07 | Pattern checking and exhaustiveness | CTX.01 | G2 | M |
 | CTX.08 | Closures: kinds, signatures and precise captures | CTX.06 | G3 | L |
 | CTX.09 | Lint framework and the unused, dead-code and style lints | CTX.06, CTX.17 | G3 | L |
-| CTX.10 | Spike K7: check real bodies with a minimal front end | IGR.01, MEM.02, CTX.11 | G0 | L |
+| CTX.10 | Spike K7: check real bodies with a minimal front end | IGR.01, CTX.11 | G0 | L |
 | CTX.11 | Spike K6: replay real trait goals | IGR.01 | G0 | M |
 | CTX.12 | Method lookup and autoderef | CTX.03, CTX.04 | G2 | L |
 | CTX.13 | Remaining lints that are on by default | CTX.09 | G3 | L |
@@ -2614,6 +2615,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | RFX.02 | Reflex: shared one-pass core and the x86-64 target | RFX.01, SNW.03 | G1 | L |
 | RFX.03 | Load code into the running process through frc-unsafe-exec | RFX.02, RFX.04 | G2 | M |
 | RFX.04 | Reflex: the AArch64 target for Linux and macOS | RFX.02 | G1 | L |
+| RFX.05 | Reflex inside of cargo build, through Igor | IGR.01 | G1 | L |
 | BRN.01 | Summaries and deterministic inlining by dependency counters | SNW.04, BRN.09 | G3 | L |
 | BRN.02 | Rewrite rules as checked data, with a bounded acyclic e-graph | SNW.01, BRN.09 | G3 | L |
 | BRN.03 | Memory passes: alias versions, aggregates and known tags | BRN.02 | G3 | L |
