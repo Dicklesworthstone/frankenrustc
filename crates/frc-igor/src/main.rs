@@ -73,8 +73,8 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_session::Session;
-use rustc_session::config::Input;
-use rustc_span::{ErrorGuaranteed, sym};
+use rustc_session::config::{DebugInfo, Input};
+use rustc_span::{ErrorGuaranteed, RealFileName, RemapPathScopeComponents, sym};
 use rustc_target::spec::PanicStrategy;
 
 use crate::collect::Collect;
@@ -344,6 +344,11 @@ fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
             Some(def) => tables.str(tcx.symbol_name(Instance::mono(tcx, def)).name),
             None => tables.str("rust_eh_personality"),
         });
+    let debug = (session.opts.debuginfo != DebugInfo::None).then(|| {
+        let shown = |name: &RealFileName| name.path(RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned();
+        let source = session.local_crate_source_file().map(|name| shown(&name)).unwrap_or_default();
+        x::Debug { folder: tables.str(&shown(session.source_map().working_dir())), source: tables.str(&source) }
+    });
     let meta = x::Meta {
         rustc: tables.str(rustc),
         commit: tables.str(commit.trim_matches(['(', ')'])),
@@ -363,6 +368,7 @@ fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
         shims,
         location,
         personality,
+        debug,
         omitted,
     };
     tables.out.push(&meta);
@@ -443,6 +449,7 @@ fn write_rejection(path: &Path, crate_name: &str) {
         shims: Vec::new(),
         location: None,
         personality: None,
+        debug: None,
         omitted: Vec::new(),
     };
     tables.out.push(&meta);

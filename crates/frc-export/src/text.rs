@@ -95,6 +95,7 @@ impl<'a> Printer<'a> {
             Link::SameVtable => " // same vtable".into(),
             Link::SuperVtable { entry } => format!(" // vtable from entry {entry}"),
             Link::Static { def } => format!(" // {}", path(x, *def)?),
+            Link::Name { symbol } => format!(" // {}", x.str(*symbol)?),
         })
     }
 

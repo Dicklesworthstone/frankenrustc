@@ -7,6 +7,7 @@
 use frc_export::*;
 
 use crate::convention::{Convention, Spot, Way};
+use crate::debug::Row;
 use crate::machine::{Cond, Distance, FloatOp, Label, Machine, Mem, Op, Result, Set, Skip, Symbol};
 use crate::program::{Callee, Class, Prim, PrimKind, Program, Value};
 use crate::unwind::{self, Landing, Pad, Site};
@@ -79,13 +80,15 @@ pub struct Buffers<R> {
     pads: Vec<Pad>,
     /// The landing pad of each cleanup block, if it has one.
     cleanup: Vec<Option<u32>>,
+    /// Where the code comes from. Empty if there is no debug information to write.
+    pub rows: Vec<Row>,
 }
 
 impl<R> Default for Buffers<R> {
     fn default() -> Self {
         let (homes, tys, live, work) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (cold, sites, pads, cleanup) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        Buffers { homes, tys, live, work, cold, sites, pads, cleanup }
+        let (cold, sites, pads, cleanup, rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Buffers { homes, tys, live, work, cold, sites, pads, cleanup, rows }
     }
 }
 
@@ -135,14 +138,20 @@ pub fn function<'p, M: Machine>(
     buffers.pads.clear();
     buffers.cleanup.clear();
     buffers.cleanup.resize(body.blocks.len(), None);
+    buffers.rows.clear();
     let (location, exception, tested, condition) = (None, None, None, None);
     let mut walk = Walk { p, m, conventions, instance, body, filled, buffers, location, exception, tested, condition };
+    walk.comes_from(body.span, OUTERMOST);
     walk.frame(&conventions[abi.index()])?;
     walk.blocks()?;
     walk.cold()?;
+    walk.comes_from(body.span, OUTERMOST);
     walk.landings()?;
     walk.m.finish()
 }
+
+/// The scope of a function's own code.
+const OUTERMOST: Scope = Scope(0);
 
 /// The alignment of a frame.
 const ALIGN: u64 = 16;
@@ -540,6 +549,20 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         Ok(())
     }
 
+    /// Notes where the code from here on comes from.
+    fn comes_from(&mut self, span: SpanId, scope: Scope) {
+        if self.p.meta.debug.is_none() {
+            return;
+        }
+        let row = Row { at: self.here(), span, scope };
+        match self.buffers.rows.last_mut() {
+            Some(last) if (last.span, last.scope) == (span, scope) => {}
+            // The last one had no code.
+            Some(last) if last.at == row.at => *last = row,
+            _ => self.buffers.rows.push(row),
+        }
+    }
+
     pub fn here(&self) -> u32 {
         self.m.code().len() as u32
     }
@@ -624,8 +647,10 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             self.tested = self.tested_by(block);
             self.condition = None;
             for statement in &block.statements {
+                self.comes_from(statement.span, statement.scope);
                 self.statement(&statement.kind)?;
             }
+            self.comes_from(block.end.span, block.end.scope);
             let next = (at + 1..body.blocks.len() as u32).find(|next| self.buffers.live[*next as usize]);
             self.end(at, &block.end, next.map(Block))?;
         }
@@ -686,6 +711,8 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             }
             TerminatorKind::Call { func, args, result, to, fn_span, link, .. } => {
                 let link = &self.filled.links[link.index()];
+                // In a chain of methods on several lines, each call belongs to the line with its name.
+                self.comes_from(*fn_span, end.scope);
                 let span = self.body.caller(self.instance.track_caller, *fn_span, end.scope);
                 let (start, sites) = (self.here(), self.buffers.sites.len());
                 self.call(func, link, args, result, span)?;
@@ -846,6 +873,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             self.m.bind(*label);
             let end = &self.body.blocks[*block as usize].end;
             let TerminatorKind::Assert { why, link, .. } = &end.kind else { continue };
+            self.comes_from(end.span, end.scope);
             let Link::Code { inst } = self.filled.links[link.index()] else { return Err(Skip("a panic to nowhere")) };
             let args: [Option<&Operand>; 2] = match why {
                 Assertion::Bounds { len, index } => [Some(index), Some(len)],

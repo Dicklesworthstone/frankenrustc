@@ -8,6 +8,7 @@
 
 pub mod a64;
 pub mod convention;
+pub mod debug;
 pub mod intrinsics;
 pub mod lower;
 pub mod machine;
@@ -19,6 +20,7 @@ pub mod x64;
 
 use a64::A64;
 use convention::{Convention, Rules};
+use debug::Debug;
 use frc_export::InstId;
 use lower::Buffers;
 use machine::{Distance, Machine, Relocation, Skip, Symbol};
@@ -37,6 +39,8 @@ pub struct Text {
     pub skipped: Vec<(InstId, Skip)>,
     /// What a panic finds in the functions that it does not just leave.
     pub tables: Vec<u8>,
+    /// What debuggers read, if the build asks for it.
+    pub debug: Option<Debug>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,10 +104,10 @@ pub fn object(p: &Program<'_>, may_share: impl Fn(&Text) -> bool) -> Result<(Tex
         target: Target,
         may_share: impl Fn(&Text) -> bool,
     ) -> Result<(Text, Vec<u8>), String> {
-        let text = generate(p, &conventions::<M>(p), &mut M::default(), p.here());
+        let mut text = generate(p, &conventions::<M>(p), &mut M::default(), p.here());
         let shared = may_share(&text);
         let extra = extra(p, &text, shared, &mut M::default()).map_err(|why| why.0)?;
-        let object = object::write(p, target, &text, &extra, shared).map_err(|why| why.to_string())?;
+        let object = object::write(p, target, &mut text, &extra, shared).map_err(|why| why.to_string())?;
         Ok((text, object))
     }
     let triple = p.str(p.meta.target);
@@ -126,7 +130,7 @@ pub fn generate<'p, M: Machine>(
     machine: &mut M,
     instances: impl IntoIterator<Item = InstId>,
 ) -> Text {
-    let mut text = Text::default();
+    let mut text = Text { debug: p.meta.debug.as_ref().map(|about| Debug::new(p, about)), ..Text::default() };
     let mut buffers = Buffers::default();
     for inst in instances {
         match lower::function(p, machine, conventions, &mut buffers, inst) {
@@ -139,7 +143,11 @@ pub fn generate<'p, M: Machine>(
                 text.relocations.extend(moved);
                 let table = buffers.table(&mut text.tables);
                 let size = machine.code().len() as u32;
-                text.functions.push(Function { inst, frame: Frame { start, size, above: machine.above(), table } });
+                let frame = Frame { start, size, above: machine.above(), table };
+                if let Some(debug) = &mut text.debug {
+                    debug.function(p, inst, &frame, &buffers.rows);
+                }
+                text.functions.push(Function { inst, frame });
             }
             Err(why) => text.skipped.push((inst, why)),
         }

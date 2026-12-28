@@ -16,7 +16,8 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{self, interpret};
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::{Span, Symbol};
+use rustc_session::config::DebugInfo;
+use rustc_span::{FileName, RemapPathScopeComponents, Span, Symbol, hygiene};
 
 /// The tables of the file under construction, with what has been written already.
 #[derive(Default)]
@@ -80,30 +81,44 @@ impl Tables {
         let data = span.data_untracked();
         let call_site = (!data.ctxt.is_root()).then(|| data.ctxt.outer_expn_data().call_site);
         let call_site = call_site.filter(|outer| *outer != span).map(|outer| self.span(tcx, outer));
+        // Goes outwards by one step.
+        let collapsed =
+            !data.ctxt.is_root() && hygiene::walk_chain_collapsed(span, data.ctxt.outer_expn_data().call_site) != span;
         let record = if span.is_dummy() {
-            x::Span { file: None, start: 0, end: 0, call_site }
+            x::Span { file: None, start: 0, end: 0, call_site, collapsed }
         } else {
             let file = tcx.sess.source_map().lookup_source_file(data.lo);
             let id = match self.files.get(&file.start_pos.0) {
                 Some(&id) => id,
                 None => {
                     let name = self.debug_free(&file.name);
+                    let shown = self.shown(tcx, &file.name);
                     let hash = Some(self.str(&file.src_hash.to_string()));
                     let lines = file.lines().iter().map(|start| start.0).collect();
-                    let id = FileId(self.out.push(&x::File { name, hash, lines }));
+                    let id = FileId(self.out.push(&x::File { name, shown, hash, lines }));
                     self.files.insert(file.start_pos.0, id);
                     id
                 }
             };
             let from_start = |at: rustc_span::BytePos| at.0.saturating_sub(file.start_pos.0);
-            x::Span { file: Some(id), start: from_start(data.lo), end: from_start(data.hi), call_site }
+            x::Span { file: Some(id), start: from_start(data.lo), end: from_start(data.hi), call_site, collapsed }
         };
         let id = SpanId(self.out.push(&record));
         self.spans.insert(span, id);
         id
     }
 
-    fn debug_free(&mut self, name: &rustc_span::FileName) -> StrId {
+    /// The name of a file in debug information, relative to the folder in [`x::Debug`] if the file is there.
+    fn shown(&mut self, tcx: TyCtxt<'_>, name: &FileName) -> StrId {
+        let FileName::Real(name) = name else {
+            return self.str(&name.display(RemapPathScopeComponents::DEBUGINFO).to_string());
+        };
+        let folder = tcx.sess.source_map().working_dir().path(RemapPathScopeComponents::DEBUGINFO);
+        let (_, name) = name.embeddable_name(RemapPathScopeComponents::DEBUGINFO);
+        self.str(&name.strip_prefix(folder).unwrap_or(name).to_string_lossy())
+    }
+
+    fn debug_free(&mut self, name: &FileName) -> StrId {
         self.str(&name.prefer_local_unconditionally().to_string())
     }
 
@@ -389,6 +404,8 @@ pub enum Reference<'tcx> {
     Unsize(Ty<'tcx>, Ty<'tcx>),
     Lang(LangItem),
     ThreadLocal(DefId),
+    /// A function that was inlined.
+    Inlined(ty::Instance<'tcx>),
 }
 
 struct Lower<'a, 'tcx> {
@@ -448,6 +465,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     def: self.tables.def(callee.def_id()),
                     call: self.span(call),
                     track_caller: callee.def.requires_caller_location(self.tcx),
+                    link: (self.tcx.sess.opts.debuginfo != DebugInfo::None)
+                        .then(|| self.link(x::LinkKind::Inlined, Reference::Inlined(callee))),
                 }),
             })
             .collect();

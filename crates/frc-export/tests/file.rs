@@ -41,6 +41,7 @@ fn sample() -> (Sample, Builder) {
         debug_assertions: true,
         overflow_checks: false,
         personality: Some(other),
+        debug: Some(Debug { folder: other, source: name }),
         verdict: Verdict::Accepted,
         built: 1,
         promoted: 0,
@@ -151,7 +152,7 @@ fn sample() -> (Sample, Builder) {
 
 fn write((sample, mut out): (Sample, Builder)) -> Vec<u8> {
     out.push(&sample.meta);
-    out.push(&Span { file: None, start: 3, end: 40, call_site: None });
+    out.push(&Span { file: None, start: 3, end: 40, call_site: None, collapsed: false });
     out.push(&sample.def);
     sample.types.iter().for_each(|ty| _ = out.push(ty));
     sample.layouts.iter().for_each(|layout| _ = out.push(layout));

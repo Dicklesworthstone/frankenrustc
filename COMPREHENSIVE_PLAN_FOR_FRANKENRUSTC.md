@@ -2487,7 +2487,9 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 
 *The code is right, and it is larger and slower.* A `rg` whose functions all come from Reflex passes 386 of ripgrep's 386 integration tests. For the 22,301 library functions that all three generators made, Reflex needs 5.20 MB, LLVM 4.37 MB and Cranelift 4.49 MB. Searches run 1 to 3 times as long as with `rustc`'s dev code. So a second look at code quality is due before `RFX.02` is done, not after.
 
-*What is missing.* Reflex skipped 14 functions and counts them: six take vectors of an unusual size as arguments, six are processor intrinsics such as byte shuffles, two are inline assembly. Unwinding, unwind tables and debug information were off for all three generators, but a normal dev build has them, and nothing here says what they cost Reflex.
+*What is missing.* Reflex skipped 14 functions and counts them: six take vectors of an unusual size as arguments, six are processor intrinsics such as byte shuffles, two are inline assembly. Unwinding, unwind tables and debug information were off for all three generators, but a normal dev build has them, and the numbers above do not say what they cost.
+
+*Since then.* `RFX.05` has added vector arguments, unwinding, and debug information with files, lines and inlined functions, and Reflex now works inside of `cargo build`. In builds of ripgrep, just and eza with their tests, 328,662 functions, line tables raise the time per function from 95 to 107 µs. That includes Igor's export, it was one run of each on a busy host, and it says nothing about what LLVM pays for the same.
 
 **K6 misses its budget, and the tables have changed because of it** `[OBSERVED, busy host]`. The plan was to replay dumped goals through a snapshot of the solver. It was simpler and better to ask inside of `rustc`: the pinned nightly already uses the new solver for everything, and Igor's phase `goals` sees each root goal of type checking after its evaluation. It asks the prototype of the table the same question and compares. `compare_goals.py` reads the records:
 

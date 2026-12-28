@@ -184,7 +184,7 @@ fn close(start: u32, out: &mut Vec<u8>) {
     out[start as usize..][..4].copy_from_slice(&length.to_le_bytes());
 }
 
-fn uleb(mut number: u32, out: &mut Vec<u8>) {
+pub fn uleb(mut number: u32, out: &mut Vec<u8>) {
     while number >= 0x80 {
         out.push(number as u8 | 0x80);
         number >>= 7;

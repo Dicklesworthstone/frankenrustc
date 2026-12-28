@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 use frc_export::*;
 
 use crate::Text;
+use crate::debug::{self, Debug};
 use crate::machine::{Relocation, RelocationKind, Symbol};
 use crate::program::Program;
 use crate::unwind::{self, Frame, To};
@@ -37,6 +38,14 @@ impl Target {
         match self {
             Target::X64 => 2,
             Target::A64 => 261,
+        }
+    }
+
+    /// The relocation for the address itself, in four bytes.
+    fn short(self) -> u32 {
+        match self {
+            Target::X64 => 10,
+            Target::A64 => 258,
         }
     }
 
@@ -81,6 +90,8 @@ const RELA: u32 = 4;
 const WRITE: u64 = 1;
 const ALLOC: u64 = 2;
 const EXECUTE: u64 = 4;
+/// Texts that end with a zero. The linker keeps only one of each.
+const TEXTS: u64 = 0x30;
 const TLS: u64 = 0x400;
 
 #[derive(Default)]
@@ -128,6 +139,8 @@ struct Name {
     visibility: u8,
     function: bool,
     thread_local: bool,
+    /// It stands for a whole section.
+    section: bool,
 }
 
 struct Writer<'p> {
@@ -300,9 +313,9 @@ impl<'p> Writer<'p> {
         Ok(())
     }
 
-    /// A name for the start of a section that only this file knows.
+    /// Stands for the start of a section.
     fn start(&mut self, section: u16) -> u32 {
-        self.names.push(Name { at: Some((section, 0)), ..Name::default() });
+        self.names.push(Name { at: Some((section, 0)), section: true, ..Name::default() });
         self.names.len() as u32 - 1
     }
 
@@ -341,6 +354,35 @@ impl<'p> Writer<'p> {
         }));
     }
 
+    /// Tells debuggers where the code comes from. The functions that they know have this size together.
+    fn debug(&mut self, code: u16, size: u32, debug: Debug) {
+        let parts = debug.finish(self.p, size);
+        let mut add = |name: &str, flags: u64, data: Vec<u8>| {
+            let section = self.section(name, flags);
+            self.sections[usize::from(section)].data = data;
+            (section, self.start(section))
+        };
+        let (info, _) = add(".debug_info", 0, parts.info);
+        let (lines, to_lines) = add(".debug_line", 0, parts.lines);
+        let (_, to_kinds) = add(".debug_abbrev", 0, parts.kinds);
+        let (_, to_ranges) = add(".debug_ranges", 0, parts.ranges);
+        let (_, to_texts) = add(".debug_str", TEXTS, parts.texts);
+        let to_code = self.start(code);
+        let (short, long) = (self.target.short(), self.target.absolute());
+        for (section, fields) in [(info, parts.info_fields), (lines, parts.lines_fields)] {
+            self.sections[usize::from(section)].relocations.extend(fields.into_iter().map(|(at, to)| {
+                let (kind, symbol, offset) = match to {
+                    debug::To::Code(offset) => (long, to_code, offset),
+                    debug::To::Text(offset) => (short, to_texts, offset),
+                    debug::To::Ranges(offset) => (short, to_ranges, offset),
+                    debug::To::Lines => (short, to_lines, 0),
+                    debug::To::Kinds => (short, to_kinds, 0),
+                };
+                (at.into(), kind, symbol, offset.into())
+            }));
+        }
+    }
+
     /// Gives every constant a place that something points to.
     fn constants(&mut self) {
         while let Some((symbol, id)) = self.waiting.pop() {
@@ -377,7 +419,7 @@ pub struct Extra {
 pub fn write<'p>(
     p: &'p Program<'p>,
     target: Target,
-    text: &Text,
+    text: &mut Text,
     extra: &[Extra],
     shared: bool,
 ) -> Result<Vec<u8>, Fault> {
@@ -420,6 +462,9 @@ pub fn write<'p>(
     w.frames(code, &text.tables, &frames);
     w.constants();
     w.bind(shared)?;
+    if let Some(debug) = text.debug.take() {
+        w.debug(code, text.code.len() as u32, debug);
+    }
     // Says that the stack needs no permission to execute.
     w.section(".note.GNU-stack", 0);
     Ok(file(&w))
@@ -465,7 +510,8 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
     for section in &w.sections {
         let align = if section.data.is_empty() { 1 } else { section.align };
         let name = titles.add(&section.name);
-        append(Header { name, kind: section.kind(), flags: section.flags, align, ..Header::default() }, &section.data);
+        let (kind, flags, each) = (section.kind(), section.flags, u64::from(section.flags == TEXTS));
+        append(Header { name, kind, flags, align, each, ..Header::default() }, &section.data);
     }
     // Local symbols come first, so all symbols get new numbers.
     let mut order: Vec<usize> = (0..w.names.len()).collect();
@@ -476,6 +522,7 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
         place[id] = position;
         let name = &w.names[id];
         let kind = match name {
+            Name { section: true, .. } => 3,
             Name { thread_local: true, .. } => 6,
             Name { function: true, .. } => 2,
             Name { at: Some(_), .. } => 1,

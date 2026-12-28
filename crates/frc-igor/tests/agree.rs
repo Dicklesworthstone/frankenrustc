@@ -28,7 +28,12 @@ const DEFAULT: Case =
     Case { name: "", program: "", edition: "2024", flags: &[], phases: "checked,runtime", keeps_all: true };
 const CASES: [Case; 5] = [
     Case { name: "shapes", program: "shapes", flags: &["-Cpanic=abort"], ..DEFAULT },
-    Case { name: "constructs", program: "constructs", flags: &["-Cdebug-assertions=on"], ..DEFAULT },
+    Case {
+        name: "constructs",
+        program: "constructs",
+        flags: &["-Cdebug-assertions=on", "-Cdebuginfo=line-tables-only"],
+        ..DEFAULT
+    },
     Case { name: "optimized", program: "constructs", flags: &["-Copt-level=3"], keeps_all: false, ..DEFAULT },
     Case { name: "older", program: "older", edition: "2021", phases: "checked,elaborated,runtime", ..DEFAULT },
     Case { name: "lonely", program: "lonely", ..DEFAULT },
@@ -1619,7 +1624,7 @@ const A64: Runner = Runner {
     start: &["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"],
 };
 
-/// Builds a program without debug information. Igor's messages say who made the code.
+/// Builds a program. Igor's messages say who made the code.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn built(mut compiler: Command, runner: Runner, program: &str, panic: &str, folder: &str) -> (PathBuf, String) {
     let out = scratch(&format!("run/{}-{folder}", runner.name));
@@ -1668,6 +1673,64 @@ fn programs_run_the_same_with_code_from_reflex() {
 #[ignore = "needs aarch64-linux-gnu-gcc, qemu-aarch64 and Rust's standard library for that target"]
 fn programs_run_the_same_on_aarch64() {
     run_the_same(A64);
+}
+
+/// All that a program prints, with every frame of its backtraces.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn traces(runner: Runner, program: &Path, ending: u32) -> Vec<String> {
+    let mut command = Command::new("prlimit");
+    command.env("RUST_BACKTRACE", "1").arg("--core=1").args(runner.start).arg(program).arg(ending.to_string());
+    let output = command.output().unwrap();
+    let all = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    let lines = all.lines().map(|line| {
+        // A function that LLVM inlined is there, but its frame has no number. The number of a thread is never the same.
+        let line = line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(": ");
+        match line.split_once(" (").zip(line.split_once(") panicked")) {
+            Some(((thread, _), (_, rest))) => format!("{thread} panicked{rest}"),
+            None => line.to_string(),
+        }
+    });
+    // LLVM needs one more function to catch panics.
+    lines.filter(|line| line != "__rust_try").chain([output.status.to_string()]).collect()
+}
+
+/// Variables are the only difference between the two kinds of debug information that a backtrace could show.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn backtraces_name_the_same_lines() {
+    trace_the_same(HERE);
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[ignore = "needs aarch64-linux-gnu-gcc, qemu-aarch64 and Rust's standard library for that target"]
+fn backtraces_name_the_same_lines_on_aarch64() {
+    trace_the_same(A64);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trace_the_same(runner: Runner) {
+    std::thread::scope(|scope| {
+        for panic in ["abort", "unwind"] {
+            scope.spawn(move || {
+                let mut igor = igor_program();
+                igor.env("FRC_IGOR_CODEGEN", "1").arg("-Cdebuginfo=2");
+                let (ours, messages) = built(igor, runner, "lines", panic, &format!("reflex-{panic}"));
+                assert!(messages.contains("llvm 0, debug information without variables and types"), "{messages}");
+                let mut rustc = plain_rustc();
+                rustc.arg("-Cdebuginfo=2");
+                let (theirs, _) = built(rustc, runner, "lines", panic, &format!("rustc-{panic}"));
+                for ending in 0..=7 {
+                    let (ours, theirs) = (traces(runner, &ours, ending), traces(runner, &theirs, ending));
+                    assert!(theirs.len() > 400, "{theirs:?}");
+                    let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
+                    let near = |all: &[String]| first.map(|at| all[at.saturating_sub(3)..=at].join("\n"));
+                    assert_eq!(near(&ours), near(&theirs), "{panic} {ending}");
+                    assert_eq!(ours.len(), theirs.len(), "{panic} {ending}");
+                }
+            });
+        }
+    });
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

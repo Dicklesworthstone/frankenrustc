@@ -362,6 +362,10 @@ impl<'tcx> Collect<'tcx> {
             Reference::Lang(item) => {
                 x::Link::Code { inst: self.inst(Instance::mono(tcx, tcx.require_lang_item(*item, DUMMY_SP))) }
             }
+            Reference::Inlined(callee) => {
+                let symbol = tcx.symbol_name(concrete.of(*callee)).name;
+                x::Link::Name { symbol: self.tables.str(symbol) }
+            }
             Reference::ThreadLocal(def) => {
                 if !def.is_local() && tcx.needs_thread_local_shim(*def) {
                     let def = ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(*def));

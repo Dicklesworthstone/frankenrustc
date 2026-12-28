@@ -38,12 +38,18 @@ crate::wire! {
         location: Option<TyId>,
         /// The symbol of the function that reads the tables for unwinding, if a panic unwinds.
         personality: Option<StrId>,
+        /// Set if the build asks for debug information.
+        debug: Option<Debug>,
         /// What rustc had and this file lacks, by name and number of places.
         omitted: Vec<Omitted>,
     }
 
     #[derive(Copy)]
     enum Verdict { 0 Accepted, 1 Rejected }
+
+    /// The folder that relative names in debug information start from, and the main source file.
+    #[derive(Copy)]
+    struct Debug { folder: StrId, source: StrId }
 
     struct Extern { name: StrId, id: u64 }
     /// `start` gets `main`, both arguments of the C function `main`, and `sigpipe`: what to do about writes to closed pipes.
@@ -61,11 +67,13 @@ crate::wire! {
     }
     struct Point { file: StrId, line: u32, column: u32 }
 
-    /// A source file. `lines` holds the byte offset of each line start.
-    struct File { name: StrId, hash: Option<StrId>, lines: Vec<u32> }
+    /// A source file. `lines` holds the byte offset of each line start. `shown` is its name in debug information.
+    struct File { name: StrId, shown: StrId, hash: Option<StrId>, lines: Vec<u32> }
 
-    /// A byte range in a file. `call_site` leads outwards through macro expansions.
-    struct Span { file: Option<FileId>, start: u32, end: u32, call_site: Option<SpanId> }
+    /// A byte range in a file. `call_site` leads outwards through macro expansions. The code of a `collapsed` macro counts
+    /// as code of the call site in debug information.
+    #[derive(Copy)]
+    struct Span { file: Option<FileId>, start: u32, end: u32, call_site: Option<SpanId>, collapsed: bool }
 
     /// What a panic at `span` reports as its place. [`Body::caller`] tells which span counts for a call.
     ///
@@ -353,6 +361,8 @@ crate::wire! {
         7 SameVtable,
         8 SuperVtable { entry: u32 },
         9 Static { def: DefId },
+        /// The symbol of a function that was inlined.
+        10 Name { symbol: StrId },
     }
 
     #[derive(Copy)]
@@ -369,6 +379,8 @@ crate::wire! {
         7 Abort,
         8 ThreadLocal,
         9 AsmSymbol,
+        /// Only for debug information.
+        10 Inlined,
     }
 
     struct Attributes {
@@ -459,7 +471,7 @@ crate::wire! {
     #[derive(Copy)]
     struct ScopeData { span: SpanId, parent: Option<Scope>, inlined: Option<Inlined> }
     #[derive(Copy)]
-    struct Inlined { def: DefId, call: SpanId, track_caller: bool }
+    struct Inlined { def: DefId, call: SpanId, track_caller: bool, link: Option<LinkSlot> }
     /// A variable of the source program, for debug information.
     struct Variable {
         name: StrId, span: SpanId, scope: Scope, argument: Option<u32>, value: VariableValue,
@@ -626,6 +638,33 @@ crate::wire! {
         6 Label { target: u32 },
     }
     enum AsmReg { 0 Fixed { name: StrId }, 1 Class { name: StrId } }
+}
+
+impl Code {
+    /// The item that the code belongs to.
+    pub fn def(&self) -> DefId {
+        match *self {
+            Code::Item { def }
+            | Code::Intrinsic { def }
+            | Code::LlvmIntrinsic { def }
+            | Code::Virtual { def, .. }
+            | Code::VtableShim { def }
+            | Code::ReifyShim { def }
+            | Code::FnPtrShim { def, .. }
+            | Code::ClosureOnceShim { call_once: def, .. }
+            | Code::CoroutineInClosureShim { def, .. }
+            | Code::ThreadLocalShim { def }
+            | Code::FutureDropPollShim { def, .. }
+            | Code::DropGlue { def, .. }
+            | Code::CloneShim { def, .. }
+            | Code::FnAddrShim { def, .. }
+            | Code::FnPtrFromPtrShim { def, .. }
+            | Code::FnStaticInstanceShim { def, .. }
+            | Code::FnStaticAsPtrShim { def, .. }
+            | Code::AsyncDropGlueCtorShim { def, .. }
+            | Code::AsyncDropGlue { def, .. } => def,
+        }
+    }
 }
 
 impl Body {

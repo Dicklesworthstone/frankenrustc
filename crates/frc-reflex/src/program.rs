@@ -80,6 +80,14 @@ pub enum Callee {
     Unknown,
 }
 
+/// Where debug information says that code comes from. Line and column count from 1, and 0 stands for nowhere.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shown {
+    pub file: Option<FileId>,
+    pub line: u32,
+    pub column: u32,
+}
+
 pub struct Program<'a> {
     pub export: Export<'a>,
     pub meta: Meta,
@@ -96,6 +104,9 @@ pub struct Program<'a> {
     pub callees: Vec<Callee>,
     pub statics: HashMap<DefId, Static>,
     pub callers: HashMap<SpanId, Point>,
+    /// These two are empty if there is no debug information to write.
+    pub files: Vec<File>,
+    spans: Vec<Span>,
 }
 
 fn all<T: Record>(x: &Export<'_>) -> Result<Vec<T>, Fault> {
@@ -114,8 +125,15 @@ impl<'a> Program<'a> {
         let instances = all::<Instance>(&export)?;
         let callees = instances.iter().map(|instance| callee(&export, instance)).collect::<Result<_, _>>()?;
         let bodies = all::<Body>(&export)?.into_iter().map(|body| (body.phase == Phase::Runtime).then_some(body));
+        let meta = export.meta()?;
+        let (files, spans) = match meta.debug {
+            Some(_) => (all(&export)?, all(&export)?),
+            None => (Vec::new(), Vec::new()),
+        };
         Ok(Program {
-            meta: export.meta()?,
+            meta,
+            files,
+            spans,
             classes: layouts.iter().map(|layout| layout.as_ref().map(class)).collect(),
             layouts,
             adts: all::<Adt>(&export)?.into_iter().map(|adt| (adt.def, adt)).collect(),
@@ -174,6 +192,49 @@ impl<'a> Program<'a> {
     /// The name of an instance's or static's symbol.
     pub fn str(&self, id: StrId) -> &'a str {
         self.export.str(id).unwrap_or("")
+    }
+
+    /// The name of a function for the linker. A mark at the start only tells LLVM that the name is complete.
+    pub fn symbol(&self, id: StrId) -> &'a str {
+        let name = self.str(id);
+        name.strip_prefix('\u{1}').unwrap_or(name)
+    }
+
+    /// The path of an item, starting with the crate.
+    pub fn path(&self, def: DefId) -> String {
+        let Ok(def) = self.export.table::<Def>().get(def.0) else { return String::new() };
+        let path = self.str(def.path);
+        // Paths into this crate lack its name. Methods of trait implementations have no path from the crate.
+        if def.local && !path.starts_with('<') {
+            format!("{}::{path}", self.str(self.meta.crate_name))
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// Where a debugger shows code with this span, if it belongs to a body with the span `within`.
+    ///
+    /// Ported from `walk_chain_collapsed` in `compiler/rustc_span/src/hygiene.rs` and `lookup_debug_loc` in
+    /// `compiler/rustc_codegen_llvm/src/debuginfo/mod.rs` of rustc 6f5af70d5, which is available under MIT or Apache-2.0.
+    pub fn shown(&self, span: SpanId, within: SpanId) -> Shown {
+        let nowhere = Shown { file: None, line: 0, column: 0 };
+        let span_of = |id: SpanId| self.spans.get(id.index());
+        let end = span_of(within).and_then(|span| span.call_site);
+        let (mut at, mut found) = (span, span);
+        while let Some(&Span { call_site: Some(outer), collapsed, .. }) = span_of(at) {
+            if Some(outer) == end {
+                break;
+            }
+            if collapsed {
+                found = outer;
+            }
+            at = outer;
+        }
+        let Some(&Span { file: Some(id), start, .. }) = span_of(found) else { return nowhere };
+        let Some(file) = self.files.get(id.index()) else { return nowhere };
+        let line = file.lines.partition_point(|line| *line <= start);
+        let column = line.checked_sub(1).map_or(0, |before| start - file.lines[before] + 1);
+        Shown { file: Some(id), line: line as u32, column }
     }
 
     /// The instances that this crate generates code for.

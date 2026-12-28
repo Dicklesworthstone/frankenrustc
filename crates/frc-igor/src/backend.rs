@@ -30,7 +30,7 @@ use rustc_session::{CodegenBackendInit, EarlyDiagCtxt, EarlySession, Session};
 use rustc_span::Symbol;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
-use rustc_target::spec::{Env, Os};
+use rustc_target::spec::{Env, Os, SplitDebuginfo};
 
 use crate::Phases;
 
@@ -43,7 +43,7 @@ pub fn prepare(config: &mut Config) {
     config.make_codegen_backend = Some(Box::new(make));
     // rustc would not notice that Reflex now leaves other functions to LLVM, and take an old object file.
     config.opts.incremental = None;
-    if config.opts.debuginfo == DebugInfo::None && config.opts.optimize == OptLevel::No {
+    if config.opts.optimize == OptLevel::No {
         // LLVM gets a few functions at most, and one object file is enough for them.
         config.opts.cg.codegen_units = Some(1);
     }
@@ -106,7 +106,8 @@ fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
     let reasons = [
         // Other libraries may replace what such a library exports, so it needs other addresses.
         (tcx.crate_types().iter().any(is_shared), "a shared library"),
-        (options.debuginfo != DebugInfo::None, "debug information"),
+        (session.split_debuginfo() != SplitDebuginfo::Off, "debug information in a file of its own"),
+        (session.dwarf_version() != 4, "another version of DWARF"),
         (options.optimize != OptLevel::No, "optimization"),
         (session.lto() != Lto::No, "optimization between crates"),
         (target.os != Os::Linux || target.env != Env::Gnu, "another target"),
@@ -158,7 +159,9 @@ impl CodegenBackend for Backend {
             match &made {
                 Ok(Made { functions, left, shared, .. }) => {
                     let asm = if *shared && left.is_empty() { ", llvm has global assembly" } else { "" };
-                    eprintln!("igor: {name} reflex {functions} functions {time} us, llvm {}{asm}", left.len());
+                    let debug = tcx.sess.opts.debuginfo != DebugInfo::None;
+                    let debug = if debug { ", debug information without variables and types" } else { "" };
+                    eprintln!("igor: {name} reflex {functions} functions {time} us, llvm {}{asm}{debug}", left.len());
                     left.iter().for_each(|(name, why)| eprintln!("    {name}: {why}"));
                 }
                 Err(why) => eprintln!("igor: {name} llvm because of {why}"),
