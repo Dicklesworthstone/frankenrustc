@@ -46,8 +46,8 @@ struct Ground {
 }
 
 /// Goals that hold if active goals hold which are not answered yet: the provisional cache of rustc
-/// (`rustc_type_ir/src/search_graph/mod.rs`), but only for the answer "yes". Without it, a goal inside a cycle is
-/// answered again on every way that leads to it, and the number of ways grows exponentially.
+/// (`rustc_type_ir/src/search_graph/mod.rs` at 6f5af70d5, MIT or Apache-2.0), but only for the answer "yes". Without it,
+/// a goal inside a cycle is answered again on every way that leads to it, and the number of ways grows exponentially.
 #[derive(Default)]
 pub struct Assumed {
     /// In the order of their answers, so that those since a certain time are at the end.
