@@ -52,7 +52,8 @@ fn the_layout_does_not_depend_on_the_workers() {
         let count = [0, 1, 511, 512, 513, 20_000][random.below(6)];
         let pieces: Vec<Piece<'_>> = (0..count)
             .map(|_| {
-                let bytes = &ZEROS[..random.below(if random.below(9) == 0 { 5000 } else { 90 })];
+                let limit = if random.below(9) == 0 { 5000 } else { 90 };
+                let bytes = &ZEROS[..random.below(limit)];
                 Piece { bytes, align: 1 << random.below(8), relocations: &[] }
             })
             .collect();

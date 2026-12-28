@@ -58,7 +58,11 @@ fn plans(random: &mut Random, count: usize, infer: bool) -> Vec<Plan> {
             _ => {
                 let len = [1, 2, 2, 3, 4, 5, 17][random.below(7)];
                 // Mostly old ones, so that equal terms come up again and again.
-                (0..len).map(|_| random.below([n, n.min(20)][random.below(2)])).collect()
+                let mut one = || {
+                    let limit = [n, n.min(20)][random.below(2)];
+                    random.below(limit)
+                };
+                (0..len).map(|_| one()).collect()
             }
         };
         let kind = if args.is_empty() && kind > PLAIN { PLAIN } else { kind };
