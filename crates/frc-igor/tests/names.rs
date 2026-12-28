@@ -89,8 +89,9 @@ fn tokens_of_rustc(source: &str) -> Option<Vec<Seen>> {
     let stream = catch_fatal_errors(|| {
         match rustc_parse::source_str_to_stream(&session, FileName::anon_source_code(source), source.to_owned(), None) {
             Ok(stream) => Some(stream),
+            // Without an error in the end, rustc panics if it was sure that there would be one.
             Err(errors) => {
-                errors.into_iter().for_each(|error| error.cancel());
+                errors.into_iter().for_each(|error| error.emit());
                 None
             }
         }
@@ -224,11 +225,11 @@ fn items_of_rustc(source: &str) -> Option<Vec<SeenItem>> {
         let mut parser = match parser {
             Ok(parser) => parser,
             Err(errors) => {
-                errors.into_iter().for_each(|error| error.cancel());
+                errors.into_iter().for_each(|error| error.emit());
                 return None;
             }
         };
-        parser.parse_crate_mod().map_err(|error| error.cancel()).ok()
+        parser.parse_crate_mod().map_err(|error| error.emit()).ok()
     });
     let parsed = parsed.ok().flatten().filter(|_| accepts(&session))?;
     let mut out = Vec::new();
@@ -281,8 +282,9 @@ fn module_item(item: &ast::Item, out: &mut Vec<SeenItem>) {
         Theirs::Use(_) => add(item, leaf(ItemKind::Use, None), out, |_| ()),
         Theirs::Static(_) => add(item, leaf(ItemKind::Static, None), out, |_| ()),
         Theirs::Const(_) => add(item, leaf(ItemKind::Const, None), out, |_| ()),
+        // rustc calls it `_`, a name that is not in the text.
         Theirs::ConstBlock(block) => {
-            add(item, leaf(ItemKind::ConstBlock, block_start(Some(&block.block))), out, |_| ())
+            add(item, (ItemKind::ConstBlock, None, block_start(Some(&block.block))), out, |_| ())
         }
         Theirs::Fn(function) => add(item, leaf(ItemKind::Fn, block_start(function.body.as_deref())), out, |_| ()),
         Theirs::Mod(_, _, ast::ModKind::Unloaded) => add(item, leaf(ItemKind::Mod, None), out, |_| ()),
@@ -433,6 +435,13 @@ fn compare(source: &str, edition: Edition) -> Result<Verdict, String> {
         let (before, behind) = text.as_str().split_at(fault.at as usize);
         if before.trim_end().ends_with("reuse") {
             return Ok(Verdict::Deferred("delegation, which is unstable"));
+        }
+        if behind.starts_with("k#") {
+            return Ok(Verdict::Deferred("a forced keyword, which is unstable"));
+        }
+        // `fn a() contract_requires { b } { c }`: the first brace is not the body.
+        if behind.starts_with('{') && before.contains("contract_") {
+            return Ok(Verdict::Deferred("contracts, which are unstable"));
         }
         let behind: String = behind.chars().take(60).collect();
         return Err(format!("rustc takes this text, and we find no item at {}: {behind:?}", fault.at));
@@ -745,7 +754,7 @@ fn cost_next_to_rustc() {
                             let name = FileName::Custom("lexed".into());
                             let _ = std::hint::black_box(catch_fatal_errors(|| {
                                 rustc_parse::source_str_to_stream(session, name, text, None).map_err(|errors| {
-                                    errors.into_iter().for_each(|error| error.cancel());
+                                    errors.into_iter().for_each(|error| error.emit());
                                 })
                             }));
                         }
@@ -758,9 +767,9 @@ fn cost_next_to_rustc() {
                             let _ = std::hint::black_box(catch_fatal_errors(|| {
                                 let strip = StripTokens::ShebangAndFrontmatter;
                                 match rustc_parse::new_parser_from_source_str(session, name, text, strip) {
-                                    Ok(mut parser) => parser.parse_crate_mod().map_err(|error| error.cancel()),
+                                    Ok(mut parser) => parser.parse_crate_mod().map_err(|error| error.emit()),
                                     Err(errors) => {
-                                        errors.into_iter().for_each(|error| error.cancel());
+                                        errors.into_iter().for_each(|error| error.emit());
                                         Err(())
                                     }
                                 }

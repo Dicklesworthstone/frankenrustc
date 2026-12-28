@@ -4,9 +4,10 @@
 //! signatures are only walked over until they end. The order of decisions is that of `parse_item_kind` in
 //! `rustc_parse/src/parser/item.rs` at 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf (MIT or Apache-2.0).
 //!
-//! This pass does not say whether a file is right. It finds the same items as rustc in every file that rustc takes. In
-//! others it may find a [`Fault`] or not. The errors that it does not see are in signatures and bodies, and are found when
-//! those are parsed.
+//! This pass does not say whether a file is right. In a file that rustc takes, it finds the same items as rustc, or a
+//! [`Fault`] at unstable syntax that it does not know: delegation (`reuse`), contracts (`contract_requires`) and forced
+//! keywords (`k#fn`). In other files it may find a fault or not. The errors that it does not see are in signatures and
+//! bodies, and are found when those are parsed.
 
 use crate::lex::hash_of;
 use crate::text::Text;
