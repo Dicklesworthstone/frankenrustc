@@ -74,7 +74,7 @@ fn session() -> ParseSess {
 }
 
 /// Whether rustc has nothing against the text so far. Names such as `😀` it reports only when it has expanded the crate
-/// (`early_lint_checks` in `rustc_interface/src/passes.rs`), but the lexer notes them.
+/// (see `early_lint_checks` in `rustc_interface/src/passes.rs`), but the lexer notes them.
 fn accepts(session: &ParseSess) -> bool {
     session.dcx().has_errors().is_none() && session.bad_unicode_identifiers.borrow().is_empty()
 }

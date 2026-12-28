@@ -391,7 +391,7 @@ fn closure_type<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Ty<'tcx> {
 /// The regions that a caller chooses for each call of an item, as in `rustc_borrowck/src/universal_regions.rs`.
 fn late_bound<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<ty::Region<'tcx>> {
     let bound = match tcx.def_kind(def) {
-        DefKind::Fn | DefKind::AssocFn => tcx.late_bound_vars(tcx.local_def_id_to_hir_id(def)),
+        DefKind::Fn | DefKind::AssocFn => tcx.fn_sig(def).skip_binder().bound_vars(),
         // The names of these regions do not matter, and differ from those in the types of other closures.
         DefKind::Closure => match closure_type(tcx, def).kind() {
             ty::Closure(_, args) => args.as_closure().sig().bound_vars(),
@@ -522,8 +522,7 @@ fn signature_from_structure<'tcx>(
         }
     };
     if matches!(kind, DefKind::AssocFn | DefKind::AssocConst) {
-        let types = tcx.assumed_wf_types(tcx.local_parent(def)).iter().map(|&(ty, _)| ty);
-        root.own_types(&mut web, types, &[], &[])?;
+        root.around(&mut web, tcx.local_parent(def))?;
     }
     out.inherited = root.early.len() as u32;
     out.ends_locals = tcx.hir_body_owner_kind(def).is_fn_or_closure();
@@ -732,6 +731,9 @@ impl<'tcx> Known<'_, '_, 'tcx> {
 /// For each region of a signature, all others that it is known to outlive.
 fn relations(len: usize, pairs: &[Outlives]) -> Vec<Vec<Slot>> {
     let mut known: Vec<Vec<Slot>> = vec![Vec::new(); len];
+    if pairs.is_empty() {
+        return known;
+    }
     for (n, known) in known.iter_mut().enumerate() {
         let own = Slot::universal(n);
         let mut stack = vec![own];

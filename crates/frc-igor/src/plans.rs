@@ -196,6 +196,8 @@ pub struct Planner<'tcx> {
     pub bounds: FxHashMap<DefId, Rc<Bounds<'tcx>>>,
     /// The bounds around functions that have no regions.
     pub given: FxHashMap<ty::ParamEnv<'tcx>, Rc<Given<'tcx>>>,
+    /// What the types of an `impl` or a trait let each of its items take for granted.
+    pub around: FxHashMap<(LocalDefId, ty::ParamEnv<'tcx>), Web<'tcx>>,
 }
 
 impl Planner<'_> {
@@ -206,6 +208,16 @@ impl Planner<'_> {
             examples.push(example());
         }
     }
+}
+
+/// The lifetime parameters of an item, those of the item around it first.
+fn early_regions<'tcx>(tcx: TyCtxt<'tcx>, item: DefId, regions: &mut Vec<ty::Region<'tcx>>) {
+    let generics = tcx.generics_of(item);
+    if let Some(parent) = generics.parent {
+        early_regions(tcx, parent, regions);
+    }
+    let own = generics.own_params.iter().filter(|param| matches!(param.kind, ty::GenericParamDefKind::Lifetime));
+    regions.extend(own.map(|param| ty::Region::new_early_param(tcx, param.to_early_bound_region_data())));
 }
 
 /// A place in the code where types are used: a function with everything inside of it.
@@ -349,10 +361,13 @@ fn by_longer<'tcx>(demands: &Demands<'tcx>) -> FxHashMap<ty::Region<'tcx>, Vec<t
 
 impl<'p, 'tcx> Root<'p, 'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>, def: LocalDefId, planner: &'p mut Planner<'tcx>) -> Self {
+        let before = planner.clock.enter(Work::Signatures);
         let env = tcx.param_env(def);
-        let early: Vec<_> = ty::GenericArgs::identity_for_item(tcx, def).regions().collect();
+        let mut early = Vec::new();
+        early_regions(tcx, def.to_def_id(), &mut early);
         let known = env.caller_bounds().non_trait_clauses().iter().filter_map(|bound| bound.as_type_outlives_clause());
         let known = known.collect();
+        planner.clock.leave(before);
         Root { tcx, def, env, infcx: OnceCell::new(), universals: early.clone(), early, known, planner }
     }
 
@@ -1284,6 +1299,13 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         let mut found = Vec::new();
         for &Generic(n) in self.planner.generics_of.get(&self.env).into_iter().flatten() {
             let (_, ty) = self.planner.generics[n as usize];
+            // Of a parameter only bounds can say what it outlives.
+            if let ty::Param(param) = ty.kind()
+                && !bounds.iter().any(|ty::OutlivesClause(kind, _)| *kind == GenericKind::Param(param))
+                && !self.known.iter().any(|bound| bound.skip_binder().0 == ty)
+            {
+                continue;
+            }
             let mut demands = Demands::default();
             self.type_outlives(&mut demands, ty, self.tcx.lifetimes.re_static, bounds);
             let slots = (0..self.universals.len()).filter(|&region| {

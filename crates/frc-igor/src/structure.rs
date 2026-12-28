@@ -12,6 +12,7 @@ use frc_custody::body::{Call, Outlives, Part, Plan, Pointer, STATIC, Slot, SlotK
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::smallvec::SmallVec;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_infer::infer::outlives::env::RegionBoundPairs;
@@ -178,13 +179,13 @@ fn take<'s, 'tcx>(slots: &mut &'s [Slot], part: impl TypeVisitable<TyCtxt<'tcx>>
 struct Args<'a, 'tcx> {
     args: ty::GenericArgs<'tcx>,
     /// Where the slots of each argument start.
-    starts: Vec<usize>,
+    starts: SmallVec<[usize; 6]>,
     slots: &'a [Slot],
 }
 
 impl<'a, 'tcx> Args<'a, 'tcx> {
     fn new(args: ty::GenericArgs<'tcx>, slots: &'a [Slot]) -> Self {
-        let mut starts = Vec::with_capacity(args.len());
+        let mut starts = SmallVec::with_capacity(args.len());
         let mut next = 0;
         for arg in args {
             starts.push(next);
@@ -281,9 +282,9 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for Speller<'_, '_, '_, 'tcx> {
     }
 
     fn fold_ty(&mut self, ty: Ty<'tcx>) -> Ty<'tcx> {
-        let changing = TypeFlags::HAS_PARAM
-            | TypeFlags::HAS_ALIAS
+        let changing = TypeFlags::HAS_ALIAS
             | REGIONS
+            | if self.names.args.is_none() { TypeFlags::empty() } else { TypeFlags::HAS_PARAM }
             | if self.names.late.is_empty() { TypeFlags::empty() } else { TypeFlags::HAS_RE_BOUND };
         if !ty.has_type_flags(changing) {
             return ty;
@@ -408,6 +409,19 @@ impl<'tcx> Root<'_, 'tcx> {
     ) -> Result<Vec<Spelled<'tcx>>> {
         let mut names = Names { args: None, late, erased };
         types.into_iter().map(|ty| self.spell_formed(web, ty, &mut names)).collect()
+    }
+
+    /// Adds what the types of an `impl` or a trait let each of its items take for granted.
+    pub fn around(&mut self, web: &mut Web<'tcx>, item: LocalDefId) -> Result<()> {
+        let key = (item, self.env);
+        if !self.planner.around.contains_key(&key) {
+            let mut own = Web::implied();
+            self.own_types(&mut own, self.tcx.assumed_wf_types(item).iter().map(|&(ty, _)| ty), &[], &[])?;
+            self.planner.around.insert(key, own);
+        }
+        // The lifetime parameters of the `impl` come first in the signature of each function.
+        web.add(&self.planner.around[&key], &[]);
+        Ok(())
     }
 
     /// The region of the signature that a slot stands for.
@@ -889,6 +903,9 @@ impl<'tcx> Root<'_, 'tcx> {
     /// Follows the hidden regions and keeps what is left between all others.
     pub fn finish(&mut self, web: Web<'tcx>) -> Result<Plan> {
         let len = web.hidden;
+        if web.outlives.is_empty() && web.types.is_empty() && web.proven.is_empty() {
+            return Ok(Plan::default());
+        }
         let Plan { outlives, generics, is_impossible } = self.settle(web)?;
         let mut behind = vec![Vec::new(); len];
         for &(longer, shorter) in &outlives {
