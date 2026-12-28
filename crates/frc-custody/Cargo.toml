@@ -1,0 +1,11 @@
+[package]
+name = "frc-custody"
+description = "Checks borrows, moves and mutability in function bodies"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
