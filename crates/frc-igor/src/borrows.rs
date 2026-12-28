@@ -14,8 +14,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use frc_custody::body::{
-    self, Action, Ascription, Block, Body, Borrow, Capture, Operand, Place, Point, STATIC, SUBTYPE, Slot, SlotKind,
-    Step, Value, Variable, Variance, Written,
+    self, Action, Ascription, Block, Body, Borrow, Capture, Operand, Outlives, Place, Point, STATIC, SUBTYPE, Slot,
+    SlotKind, Step, Value, Variable, Variance, Written,
 };
 use frc_custody::{Accepted, Checker, Fault, Needs, Tiers};
 use rustc_borrowck::consumers::{
@@ -37,7 +37,8 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::type_op::TypeOp;
 
-use crate::plans::{Demands, Named, Planner, Result, Root, Work, regions};
+use crate::plans::{Demands, Named, Planner, Result, Root, Work, regions, says_same};
+use crate::structure::{Spelled, Web, count};
 
 /// rustc's borrow check of a function and of the closures in it.
 pub type Provider = for<'tcx> fn(
@@ -134,6 +135,12 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
         for (n, example) in examples.iter().enumerate().take(20) {
             let count = if n == 0 { examples.len() } else { 0 };
             let _ = writeln!(out, "{count}\t{why}\t{}", example.replace(['\t', '\n'], " "));
+        }
+    }
+    for (what, (count, examples)) in &planner.remarks {
+        for (n, example) in examples.iter().enumerate() {
+            let _ =
+                writeln!(out, "{}\t{what}\t{}", if n == 0 { *count } else { 0 }, example.replace(['\t', '\n'], " "));
         }
     }
     let mut made = String::new();
@@ -323,11 +330,28 @@ fn scopes(body: &Body, facts: &BodyWithBorrowckFacts<'_>) -> Vec<(Point, Vec<Poi
 fn convert<'tcx>(root: &mut Root<'_, 'tcx>, defs: &[LocalDefId]) -> Result<Vec<Body>> {
     let numbers: FxHashMap<_, _> = (0..).zip(defs).map(|(n, &def)| (def, n)).collect();
     let mut bodies = Vec::new();
+    let tcx = root.tcx;
+    // A closure has to prove the bounds of the function around it. They are given, but rustc does not look at those that
+    // say what outlives the regions behind a `for`.
+    if defs.len() > 1 && root.known.iter().any(|bound| bound.no_bound_vars().is_none()) {
+        return Err("a closure below a type that has to outlive the region of a `for`".into());
+    }
     for &def in defs {
         let (body, promoted) = root.tcx.mir_promoted(def);
         let (body, promoted) = (&*body.borrow(), &*promoted.borrow());
-        let mut out = Body::default();
-        let bounds = root.spend(Work::Signatures, |root| signature(root, def, body, &mut out)).0?;
+        let Signature { body: mut out, universals, bounds } = root
+            .spend(Work::Signatures, |root| {
+                let read = |root: &mut Root<'_, 'tcx>| signature_from_structure(root, def, body);
+                root.derive(
+                    "signature",
+                    &def,
+                    read,
+                    |root| signature_by_solver(root, def, body),
+                    |_, one, other| one.says_same(other, tcx),
+                )
+            })
+            .0?;
+        root.universals = universals;
         let mut converter = Converter { root, numbers: &numbers, annotations: &body.user_type_annotations };
         converter.body(body, &mut out)?;
         out.promoted = promoted
@@ -342,6 +366,12 @@ fn convert<'tcx>(root: &mut Root<'_, 'tcx>, defs: &[LocalDefId]) -> Result<Vec<B
             let is_same = known == Slot::universal(region);
             is_same || known == STATIC || outlives(&out.universals, known, Slot::universal(region))
         };
+        for ty::OutlivesClause(kind, _) in &bounds {
+            let ty = kind.to_ty(tcx);
+            if ty.has_free_regions() && root.planner.split.contains(&root.erased(ty)) {
+                return Err("an associated type with regions has to outlive a region".into());
+            }
+        }
         out.generics = root.spend(Work::Signatures, |root| root.known_generics(&bounds, is_known)).0;
         bodies.push(out);
     }
@@ -380,13 +410,171 @@ fn late_bound<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Vec<ty::Region<'tcx>>
 }
 
 /// The regions of a signature and what the caller promises about them, as in
-/// `rustc_borrowck/src/type_check/free_region_relations.rs`. Returns what it promises about generic parameters.
-fn signature<'tcx>(
+/// `rustc_borrowck/src/type_check/free_region_relations.rs`.
+#[derive(Debug)]
+struct Signature<'tcx> {
+    /// Without any code.
+    body: Body,
+    universals: Vec<ty::Region<'tcx>>,
+    /// What the caller promises about generic parameters.
+    bounds: RegionBoundPairs<'tcx>,
+}
+
+impl<'tcx> Signature<'tcx> {
+    fn says_same(&self, other: &Self, tcx: TyCtxt<'tcx>) -> bool {
+        let relations = |body: &Body| {
+            let sorted = |known: &Vec<Slot>| {
+                let mut known = if known.contains(&STATIC) { vec![STATIC] } else { known.clone() };
+                known.sort_unstable();
+                known
+            };
+            body.universals.iter().map(sorted).collect::<Vec<_>>()
+        };
+        let counts = |body: &Body| (body.late, body.outer, body.inherited, body.ends_locals);
+        relations(&self.body) == relations(&other.body)
+            && counts(&self.body) == counts(&other.body)
+            && self.body.signature == other.body.signature
+            && says_same(&self.body.required, &other.body.required)
+            && self.sorted_bounds(tcx) == other.sorted_bounds(tcx)
+    }
+
+    /// The regions in types of closures are others each time, so they are told apart by their places.
+    fn sorted_bounds(&self, tcx: TyCtxt<'tcx>) -> Vec<(String, Vec<Option<usize>>)> {
+        let place = |region: ty::Region<'tcx>| self.universals.iter().position(|&other| other == region);
+        let one = |bound: &ty::OutlivesClause<'tcx, GenericKind<'tcx>>| {
+            let ty = bound.0.to_ty(tcx);
+            let places = regions(tcx, ty).into_iter().chain([bound.1]).map(place).collect();
+            (format!("{:?}", tcx.erase_and_anonymize_regions(ty)), places)
+        };
+        let mut all: Vec<_> = self.bounds.iter().map(one).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+}
+
+/// Reads a signature off its types. The solver is only asked about associated types.
+fn signature_from_structure<'tcx>(
     root: &mut Root<'_, 'tcx>,
     def: LocalDefId,
     mir: &mir::Body<'tcx>,
-    out: &mut Body,
-) -> Result<RegionBoundPairs<'tcx>> {
+) -> Result<Signature<'tcx>> {
+    let tcx = root.tcx;
+    let kind = tcx.def_kind(def);
+    let own = late_bound(tcx, def);
+    let mut out = Body::default();
+    let mut web = Web::implied();
+    let universal = |first: usize, len: usize| (first..first + len).map(Slot::universal).collect::<Vec<_>>();
+    root.universals.clone_from(&root.early);
+    out.late = root.early.len() as u32;
+    let types = match kind {
+        DefKind::Fn | DefKind::AssocFn => {
+            let signature = tcx.fn_sig(def).instantiate_identity().skip_norm_wip();
+            if signature.c_variadic() {
+                return Err("a function with variable arguments".into());
+            }
+            let late = universal(root.early.len(), own.len());
+            root.universals.extend(own);
+            root.own_types(&mut web, signature.skip_binder().inputs_and_output, &late, &[])?
+        }
+        DefKind::Closure => {
+            let closure = closure_type(tcx, def);
+            let ty::Closure(_, args) = closure.kind() else { return Err("a coroutine".into()) };
+            let args = args.as_closure();
+            let len = count(closure);
+            root.universals = (0..len).map(|_| root.variable()).collect();
+            out.late = len as u32;
+            let mut around = def;
+            let mut outer = Vec::new();
+            while tcx.is_typeck_child(around.to_def_id()) {
+                around = tcx.local_parent(around);
+                outer.push(late_bound(tcx, around));
+            }
+            root.universals.extend(outer.into_iter().rev().flatten());
+            let first = root.universals.len();
+            out.outer = Some(first as u32);
+            let late = universal(first, own.len());
+            root.universals.extend(own);
+            let env = Slot::universal(root.universals.len());
+            root.universals.push(ty::Region::new_late_param(tcx, def.to_def_id(), ty::LateParamRegionKind::ClosureEnv));
+            let captured = universal(0, len);
+            let mut slots = if args.kind() == ty::ClosureKind::FnOnce { Vec::new() } else { vec![env] };
+            slots.extend_from_slice(&captured);
+            let ty = tcx.closure_env_ty(closure, args.kind(), tcx.lifetimes.re_erased);
+            root.formed(&mut web, ty, &slots)?;
+            let mut types = vec![Spelled { ty, slots }];
+            let signature = args.sig().skip_binder();
+            let inputs = signature.inputs()[0].tuple_fields();
+            // The arguments of the function around it and the kind of the closure come first in its type.
+            let first = args.parent_args().iter().map(|&arg| count(arg)).sum::<usize>() + count(args.kind_ty());
+            types.extend(root.own_types(
+                &mut web,
+                inputs.iter().chain([signature.output()]),
+                &late,
+                &captured[first..],
+            )?);
+            types
+        }
+        _ if tcx.is_typeck_child(def.to_def_id()) => return Err("an inline constant".into()),
+        _ => {
+            let ty = tcx.type_of(def).instantiate_identity().skip_norm_wip();
+            root.own_types(&mut web, [ty], &[], &[])?
+        }
+    };
+    if matches!(kind, DefKind::AssocFn | DefKind::AssocConst) {
+        let types = tcx.assumed_wf_types(tcx.local_parent(def)).iter().map(|&(ty, _)| ty);
+        root.own_types(&mut web, types, &[], &[])?;
+    }
+    out.inherited = root.early.len() as u32;
+    out.ends_locals = tcx.hir_body_owner_kind(def).is_fn_or_closure();
+
+    let mut known = std::mem::take(&mut web.outlives);
+    for bound in explicit_outlives_bounds(root.env) {
+        if let OutlivesBound::RegionSubRegion(shorter, longer) = bound {
+            known.extend(root.named(longer).zip(root.named(shorter)));
+        }
+    }
+    let equal = web.proven.outlives.iter().filter(|&&(one, other)| web.proven.outlives.contains(&(other, one)));
+    known.extend(equal);
+    let mut bounds = RegionBoundPairs::default();
+    for (spelled, region) in std::mem::take(&mut web.types) {
+        let region = root.region(region)?;
+        let kind = match root.with_regions(&spelled)?.kind() {
+            ty::Param(param) => GenericKind::Param(param),
+            ty::Alias(_, alias) => GenericKind::Alias(alias),
+            _ => return Err("something else that has to outlive a region".into()),
+        };
+        bounds.insert(ty::OutlivesClause(kind, region));
+    }
+    out.universals = relations(root.universals.len(), &known);
+    out.required = root.finish(web)?;
+    if kind == DefKind::Closure && root.writes_regions(def) {
+        let types: Vec<_> = types[1..].iter().map(|ty| root.with_regions(ty)).collect::<Result<_>>()?;
+        let plan = root.written_signature(def, &types)?;
+        out.required.outlives.extend(plan.outlives);
+        out.required.generics.extend(plan.generics);
+        out.required.is_impossible |= plan.is_impossible;
+    }
+    let (output, inputs) = types.split_last().expect("there is a result");
+    for (n, Spelled { ty, slots }) in [output].into_iter().chain(inputs).enumerate() {
+        let local = mir.local_decls[mir::Local::from_usize(n)].ty;
+        if root.erased(local) != *ty {
+            return Err("a signature with other types than the body".into());
+        }
+        if slots.iter().any(|slot| matches!(slot.kind(), SlotKind::Local(_))) {
+            return Err("a type with regions of its own".into());
+        }
+        out.signature.push((body::Local(n as u32), slots.clone()));
+    }
+    Ok(Signature { body: out, universals: root.universals.clone(), bounds })
+}
+
+fn signature_by_solver<'tcx>(
+    root: &mut Root<'_, 'tcx>,
+    def: LocalDefId,
+    mir: &mir::Body<'tcx>,
+) -> Result<Signature<'tcx>> {
+    let mut out = Body::default();
     let tcx = root.tcx;
     let kind = tcx.def_kind(def);
     let ty = |ty: ty::EarlyBinder<'tcx, Ty<'tcx>>| ty.instantiate_identity().skip_norm_wip();
@@ -413,7 +601,7 @@ fn signature<'tcx>(
                 outer.push(late_bound(tcx, around));
             }
             root.universals.extend(outer.into_iter().rev().flatten());
-            out.outer = root.universals.len() as u32;
+            out.outer = Some(root.universals.len() as u32);
             let env = ty::Region::new_late_param(tcx, def.to_def_id(), ty::LateParamRegionKind::ClosureEnv);
             own.push(env);
             let args = args.as_closure();
@@ -454,7 +642,12 @@ fn signature<'tcx>(
     }
     let Known { demands, required, bounds, .. } = known;
 
-    out.universals = relations(root, &demands);
+    let known: Vec<_> = demands
+        .outlives
+        .iter()
+        .filter_map(|&(longer, shorter)| Some((root.named(longer)?, root.named(shorter)?)))
+        .collect();
+    out.universals = relations(root.universals.len(), &known);
     out.required = root.required(&required)?;
     if kind == DefKind::Closure {
         let plan = root.written_signature(def, &normalized[1..])?;
@@ -470,7 +663,7 @@ fn signature<'tcx>(
         }
         out.signature.push((body::Local(n as u32), root.names(&[], ty, &demands)?));
     }
-    Ok(bounds)
+    Ok(Signature { body: out, universals: root.universals.clone(), bounds })
 }
 
 /// Collects what is known about the regions of a signature.
@@ -498,7 +691,7 @@ impl<'tcx> Known<'_, '_, 'tcx> {
     }
 
     fn infcx(&self) -> &InferCtxt<'tcx> {
-        &self.root.infcx
+        &self.root.infcx()
     }
 
     /// What has to hold for a type to exist.
@@ -537,13 +730,8 @@ impl<'tcx> Known<'_, '_, 'tcx> {
 }
 
 /// For each region of a signature, all others that it is known to outlive.
-fn relations<'tcx>(root: &Root<'_, 'tcx>, demands: &Demands<'tcx>) -> Vec<Vec<Slot>> {
-    let mut known: Vec<Vec<Slot>> = vec![Vec::new(); root.universals.len()];
-    let pairs: Vec<_> = demands
-        .outlives
-        .iter()
-        .filter_map(|&(longer, shorter)| Some((root.named(longer)?, root.named(shorter)?)))
-        .collect();
+fn relations(len: usize, pairs: &[Outlives]) -> Vec<Vec<Slot>> {
+    let mut known: Vec<Vec<Slot>> = vec![Vec::new(); len];
     for (n, known) in known.iter_mut().enumerate() {
         let own = Slot::universal(n);
         let mut stack = vec![own];

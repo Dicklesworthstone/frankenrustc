@@ -5,7 +5,10 @@
 //! slot, the solver is asked once, and what it says about all other variables is folded into pairs of slots. The questions
 //! are those of `rustc_borrowck/src/type_check/mod.rs`.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::fmt::Debug;
+use std::rc::Rc;
 use std::time::Instant;
 
 use frc_custody::body::{
@@ -15,7 +18,7 @@ use frc_custody::body::{
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fingerprint::Fingerprint;
-use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_infer::infer::canonical::QueryRegionConstraints;
@@ -41,6 +44,7 @@ use rustc_trait_selection::traits::query::type_op::TypeOp;
 use rustc_trait_selection::traits::query::type_op::ascribe_user_type::type_op_ascribe_user_type_with_span;
 
 use crate::borrows::wrong;
+use crate::structure::{Bounds, Given, Normal, Web};
 
 /// Why something cannot be told to Custody. Bodies that need it are left out.
 pub type Result<T> = std::result::Result<T, String>;
@@ -68,6 +72,10 @@ pub enum Work {
     Written,
     Calls,
     Casts,
+    /// Asking the solver what a clause about a trait demands from the regions in it.
+    Clauses,
+    /// Asking the solver what an associated type with regions stands for.
+    Normals,
     /// Asking about something that has no regions, with the expected answer that it demands nothing. Type checking has
     /// proven the same before, and could have noted that no regions came up.
     Plain,
@@ -127,6 +135,26 @@ pub enum Named<'tcx> {
     Static(DefId, Ty<'tcx>),
 }
 
+/// Where facts come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Structure,
+    /// Every fact is asked for as a whole, as rustc does it.
+    Solver,
+    /// Both, and they are compared.
+    Both,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        match std::env::var("FRC_IGOR_PLANS").as_deref() {
+            Ok("solver") => Source::Solver,
+            Ok("both") => Source::Both,
+            _ => Source::Structure,
+        }
+    }
+}
+
 /// All facts that the bodies of a crate have needed until now.
 #[derive(Default)]
 pub struct Planner<'tcx> {
@@ -145,8 +173,39 @@ pub struct Planner<'tcx> {
     fields: FxHashMap<(Number, u32, u32), Result<Number>>,
     constants: FxIndexSet<Key<'tcx, Named<'tcx>>>,
     generics: FxIndexSet<(ty::ParamEnv<'tcx>, Ty<'tcx>)>,
+    /// Their numbers, by the bounds around them.
+    generics_of: FxHashMap<ty::ParamEnv<'tcx>, Vec<Generic>>,
     /// What types that the program wrote down demand, if there are no regions in them.
     written: FxHashMap<Key<'tcx, (Ty<'tcx>, ty::CanonicalUserType<'tcx>)>, Plan>,
+    /// Associated types with regions for which a plan demands that all their arguments outlive a region. That is too much
+    /// where a signature promises it for the type itself.
+    pub split: FxHashSet<Ty<'tcx>>,
+    source: Source,
+    /// What came up when facts were made, how often, and some examples.
+    pub remarks: FxIndexMap<String, (usize, Vec<String>)>,
+    /// What the solver has said about clauses and associated types.
+    pub clauses: FxHashMap<Key<'tcx, ty::Clause<'tcx>>, Result<Rc<Plan>>>,
+    pub normals: FxHashMap<Key<'tcx, Ty<'tcx>>, Result<Rc<Normal<'tcx>>>>,
+    /// What it takes for associated types to outlive a region.
+    pub longer: FxHashMap<Key<'tcx, Ty<'tcx>>, Result<Rc<Plan>>>,
+    /// When types exist, and whether only the part is meant that signatures imply.
+    pub formed: FxHashMap<(Key<'tcx, Ty<'tcx>>, bool), Result<Rc<Web<'tcx>>>>,
+    /// What traits promise about the types behind their objects.
+    pub objects: FxHashMap<DefId, Vec<ty::Region<'tcx>>>,
+    /// The bounds of items and of those around them, without what never has to do with regions.
+    pub bounds: FxHashMap<DefId, Rc<Bounds<'tcx>>>,
+    /// The bounds around functions that have no regions.
+    pub given: FxHashMap<ty::ParamEnv<'tcx>, Rc<Given<'tcx>>>,
+}
+
+impl Planner<'_> {
+    fn remark(&mut self, what: String, example: impl FnOnce() -> String) {
+        let (count, examples) = self.remarks.entry(what).or_default();
+        *count += 1;
+        if examples.len() < 20 {
+            examples.push(example());
+        }
+    }
 }
 
 /// A place in the code where types are used: a function with everything inside of it.
@@ -154,12 +213,12 @@ pub struct Root<'p, 'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub def: LocalDefId,
     pub env: ty::ParamEnv<'tcx>,
-    pub infcx: InferCtxt<'tcx>,
+    infcx: OnceCell<InferCtxt<'tcx>>,
     /// The lifetime parameters that closures inherit.
     pub early: Vec<ty::Region<'tcx>>,
     /// The regions of the signature of the body at hand. The first ones stand for those in `early`.
     pub universals: Vec<ty::Region<'tcx>>,
-    known: Vec<ty::PolyTypeOutlivesClause<'tcx>>,
+    pub known: Vec<ty::PolyTypeOutlivesClause<'tcx>>,
     pub planner: &'p mut Planner<'tcx>,
 }
 
@@ -168,12 +227,15 @@ pub struct Root<'p, 'tcx> {
 pub struct Demands<'tcx> {
     pub outlives: Vec<(ty::Region<'tcx>, ty::Region<'tcx>)>,
     generics: Vec<(GenericKind<'tcx>, ty::Region<'tcx>, VerifyBound<'tcx>)>,
+    /// Types with regions in the arguments of associated types that have to outlive a region.
+    split: Vec<Ty<'tcx>>,
 }
 
 impl<'tcx> Demands<'tcx> {
     pub fn append(&mut self, mut other: Self) {
         self.outlives.append(&mut other.outlives);
         self.generics.append(&mut other.generics);
+        self.split.append(&mut other.split);
     }
 }
 
@@ -200,10 +262,63 @@ impl<'tcx> TypeOutlivesDelegate<'tcx> for &mut Demands<'tcx> {
 }
 
 /// The regions in a type, in the order of its slots.
-pub fn regions<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Vec<ty::Region<'tcx>> {
+pub fn regions<'tcx>(tcx: TyCtxt<'tcx>, of: impl TypeVisitable<TyCtxt<'tcx>>) -> Vec<ty::Region<'tcx>> {
     let mut regions = Vec::new();
-    tcx.for_each_free_region(&ty, |region| regions.push(region));
+    tcx.for_each_free_region(&of, |region| regions.push(region));
     regions
+}
+
+/// What kind of type it is, as far as places are concerned.
+pub fn shape(ty: Ty<'_>) -> Shape {
+    match ty.kind() {
+        ty::Adt(adt, _) if adt.is_union() => Shape::Union,
+        ty::Adt(..) => Shape::Struct,
+        ty::Tuple(_) => Shape::Tuple,
+        ty::Closure(..) => Shape::Closure,
+        ty::Array(..) => Shape::Array,
+        ty::Slice(_) => Shape::Slice,
+        _ => Shape::Other,
+    }
+}
+
+/// Whether two plans allow the same regions.
+pub fn says_same(one: &Plan, other: &Plan) -> bool {
+    let all = |plan: &Plan| {
+        let mut next: FxHashMap<Slot, Vec<Slot>> = FxHashMap::default();
+        for &(longer, shorter) in &plan.outlives {
+            next.entry(longer).or_default().push(shorter);
+        }
+        let reached = |from: Slot| {
+            let mut found = vec![from];
+            let mut n = 0;
+            while let Some(region) = found.get(n) {
+                let more = next.get(region).into_iter().flatten();
+                let more: Vec<_> = more.filter(|&region| !found.contains(region)).copied().collect();
+                found.extend(more);
+                n += 1;
+            }
+            // Nothing outlives more than `'static` does.
+            if found.contains(&STATIC) { vec![STATIC] } else { found }
+        };
+        let mut outlives: Vec<_> = next
+            .keys()
+            .filter(|&&from| from != STATIC)
+            .flat_map(|&from| reached(from).into_iter().filter(move |&to| to != from).map(move |to| (from, to)))
+            .collect();
+        outlives.sort_unstable();
+        outlives.dedup();
+        let mut generics: Vec<_> = plan
+            .generics
+            .iter()
+            .flat_map(|&(generic, region)| reached(region).into_iter().map(move |to| (generic, to)))
+            .collect();
+        generics.sort_unstable();
+        generics.dedup();
+        let is_static = |generic| plan.generics.iter().any(|&(other, to)| other == generic && reached(to) == [STATIC]);
+        generics.retain(|&(generic, to)| to == STATIC || !is_static(generic));
+        (outlives, generics)
+    };
+    one.is_impossible == other.is_impossible && (one.is_impossible || all(one) == all(other))
 }
 
 /// All regions that a region has to outlive, itself included, if the ones named by `stop` lead no further.
@@ -234,23 +349,31 @@ fn by_longer<'tcx>(demands: &Demands<'tcx>) -> FxHashMap<ty::Region<'tcx>, Vec<t
 
 impl<'p, 'tcx> Root<'p, 'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>, def: LocalDefId, planner: &'p mut Planner<'tcx>) -> Self {
-        let mode = if tcx.use_typing_mode_post_typeck_through_borrowck() {
-            TypingMode::borrowck(tcx, def)
-        } else {
-            TypingMode::analysis_in_body(tcx, def)
-        };
         let env = tcx.param_env(def);
         let early: Vec<_> = ty::GenericArgs::identity_for_item(tcx, def).regions().collect();
         let known = env.caller_bounds().non_trait_clauses().iter().filter_map(|bound| bound.as_type_outlives_clause());
         let known = known.collect();
-        Root { tcx, def, env, infcx: tcx.infer_ctxt().build(mode), universals: early.clone(), early, known, planner }
+        Root { tcx, def, env, infcx: OnceCell::new(), universals: early.clone(), early, known, planner }
+    }
+
+    /// For questions to the solver. Most functions need none.
+    pub fn infcx(&self) -> &InferCtxt<'tcx> {
+        self.infcx.get_or_init(|| {
+            let (tcx, def) = (self.tcx, self.def);
+            let mode = if tcx.use_typing_mode_post_typeck_through_borrowck() {
+                TypingMode::borrowck(tcx, def)
+            } else {
+                TypingMode::analysis_in_body(tcx, def)
+            };
+            tcx.infer_ctxt().build(mode)
+        })
     }
 
     pub fn variable(&self) -> ty::Region<'tcx> {
-        self.infcx.next_region_var(RegionVariableOrigin::Misc(DUMMY_SP))
+        self.infcx().next_region_var(RegionVariableOrigin::Misc(DUMMY_SP))
     }
 
-    fn erased(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+    pub fn erased(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
         self.tcx.erase_and_anonymize_regions(ty)
     }
 
@@ -259,9 +382,45 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         fold_regions(self.tcx, self.erased(ty), |_, _| self.variable())
     }
 
+    /// Makes a fact from the structure of the types. If that is not enough, the solver is asked, and also if both are to
+    /// be compared.
+    pub fn derive<T: Debug>(
+        &mut self,
+        what: &str,
+        of: &dyn Debug,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+        ask: impl FnOnce(&mut Self) -> Result<T>,
+        is_same: impl FnOnce(&mut Self, &T, &T) -> bool,
+    ) -> Result<T> {
+        if self.planner.source == Source::Solver {
+            return ask(self);
+        }
+        let read = match read(self) {
+            Ok(read) => read,
+            Err(why) => {
+                self.planner.remark(format!("the solver was asked about a {what}: {why}"), || format!("{of:?}"));
+                return ask(self);
+            }
+        };
+        if self.planner.source == Source::Both {
+            match self.spend(Work::Books, ask).0 {
+                Ok(asked) if is_same(self, &read, &asked) => {}
+                Ok(asked) => {
+                    let example = || format!("{of:?}: {read:?} and not {asked:?}");
+                    self.planner.remark(format!("different: the solver says something else about a {what}"), example);
+                }
+                Err(why) => {
+                    let example = || format!("{of:?}: {read:?}");
+                    self.planner.remark(format!("only the solver fails for a {what}: {why}"), example);
+                }
+            }
+        }
+        Ok(read)
+    }
+
     /// Fails if the solver found out what is behind an `impl Trait` in the signature, and forgets it again.
     pub fn defines_nothing(&self) -> Result<()> {
-        if self.infcx.take_opaque_types().is_empty() {
+        if self.infcx().take_opaque_types().is_empty() {
             return Ok(());
         }
         Err("the body defines a type that its signature hides".into())
@@ -296,7 +455,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
     }
 
     /// Writes down that a fact was made, or that there was nothing to say because no regions came up.
-    fn note(&mut self, work: Work, key: impl StableHash, time: u64, has_regions: bool) {
+    pub fn note(&mut self, work: Work, key: impl StableHash, time: u64, has_regions: bool) {
         if !has_regions {
             let spent = &mut self.planner.clock.spent;
             spent[work as usize] -= time;
@@ -314,11 +473,11 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
     }
 
     /// Asks the solver.
-    fn solve<T: TypeFoldable<TyCtxt<'tcx>>>(
+    pub fn solve<T: TypeFoldable<TyCtxt<'tcx>>>(
         &self,
         act: impl FnOnce(&ObligationCtxt<'_, 'tcx>, &ObligationCause<'tcx>) -> std::result::Result<T, NoSolution>,
     ) -> Result<(T, Demands<'tcx>)> {
-        let infcx = &self.infcx;
+        let infcx = self.infcx();
         let value = infcx.commit_if_ok(|_| {
             let ocx = ObligationCtxt::new(infcx);
             let value = act(&ocx, &ObligationCause::dummy())?;
@@ -346,7 +505,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
             match longer.kind() {
                 ty::GenericArgKind::Lifetime(longer) => demands.outlives.push((longer, shorter)),
                 ty::GenericArgKind::Type(ty) => {
-                    let ty = self.infcx.deeply_resolve_ignoring_regions(ty);
+                    let ty = self.infcx().deeply_resolve_ignoring_regions(ty);
                     self.type_outlives(&mut demands, ty, shorter, bounds);
                 }
                 ty::GenericArgKind::Const(_) => {}
@@ -355,13 +514,16 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         demands
     }
 
-    fn type_outlives(
+    pub fn type_outlives(
         &self,
         demands: &mut Demands<'tcx>,
         ty: Ty<'tcx>,
         region: ty::Region<'tcx>,
         bounds: &RegionBoundPairs<'tcx>,
     ) {
+        if ty.has_aliases() && ty.has_free_regions() {
+            demands.split.push(ty);
+        }
         let origin = SubregionOrigin::RelateParamBound(DUMMY_SP, ty, None);
         TypeOutlives::new(demands, self.tcx, bounds, None, &self.known).type_must_outlive(
             origin,
@@ -381,12 +543,20 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
     }
 
     /// Folds what the solver said into pairs of named regions.
-    fn plan(&mut self, slots: &[ty::Region<'tcx>], demands: &Demands<'tcx>) -> Result<Plan> {
+    pub fn plan(&mut self, slots: &[ty::Region<'tcx>], demands: &Demands<'tcx>) -> Result<Plan> {
+        for ty in &demands.split {
+            for part in ty.walk().filter_map(|part| part.as_type()) {
+                if matches!(part.kind(), ty::Alias(..)) && part.has_free_regions() {
+                    let alias = self.erased(part);
+                    self.planner.split.insert(alias);
+                }
+            }
+        }
         let numbers: FxHashMap<_, _> = slots.iter().enumerate().map(|(n, &region)| (region, Slot::local(n))).collect();
         let named = |region| numbers.get(&region).copied().or_else(|| self.named(region));
         let is_named = |region| named(region).is_some();
         let outlives = by_longer(demands);
-        let universe = |region| self.infcx.universe_of_region(region);
+        let universe = |region| self.infcx().universe_of_region(region);
         let mut plan = Plan::default();
         let mut sources = FxIndexSet::default();
         sources.extend(slots.iter().copied());
@@ -436,8 +606,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
             }
         }
         for (ty, to) in generics {
-            let generic = self.planner.generics.insert_full((self.env, ty)).0;
-            let generic = Generic(u32::try_from(generic).expect("few generics"));
+            let generic = self.generic(ty);
             if !plan.generics.contains(&(generic, to)) {
                 plan.generics.push((generic, to));
             }
@@ -445,7 +614,17 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         Ok(plan)
     }
 
-    fn key<T>(&self, has_param: bool, of: T) -> Key<'tcx, T> {
+    /// The number of a generic parameter or associated type.
+    pub fn generic(&mut self, ty: Ty<'tcx>) -> Generic {
+        let (n, is_new) = self.planner.generics.insert_full((self.env, ty));
+        let generic = Generic(u32::try_from(n).expect("few generics"));
+        if is_new {
+            self.planner.generics_of.entry(self.env).or_default().push(generic);
+        }
+        generic
+    }
+
+    pub fn key<T>(&self, has_param: bool, of: T) -> Key<'tcx, T> {
         (has_param.then_some(self.env), of)
     }
 
@@ -479,20 +658,25 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         }
     }
 
+    /// Makes the facts about a type itself. Those that are seldom read follow later.
     fn facts(&mut self, ty: Ty<'tcx>) -> Result<TypeFacts> {
+        let is_same = |_: &mut Self, one: &TypeFacts, other: &TypeFacts| {
+            let rest = |of: &TypeFacts| (of.shape, of.deref.clone(), of.element.clone(), of.has_destructor);
+            one.variances == other.variances
+                && rest(one) == rest(other)
+                && one.idle == other.idle
+                && says_same(&one.sized, &other.sized)
+        };
+        let read = |this: &mut Self| this.facts_from_structure(ty);
+        self.derive("type", &ty, read, |this| this.facts_by_solver(ty), is_same)
+    }
+
+    fn facts_by_solver(&mut self, ty: Ty<'tcx>) -> Result<TypeFacts> {
         let tcx = self.tcx;
         let marked = self.marked(ty);
         let slots = regions(tcx, marked);
-        let mut facts = TypeFacts { variances: self.variances(marked, &slots)?, ..TypeFacts::default() };
-        facts.shape = match ty.kind() {
-            ty::Adt(adt, _) if adt.is_union() => Shape::Union,
-            ty::Adt(..) => Shape::Struct,
-            ty::Tuple(_) => Shape::Tuple,
-            ty::Closure(..) => Shape::Closure,
-            ty::Array(..) => Shape::Array,
-            ty::Slice(_) => Shape::Slice,
-            _ => Shape::Other,
-        };
+        let variances = self.variances(marked, &slots)?;
+        let mut facts = TypeFacts { shape: shape(ty), variances, ..TypeFacts::default() };
         match marked.kind() {
             ty::Ref(_, to, mutability) => {
                 let pointer = if mutability.is_mut() { Pointer::Unique } else { Pointer::Shared };
@@ -517,7 +701,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         if ty.has_aliases() {
             let alive = self.alive(marked);
             facts.idle = (0..).zip(&slots).filter(|(_, slot)| !alive.contains(*slot)).map(|(n, _)| n).collect();
-            if self.infcx.type_is_sized_modulo_regions(self.env, marked) {
+            if self.infcx().type_is_sized_modulo_regions(self.env, marked) {
                 let sized = ty::TraitRef::new(tcx, tcx.require_lang_item(LangItem::Sized, DUMMY_SP), [marked]);
                 let ((), demands) = self.solve(|ocx, cause| {
                     ocx.register_obligation(Obligation::new(tcx, cause.clone(), self.env, sized));
@@ -624,7 +808,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
     /// Slots that a destructor can look at.
     fn alive_in_drop(&self, ty: Ty<'tcx>, slots: &[ty::Region<'tcx>]) -> Result<Vec<u32>> {
         let question = self.env.and(DropckOutlives { dropped_ty: ty });
-        let answer = question.fully_perform(&self.infcx, self.def, DUMMY_SP);
+        let answer = question.fully_perform(self.infcx(), self.def, DUMMY_SP);
         self.defines_nothing()?;
         let answer = answer.map_err(|_| "a type that cannot be dropped".to_owned())?;
         let demands = answer.constraints.map(|all| self.demands(all, &RegionBoundPairs::default()));
@@ -670,9 +854,13 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         if let Some(known) = self.planner.fields.get(&key) {
             return known.clone();
         }
-        let act = |this: &mut Self| {
+        let ask = |this: &mut Self| {
             let marked = this.marked(of);
             this.part(&regions(this.tcx, marked), PlaceTy::field_ty(this.tcx, marked, variant, field))
+        };
+        let act = |this: &mut Self| {
+            let read = |this: &mut Self| this.field_from_structure(of, variant, field);
+            this.derive("field", &(of, variant, field), read, ask, |_, one, other| one == other)
         };
         let part = if has_slots {
             let name = (self.key(of.has_param(), of), key.1, key.2);
@@ -699,7 +887,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         if self.planner.built.contains(&number.0) {
             return Ok(());
         }
-        let plan = self.make_plan(Work::Values, &[ty], self.key(ty.has_param(), ty), |this| {
+        let ask = |this: &mut Self| {
             let marked = this.marked(ty);
             let ty::Adt(adt, args) = marked.kind() else { return Ok(Plan::default()) };
             let ((), demands) = this.solve(|ocx, cause| {
@@ -707,6 +895,9 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
                 Ok(())
             })?;
             this.plan(&regions(this.tcx, marked), &demands)
+        };
+        let plan = self.make_plan(Work::Values, &[ty], self.key(ty.has_param(), ty), |this| {
+            this.derive("value", &ty, |this| this.value_from_structure(ty), ask, |_, one, other| says_same(one, other))
         })?;
         self.planner.facts.types[number.0 as usize].build = plan;
         self.planner.built.insert(number.0);
@@ -779,7 +970,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         };
         let mut plan = Plan::default();
         if let Some(name) = name {
-            plan = self.make_plan(Work::Constants, &[ty], self.key(has_param, name), |this| {
+            let ask = |this: &mut Self| {
                 let marked = this.marked(ty);
                 let ((), demands) = this.solve(|ocx, cause| {
                     match named {
@@ -797,6 +988,16 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
                     Ok(())
                 })?;
                 this.plan(&regions(tcx, marked), &demands)
+            };
+            plan = self.make_plan(Work::Constants, &[ty], self.key(has_param, name), |this| match named {
+                Named::Value(_) => this.derive(
+                    "function",
+                    &ty,
+                    |this| this.function_from_structure(ty),
+                    ask,
+                    |_, one, other| says_same(one, other),
+                ),
+                _ => ask(this),
             })?;
         }
         let is_called = matches!(named, Named::Called(_));
@@ -817,7 +1018,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         let name = self.key(true, (ty, *written));
         let plan = self.make_plan(Work::Written, &[ty], name, |this| {
             let marked = this.marked(ty);
-            let (written, _) = this.infcx.instantiate_canonical(DUMMY_SP, written);
+            let (written, _) = this.infcx().instantiate_canonical(DUMMY_SP, written);
             let ((), demands) = this.solve(|ocx, _| this.ascribe(ocx, marked, written))?;
             this.plan(&regions(this.tcx, marked), &demands)
         })?;
@@ -829,9 +1030,9 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
 
     /// What the types demand that the program wrote in the signature of a closure. The other types are those of the body.
     pub fn written_signature(&mut self, closure: LocalDefId, types: &[Ty<'tcx>]) -> Result<Plan> {
-        let (written, _) = self.infcx.instantiate_canonical(DUMMY_SP, &self.tcx.closure_user_provided_sig(closure));
+        let (written, _) = self.infcx().instantiate_canonical(DUMMY_SP, &self.tcx.closure_user_provided_sig(closure));
         let time = BoundRegionConversionTime::FnCall;
-        let written = self.infcx.instantiate_binder_with_fresh_vars(DUMMY_SP, time, written);
+        let written = self.infcx().instantiate_binder_with_fresh_vars(DUMMY_SP, time, written);
         let ((), demands) = self.solve(|ocx, cause| {
             for (&ty, written) in types.iter().zip(written.inputs_and_output) {
                 let written = ocx.normalize(cause, self.env, Unnormalized::new_wip(written));
@@ -863,8 +1064,18 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         if !matches!(callee.kind(), ty::FnDef(..) | ty::FnPtr(..)) {
             return Err("a call of something that is not a function".into());
         }
-        let (call, time) = self.spend(Work::Calls, |this| this.call_facts(callee, with_callee));
-        let call = call?;
+        let (call, time) = self.spend(Work::Calls, |this| {
+            let is_same = |_: &mut Self, one: &Call, other: &Call| {
+                let types = |call: &Call| (call.inputs.clone(), call.output, call.alive.clone());
+                types(one) == types(other) && says_same(&one.plan, &other.plan)
+            };
+            let read = |this: &mut Self| this.call_from_structure(callee, with_callee);
+            this.derive("call", &callee, read, |this| this.call_by_solver(callee, with_callee), is_same)
+        });
+        let mut call = call?;
+        if wrong() {
+            call.plan.outlives.pop();
+        }
         let slots = |ty: &Number| !self.planner.facts.types[ty.0 as usize].variances.is_empty();
         let has_slots = callee.has_erased_regions() || call.inputs.iter().chain([&call.output]).any(slots);
         let name = (self.key(callee.has_param(), callee), with_callee);
@@ -873,12 +1084,12 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         Ok(())
     }
 
-    fn call_facts(&mut self, callee: Ty<'tcx>, with_callee: bool) -> Result<Call> {
+    fn call_by_solver(&mut self, callee: Ty<'tcx>, with_callee: bool) -> Result<Call> {
         let tcx = self.tcx;
         let marked = self.marked(callee);
         let ((inputs, output), demands) = self.solve(|ocx, cause| {
             let time = BoundRegionConversionTime::FnCall;
-            let signature = self.infcx.instantiate_binder_with_fresh_vars(DUMMY_SP, time, marked.fn_sig(tcx));
+            let signature = self.infcx().instantiate_binder_with_fresh_vars(DUMMY_SP, time, marked.fn_sig(tcx));
             let terms = |signature: &ty::FnSig<'tcx>| signature.inputs_and_output.iter().map(Into::into).collect();
             self.well_formed(ocx, cause, terms(&signature));
             let signature = ocx.deeply_normalize(cause, self.env, Unnormalized::new_wip(signature));
@@ -897,10 +1108,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         })?;
         let mut slots = if with_callee { regions(tcx, marked) } else { Vec::new() };
         slots.extend(inputs.iter().chain([&output]).flat_map(|&ty| regions(tcx, ty)));
-        let mut plan = self.plan(&slots, &demands)?;
-        if wrong() {
-            plan.outlives.pop();
-        }
+        let plan = self.plan(&slots, &demands)?;
         let mut alive = Vec::new();
         if !with_callee {
             let (outlives, own) = (by_longer(&demands), regions(tcx, marked));
@@ -994,7 +1202,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
                 let mut pointers = vec![Ty::new_fn_ptr(tcx, signature)];
                 if signature.has_bound_regions() && to.fn_sig(tcx).no_bound_vars().is_some() {
                     let time = BoundRegionConversionTime::HigherRankedType;
-                    let signature = self.infcx.instantiate_binder_with_fresh_vars(DUMMY_SP, time, signature);
+                    let signature = self.infcx().instantiate_binder_with_fresh_vars(DUMMY_SP, time, signature);
                     pointers.push(Ty::new_fn_ptr(tcx, ty::Binder::dummy(signature)));
                 }
                 for pointer in pointers {
@@ -1039,7 +1247,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         to: Ty<'tcx>,
     ) -> std::result::Result<(), NoSolution> {
         let tcx = self.tcx;
-        if self.infcx.type_is_sized_modulo_regions(self.env, to) {
+        if self.infcx().type_is_sized_modulo_regions(self.env, to) {
             let sized = ty::TraitRef::new(tcx, tcx.require_lang_item(LangItem::Sized, DUMMY_SP), [to]);
             ocx.register_obligation(Obligation::new(tcx, cause.clone(), self.env, sized));
             return Ok(());
@@ -1071,10 +1279,8 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         is_known: impl Fn(Slot, usize) -> bool,
     ) -> Vec<(Generic, Slot)> {
         let mut found = Vec::new();
-        for (n, &(env, ty)) in (0..).zip(&self.planner.generics) {
-            if env != self.env {
-                continue;
-            }
+        for &Generic(n) in self.planner.generics_of.get(&self.env).into_iter().flatten() {
+            let (_, ty) = self.planner.generics[n as usize];
             let mut demands = Demands::default();
             self.type_outlives(&mut demands, ty, self.tcx.lifetimes.re_static, bounds);
             let slots = (0..self.universals.len()).filter(|&region| {

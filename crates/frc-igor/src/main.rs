@@ -59,6 +59,7 @@ mod goals;
 mod lower;
 mod names;
 mod plans;
+mod structure;
 mod table;
 mod tree;
 mod types;
