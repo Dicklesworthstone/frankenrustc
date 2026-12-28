@@ -39,7 +39,8 @@ only_one: .long 1
 "#;
 
 fn run(tool: &Path, args: &[&OsStr]) -> String {
-    let out = Command::new(tool).args(args).output().unwrap_or_else(|error| panic!("{}: {error}", tool.display()));
+    let out = Command::new(tool).args(args).output(); // ubs:ignore[rust.security.command-executable]
+    let out = out.unwrap_or_else(|error| panic!("{}: {error}", tool.display()));
     assert!(out.status.success(), "{}: {}", tool.display(), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -189,7 +190,7 @@ fn theirs(files: &[PathBuf]) -> Vec<Listing> {
         let Some(listing) = listings.last_mut() else { continue };
         let mut add = |what, line| listing.entry(what).or_default().push(line);
         if let Some(sections) = &mut in_group {
-            if line == "]" {
+            if line.starts_with(']') {
                 let is_shared = numbered(fields["Type"]).1 == 1;
                 add("group", format!("{} {is_shared} {sections:?}", fields["Signature"]));
                 in_group = None;
@@ -448,12 +449,18 @@ fn archives_have_the_files_that_went_in() {
             found.iter().map(|one| text(one.name)).collect::<Vec<_>>()
         );
         for (member, (name, bytes)) in found.iter().zip(wanted) {
+            let mut bytes = bytes.to_vec();
+            if form.ends_with("darwin") {
+                // Apple's linker wants objects at multiples of 8, so there are newlines behind each one. They count as
+                // a part of it, also for `llvm-ar t` and `llvm-ar p`.
+                bytes.resize(bytes.len().next_multiple_of(8), b'\n');
+            }
             assert_eq!(member.size, bytes.len() as u64, "{form}: {name}");
             if is_thin {
                 assert_eq!(member.bytes, None);
-                assert_eq!(fs::read(folder.join(text(member.name))).unwrap(), *bytes, "{form}: {name}");
+                assert_eq!(fs::read(folder.join(text(member.name))).unwrap(), bytes, "{form}: {name}");
             } else {
-                assert_eq!((text(member.name).as_str(), member.bytes), (*name, Some(*bytes)), "{form}");
+                assert_eq!((text(member.name).as_str(), member.bytes), (*name, Some(&*bytes)), "{form}");
             }
         }
     }
