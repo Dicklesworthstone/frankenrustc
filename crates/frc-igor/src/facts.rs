@@ -18,7 +18,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::middle::stability::EvalResult;
 use rustc_middle::ty::elaborate::elaborate;
 use rustc_middle::ty::fast_reject::SimplifiedType;
-use rustc_middle::ty::{self, CallerBoundsIterator, Ty, TyCtxt, Upcast};
+use rustc_middle::ty::{self, CallerBoundsIterator, Ty, TyCtxt, TypeVisitableExt, Upcast};
 use rustc_span::{DUMMY_SP, Symbol};
 
 /// Hands out the numbers that the checker knows items by, and converts types.
@@ -221,6 +221,13 @@ impl<'tcx, 's> Items<'tcx, 's> {
             ty::Param(param) => self.leaf(Kind::Param, param.index),
             ty::Alias(rigid, alias) => match alias.kind {
                 ty::AliasTyKind::Projection { def_id } => {
+                    if aliases == Aliases::Rigid && !ty.has_param() && !ty.has_escaping_bound_vars() {
+                        let (env, value) = (ty::TypingEnv::fully_monomorphized(), ty::Unnormalized::new_wip(ty));
+                        match self.tcx.try_normalize_erasing_regions(env, value) {
+                            Ok(known) if known != ty => return self.ty(known, aliases),
+                            _ => {}
+                        }
+                    }
                     let is_rigid = rigid == ty::IsRigid::Yes || aliases == Aliases::Rigid;
                     let kind = if is_rigid { Kind::Rigid } else { Kind::Alias };
                     self.make(kind, self.def(def_id).0, &self.args(alias.args, aliases))
@@ -333,10 +340,12 @@ impl<'tcx, 's> Items<'tcx, 's> {
         }
     }
 
-    /// Everything that is known to hold inside of an item.
+    /// Everything that is known to hold inside of an item. Clauses without parameters are left out, because the impl that
+    /// makes them true says more. Derive macros write such clauses.
     pub fn environment(&self, item: DefId) -> Vec<Clause> {
         let clauses = self.tcx.param_env(item).caller_bounds().all_clauses(self.tcx);
-        clauses.iter().filter_map(|clause| self.clause_kind(clause.skip_binder(), Aliases::Rigid)).collect()
+        let clauses = clauses.iter().map(|clause| clause.skip_binder()).filter(|clause| clause.has_param());
+        clauses.filter_map(|clause| self.clause_kind(clause, Aliases::Rigid)).collect()
     }
 
     fn visible_in(&self, item: DefId) -> Option<Def> {

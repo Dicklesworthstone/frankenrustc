@@ -306,6 +306,10 @@ impl Machine for X64 {
         self.code.bytes()
     }
 
+    fn above(&self) -> u32 {
+        16
+    }
+
     fn relocations(&self) -> &[Relocation] {
         &self.relocations
     }
@@ -414,7 +418,7 @@ impl Machine for X64 {
                 self.relocate(RelocationKind::X64Relative, symbol, addend - 4);
                 Ok(())
             }
-            Distance::Elsewhere => {
+            Distance::Elsewhere | Distance::Loaded => {
                 ok(isa::mov_r64_m64(&mut self.code, to, Address::rip(0)))?;
                 self.relocate(RelocationKind::X64Table, symbol, -4);
                 self.address(to, Mem { base: to, offset: 0 }.plus(addend)?)
@@ -423,13 +427,24 @@ impl Machine for X64 {
     }
 
     fn thread_local(&mut self, to: Gpr, symbol: Symbol, distance: Distance) -> Result {
-        ok(isa::mov_r64_m64(&mut self.code, to, Address::absolute(0).in_segment(Segment::Fs)))?;
+        let own = Address::absolute(0).in_segment(Segment::Fs);
+        if distance == Distance::Loaded {
+            // The linker knows exactly these two instructions. The function leaves all other registers alone.
+            ok(isa::lea_r64_mem(&mut self.code, Gpr::RAX, Address::rip(0)))?;
+            self.relocate(RelocationKind::X64ThreadLocalFinder, symbol, -4);
+            let at = self.here();
+            self.relocations.push(Relocation { at, kind: RelocationKind::X64ThreadLocalFind, to: symbol, addend: 0 });
+            ok(isa::call_m64(&mut self.code, Address::base(Gpr::RAX, 0)))?;
+            ok(isa::add_r64_m64(&mut self.code, Gpr::RAX, own))?;
+            return self.copy(to, Gpr::RAX);
+        }
+        ok(isa::mov_r64_m64(&mut self.code, to, own))?;
         match distance {
             Distance::Here => {
                 ok(isa::add_r64_i32(&mut self.code, to, 0))?;
                 self.relocate(RelocationKind::X64ThreadLocal, symbol, 0);
             }
-            Distance::Elsewhere => {
+            Distance::Elsewhere | Distance::Loaded => {
                 ok(isa::add_r64_m64(&mut self.code, to, Address::rip(0)))?;
                 self.relocate(RelocationKind::X64ThreadLocalTable, symbol, -4);
             }

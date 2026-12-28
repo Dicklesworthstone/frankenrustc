@@ -99,13 +99,16 @@ impl Cursor<'_> {
 
     fn scalar(&mut self, prim: Prim, offset: i32) -> Result<(), &'static str> {
         if prim.float() {
-            if prim.kind == PrimKind::Vector && self.floats == self.rules.floats {
-                return Err("a vector as an argument on the stack");
-            }
             if prim.kind == PrimKind::Float && !matches!(prim.bytes, 4 | 8) {
                 return Err("a float of 16 or 128 bits as an argument");
             }
-            let spot = self.float();
+            let spot = if prim.kind == PrimKind::Vector && self.floats == self.rules.floats {
+                // x86-64 fills up short vectors.
+                let bytes = if self.rules.whole_values { prim.bytes.into() } else { 16 };
+                Spot::Stack(self.stack(bytes, bytes))
+            } else {
+                self.float()
+            };
             self.pieces.push(Piece { offset, prim, spot });
         } else if prim.bytes == 16 {
             if self.rules.whole_values {
@@ -145,8 +148,13 @@ impl Cursor<'_> {
                 Some(AbiRepr::Pair { a, b, b_offset }) => {
                     self.scalar(Prim::of(a.kind), 0).and_then(|()| self.scalar(Prim::of(b.kind), b_offset as i32))
                 }
-                // The half registers of AArch64 count like whole ones.
-                Some(AbiRepr::Vector { .. }) if class.size == 16 || class.size == 8 && self.rules.whole_values => {
+                // The half registers of AArch64 count like whole ones. On x86-64 a short vector is the start of a long one, and
+                // LLVM takes a single lane for a number.
+                Some(AbiRepr::Vector { lanes, .. })
+                    if class.size == 16
+                        || class.size == 8 && (self.rules.whole_values || lanes > 1)
+                        || class.size == 4 && !self.rules.whole_values && lanes > 1 =>
+                {
                     self.scalar(Prim { bytes: class.size as u8, kind: PrimKind::Vector }, 0)
                 }
                 _ => Err("a vector of an unusual size as an argument"),

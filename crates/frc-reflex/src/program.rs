@@ -161,6 +161,16 @@ impl<'a> Program<'a> {
         .map_or(0, |variant| variant.discriminant)
     }
 
+    /// Whether a panic unwinds. Otherwise it ends the program.
+    pub fn unwinds(&self) -> bool {
+        self.meta.personality.is_some()
+    }
+
+    /// Whether this crate's code ends up in a program, where the thread-locals of all libraries lie at fixed distances.
+    pub fn is_program(&self) -> bool {
+        self.meta.crate_types.iter().all(|kind| self.str(*kind) == "bin")
+    }
+
     /// The name of an instance's or static's symbol.
     pub fn str(&self, id: StrId) -> &'a str {
         self.export.str(id).unwrap_or("")

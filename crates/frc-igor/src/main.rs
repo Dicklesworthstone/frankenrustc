@@ -70,11 +70,12 @@ use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_interface::interface;
 use rustc_middle::mir;
 use rustc_middle::ty::print::with_no_trimmed_paths;
-use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_session::Session;
 use rustc_session::config::Input;
 use rustc_span::{ErrorGuaranteed, sym};
+use rustc_target::spec::PanicStrategy;
 
 use crate::collect::Collect;
 use crate::lower::Tables;
@@ -234,7 +235,7 @@ impl rustc_driver::Callbacks for Igor {
         config.opts.trimmed_def_paths = true;
         let from_file = matches!(config.input, Input::File(_));
         if from_file && backend::wanted() {
-            config.make_codegen_backend = Some(Box::new(backend::make));
+            backend::prepare(config);
         }
         if !config.opts.prints.is_empty() || !from_file || !phases().any() {
             return;
@@ -337,6 +338,12 @@ fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
     let omitted = std::mem::take(&mut tables.omitted);
     let omitted = omitted.iter().map(|(what, places)| x::Omitted { what: tables.str(what), places: *places }).collect();
     let (rustc, commit) = PIN.split_once(' ').expect("the pin names version and commit");
+    // The same choice as in rustc's own backends: a crate without the item leaves it to the final program.
+    let personality =
+        (session.panic_strategy() == PanicStrategy::Unwind).then(|| match tcx.lang_items().eh_personality() {
+            Some(def) => tables.str(tcx.symbol_name(Instance::mono(tcx, def)).name),
+            None => tables.str("rust_eh_personality"),
+        });
     let meta = x::Meta {
         rustc: tables.str(rustc),
         commit: tables.str(commit.trim_matches(['(', ')'])),
@@ -355,6 +362,7 @@ fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
         entry,
         shims,
         location,
+        personality,
         omitted,
     };
     tables.out.push(&meta);
@@ -434,6 +442,7 @@ fn write_rejection(path: &Path, crate_name: &str) {
         entry: None,
         shims: Vec::new(),
         location: None,
+        personality: None,
         omitted: Vec::new(),
     };
     tables.out.push(&meta);

@@ -14,6 +14,7 @@ pub mod machine;
 pub mod object;
 pub mod program;
 pub mod simd;
+pub mod unwind;
 pub mod x64;
 
 use a64::A64;
@@ -23,6 +24,7 @@ use lower::Buffers;
 use machine::{Distance, Machine, Relocation, Skip, Symbol};
 use object::{Extra, Target};
 use program::Program;
+use unwind::Frame;
 use x64::X64;
 
 /// The code of all functions of a crate.
@@ -33,13 +35,14 @@ pub struct Text {
     pub relocations: Vec<Relocation>,
     pub functions: Vec<Function>,
     pub skipped: Vec<(InstId, Skip)>,
+    /// What a panic finds in the functions that it does not just leave.
+    pub tables: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Function {
     pub inst: InstId,
-    pub start: u32,
-    pub size: u32,
+    pub frame: Frame,
 }
 
 /// The conventions of all calls in a program, in the order of its table.
@@ -54,10 +57,11 @@ pub fn conventions<M: Machine>(p: &Program<'_>) -> Vec<Convention> {
 }
 
 /// The functions that rustc adds to a program: `main`, which starts the Rust runtime, and those that lead to the
-/// allocator.
-pub fn extra<M: Machine>(p: &Program<'_>, machine: &mut M) -> machine::Result<Vec<Extra>> {
+/// allocator. If the object is `shared`, LLVM adds the latter, and also the former if it generates the main function.
+fn extra<M: Machine>(p: &Program<'_>, text: &Text, shared: bool, machine: &mut M) -> machine::Result<Vec<Extra>> {
     let mut all = Vec::new();
-    if let Some(entry) = &p.meta.entry {
+    let is_left_out = |inst| text.skipped.iter().any(|(skipped, _)| *skipped == inst);
+    if let Some(entry) = p.meta.entry.as_ref().filter(|entry| !(shared && is_left_out(entry.main))) {
         machine.start(0);
         machine.prologue()?;
         match entry.start {
@@ -75,7 +79,7 @@ pub fn extra<M: Machine>(p: &Program<'_>, machine: &mut M) -> machine::Result<Ve
         machine.finish()?;
         all.push(added("main", machine));
     }
-    for shim in &p.meta.shims {
+    for shim in p.meta.shims.iter().filter(|_| !shared) {
         machine.start(0);
         machine.prologue()?;
         if let Some(to) = shim.to {
@@ -88,24 +92,31 @@ pub fn extra<M: Machine>(p: &Program<'_>, machine: &mut M) -> machine::Result<Ve
     Ok(all)
 }
 
-/// The object file with everything that this crate defines, except for the functions in [`Text::skipped`].
-pub fn object(p: &Program<'_>) -> Result<(Text, Vec<u8>), String> {
-    fn with<M: Machine + Default>(p: &Program<'_>, target: Target) -> Result<(Text, Vec<u8>), String> {
+/// The object file with everything that this crate defines, except for the functions in [`Text::skipped`]. LLVM generates
+/// those if `may_share` says so for the text.
+pub fn object(p: &Program<'_>, may_share: impl Fn(&Text) -> bool) -> Result<(Text, Vec<u8>), String> {
+    fn with<M: Machine + Default>(
+        p: &Program<'_>,
+        target: Target,
+        may_share: impl Fn(&Text) -> bool,
+    ) -> Result<(Text, Vec<u8>), String> {
         let text = generate(p, &conventions::<M>(p), &mut M::default(), p.here());
-        let extra = extra(p, &mut M::default()).map_err(|why| why.0)?;
-        let object = object::write(p, target, &text, &extra).map_err(|why| why.to_string())?;
+        let shared = may_share(&text);
+        let extra = extra(p, &text, shared, &mut M::default()).map_err(|why| why.0)?;
+        let object = object::write(p, target, &text, &extra, shared).map_err(|why| why.to_string())?;
         Ok((text, object))
     }
     let triple = p.str(p.meta.target);
     match Target::of(triple) {
-        Some(target @ Target::X64) => with::<X64>(p, target),
-        Some(target @ Target::A64) => with::<A64>(p, target),
+        Some(target @ Target::X64) => with::<X64>(p, target, may_share),
+        Some(target @ Target::A64) => with::<A64>(p, target, may_share),
         None => Err(format!("no code for {triple}")),
     }
 }
 
 fn added<M: Machine>(symbol: &str, machine: &M) -> Extra {
-    Extra { symbol: symbol.to_string(), code: machine.code().to_vec(), relocations: machine.relocations().to_vec() }
+    let (code, relocations) = (machine.code().to_vec(), machine.relocations().to_vec());
+    Extra { symbol: symbol.to_string(), code, relocations, above: machine.above() }
 }
 
 /// Generates the code of the given instances.
@@ -126,7 +137,9 @@ pub fn generate<'p, M: Machine>(
                 let start = start as u32;
                 let moved = machine.relocations().iter().map(|one| Relocation { at: one.at + start, ..*one });
                 text.relocations.extend(moved);
-                text.functions.push(Function { inst, start, size: machine.code().len() as u32 });
+                let table = buffers.table(&mut text.tables);
+                let size = machine.code().len() as u32;
+                text.functions.push(Function { inst, frame: Frame { start, size, above: machine.above(), table } });
             }
             Err(why) => text.skipped.push((inst, why)),
         }

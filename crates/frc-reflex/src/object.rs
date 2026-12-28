@@ -8,6 +8,7 @@ use frc_export::*;
 use crate::Text;
 use crate::machine::{Relocation, RelocationKind, Symbol};
 use crate::program::Program;
+use crate::unwind::{self, Frame, To};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -31,6 +32,14 @@ impl Target {
         }
     }
 
+    /// The relocation for the distance from the field, in four bytes.
+    fn relative(self) -> u32 {
+        match self {
+            Target::X64 => 2,
+            Target::A64 => 261,
+        }
+    }
+
     /// The relocation for the address itself, in eight bytes.
     fn absolute(self) -> u32 {
         match self {
@@ -47,6 +56,8 @@ fn number(kind: RelocationKind) -> u32 {
         RelocationKind::X64Table => 42,
         RelocationKind::X64ThreadLocal => 23,
         RelocationKind::X64ThreadLocalTable => 22,
+        RelocationKind::X64ThreadLocalFinder => 34,
+        RelocationKind::X64ThreadLocalFind => 35,
         RelocationKind::A64Call => 283,
         RelocationKind::A64Page => 275,
         RelocationKind::A64PageOffset => 277,
@@ -56,6 +67,10 @@ fn number(kind: RelocationKind) -> u32 {
         RelocationKind::A64ThreadLocalLow => 551,
         RelocationKind::A64ThreadLocalTablePage => 541,
         RelocationKind::A64ThreadLocalTableOffset => 542,
+        RelocationKind::A64ThreadLocalFinderPage => 562,
+        RelocationKind::A64ThreadLocalFinderLoad => 563,
+        RelocationKind::A64ThreadLocalFinderAdd => 564,
+        RelocationKind::A64ThreadLocalFind => 569,
     }
 }
 
@@ -68,6 +83,7 @@ const ALLOC: u64 = 2;
 const EXECUTE: u64 = 4;
 const TLS: u64 = 0x400;
 
+#[derive(Default)]
 struct Section {
     name: String,
     flags: u64,
@@ -75,6 +91,27 @@ struct Section {
     data: Vec<u8>,
     /// Place, type, symbol and addend.
     relocations: Vec<(u64, u32, u32, i64)>,
+}
+
+impl Section {
+    /// The end of the section, where something with this alignment goes next. The section itself is aligned no more than
+    /// its contents, because some sections are lists that the linker puts together from all files without gaps.
+    fn end(&mut self, align: u64) -> usize {
+        self.align = self.align.max(align);
+        let end = self.data.len().next_multiple_of(align as usize);
+        self.data.resize(end, 0);
+        end
+    }
+
+    fn kind(&self) -> u32 {
+        match self.name.split('.').nth(1) {
+            Some("init_array") => 14,
+            Some("fini_array") => 15,
+            Some("preinit_array") => 16,
+            Some("note") => 7,
+            _ => PROGBITS,
+        }
+    }
 }
 
 const LOCAL: u8 = 0;
@@ -110,7 +147,7 @@ impl<'p> Writer<'p> {
             Entry::Occupied(found) => *found.get(),
             Entry::Vacant(free) => {
                 let (data, relocations) = (Vec::new(), Vec::new());
-                self.sections.push(Section { name: name.to_string(), flags, align: 16, data, relocations });
+                self.sections.push(Section { name: name.to_string(), flags, align: 1, data, relocations });
                 *free.insert(self.sections.len() as u16 - 1)
             }
         }
@@ -139,6 +176,10 @@ impl<'p> Writer<'p> {
                 self.waiting.push((symbol, id));
             }
         }
+        // For LLVM this says that the name is complete.
+        if let Some(plain) = new.name.strip_prefix('\u{1}') {
+            new.name = plain.to_string();
+        }
         self.names.push(new);
         self.symbols.insert(symbol, id);
         id
@@ -154,9 +195,7 @@ impl<'p> Writer<'p> {
         let Alloc::Memory { data, align, pointers, .. } = alloc else { return (0, 0) };
         let bytes = self.p.export.bytes(*data).unwrap_or(&[]);
         let target = &mut self.sections[usize::from(section)];
-        target.align = target.align.max(*align);
-        let start = target.data.len().next_multiple_of(*align as usize);
-        target.data.resize(start, 0);
+        let start = target.end(*align);
         target.data.extend_from_slice(bytes);
         for Pointer { at, to } in pointers {
             let mut offset = [0; 8];
@@ -210,7 +249,7 @@ impl<'p> Writer<'p> {
         let section = self.section(".data.rel.ro", ALLOC | WRITE);
         let kind = self.target.absolute();
         let target = &mut self.sections[usize::from(section)];
-        let start = target.data.len().next_multiple_of(8);
+        let start = target.end(8);
         target.data.resize(start + *size as usize, 0);
         let mut put = |offset: u64, bytes: &[u8]| {
             target.data[start + offset as usize..][..bytes.len()].copy_from_slice(bytes);
@@ -223,8 +262,9 @@ impl<'p> Writer<'p> {
     }
 
     /// Who sees the functions and statics that are defined here, as rustc decided it. Every crate has its own copy of a
-    /// small function under the same name, so most of them stay private.
-    fn bind(&mut self) -> Result<(), Fault> {
+    /// small function under the same name, so most of them stay private. If another object file has the rest of this
+    /// crate, it needs these too.
+    fn bind(&mut self, shared: bool) -> Result<(), Fault> {
         for unit in self.p.export.table::<Unit>().iter() {
             for one in unit?.items {
                 let symbol = match one.item {
@@ -245,10 +285,12 @@ impl<'p> Writer<'p> {
                     Linkage::External | Linkage::AvailableExternally => GLOBAL,
                     Linkage::LinkOnceAny | Linkage::LinkOnceOdr => WEAK,
                     Linkage::WeakAny | Linkage::WeakOdr | Linkage::ExternalWeak => WEAK,
+                    Linkage::Internal if shared => WEAK,
                     Linkage::Internal => LOCAL,
                 };
                 name.visibility = match one.visibility {
                     _ if name.binding == LOCAL => 0,
+                    _ if one.linkage == Linkage::Internal => 2,
                     Visibility::Default => 0,
                     Visibility::Hidden => 2,
                     Visibility::Protected => 3,
@@ -256,6 +298,47 @@ impl<'p> Writer<'p> {
             }
         }
         Ok(())
+    }
+
+    /// A name for the start of a section that only this file knows.
+    fn start(&mut self, section: u16) -> u32 {
+        self.names.push(Name { at: Some((section, 0)), ..Name::default() });
+        self.names.len() as u32 - 1
+    }
+
+    /// Tells an unwinder about all functions.
+    fn frames(&mut self, code: u16, tables: &[u8], all: &[Frame]) {
+        let start = self.start(code);
+        let (mut table, mut personality) = (0, 0);
+        if let (false, Some(name)) = (tables.is_empty(), self.p.meta.personality) {
+            let section = self.section(".gcc_except_table", ALLOC);
+            let sites = &mut self.sections[usize::from(section)];
+            (sites.align, sites.data) = (4, tables.to_vec());
+            table = self.start(section);
+            // The function may be in another library, so its address waits in memory.
+            let to = self.symbol(Symbol::Named(name));
+            let section = self.section(".data.rel.ro", ALLOC | WRITE);
+            let cells = &mut self.sections[usize::from(section)];
+            let at = cells.end(8);
+            cells.data.resize(at + 8, 0);
+            let kind = self.target.absolute();
+            self.sections[usize::from(section)].relocations.push((at as u64, kind, to, 0));
+            personality = self.names.len() as u32;
+            self.names.push(Name { at: Some((section, at as u64)), size: 8, ..Name::default() });
+        }
+        let (bytes, fields) = unwind::frames(self.target, all);
+        let kind = self.target.relative();
+        let section = self.section(".eh_frame", ALLOC);
+        let section = &mut self.sections[usize::from(section)];
+        (section.data, section.align) = (bytes, 8);
+        section.relocations.extend(fields.into_iter().map(|(at, to, offset)| {
+            let symbol = match to {
+                To::Code => start,
+                To::Table => table,
+                To::Personality => personality,
+            };
+            (at.into(), kind, symbol, offset.into())
+        }));
     }
 
     /// Gives every constant a place that something points to.
@@ -286,19 +369,29 @@ pub struct Extra {
     pub symbol: String,
     pub code: Vec<u8>,
     pub relocations: Vec<Relocation>,
+    /// See [`Machine::above`](crate::machine::Machine::above).
+    pub above: u32,
 }
 
-/// Writes a relocatable object file.
-pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra]) -> Result<Vec<u8>, Fault> {
+/// Writes a relocatable object file. It is `shared` if another one has the functions that were left out.
+pub fn write<'p>(
+    p: &'p Program<'p>,
+    target: Target,
+    text: &Text,
+    extra: &[Extra],
+    shared: bool,
+) -> Result<Vec<u8>, Fault> {
     let (sections, by_name, names) = (Vec::new(), HashMap::new(), Vec::new());
     let mut w = Writer { p, target, sections, by_name, names, symbols: HashMap::new(), waiting: Vec::new() };
     let code = w.section(".text", ALLOC | EXECUTE);
     w.sections[usize::from(code)].data = text.code.clone();
+    w.sections[usize::from(code)].align = 16;
     for function in &text.functions {
         let id = w.symbol(Symbol::Function(function.inst));
-        w.define(id, code, function.start.into(), function.size.into());
+        w.define(id, code, function.frame.start.into(), function.frame.size.into());
         w.names[id as usize].function = true;
     }
+    let mut frames: Vec<Frame> = text.functions.iter().map(|one| one.frame).collect();
     for one in &text.relocations {
         let id = w.symbol(one.to);
         w.sections[usize::from(code)].relocations.push((one.at.into(), number(one.kind), id, one.addend));
@@ -308,6 +401,7 @@ pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra
         let start = data.len().next_multiple_of(16);
         data.resize(start, 0);
         data.extend_from_slice(&one.code);
+        frames.push(Frame { start: start as u32, size: one.code.len() as u32, above: one.above, table: None });
         w.names.push(Name {
             name: one.symbol.clone(),
             at: Some((code, start as u64)),
@@ -323,8 +417,9 @@ pub fn write<'p>(p: &'p Program<'p>, target: Target, text: &Text, extra: &[Extra
         }
     }
     w.statics();
+    w.frames(code, &text.tables, &frames);
     w.constants();
-    w.bind()?;
+    w.bind(shared)?;
     // Says that the stack needs no permission to execute.
     w.section(".note.GNU-stack", 0);
     Ok(file(&w))
@@ -370,7 +465,7 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
     for section in &w.sections {
         let align = if section.data.is_empty() { 1 } else { section.align };
         let name = titles.add(&section.name);
-        append(Header { name, kind: PROGBITS, flags: section.flags, align, ..Header::default() }, &section.data);
+        append(Header { name, kind: section.kind(), flags: section.flags, align, ..Header::default() }, &section.data);
     }
     // Local symbols come first, so all symbols get new numbers.
     let mut order: Vec<usize> = (0..w.names.len()).collect();

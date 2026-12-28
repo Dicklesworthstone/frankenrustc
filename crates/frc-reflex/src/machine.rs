@@ -49,6 +49,9 @@ pub enum Distance {
     Here,
     /// Perhaps in another library, so its address is read from a table that the linker makes.
     Elsewhere,
+    /// For thread-locals: this code may become part of a library that is loaded late, so a function finds the address.
+    /// For a program, the linker replaces the call.
+    Loaded,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +70,8 @@ pub enum RelocationKind {
     X64Table,
     X64ThreadLocal,
     X64ThreadLocalTable,
+    X64ThreadLocalFinder,
+    X64ThreadLocalFind,
     A64Call,
     A64Page,
     A64PageOffset,
@@ -76,6 +81,10 @@ pub enum RelocationKind {
     A64ThreadLocalLow,
     A64ThreadLocalTablePage,
     A64ThreadLocalTableOffset,
+    A64ThreadLocalFinderPage,
+    A64ThreadLocalFinderLoad,
+    A64ThreadLocalFinderAdd,
+    A64ThreadLocalFind,
 }
 
 /// The outcome of a comparison, for integers.
@@ -178,6 +187,8 @@ pub trait Machine {
     /// Resolves all jumps and settles the size of the frame.
     fn finish(&mut self) -> Result;
     fn code(&self) -> &[u8];
+    /// How far the caller's frame is above [`Machine::FRAME`]. Known after [`Machine::finish`].
+    fn above(&self) -> u32;
     fn relocations(&self) -> &[Relocation];
 
     // ------------------------------------------------ integers
@@ -194,7 +205,7 @@ pub trait Machine {
     /// `to = base + index * scale + offset`. `index` is lost.
     fn scaled(&mut self, to: Self::Reg, base: Self::Reg, index: Self::Reg, scale: u64, offset: i64) -> Result;
     fn symbol(&mut self, to: Self::Reg, symbol: Symbol, addend: i64, distance: Distance) -> Result;
-    /// The address of a thread-local static of the program or of a library that is loaded with it.
+    /// The address of a thread-local static. May use the registers of [`Machine::A`] and [`Machine::B`].
     fn thread_local(&mut self, to: Self::Reg, symbol: Symbol, distance: Distance) -> Result;
     /// `to = to op by`. Division and right shifts need operands as loaded. Shifts take the distance as it is.
     fn binary(&mut self, op: Op, to: Self::Reg, by: Self::Reg, bytes: u8, signed: bool) -> Result;

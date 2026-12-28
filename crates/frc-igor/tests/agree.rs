@@ -1590,11 +1590,11 @@ fn the_replay_notices_other_types() {
         let (all, same, lines) = types("types", name, igor);
         assert_eq!(same, all, "{lines:#?}");
         let replay: Vec<Vec<&str>> = lines.iter().map(|line| line.split('\t').collect()).collect();
-        assert!(replay.iter().all(|columns| columns[0] == "replay" && columns.len() == 11), "{lines:#?}");
+        assert!(replay.iter().all(|columns| columns[0] == "replay" && columns.len() == 13), "{lines:#?}");
         // Two rounds, and in each of them one worker twice at least.
         assert!(replay.len() >= 4, "{lines:#?}");
         for columns in replay {
-            let different: usize = columns[9].parse().unwrap();
+            let different: usize = columns[11].parse().unwrap();
             assert_eq!(different > 0, wrong.is_some(), "{lines:#?}");
         }
     }
@@ -1612,38 +1612,63 @@ fn built(mut compiler: Command, program: &str, panic: &str, folder: &str) -> (Pa
     (out.join(program), messages)
 }
 
-/// How a program ends and what it prints. A crash leaves no core file, and an endless recursion ends after 8 MB.
+/// How a program ends and what it prints, with backtraces. A crash leaves no core file, and an endless recursion ends
+/// after 8 MB.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn outcome(program: &Path, args: &[String]) -> (std::process::ExitStatus, String, String) {
+fn outcome(program: &Path, args: &[String]) -> (std::process::ExitStatus, String, Vec<String>) {
     let mut command = Command::new("prlimit");
-    let output = command.args(["--core=1", "--stack=8388608"]).arg(program).args(args).output().unwrap();
-    let mut errors = String::from_utf8(output.stderr).unwrap();
-    // A panic names its thread with the number that the system gave it.
-    if let Some((before, after)) = errors.split_once(" (")
-        && let Some((number, after)) = after.split_once(')')
-        && number.parse::<u32>().is_ok()
-    {
-        errors = format!("{before} (N){after}");
-    }
-    (output.status, String::from_utf8(output.stdout).unwrap(), errors)
+    command.env("RUST_BACKTRACE", "1").args(["--core=1", "--stack=8388608"]).arg(program).args(args);
+    let output = command.output().unwrap();
+    let own = format!("{}::", program.file_name().unwrap().display());
+    let errors = String::from_utf8(output.stderr).unwrap();
+    let lines = errors.lines().filter_map(|line| match line.trim_start().split_once(": ") {
+        // LLVM inlines some functions of the standard library, and has one more to catch panics.
+        Some((number, frame)) if number.parse::<u32>().is_ok() => {
+            frame.contains(&own).then(|| frame.rsplit(" - ").next().unwrap().to_string())
+        }
+        _ if line.starts_with("     ") => None,
+        // The number of a thread differs from run to run.
+        _ if line.starts_with("thread '") => {
+            let (before, after) = line.split_once(" (").unwrap();
+            Some(before.to_string() + after.split_once(')').unwrap().1)
+        }
+        _ => Some(line.to_string()),
+    });
+    (output.status, String::from_utf8(output.stdout).unwrap(), lines.collect())
 }
 
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn programs_run_the_same_with_code_from_reflex() {
     std::thread::scope(|scope| {
-        for (program, endings) in [("data", 0), ("floats", 0), ("ints", 0), ("maps", 0), ("ends", 21)] {
-            scope.spawn(move || {
-                let mut igor = igor_program();
-                igor.env("FRC_IGOR_CODEGEN", "1");
-                let (ours, messages) = built(igor, program, "abort", "reflex");
-                assert!(messages.contains(&format!("igor: {program} reflex ")), "{program}: {messages}");
-                let (theirs, _) = built(plain_rustc(), program, "abort", "rustc");
-                for ending in 0..=endings {
-                    let args = [ending.to_string()];
-                    assert_eq!(outcome(&ours, &args), outcome(&theirs, &args), "{program} {ending}");
-                }
-            });
+        // The last number says how many functions LLVM generates at least.
+        let programs = [
+            ("data", 0, 0),
+            ("floats", 0, 0),
+            ("ints", 0, 0),
+            ("maps", 0, 0),
+            ("ends", 21, 0),
+            ("panics", 7, 0),
+            #[cfg(target_arch = "x86_64")]
+            ("shared", 1, 3),
+        ];
+        for (program, endings, left) in programs {
+            for panic in ["abort", "unwind"] {
+                scope.spawn(move || {
+                    let mut igor = igor_program();
+                    igor.env("FRC_IGOR_CODEGEN", "1");
+                    let (ours, messages) = built(igor, program, panic, &format!("reflex-{panic}"));
+                    assert!(messages.contains(&format!("igor: {program} reflex ")), "{program}: {messages}");
+                    let count = messages.split_once(" us, llvm ").and_then(|(_, rest)| rest.lines().next());
+                    let count = count.and_then(|count| count.parse::<u32>().ok());
+                    assert!(count.is_some_and(|n| n >= left && (n > 0) == (left > 0)), "{program}: {messages}");
+                    let (theirs, _) = built(plain_rustc(), program, panic, &format!("rustc-{panic}"));
+                    for ending in 0..=endings {
+                        let args = [ending.to_string()];
+                        assert_eq!(outcome(&ours, &args), outcome(&theirs, &args), "{program} {panic} {ending}");
+                    }
+                });
+            }
         }
     });
 }
@@ -1653,7 +1678,8 @@ fn programs_run_the_same_with_code_from_reflex() {
 fn llvm_makes_the_code_that_reflex_cannot() {
     let mut igor = igor_program();
     igor.env("FRC_IGOR_CODEGEN", "1");
+    igor.arg("-Copt-level=1");
     let (program, messages) = built(igor, "ends", "unwind", "llvm");
-    assert!(messages.contains("igor: ends llvm because of a panic has to unwind"), "{messages}");
+    assert!(messages.contains("igor: ends llvm because of optimization"), "{messages}");
     assert_eq!(outcome(&program, &["17".into()]).0.code(), Some(3));
 }

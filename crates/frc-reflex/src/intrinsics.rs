@@ -60,6 +60,7 @@ known! {
     ExactDiv "exact_div",
     Fabs "fabs",
     Fence "atomic_fence",
+    FloatToInt "float_to_int_unchecked",
     FunnelLeft "unchecked_funnel_shl",
     FunnelRight "unchecked_funnel_shr",
     Leading "ctlz" | "ctlz_nonzero",
@@ -103,6 +104,7 @@ fn arithmetic(name: &str) -> Option<FloatOp> {
 fn library(name: &str) -> Option<[&'static str; 2]> {
     Some(match name {
         "ceil" => ["ceilf", "ceil"],
+        "copysign" => ["copysignf", "copysign"],
         "cos" => ["cosf", "cos"],
         "exp" => ["expf", "exp"],
         "exp2" => ["exp2f", "exp2"],
@@ -192,6 +194,12 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 self.store(result, value)
             }
             (Known::Nothing, _) => Ok(()),
+            // What does not fit may give any number, so the one of `as` is fine.
+            (Known::FloatToInt, [value]) => {
+                let Some(Arg::Type { ty }) = self.p.instances[inst.index()].args.last() else { return Err(COUNT) };
+                let target = self.class(*ty)?.value;
+                self.float_cast(result, Cast::FloatToInt, value, target)
+            }
             (Known::Abort, _) => self.m.trap(),
             (Known::Fence, _) => self.m.fence(),
             (Known::Pause, _) => self.m.pause(),
@@ -284,15 +292,31 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 self.m.set(a, Cond::Eq)?;
                 self.store_int(result)
             }
-            (Known::CatchUnwind, [run, data, _]) => {
-                if self.p.str(self.p.meta.panic) != "abort" {
-                    return Err(Skip("catching a panic"));
-                }
+            (Known::CatchUnwind, [run, data, caught]) => {
                 self.first(data, M::ARGS[0])?;
                 self.first(run, M::FROM[0])?;
+                let start = self.here();
                 self.m.call_register(M::FROM[0])?;
+                if !self.p.unwinds() {
+                    self.m.constant(a, 0)?;
+                    return self.store_int(result);
+                }
+                let (end, done) = (self.here(), self.m.label());
                 self.m.constant(a, 0)?;
-                self.store_int(result)
+                self.store_int(result)?;
+                self.m.jump(done)?;
+                let pad = self.catch();
+                self.site_until(start, end, Some(pad));
+                self.m.copy(M::ARGS[1], M::RESULTS[0])?;
+                self.first(data, M::ARGS[0])?;
+                self.first(caught, M::FROM[0])?;
+                let start = self.here();
+                self.m.call_register(M::FROM[0])?;
+                self.site(start, None);
+                self.m.constant(a, 1)?;
+                self.store_int(result)?;
+                self.m.bind(done);
+                Ok(())
             }
             (Known::CallerLocation, _) => {
                 match (span, self.location) {

@@ -42,6 +42,10 @@ use crate::tree::{Converted, convert};
 /// The numbers of workers for the replay. Those that are more than the machine has cores are left out.
 const WORKERS: [usize; 4] = [1, 8, 36, 64];
 
+/// How often each side checks a body with each kind of cache. The shortest time counts. More tries find a shorter one on a
+/// busy machine, so both sides have the same number.
+const TRIES: usize = 5;
+
 /// A guess at the nanoseconds for an expression. It tells the lane when bodies are worth sharing, and nothing else.
 const EXPR_COST: u32 = 400;
 
@@ -113,7 +117,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     drop(first);
 
     let mut shortest = vec![[u64::MAX; 2]; right.len()];
-    for _ in 0..5 {
+    for _ in 0..TRIES {
         let mut checker = checker(&world, &terms, wrong(false));
         for pass in 0..2 {
             for ((_, body, _), shortest) in right.iter().zip(&mut shortest) {
@@ -156,7 +160,7 @@ fn sums(shortest: &[[u64; 2]]) -> [u64; 2] {
 /// Nanoseconds that rustc takes for these bodies: starting with an empty cache of the solver, and with a full one.
 fn time_rustc(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> [u64; 2] {
     let mut shortest = vec![[u64::MAX; 2]; bodies.len()];
-    for _ in 0..3 {
+    for _ in 0..TRIES {
         tcx.with_global_cache(std::mem::take);
         for pass in 0..2 {
             for (def, shortest) in bodies.iter().zip(&mut shortest) {
@@ -190,10 +194,10 @@ struct Work<'a> {
 /// 1. `replay`, the round, the number of workers, and `a` or `b`. Each number of workers is measured twice in a round.
 ///    Both do the same, so their difference is what the machine adds. Every second round goes backwards.
 /// 2. How many workers got a thread.
-/// 3. Nanoseconds for all bodies, by the clock and as the sum over the workers, if every worker starts without answers
-///    to goals. Workers do not share such answers. The more there are, the more often a common goal is answered, and
-///    the sum shows this.
-/// 4. The same two numbers with all answers that a worker has collected, for one of many repetitions.
+/// 3. Nanoseconds for all bodies, by the clock and as the sum over the workers, and for the longest body, if every
+///    worker starts without answers to goals. Workers do not share such answers. The more there are, the more often a
+///    common goal is answered, and the sum shows this. The clock cannot be faster than the longest body.
+/// 4. The same three numbers with all answers that a worker has collected, divided by the number of repetitions.
 /// 5. In how many bodies a worker found other types than the first run, or stopped. It has to be zero.
 /// 6. How many facts were loaded during the measurement. The first run has loaded nearly all, and the interner is full
 ///    too, so the times do not show what it costs to fill them.
@@ -263,10 +267,12 @@ fn measure<Caps: Send + Sync + 'static>(
                 let pass = |numbers: &[usize]| {
                     let start = Instant::now();
                     let each = par_map(w, numbers, cost, check);
-                    [start.elapsed().as_nanos() as u64, each.iter().sum()]
+                    let clock = start.elapsed().as_nanos() as u64;
+                    let times = (numbers.len() / bodies.len()) as u64;
+                    [clock, each.iter().sum(), each.iter().copied().max().unwrap_or(0)].map(|time| time / times)
                 };
                 start_all(w, team);
-                let [empty, full] = [pass(&once), pass(&many).map(|time| time / times as u64)];
+                let [empty, full] = [pass(&once), pass(&many)];
                 let same =
                     par_map(w, &once, cost, |w, &n| own(w).check(bodies[n]).is_ok_and(|out| found(out) == expected[n]));
                 (empty, full, same.into_iter().filter(|same| !same).count())
@@ -281,7 +287,9 @@ fn measure<Caps: Send + Sync + 'static>(
             };
             let asked = world.loader.asked.load(Ordering::Relaxed) - asked;
             let _ = write!(lines, "replay\t{round}\t{team}\t{name}\t{}", report.workers.len());
-            let _ = write!(lines, "\t{}\t{}\t{}\t{}", empty[0], empty[1], full[0], full[1]);
+            for nanoseconds in empty.into_iter().chain(full) {
+                let _ = write!(lines, "\t{nanoseconds}");
+            }
             let _ = writeln!(lines, "\t{different}\t{asked}");
         }
     }

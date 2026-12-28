@@ -403,6 +403,29 @@ pub fn digits<R: Radix, O: Order>(all: &[R::Base]) -> impl Digits<'_, &R::Base> 
     O::of(all)
 }
 
+// Clauses without parameters, as derive macros write them.
+
+pub trait Store {
+    type Stored;
+    fn stored(&self) -> Self::Stored;
+}
+
+impl Store for u32 {
+    type Stored = [u8; 4];
+    fn stored(&self) -> [u8; 4] {
+        self.to_le_bytes()
+    }
+}
+
+pub fn first_byte<T>(n: u32, other: &T) -> u8
+where
+    u32: Store,
+    <u32 as Store>::Stored: PartialEq<T>,
+{
+    let all = n.stored();
+    if all == *other { 0 } else { all[0] }
+}
+
 // Futures.
 
 pub async fn countdown(n: u32) -> u32 {

@@ -72,7 +72,7 @@ fn each<M: Machine + Default>(p: &Program<'_>) -> Vec<(Duration, u32, InstId)> {
     let mut one = |inst| {
         let start = Instant::now();
         let text = generate(p, &conventions, &mut machine, [inst]);
-        (start.elapsed(), text.functions.first().map(|function| function.size))
+        (start.elapsed(), text.functions.first().map(|function| function.frame.size))
     };
     let times = p.here().filter_map(|inst| {
         let (first, size) = one(inst);
@@ -108,7 +108,7 @@ fn spread(mut times: Vec<(Duration, u32, String)>) {
 fn write_object(file: &str, out: &str) -> Outcome {
     let bytes = read(file)?;
     let p = open(file, &bytes)?;
-    let (text, object) = frc_reflex::object(&p).map_err(|e| format!("{file}: {e}"))?;
+    let (text, object) = frc_reflex::object(&p, |_| false).map_err(|e| format!("{file}: {e}"))?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why.0);

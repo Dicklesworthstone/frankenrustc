@@ -36,6 +36,8 @@ crate::wire! {
         shims: Vec<Shim>,
         /// `core::panic::Location`, if there are any [`Caller`]s. Its first three fields are file name, line and column.
         location: Option<TyId>,
+        /// The symbol of the function that reads the tables for unwinding, if a panic unwinds.
+        personality: Option<StrId>,
         /// What rustc had and this file lacks, by name and number of places.
         omitted: Vec<Omitted>,
     }

@@ -1,29 +1,36 @@
 //! frc's code generator in rustc's place: `FRC_IGOR_CODEGEN=1 RUSTC=frc-igor cargo build`.
 //!
 //! rustc checks the crate, decides which functions it needs, and links, all as usual. Between these steps Reflex turns the
-//! crate's export, which stays in memory, into one object file. A crate that needs something Reflex does not have yet goes
-//! to LLVM as a whole, and `FRC_IGOR_TIME` prints the reason. See [`beyond_reflex`] for the list.
+//! crate's export, which stays in memory, into one object file. Functions that Reflex has no code for, and global assembly,
+//! go to LLVM and into a second object file. Some crates go to LLVM as a whole, see [`beyond_reflex`]. `FRC_IGOR_TIME`
+//! prints what happened and why.
 
 use std::any::Any;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use frc_export::Export;
+use frc_export::{Export, InstId};
+use frc_reflex::Text;
 use frc_reflex::program::Program;
+use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
+use rustc_interface::interface::Config;
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::MetadataLoaderDyn;
 use rustc_middle::dep_graph::IncrCompSession;
-use rustc_middle::mono::MonoItem;
+use rustc_middle::mono::{CodegenUnit, MonoItem, Visibility};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::util::Providers;
-use rustc_session::config::{DebugInfo, InstrumentCoverage, OptLevel, OutputFilenames, PrintRequest};
+use rustc_session::config::{DebugInfo, InstrumentCoverage, Lto, OptLevel, OutputFilenames, PrintRequest};
 use rustc_session::output::OutputType;
 use rustc_session::{CodegenBackendInit, EarlyDiagCtxt, EarlySession, Session};
+use rustc_span::Symbol;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
-use rustc_target::spec::{Env, Os, PanicStrategy};
+use rustc_target::spec::{Env, Os};
 
 use crate::Phases;
 
@@ -31,51 +38,114 @@ pub fn wanted() -> bool {
     std::env::var_os("FRC_IGOR_CODEGEN").is_some()
 }
 
-pub fn make(session: &EarlySession) -> Box<dyn CodegenBackend> {
+/// Puts Reflex in LLVM's place.
+pub fn prepare(config: &mut Config) {
+    config.make_codegen_backend = Some(Box::new(make));
+    // rustc would not notice that Reflex now leaves other functions to LLVM, and take an old object file.
+    config.opts.incremental = None;
+    if config.opts.debuginfo == DebugInfo::None && config.opts.optimize == OptLevel::No {
+        // LLVM gets a few functions at most, and one object file is enough for them.
+        config.opts.cg.codegen_units = Some(1);
+    }
+}
+
+fn make(session: &EarlySession) -> Box<dyn CodegenBackend> {
     let early = EarlyDiagCtxt::new(session.opts.error_format);
     let llvm = rustc_interface::util::get_codegen_backend(&early, &session.opts.sysroot, None, &session.target);
-    Box::new(Backend { llvm })
+    Box::new(Backend { llvm, ours: Mutex::default() })
 }
 
 struct Backend {
     llvm: Box<dyn CodegenBackend>,
+    /// Reflex's object file while LLVM is at work on the second one.
+    ours: Mutex<Option<CompiledModule>>,
+}
+
+/// The symbols of the functions that Reflex has left to LLVM.
+static LEFT: OnceLock<HashSet<String>> = OnceLock::new();
+
+type Unit = for<'tcx> fn(TyCtxt<'tcx>, Symbol) -> &'tcx CodegenUnit<'tcx>;
+static WHOLE_UNIT: OnceLock<Unit> = OnceLock::new();
+
+fn override_queries(providers: &mut Providers) {
+    let original = providers.queries.codegen_unit;
+    WHOLE_UNIT.get_or_init(|| original);
+    providers.queries.codegen_unit = unit;
+}
+
+/// What LLVM has to generate.
+fn unit<'tcx>(tcx: TyCtxt<'tcx>, name: Symbol) -> &'tcx CodegenUnit<'tcx> {
+    let whole = WHOLE_UNIT.get().expect("`override_queries` ran before any query")(tcx, name);
+    let Some(left) = LEFT.get() else { return whole };
+    let mut rest = CodegenUnit::new(name);
+    for (item, data) in whole.items() {
+        let is_left = match item {
+            MonoItem::Fn(instance) => left.contains(tcx.symbol_name(*instance).name),
+            MonoItem::GlobalAsm(_) => true,
+            MonoItem::Static(_) => false,
+        };
+        if is_left {
+            let mut data = *data;
+            if data.linkage == Linkage::Internal {
+                // Reflex's code calls it. The name may also be in other crates, with the same meaning.
+                (data.linkage, data.visibility) = (Linkage::WeakAny, Visibility::Hidden);
+            }
+            rest.items_mut().insert(*item, data);
+        }
+    }
+    rest.compute_size_estimate();
+    tcx.arena.alloc(rest)
 }
 
 /// Why this crate needs LLVM, as far as that shows before any code is generated.
 fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
     let session = tcx.sess;
     let (options, target) = (&session.opts, &session.target);
-    let has_asm = || {
-        let units = tcx.collect_and_partition_mono_items(()).codegen_units;
-        units.iter().any(|unit| unit.items().keys().any(|item| matches!(item, MonoItem::GlobalAsm(_))))
-    };
     let is_usual = |kind: &OutputType| matches!(kind, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo);
+    let is_shared = |kind: &CrateType| matches!(kind, CrateType::Dylib | CrateType::Cdylib | CrateType::Sdylib);
     let reasons = [
-        (session.panic_strategy() != PanicStrategy::Abort, "a panic has to unwind"),
+        // Other libraries may replace what such a library exports, so it needs other addresses.
+        (tcx.crate_types().iter().any(is_shared), "a shared library"),
         (options.debuginfo != DebugInfo::None, "debug information"),
         (options.optimize != OptLevel::No, "optimization"),
+        (session.lto() != Lto::No, "optimization between crates"),
         (target.os != Os::Linux || target.env != Env::Gnu, "another target"),
         (!options.output_types.keys().all(is_usual), "other outputs than a library or program"),
         (options.cg.instrument_coverage != InstrumentCoverage::No, "coverage"),
         (!session.sanitizers().is_empty(), "a sanitizer"),
     ];
-    let first = reasons.iter().find(|(applies, _)| *applies).map(|(_, why)| *why);
-    first.or_else(|| has_asm().then_some("global assembly"))
+    reasons.iter().find(|(applies, _)| *applies).map(|(_, why)| *why)
 }
 
-/// The code of the whole crate, and how many functions it has.
-fn code(tcx: TyCtxt<'_>) -> Result<(Vec<u8>, usize), String> {
+fn has_asm(tcx: TyCtxt<'_>) -> bool {
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    units.iter().any(|unit| unit.items().keys().any(|item| matches!(item, MonoItem::GlobalAsm(_))))
+}
+
+/// What Reflex has made of a crate.
+struct Made {
+    object: Vec<u8>,
+    functions: usize,
+    /// The symbols of the functions that it left out, each with the reason.
+    left: Vec<(String, &'static str)>,
+    /// Whether LLVM has something to do.
+    shared: bool,
+}
+
+/// The code of the whole crate, as far as Reflex has it.
+fn code(tcx: TyCtxt<'_>) -> Result<Made, String> {
     if let Some(why) = beyond_reflex(tcx) {
         return Err(why.into());
     }
     let runtime = Phases { runtime: true, ..Phases::default() };
     let export = with_no_trimmed_paths!(crate::export(tcx, runtime));
     let program = Export::open(&export).and_then(Program::new).map_err(|fault| fault.to_string())?;
-    let (text, object) = frc_reflex::object(&program)?;
-    match text.skipped.first() {
-        Some((_, why)) => Err(format!("{} functions, one of them for {}", text.skipped.len(), why.0)),
-        None => Ok((object, text.functions.len())),
-    }
+    let has_asm = has_asm(tcx);
+    let may_share = |text: &Text| has_asm || !text.skipped.is_empty();
+    let (text, object) = frc_reflex::object(&program, may_share)?;
+    let name = |inst: InstId| program.instances[inst.index()].symbol.map_or("", |name| program.str(name)).to_string();
+    let left = text.skipped.iter().map(|(inst, why)| (name(*inst), why.0)).collect();
+    Ok(Made { object, functions: text.functions.len(), left, shared: may_share(&text) })
 }
 
 impl CodegenBackend for Backend {
@@ -84,13 +154,18 @@ impl CodegenBackend for Backend {
         let made = code(tcx);
         if std::env::var_os("FRC_IGOR_TIME").is_some() {
             let name = tcx.crate_name(LOCAL_CRATE);
+            let time = start.elapsed().as_micros();
             match &made {
-                Ok((_, count)) => eprintln!("igor: {name} reflex {count} functions {} us", start.elapsed().as_micros()),
+                Ok(Made { functions, left, shared, .. }) => {
+                    let asm = if *shared && left.is_empty() { ", llvm has global assembly" } else { "" };
+                    eprintln!("igor: {name} reflex {functions} functions {time} us, llvm {}{asm}", left.len());
+                    left.iter().for_each(|(name, why)| eprintln!("    {name}: {why}"));
+                }
                 Err(why) => eprintln!("igor: {name} llvm because of {why}"),
             }
         }
         // rustc reports what the collector found wrong when LLVM starts.
-        let Ok((object, _)) = made else { return self.llvm.codegen_crate(tcx) };
+        let Ok(Made { object, left, shared, .. }) = made else { return self.llvm.codegen_crate(tcx) };
         let name = "frc".to_owned();
         let path = tcx.output_filenames(()).temp_path_for_cgu(OutputType::Object, &name);
         if let Err(why) = std::fs::write(&path, object) {
@@ -106,6 +181,11 @@ impl CodegenBackend for Backend {
             assembly: None,
             llvm_ir: None,
         };
+        if shared {
+            LEFT.get_or_init(|| left.into_iter().map(|(name, _)| name).collect());
+            *self.ours.lock().unwrap_or_else(PoisonError::into_inner) = Some(module);
+            return self.llvm.codegen_crate(tcx);
+        }
         // rustc does not ask for more code if it gets this type.
         Box::new(CompiledModules { modules: vec![module], allocator_module: None })
     }
@@ -150,6 +230,7 @@ impl CodegenBackend for Backend {
 
     fn provide(&self, providers: &mut Providers) {
         self.llvm.provide(providers);
+        override_queries(providers);
     }
 
     fn target_cpu(&self, session: &Session) -> String {
@@ -162,7 +243,12 @@ impl CodegenBackend for Backend {
         session: &Session,
         old: Option<&mut IncrCompSession>,
     ) -> Box<dyn Any> {
-        self.llvm.join_codegen(ongoing, session, old)
+        let mut done = self.llvm.join_codegen(ongoing, session, old);
+        // This type says that no optimization between modules follows, which only optimized builds want.
+        if let Some(all) = done.downcast_mut::<CompiledModules>() {
+            all.modules.extend(self.ours.lock().unwrap_or_else(PoisonError::into_inner).take());
+        }
+        done
     }
 
     fn perform_lto(

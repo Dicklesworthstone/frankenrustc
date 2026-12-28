@@ -345,7 +345,7 @@ impl Machine for A64 {
         if outgoing > OUTGOING {
             return Err(Skip("a call with more than 504 bytes on the stack"));
         }
-        let above = 16 + self.depth.next_multiple_of(16) as u32;
+        let above = self.above();
         let size = outgoing + above;
         let start = self.prologue;
         if size < STEP {
@@ -392,6 +392,10 @@ impl Machine for A64 {
 
     fn code(&self) -> &[u8] {
         self.code.bytes()
+    }
+
+    fn above(&self) -> u32 {
+        16 + self.depth.next_multiple_of(16) as u32
     }
 
     fn relocations(&self) -> &[Relocation] {
@@ -519,7 +523,7 @@ impl Machine for A64 {
                 self.relocate(RelocationKind::A64PageOffset, symbol, addend);
                 Ok(())
             }
-            Distance::Elsewhere => {
+            Distance::Elsewhere | Distance::Loaded => {
                 self.relocate(RelocationKind::A64TablePage, symbol, 0);
                 ok(isa::ldr_x_xsp_u12x8(&mut self.code, to, to, 0))?;
                 self.relocate(RelocationKind::A64TablePageOffset, symbol, 0);
@@ -545,6 +549,20 @@ impl Machine for A64 {
                 self.relocate(RelocationKind::A64ThreadLocalTableOffset, symbol, 0);
                 ok(isa::mrs_x_tpidr_el0(&mut self.code, to))?;
                 ok(isa::add_x_x_x(&mut self.code, to, to, SPARE))
+            }
+            Distance::Loaded => {
+                // The linker knows exactly these four instructions. The function leaves all other registers alone.
+                let [result, finder] = [Gpr::x(0), Gpr::x(1)];
+                ok(isa::adrp_x_page21(&mut self.code, result, 0))?;
+                self.relocate(RelocationKind::A64ThreadLocalFinderPage, symbol, 0);
+                ok(isa::ldr_x_xsp_u12x8(&mut self.code, finder, result, 0))?;
+                self.relocate(RelocationKind::A64ThreadLocalFinderLoad, symbol, 0);
+                ok(isa::add_xsp_xsp_u12(&mut self.code, result, result, 0))?;
+                self.relocate(RelocationKind::A64ThreadLocalFinderAdd, symbol, 0);
+                ok(isa::blr_x(&mut self.code, finder))?;
+                self.relocate(RelocationKind::A64ThreadLocalFind, symbol, 0);
+                ok(isa::mrs_x_tpidr_el0(&mut self.code, finder))?;
+                ok(isa::add_x_x_x(&mut self.code, to, result, finder))
             }
         }
     }

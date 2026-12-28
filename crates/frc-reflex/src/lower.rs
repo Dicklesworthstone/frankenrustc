@@ -9,6 +9,7 @@ use frc_export::*;
 use crate::convention::{Convention, Spot, Way};
 use crate::machine::{Cond, Distance, FloatOp, Label, Machine, Mem, Op, Result, Set, Skip, Symbol};
 use crate::program::{Callee, Class, Prim, PrimKind, Program, Value};
+use crate::unwind::{self, Landing, Pad, Site};
 
 /// Where a local lives.
 #[derive(Clone, Copy, Debug)]
@@ -73,11 +74,26 @@ pub struct Buffers<R> {
     live: Vec<bool>,
     work: Vec<u32>,
     cold: Vec<Cold>,
+    /// What a panic finds in this function.
+    sites: Vec<Site>,
+    pads: Vec<Pad>,
+    /// The landing pad of each cleanup block, if it has one.
+    cleanup: Vec<Option<u32>>,
 }
 
 impl<R> Default for Buffers<R> {
     fn default() -> Self {
-        Buffers { homes: Vec::new(), tys: Vec::new(), live: Vec::new(), work: Vec::new(), cold: Vec::new() }
+        let (homes, tys, live, work) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (cold, sites, pads, cleanup) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Buffers { homes, tys, live, work, cold, sites, pads, cleanup }
+    }
+}
+
+impl<R> Buffers<R> {
+    /// Appends the table of the last function, if a panic does more there than leave it. Returns where the table starts.
+    pub fn table(&self, out: &mut Vec<u8>) -> Option<u32> {
+        let start = out.len() as u32;
+        (!self.pads.is_empty()).then(|| unwind::table(&self.sites, &self.pads, out)).map(|()| start)
     }
 }
 
@@ -91,6 +107,8 @@ pub struct Walk<'r, 'p, M: Machine> {
     pub buffers: &'r mut Buffers<M::Reg>,
     /// Where this function keeps the location it was called from.
     pub location: Option<Mem<M::Reg>>,
+    /// Where it keeps the exception while a cleanup block runs.
+    exception: Option<Mem<M::Reg>>,
     /// The local whose value the end of the block tests, if the last statement computes it.
     tested: Option<Local>,
     /// The condition that this statement left behind instead of storing it.
@@ -113,11 +131,16 @@ pub fn function<'p, M: Machine>(
     }
     m.start(body.blocks.len());
     let abi = instance.abi.ok_or(Skip("no calling convention"))?;
-    let mut walk =
-        Walk { p, m, conventions, instance, body, filled, buffers, location: None, tested: None, condition: None };
+    buffers.sites.clear();
+    buffers.pads.clear();
+    buffers.cleanup.clear();
+    buffers.cleanup.resize(body.blocks.len(), None);
+    let (location, exception, tested, condition) = (None, None, None, None);
+    let mut walk = Walk { p, m, conventions, instance, body, filled, buffers, location, exception, tested, condition };
     walk.frame(&conventions[abi.index()])?;
     walk.blocks()?;
     walk.cold()?;
+    walk.landings()?;
     walk.m.finish()
 }
 
@@ -352,6 +375,11 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                         }
                         Spot::Stack(at) if late => {
                             let from = self.m.incoming(at)?;
+                            if piece.prim.bytes == 16 {
+                                self.m.load_float(M::A.floats[0], from, 16)?;
+                                self.m.store_float(to, M::A.floats[0], 16)?;
+                                continue;
+                            }
                             self.m.load(M::A.ints[0], from, piece.prim.bytes, false)?;
                             self.m.store(to, M::A.ints[0], piece.prim.bytes)?;
                         }
@@ -440,7 +468,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         }
     }
 
-    /// Finds the blocks that can run. Unwinding is left out.
+    /// Finds the blocks that can run.
     fn mark(&mut self) {
         let body = self.body;
         let mut work = std::mem::take(&mut self.buffers.work);
@@ -451,7 +479,11 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             if std::mem::replace(&mut self.buffers.live[at as usize], true) {
                 continue;
             }
-            match &body.blocks[at as usize].end.kind {
+            let end = &body.blocks[at as usize].end.kind;
+            if let Some(Unwind::Cleanup { to }) = self.unwind(end) {
+                work.push(to.0);
+            }
+            match end {
                 TerminatorKind::Switch { on, values, targets } => match self.known(on) {
                     Some(value) => {
                         let chosen = values.iter().position(|one| *one == value).unwrap_or(values.len());
@@ -470,6 +502,114 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             }
         }
         self.buffers.work = work;
+    }
+
+    /// What a panic does that comes out of the end of a block.
+    fn unwind(&self, end: &TerminatorKind) -> Option<Unwind> {
+        let (unwind, link) = match end {
+            TerminatorKind::Drop { unwind, link, .. }
+            | TerminatorKind::Call { unwind, link, .. }
+            | TerminatorKind::Assert { unwind, link, .. } => (*unwind, link),
+            _ => return None,
+        };
+        (self.p.unwinds() && self.filled.links[link.index()] != Link::NoDrop).then_some(unwind)
+    }
+
+    /// Notes what a panic finds in the code from `start` to here.
+    fn guard(&mut self, start: u32, unwind: Option<Unwind>) -> Result {
+        let pad = match unwind {
+            // A function that no panic leaves ends the program itself, but only after the search for a handler has passed here.
+            Some(Unwind::Continue | Unwind::Unreachable) => None,
+            Some(Unwind::Cleanup { to }) => {
+                let pad = match self.buffers.cleanup[to.index()] {
+                    Some(pad) => pad,
+                    None => self.pad(Landing::Cleanup(to)),
+                };
+                self.buffers.cleanup[to.index()] = Some(pad);
+                Some(pad)
+            }
+            Some(Unwind::Terminate { link, .. }) => {
+                let Link::Code { inst } = self.filled.links[link.index()] else {
+                    return Err(Skip("a panic that ends nowhere"));
+                };
+                Some(self.pad(Landing::Stop(inst)))
+            }
+            None => return Ok(()),
+        };
+        self.site(start, pad);
+        Ok(())
+    }
+
+    pub fn here(&self) -> u32 {
+        self.m.code().len() as u32
+    }
+
+    pub fn site(&mut self, start: u32, pad: Option<u32>) {
+        self.site_until(start, self.here(), pad);
+    }
+
+    pub fn site_until(&mut self, start: u32, end: u32, pad: Option<u32>) {
+        match self.buffers.sites.last_mut() {
+            _ if start == end => {}
+            Some(last) if last.end == start && last.pad == pad => last.end = end,
+            _ => self.buffers.sites.push(Site { start, end, pad }),
+        }
+    }
+
+    /// A landing pad whose code is still to come.
+    fn pad(&mut self, landing: Landing) -> u32 {
+        let pads = &mut self.buffers.pads;
+        // There are at most two functions that end the program, and they are needed again and again.
+        if matches!(landing, Landing::Stop(_))
+            && let Some(at) = pads.iter().position(|pad| pad.landing == landing)
+        {
+            return at as u32;
+        }
+        pads.push(Pad { landing, at: 0 });
+        pads.len() as u32 - 1
+    }
+
+    /// A landing pad here, for a panic that ends.
+    pub fn catch(&mut self) -> u32 {
+        let at = self.here();
+        self.buffers.pads.push(Pad { landing: Landing::Catch, at });
+        self.buffers.pads.len() as u32 - 1
+    }
+
+    fn exception(&mut self) -> Result<Mem<M::Reg>> {
+        match self.exception {
+            Some(slot) => Ok(slot),
+            None => Ok(*self.exception.insert(self.m.slot(8, 8)?)),
+        }
+    }
+
+    /// Writes the landing pads.
+    fn landings(&mut self) -> Result {
+        for index in 0..self.buffers.pads.len() {
+            let landing = self.buffers.pads[index].landing;
+            if landing != Landing::Catch {
+                self.buffers.pads[index].at = self.here();
+            }
+            match landing {
+                Landing::Cleanup(block) => {
+                    let slot = self.exception()?;
+                    self.m.store(slot, M::RESULTS[0], 8)?;
+                    self.m.jump(Label(block.0))?;
+                }
+                Landing::Stop(inst) => self.stop(inst)?,
+                Landing::Catch => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the program because a panic came where none may pass.
+    fn stop(&mut self, inst: InstId) -> Result {
+        if self.p.instances[inst.index()].track_caller {
+            return Err(Skip("a panic that ends with a place"));
+        }
+        self.call_function(Target::Instance(inst), &[], None, None)?;
+        self.m.trap()
     }
 
     fn blocks(&mut self) -> Result {
@@ -525,17 +665,34 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             | TerminatorKind::FalseUnwind { real: to, .. } => self.go(*to, next),
             TerminatorKind::Switch { on, values, targets } => self.switch(on, values, targets, next),
             TerminatorKind::Return => self.give_back(),
-            TerminatorKind::Unreachable | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate { .. } => {
+            TerminatorKind::Unreachable => self.m.trap(),
+            TerminatorKind::UnwindResume => {
+                let slot = self.exception()?;
+                self.m.load(M::ARGS[0], slot, 8, false)?;
+                let start = self.here();
+                self.m.call(Symbol::Runtime("_Unwind_Resume"), None)?;
+                self.guard(start, self.p.unwinds().then_some(Unwind::Continue))?;
                 self.m.trap()
             }
+            TerminatorKind::UnwindTerminate { link, .. } => match self.filled.links[link.index()] {
+                Link::Code { inst } => self.stop(inst),
+                _ => Err(Skip("a panic that ends nowhere")),
+            },
             TerminatorKind::Drop { place, to, link, .. } => {
+                let start = self.here();
                 self.drop(place, &self.filled.links[link.index()], Label(to.0))?;
+                self.guard(start, self.unwind(&end.kind))?;
                 self.go(*to, next)
             }
             TerminatorKind::Call { func, args, result, to, fn_span, link, .. } => {
                 let link = &self.filled.links[link.index()];
                 let span = self.body.caller(self.instance.track_caller, *fn_span, end.scope);
+                let (start, sites) = (self.here(), self.buffers.sites.len());
                 self.call(func, link, args, result, span)?;
+                // `catch_unwind` has noted its own.
+                if self.buffers.sites.len() == sites {
+                    self.guard(start, self.unwind(&end.kind))?;
+                }
                 match to {
                     Some(to) => self.go(*to, next),
                     None => self.m.trap(),
@@ -701,7 +858,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 all.push(Arg::Location);
             }
             let span = self.body.caller(self.instance.track_caller, end.span, end.scope);
+            let start = self.here();
             self.call_function(Target::Instance(inst), &all, None, span)?;
+            self.guard(start, self.unwind(&end.kind))?;
             self.m.trap()?;
         }
         self.buffers.cold = cold;
@@ -1050,7 +1209,11 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             Rvalue::ThreadLocal { link, .. } => match &self.filled.links[link.index()] {
                 Link::Static { def } => {
                     let here = self.p.statics.get(def).is_some_and(|one| one.memory.is_some());
-                    let distance = if here { Distance::Here } else { Distance::Elsewhere };
+                    let distance = match here {
+                        _ if !self.p.is_program() => Distance::Loaded,
+                        true => Distance::Here,
+                        false => Distance::Elsewhere,
+                    };
                     self.m.thread_local(M::A.ints[0], Symbol::Static(*def), distance)?;
                     self.store(to, Value::One(Prim::WORD))
                 }
@@ -1209,6 +1372,46 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         }
     }
 
+    pub fn float_cast(&mut self, to: &'p Place, kind: Cast, value: &'p Operand, target: Value) -> Result {
+        let (_, class) = self.operand(value, M::A)?;
+        let (Value::One(from), Value::One(into)) = (class.value, target) else {
+            return Err(Skip("a float cast of something else"));
+        };
+        let (int, float) = (M::A.ints[0], M::A.floats[0]);
+        match kind {
+            _ if from.float() && !matches!(from.bytes, 4 | 8) || into.float() && !matches!(into.bytes, 4 | 8) => {
+                return Err(Skip("a float of 16 or 128 bits"));
+            }
+            Cast::FloatToInt if into.bytes == 16 => {
+                // The value is in the first float register already. These functions stop at the limits as well.
+                let name = match (from.bytes, into.signed()) {
+                    (4, true) => "__fixsfti",
+                    (4, false) => "__fixunssfti",
+                    (_, true) => "__fixdfti",
+                    (_, false) => "__fixunsdfti",
+                };
+                self.m.call(Symbol::Runtime(name), None)?;
+            }
+            Cast::IntToFloat if from.bytes == 16 => {
+                let (source, _) = self.source(value, M::FROM)?;
+                self.load_part(&source, 0, Prim::WORD, M::ARGS[0], float)?;
+                self.load_part(&source, 8, Prim::WORD, M::ARGS[1], float)?;
+                let name = match (into.bytes, from.signed()) {
+                    (4, true) => "__floattisf",
+                    (4, false) => "__floatuntisf",
+                    (_, true) => "__floattidf",
+                    (_, false) => "__floatuntidf",
+                };
+                self.m.call(Symbol::Runtime(name), None)?;
+            }
+            Cast::FloatToInt => self.m.float_to_int(int, float, from.bytes, into.bytes, into.signed())?,
+            Cast::IntToFloat => self.m.int_to_float(float, int, into.bytes, from.bytes, from.signed())?,
+            _ if from.bytes != into.bytes => self.m.float_resize(float, float, into.bytes)?,
+            _ => {}
+        }
+        self.store(to, target)
+    }
+
     fn cast(&mut self, to: &'p Place, kind: Cast, value: &'p Operand, ty: TySlot, link: Option<LinkSlot>) -> Result {
         let target = self.class(self.slot_ty(ty))?;
         let link = link.map(|link| &self.filled.links[link.index()]);
@@ -1260,47 +1463,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 }
                 self.store(to, target.value)
             }
-            Cast::FloatToInt | Cast::IntToFloat | Cast::FloatToFloat => {
-                let (_, class) = self.operand(value, M::A)?;
-                let (Value::One(from), Value::One(into)) = (class.value, target.value) else {
-                    return Err(Skip("a float cast of something else"));
-                };
-                let (int, float) = (M::A.ints[0], M::A.floats[0]);
-                match kind {
-                    _ if from.float() && !matches!(from.bytes, 4 | 8)
-                        || into.float() && !matches!(into.bytes, 4 | 8) =>
-                    {
-                        return Err(Skip("a float of 16 or 128 bits"));
-                    }
-                    Cast::FloatToInt if into.bytes == 16 => {
-                        // The value is in the first float register already. These functions stop at the limits as well.
-                        let name = match (from.bytes, into.signed()) {
-                            (4, true) => "__fixsfti",
-                            (4, false) => "__fixunssfti",
-                            (_, true) => "__fixdfti",
-                            (_, false) => "__fixunsdfti",
-                        };
-                        self.m.call(Symbol::Runtime(name), None)?;
-                    }
-                    Cast::IntToFloat if from.bytes == 16 => {
-                        let (source, _) = self.source(value, M::FROM)?;
-                        self.load_part(&source, 0, Prim::WORD, M::ARGS[0], float)?;
-                        self.load_part(&source, 8, Prim::WORD, M::ARGS[1], float)?;
-                        let name = match (into.bytes, from.signed()) {
-                            (4, true) => "__floattisf",
-                            (4, false) => "__floatuntisf",
-                            (_, true) => "__floattidf",
-                            (_, false) => "__floatuntidf",
-                        };
-                        self.m.call(Symbol::Runtime(name), None)?;
-                    }
-                    Cast::FloatToInt => self.m.float_to_int(int, float, from.bytes, into.bytes, into.signed())?,
-                    Cast::IntToFloat => self.m.int_to_float(float, int, into.bytes, from.bytes, from.signed())?,
-                    _ if from.bytes != into.bytes => self.m.float_resize(float, float, into.bytes)?,
-                    _ => {}
-                }
-                self.store(to, target.value)
-            }
+            Cast::FloatToInt | Cast::IntToFloat | Cast::FloatToFloat => self.float_cast(to, kind, value, target.value),
             // Pointers of all kinds. A wide one may lose its metadata.
             _ => {
                 self.operand(value, M::A)?;
@@ -1835,6 +1998,12 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                             Some(Some(copy)) => Source::At(self.at_home(*copy, M::FROM[0])?),
                             _ => self.argument(*arg, span, M::FROM)?.0,
                         };
+                        if piece.prim.bytes == 16 {
+                            self.load_part(&source, piece.offset, piece.prim, M::A.ints[0], M::A.floats[0])?;
+                            let to = self.m.outgoing(at, 16);
+                            self.m.store_float(to, M::A.floats[0], 16)?;
+                            continue;
+                        }
                         // Eight bytes of a float are as good as eight bytes of an integer.
                         let kind = if piece.prim.signed() { PrimKind::Signed } else { PrimKind::Unsigned };
                         let prim = Prim { bytes: if loose { 8 } else { piece.prim.bytes }, kind };

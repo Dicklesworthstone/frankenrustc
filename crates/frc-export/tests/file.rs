@@ -40,6 +40,7 @@ fn sample() -> (Sample, Builder) {
         panic: other,
         debug_assertions: true,
         overflow_checks: false,
+        personality: Some(other),
         verdict: Verdict::Accepted,
         built: 1,
         promoted: 0,
