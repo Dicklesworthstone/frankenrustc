@@ -114,7 +114,9 @@ macro_rules! deque_models {
                         while let Some(task) = owner.pop() {
                             task.run(&());
                         }
-                        thieves.map(|thief| thief.join().unwrap());
+                        for thief in thieves {
+                            thief.join().unwrap();
+                        }
                     });
                     assert_eq!(runs.load(Ordering::Relaxed), 2);
                 });
