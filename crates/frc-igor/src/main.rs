@@ -18,14 +18,17 @@
 //!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's. `borrows` leaves one ending
 //!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`. `names`
 //!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items` leaves
-//!   one ending in `.items`, with what rustc spends on signatures and on checking items.
+//!   one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one ending in
+//!   `.built`, with a comparison of the bodies that Custody and rustc build.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
-//!   caches of rustc's solver as empty as rustc finds them otherwise.
+//!   caches of rustc's solver as empty as rustc finds them otherwise. `FRC_IGOR_BUILT_FIRST` does the same for `built`.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
 //!   `FRC_IGOR_PHASES` asks for one. Cargo does not notice that this changes, so use a target folder of its own.
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
 //!   workers.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
+//! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
+//!   before the comparison, which has to notice it.
 
 #![feature(rustc_private)]
 
@@ -53,6 +56,7 @@ extern crate rustc_trait_selection;
 extern crate rustc_type_ir;
 
 mod backend;
+mod bodies;
 mod borrows;
 mod clock;
 mod collect;
@@ -155,6 +159,7 @@ struct Phases {
     borrows: bool,
     names: bool,
     items: bool,
+    built: bool,
 }
 
 impl Phases {
@@ -163,7 +168,7 @@ impl Phases {
     }
 
     fn any(self) -> bool {
-        self.bodies() || self.goals || self.types || self.borrows || self.names || self.items
+        self.bodies() || self.goals || self.types || self.borrows || self.names || self.items || self.built
     }
 }
 
@@ -182,6 +187,7 @@ fn phases() -> Phases {
             borrows: has("borrows"),
             names: has("names"),
             items: has("items"),
+            built: has("built"),
         }
     })
 }
@@ -244,6 +250,9 @@ fn override_queries(_: &Session, providers: &mut Providers) {
     }
     if phases().items || phases().borrows {
         clock::install(providers);
+    }
+    if phases().built {
+        bodies::install(providers);
     }
 }
 
@@ -308,6 +317,10 @@ impl rustc_driver::Callbacks for Igor {
         if let Some(path) = self.path.as_ref().filter(|_| phases().items) {
             let text = with_no_trimmed_paths!(items::text(tcx, &self.crate_name));
             write(&path.with_extension("items"), text.as_bytes());
+        }
+        if let Some(path) = self.path.as_ref().filter(|_| phases().built) {
+            let text = with_no_trimmed_paths!(bodies::text(tcx, &self.crate_name));
+            write(&path.with_extension("built"), text.as_bytes());
         }
         if let Some(path) = self.path.as_ref().filter(|_| phases().borrows) {
             let provider = *BORROWCK.get().expect("set together with the other queries");

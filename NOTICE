@@ -75,6 +75,62 @@ crates/frc-cortex/src/wellformed.rs
     Works on our own types and solver, without lifetimes and messages, and leaves to rustc what it
     does not decide.
 
+crates/frc-custody/src/build.rs
+    from compiler/rustc_mir_build/src/builder/mod.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What happens at the start and the end of a body, and with its parameters. Types are numbers, and
+    whoever knows them answers questions about them.
+
+crates/frc-custody/src/build/expr.rs
+    from compiler/rustc_mir_build/src/builder/block.rs
+    from compiler/rustc_mir_build/src/builder/expr/as_operand.rs
+    from compiler/rustc_mir_build/src/builder/expr/as_place.rs
+    from compiler/rustc_mir_build/src/builder/expr/as_rvalue.rs
+    from compiler/rustc_mir_build/src/builder/expr/as_temp.rs
+    from compiler/rustc_mir_build/src/builder/expr/category.rs
+    from compiler/rustc_mir_build/src/builder/expr/into.rs
+    from compiler/rustc_mir_build/src/builder/expr/stmt.rs
+    from compiler/rustc_mir_build/src/builder/misc.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    In which order an expression is evaluated, and what gets a temporary. The same decisions over a
+    tree and actions of our own, without source scopes, lints and coroutines.
+
+crates/frc-custody/src/build/graph.rs
+    from compiler/rustc_mir_transform/src/lint_and_remove_uninhabited.rs
+    from compiler/rustc_mir_transform/src/simplify.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which blocks go away or become one after a body is built. Decided while the blocks are laid out,
+    in place of passes over a finished body.
+
+crates/frc-custody/src/build/matches.rs
+    from compiler/rustc_mir_build/src/builder/matches/buckets.rs
+    from compiler/rustc_mir_build/src/builder/matches/match_pair.rs
+    from compiler/rustc_mir_build/src/builder/matches/mod.rs
+    from compiler/rustc_mir_build/src/builder/matches/test.rs
+    from compiler/rustc_mir_build/src/builder/matches/user_ty.rs
+    from compiler/rustc_mir_build/src/builder/matches/util.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which tests a `match` makes in which order, and what the names in a pattern get. The same
+    decisions with lists that are used again, and without the search for missing patterns.
+
+crates/frc-custody/src/build/regions.rs
+    from compiler/rustc_hir_analysis/src/check/region.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Where temporaries and variables end. The answer comes down with the walk through the tree, in
+    place of a map of parents.
+
+crates/frc-custody/src/build/scopes.rs
+    from compiler/rustc_mir_build/src/builder/scope.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What is dropped on every way out of a scope, and which ways share it. Works on our own blocks,
+    without source scopes and coroutines.
+
+crates/frc-custody/src/build/tree.rs
+    from compiler/rustc_mir_build/src/thir/cx/expr.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which steps an adjusted or overloaded expression consists of. They are answers to a question,
+    not expressions of their own.
+
 crates/frc-custody/src/live.rs
     from compiler/rustc_borrowck/src/type_check/liveness/trace.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf

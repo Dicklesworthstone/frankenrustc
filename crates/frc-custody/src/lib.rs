@@ -3,8 +3,11 @@
 //! [`Checker`] takes a [`body::Body`], in which regions are only numbered places in erased types, and
 //! [`body::Facts`], which say once per type what an operation demands from them. It accepts or gives a reason, and leaves
 //! messages for users to others. Spike K8 measures what it costs and compares it with `rustc` (plan §12.10).
+//!
+//! [`build`] makes such a body out of a type-checked function. Spike K10 compares the result with `rustc`'s.
 
 pub mod body;
+pub mod build;
 mod collect;
 mod live;
 mod loans;

@@ -157,6 +157,55 @@ paths = ["compiler/rustc_hir_analysis/src/check/check.rs", "compiler/rustc_hir_a
 changes = "What has to hold for an item, and what an item of an `impl` may differ in from the trait's. Works on our own types and solver, without lifetimes and messages, and leaves to rustc what it does not decide."
 
 [[port]]
+file = "crates/frc-custody/src/build.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/builder/mod.rs"]
+changes = "What happens at the start and the end of a body, and with its parameters. Types are numbers, and whoever knows them answers questions about them."
+
+[[port]]
+file = "crates/frc-custody/src/build/expr.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/builder/block.rs", "compiler/rustc_mir_build/src/builder/expr/as_operand.rs", "compiler/rustc_mir_build/src/builder/expr/as_place.rs", "compiler/rustc_mir_build/src/builder/expr/as_rvalue.rs", "compiler/rustc_mir_build/src/builder/expr/as_temp.rs", "compiler/rustc_mir_build/src/builder/expr/category.rs", "compiler/rustc_mir_build/src/builder/expr/into.rs", "compiler/rustc_mir_build/src/builder/expr/stmt.rs", "compiler/rustc_mir_build/src/builder/misc.rs"]
+changes = "In which order an expression is evaluated, and what gets a temporary. The same decisions over a tree and actions of our own, without source scopes, lints and coroutines."
+
+[[port]]
+file = "crates/frc-custody/src/build/graph.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_transform/src/lint_and_remove_uninhabited.rs", "compiler/rustc_mir_transform/src/simplify.rs"]
+changes = "Which blocks go away or become one after a body is built. Decided while the blocks are laid out, in place of passes over a finished body."
+
+[[port]]
+file = "crates/frc-custody/src/build/matches.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/builder/matches/buckets.rs", "compiler/rustc_mir_build/src/builder/matches/match_pair.rs", "compiler/rustc_mir_build/src/builder/matches/mod.rs", "compiler/rustc_mir_build/src/builder/matches/test.rs", "compiler/rustc_mir_build/src/builder/matches/user_ty.rs", "compiler/rustc_mir_build/src/builder/matches/util.rs"]
+changes = "Which tests a `match` makes in which order, and what the names in a pattern get. The same decisions with lists that are used again, and without the search for missing patterns."
+
+[[port]]
+file = "crates/frc-custody/src/build/regions.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/check/region.rs"]
+changes = "Where temporaries and variables end. The answer comes down with the walk through the tree, in place of a map of parents."
+
+[[port]]
+file = "crates/frc-custody/src/build/scopes.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/builder/scope.rs"]
+changes = "What is dropped on every way out of a scope, and which ways share it. Works on our own blocks, without source scopes and coroutines."
+
+[[port]]
+file = "crates/frc-custody/src/build/tree.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_build/src/thir/cx/expr.rs"]
+changes = "Which steps an adjusted or overloaded expression consists of. They are answers to a question, not expressions of their own."
+
+[[port]]
 file = "crates/frc-custody/src/live.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
