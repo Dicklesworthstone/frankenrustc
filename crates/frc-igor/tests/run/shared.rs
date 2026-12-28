@@ -27,7 +27,10 @@ extern "C" fn early() {
     CALLS.fetch_add(100, Ordering::Relaxed);
 }
 
+#[cfg(target_arch = "x86_64")]
 global_asm!(".globl shared_seven", "shared_seven:", "mov eax, 7", "ret");
+#[cfg(target_arch = "aarch64")]
+global_asm!(".globl shared_seven", "shared_seven:", "mov w0, #7", "ret");
 
 unsafe extern "C" {
     fn shared_seven() -> u32;
@@ -53,7 +56,14 @@ impl Drop for Noisy {
 fn sum(a: u64, b: u64, then: &dyn Fn(u64) -> u64) -> u64 {
     let _noisy = Noisy("the guard in sum");
     let mut sum = a;
-    unsafe { asm!("add {0}, {1}", inout(reg) sum, in(reg) b) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        asm!("add {0}, {1}", inout(reg) sum, in(reg) b)
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("add {0}, {0}, {1}", inout(reg) sum, in(reg) b)
+    };
     note("sum");
     then(sum)
 }
@@ -62,7 +72,14 @@ fn sum(a: u64, b: u64, then: &dyn Fn(u64) -> u64) -> u64 {
 fn swapped<T: Copy + Into<u64>>(all: &[T]) -> Vec<u64> {
     let swap = |x: T| {
         let mut x: u64 = x.into();
-        unsafe { asm!("bswap {0}", inout(reg) x) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            asm!("bswap {0}", inout(reg) x)
+        };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            asm!("rev {0}, {0}", inout(reg) x)
+        };
         x
     };
     all.iter().map(|x| swap(*x)).collect()

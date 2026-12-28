@@ -1600,10 +1600,30 @@ fn the_replay_notices_other_types() {
     }
 }
 
+/// Where programs run: what the compiler has to know, and what starts them.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Clone, Copy)]
+struct Runner {
+    name: &'static str,
+    compiler: &'static [&'static str],
+    start: &'static [&'static str],
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const HERE: Runner = Runner { name: "here", compiler: &[], start: &[] };
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const A64: Runner = Runner {
+    name: "a64",
+    compiler: &["--target=aarch64-unknown-linux-gnu", "-Clinker=aarch64-linux-gnu-gcc"],
+    start: &["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"],
+};
+
 /// Builds a program without debug information. Igor's messages say who made the code.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn built(mut compiler: Command, program: &str, panic: &str, folder: &str) -> (PathBuf, String) {
-    let out = scratch(&format!("run/{folder}"));
+fn built(mut compiler: Command, runner: Runner, program: &str, panic: &str, folder: &str) -> (PathBuf, String) {
+    let out = scratch(&format!("run/{}-{folder}", runner.name));
+    compiler.args(runner.compiler);
     compiler.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_TIME", "1");
     compiler.arg(format!("tests/run/{program}.rs")).arg("--edition=2024").arg(format!("-Cpanic={panic}"));
     let output = compiler.arg(format!("--out-dir={}", out.display())).output().unwrap();
@@ -1615,9 +1635,9 @@ fn built(mut compiler: Command, program: &str, panic: &str, folder: &str) -> (Pa
 /// How a program ends and what it prints, with backtraces. A crash leaves no core file, and an endless recursion ends
 /// after 8 MB.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn outcome(program: &Path, args: &[String]) -> (std::process::ExitStatus, String, Vec<String>) {
+fn outcome(runner: Runner, program: &Path, args: &[String]) -> (std::process::ExitStatus, String, Vec<String>) {
     let mut command = Command::new("prlimit");
-    command.env("RUST_BACKTRACE", "1").args(["--core=1", "--stack=8388608"]).arg(program).args(args);
+    command.env("RUST_BACKTRACE", "1").args(["--core=1", "--stack=8388608"]).args(runner.start).arg(program).args(args);
     let output = command.output().unwrap();
     let own = format!("{}::", program.file_name().unwrap().display());
     let errors = String::from_utf8(output.stderr).unwrap();
@@ -1640,6 +1660,18 @@ fn outcome(program: &Path, args: &[String]) -> (std::process::ExitStatus, String
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn programs_run_the_same_with_code_from_reflex() {
+    run_the_same(HERE);
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[ignore = "needs aarch64-linux-gnu-gcc, qemu-aarch64 and Rust's standard library for that target"]
+fn programs_run_the_same_on_aarch64() {
+    run_the_same(A64);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn run_the_same(runner: Runner) {
     std::thread::scope(|scope| {
         // The last number says how many functions LLVM generates at least.
         let programs = [
@@ -1649,7 +1681,6 @@ fn programs_run_the_same_with_code_from_reflex() {
             ("maps", 0, 0),
             ("ends", 21, 0),
             ("panics", 7, 0),
-            #[cfg(target_arch = "x86_64")]
             ("shared", 1, 3),
         ];
         for (program, endings, left) in programs {
@@ -1657,15 +1688,16 @@ fn programs_run_the_same_with_code_from_reflex() {
                 scope.spawn(move || {
                     let mut igor = igor_program();
                     igor.env("FRC_IGOR_CODEGEN", "1");
-                    let (ours, messages) = built(igor, program, panic, &format!("reflex-{panic}"));
+                    let (ours, messages) = built(igor, runner, program, panic, &format!("reflex-{panic}"));
                     assert!(messages.contains(&format!("igor: {program} reflex ")), "{program}: {messages}");
                     let count = messages.split_once(" us, llvm ").and_then(|(_, rest)| rest.lines().next());
                     let count = count.and_then(|count| count.parse::<u32>().ok());
                     assert!(count.is_some_and(|n| n >= left && (n > 0) == (left > 0)), "{program}: {messages}");
-                    let (theirs, _) = built(plain_rustc(), program, panic, &format!("rustc-{panic}"));
+                    let (theirs, _) = built(plain_rustc(), runner, program, panic, &format!("rustc-{panic}"));
                     for ending in 0..=endings {
                         let args = [ending.to_string()];
-                        assert_eq!(outcome(&ours, &args), outcome(&theirs, &args), "{program} {panic} {ending}");
+                        let (ours, theirs) = (outcome(runner, &ours, &args), outcome(runner, &theirs, &args));
+                        assert_eq!(ours, theirs, "{program} {panic} {ending}");
                     }
                 });
             }
@@ -1679,7 +1711,7 @@ fn llvm_makes_the_code_that_reflex_cannot() {
     let mut igor = igor_program();
     igor.env("FRC_IGOR_CODEGEN", "1");
     igor.arg("-Copt-level=1");
-    let (program, messages) = built(igor, "ends", "unwind", "llvm");
+    let (program, messages) = built(igor, HERE, "ends", "unwind", "llvm");
     assert!(messages.contains("igor: ends llvm because of optimization"), "{messages}");
-    assert_eq!(outcome(&program, &["17".into()]).0.code(), Some(3));
+    assert_eq!(outcome(HERE, &program, &["17".into()]).0.code(), Some(3));
 }
