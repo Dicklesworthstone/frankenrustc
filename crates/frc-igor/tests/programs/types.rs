@@ -426,6 +426,18 @@ where
     if all == *other { 0 } else { all[0] }
 }
 
+/// Three closures, two of them behind other types. How rustc borrows them for a call depends on what they capture.
+pub fn called(text: String) -> usize {
+    let shared = Arc::new(|n: usize| n + text.len());
+    let mut sum = 0;
+    let mut add = |n: usize| sum += n;
+    let again = &mut add;
+    again(shared(1));
+    let last = move |n: usize| (n, shared);
+    let (n, shared) = last(2);
+    shared(n) + sum
+}
+
 // Futures.
 
 pub async fn countdown(n: u32) -> u32 {

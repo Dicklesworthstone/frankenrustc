@@ -25,10 +25,12 @@ class Crate:
         self.name, *numbers = first.split("\t")
         self.all, self.compared, self.exprs, self.types, *times = (int(number.split()[0]) for number in numbers)
         self.ours, self.theirs, self.whole = times[0:2], times[2:4], times[4:6]
-        self.samples, self.failed, self.left_out = [], [], []
+        self.samples, self.failed, self.left_out, self.memory = [], [], [], None
         for line in rest:
             columns = line.split("\t")
-            if columns[0] != "replay":
+            if columns[0] == "memory":
+                self.memory = [int(kilobytes) for kilobytes in columns[1:]]
+            elif columns[0] != "replay":
                 self.left_out.append((int(columns[0]), columns[1], columns[2]))
             elif columns[1] == "failed":
                 self.failed.append(columns[2])
@@ -110,6 +112,9 @@ def main():
     large = sorted((crate for crate in crates if crate.samples), key=lambda crate: -crate.exprs)[:3]
     for crate in large:
         print(f"\nonly {crate.name}: {crate.compared} bodies, {crate.exprs} expressions", end="")
+        if crate.memory:
+            print(", peak memory for these bodies: Cortex {:.1f} MB, rustc {:.1f} MB".format(
+                *(kilobytes / 1000 for kilobytes in crate.memory)), end="")
         report_replay([crate])
     different = sum(sample.different for crate in crates for sample in crate.samples)
     failed = [f"{crate.name}: {why}" for crate in crates for why in crate.failed]

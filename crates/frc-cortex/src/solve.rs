@@ -3,9 +3,11 @@
 //! The rules are those that spike K6 compared with rustc. A goal with variables is decided only if a single candidate is
 //! left, and deciding it may give values to variables. A goal without variables is answered once.
 
+use std::collections::HashMap;
+
 use frc_base::{Flags, Term};
 
-use crate::facts::{Clause, Known, Loader, ParamKind};
+use crate::facts::{Clause, Fast, Known, Loader, ParamKind};
 use crate::infer::{Checks, Goal, Infer, Stop};
 use crate::types::{ALIAS, Def, Kind};
 
@@ -14,6 +16,102 @@ pub enum Answer {
     Yes,
     No,
     Maybe,
+}
+
+/// Something that is kept, with the number of goals that were nested below it.
+#[derive(Clone, Copy, Debug)]
+pub struct Kept<T> {
+    pub value: T,
+    pub depth: usize,
+}
+
+/// What [`Infer::ascend`] goes back to.
+#[derive(Clone, Copy)]
+struct Level {
+    /// The place among the active goals.
+    at: usize,
+    relied_on: usize,
+    deepest: usize,
+    choices: u32,
+    /// How many goals were assumed.
+    assumed: usize,
+}
+
+/// What an answer rests on, if nothing was cut off.
+struct Ground {
+    /// How many goals were nested below it.
+    depth: usize,
+    /// The first goal further out that it relies on, and that is not answered yet.
+    relied_on: Option<usize>,
+}
+
+/// Goals that hold if active goals hold which are not answered yet: the provisional cache of rustc
+/// (`rustc_type_ir/src/search_graph/mod.rs`), but only for the answer "yes". Without it, a goal inside a cycle is
+/// answered again on every way that leads to it, and the number of ways grows exponentially.
+#[derive(Default)]
+pub struct Assumed {
+    /// In the order of their answers, so that those since a certain time are at the end.
+    goals: Vec<Term>,
+    /// Where a goal is in `goals`, and how many goals were nested below it.
+    places: HashMap<Term, (usize, usize), Fast>,
+    /// Where goals begin in `goals` that rely on the same active goal, and which one that is.
+    groups: Vec<(usize, usize)>,
+}
+
+impl Assumed {
+    /// The first active goal that this one relies on, and how many goals were nested below it.
+    fn get(&self, goal: Term) -> Option<(usize, usize)> {
+        let &(place, depth) = self.places.get(&goal)?;
+        let after = self.groups.partition_point(|&(start, _)| start <= place);
+        Some((self.groups[after - 1].1, depth))
+    }
+
+    fn push(&mut self, goal: Term, depth: usize) {
+        self.places.insert(goal, (self.goals.len(), depth));
+        self.goals.push(goal);
+    }
+
+    /// Something is answered, and the answer relies on a goal further out. So does now whatever relied on it, which are
+    /// the goals from `start` on.
+    fn rely(&mut self, start: usize, relied_on: usize) {
+        self.ungroup(start);
+        if start < self.goals.len() {
+            self.groups.push((start, relied_on));
+        }
+    }
+
+    /// Takes the goals from there on out.
+    fn take(&mut self, start: usize) -> Vec<Term> {
+        self.ungroup(start);
+        let mut goals = self.goals.split_off(start);
+        goals.retain(|goal| self.places.remove(goal).is_some());
+        goals
+    }
+
+    fn ungroup(&mut self, start: usize) {
+        while self.groups.last().is_some_and(|&(first, _)| first >= start) {
+            self.groups.pop();
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.goals.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.goals.clear();
+        self.places.clear();
+        self.groups.clear();
+    }
+}
+
+/// Only a mismatch is a "no". Whatever else stopped an attempt also stops the body: there, the answer is not known.
+pub(crate) fn verdict<T>(attempt: Checks<T>) -> Checks<Answer> {
+    match attempt {
+        Ok(_) => Ok(Answer::Yes),
+        Err(Stop::Mismatch(_)) => Ok(Answer::No),
+        Err(stop) => Err(stop),
+    }
 }
 
 /// Whether an impl header covers a goal.
@@ -51,9 +149,82 @@ impl<L: Loader> Infer<'_, '_, L> {
         }
     }
 
-    /// Which cache is right for a term: what mentions no parameter means the same in all bodies.
+    /// Which cache is right for a term: what mentions no parameter means the same in all bodies, unless a clause of this
+    /// body does not either, as in `where u32: Trait`.
     fn cache(&self, term: Term) -> usize {
-        usize::from(self.types.has(term, Flags::PARAM))
+        usize::from(self.is_special || self.types.has(term, Flags::PARAM))
+    }
+
+    /// Uses something that is kept, if there is room below the limit for the goals that it took. Otherwise a goal would
+    /// have an answer here that it does not have if nothing is kept.
+    fn recall<T>(&mut self, kept: Option<Kept<T>>) -> Option<T> {
+        let Kept { value, depth } = kept?;
+        let deepest = self.active.len() + depth;
+        if deepest > self.world.depth {
+            return None;
+        }
+        self.deepest = self.deepest.max(deepest);
+        Some(value)
+    }
+
+    /// The answer if the goal or associated type is being answered already. As in rustc, a cycle holds if all its trait
+    /// goals are about auto traits or `Sized`, and otherwise it stays open (`step_kind_to_nested` in
+    /// `rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs`).
+    fn cycle(&mut self, of: Term) -> Option<Answer> {
+        let at = self.active.iter().position(|&active| active == of)?;
+        self.relied_on = self.relied_on.min(at);
+        Some(if self.may_close(at) { Answer::Yes } else { Answer::Maybe })
+    }
+
+    /// Whether a cycle holds that goes back to this active goal.
+    fn may_close(&self, at: usize) -> bool {
+        self.active[at..].iter().filter(|&&step| self.types.kind(step) == Kind::Trait).all(|&step| {
+            let facts = self.world.a_trait(self.types.def(step));
+            facts.is_auto || facts.known == Some(Known::Sized)
+        })
+    }
+
+    /// Uses a goal that was answered inside a cycle which is still open. Answering it again would lead back to the same
+    /// active goal, so it counts only if that cycle holds from here as well.
+    fn recall_assumed(&mut self, goal: Term) -> Option<Answer> {
+        let (relied_on, depth) = self.assumed.get(goal)?;
+        if !self.may_close(relied_on) {
+            return None;
+        }
+        let answer = self.recall(Some(Kept { value: Answer::Yes, depth }))?;
+        self.relied_on = self.relied_on.min(relied_on);
+        Some(answer)
+    }
+
+    /// Starts to answer a goal or associated type without variables, unless it is nested too deeply. That leaves it open.
+    fn descend(&mut self, of: Term) -> Option<Level> {
+        let at = self.active.len();
+        if at > self.world.depth {
+            self.deepest = self.deepest.max(at);
+            return None;
+        }
+        self.active.push(of);
+        Some(Level {
+            at,
+            relied_on: std::mem::replace(&mut self.relied_on, usize::MAX),
+            deepest: std::mem::replace(&mut self.deepest, at),
+            // What is kept must not depend on where the goal came up.
+            choices: std::mem::replace(&mut self.choices, 0),
+            assumed: self.assumed.len(),
+        })
+    }
+
+    /// Ends what [`Infer::descend`] started. The result must not be kept if it relies on a goal further out, which is not
+    /// answered yet, or on the limit. In the second case there is no [`Ground`].
+    fn ascend(&mut self, level: Level) -> Option<Ground> {
+        self.active.pop();
+        self.choices = level.choices;
+        let relied_on = Some(self.relied_on).filter(|&first| first < level.at);
+        let is_whole = self.deepest <= self.world.depth;
+        let ground = is_whole.then(|| Ground { depth: self.deepest - level.at, relied_on });
+        self.relied_on = relied_on.unwrap_or(usize::MAX).min(level.relied_on);
+        self.deepest = self.deepest.max(level.deepest);
+        ground
     }
 
     /// Answers a trait goal. What it depends on becomes pending if the goal has variables.
@@ -63,39 +234,40 @@ impl<L: Loader> Infer<'_, '_, L> {
             return self.candidates(goal);
         }
         let cache = self.cache(goal);
-        if let Some(&known) = self.answers[cache].get(&goal) {
+        if let Some(known) = self.recall(self.answers[cache].get(&goal).copied()) {
             return Ok(known);
         }
-        if let Some(at) = self.active.iter().position(|&active| active == goal) {
-            self.relied_on = self.relied_on.min(at);
-            let facts = self.world.a_trait(self.types.def(goal));
-            let holds = facts.is_auto || facts.known == Some(Known::Sized);
-            return Ok(if holds { Answer::Yes } else { Answer::No });
+        if let Some(answer) = self.cycle(goal) {
+            return Ok(answer);
         }
-        let at = self.active.len();
-        if at > 100 {
-            return Err(Stop::Unsupported("goals nested too deeply"));
+        if let Some(answer) = self.recall_assumed(goal) {
+            return Ok(answer);
         }
-        self.active.push(goal);
-        let relied_on = std::mem::replace(&mut self.relied_on, usize::MAX);
-        // The answer is kept, so it must not depend on where the goal came up.
-        let choices = std::mem::replace(&mut self.choices, 0);
-        let answer = self.probe(|this| {
-            Ok(match this.candidates(goal)? {
-                Answer::Yes => this.finish(),
-                other => other,
-            })
+        let Some(level) = self.descend(goal) else { return Ok(Answer::Maybe) };
+        let answer = self.probe(|this| match this.candidates(goal)? {
+            Answer::Yes => this.finish(),
+            other => Ok(other),
         });
-        self.choices = choices;
-        self.active.pop();
-        if self.relied_on >= at {
-            if answer? == Answer::No {
-                self.refused.push(goal);
+        let holds = answer == Ok(Answer::Yes);
+        match self.ascend(level) {
+            Some(Ground { depth, relied_on: Some(first) }) if holds => {
+                self.assumed.push(goal, depth);
+                self.assumed.rely(level.assumed, first);
             }
-            self.answers[cache].insert(goal, answer?);
-            self.relied_on = relied_on;
-        } else {
-            self.relied_on = self.relied_on.min(relied_on);
+            ground => {
+                let inside = self.assumed.take(level.assumed);
+                if let (Some(Ground { depth, relied_on: None }), Ok(value)) = (ground, answer) {
+                    if value == Answer::No {
+                        self.refused.push(goal);
+                    }
+                    self.answers[cache].insert(goal, Kept { value, depth });
+                    // The cycles are complete: whatever relied on this goal holds with it.
+                    for one in inside.into_iter().filter(|_| holds) {
+                        let cache = self.cache(one);
+                        self.answers[cache].insert(one, Kept { value, depth });
+                    }
+                }
+            }
         }
         answer
     }
@@ -112,7 +284,10 @@ impl<L: Loader> Infer<'_, '_, L> {
         {
             return Ok(answer);
         }
-        let builtin = facts.known.and_then(|known| self.builtin(known, of, me, kind));
+        let builtin = match facts.known {
+            Some(known) => self.builtin(known, of, me, kind)?,
+            None => None,
+        };
         if builtin == Some(Answer::Yes) {
             return Ok(Answer::Yes);
         }
@@ -175,7 +350,7 @@ impl<L: Loader> Infer<'_, '_, L> {
             Choice::None => Ok(Answer::No),
             Choice::Many => Ok(Answer::Maybe),
             Choice::One(found) if world.implementation(found).is_negative => Ok(Answer::No),
-            Choice::One(found) => Ok(if self.apply(found, goal).is_ok() { Answer::Yes } else { Answer::No }),
+            Choice::One(found) => verdict(self.apply(found, goal)),
         }
     }
 
@@ -257,27 +432,27 @@ impl<L: Loader> Infer<'_, '_, L> {
     }
 
     /// Traits whose answer follows from the head of the type.
-    fn builtin(&mut self, known: Known, of: Def, me: Term, kind: Kind) -> Option<Answer> {
+    fn builtin(&mut self, known: Known, of: Def, me: Term, kind: Kind) -> Checks<Option<Answer>> {
         use Kind::*;
-        let yes = Some(Answer::Yes);
-        let no = Some(Answer::No);
+        let yes = Ok(Some(Answer::Yes));
+        let no = Ok(Some(Answer::No));
         match known {
             Known::MetaSized | Known::PointeeSized | Known::Destruct | Known::Pointee | Known::DiscriminantKind => {
                 return yes;
             }
-            Known::Tuple if kind != Var => return if kind == Tuple { yes } else { None },
+            Known::Tuple if kind != Var => return if kind == Tuple { yes } else { Ok(None) },
             Known::FnPtrTrait if kind != Var && kind != Param => return if kind == FnPtr { yes } else { no },
             _ => {}
         }
         let sized = known == Known::Sized;
         let copied = matches!(known, Known::Copy | Known::Clone);
         if !sized && !copied {
-            return None;
+            return Ok(None);
         }
         match kind {
             IntVar | FloatVar if sized => yes,
             // `{integer}: Clone` stays open in rustc until the type is known, although every candidate has it.
-            Var | IntVar | FloatVar | Param | Rigid | Opaque | Alias => None,
+            Var | IntVar | FloatVar | Param | Rigid | Opaque | Alias => Ok(None),
             Str | Slice | Dyn => no,
             Bool | Char | Int | Uint | Float | Never | FnDef | FnPtr | Ptr => yes,
             Ref => {
@@ -305,14 +480,12 @@ impl<L: Loader> Infer<'_, '_, L> {
                 let world = self.world;
                 if let Some(last) = world.adt(self.types.def(me)).sized_if {
                     let args = self.types.args(me);
-                    match self.instance(last, &args) {
-                        Ok(last) => self.parts(of, &[last]),
-                        Err(_) => return no,
-                    }
+                    let last = self.instance(last, &args)?;
+                    self.parts(of, &[last]);
                 }
                 yes
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -429,17 +602,23 @@ impl<L: Loader> Infer<'_, '_, L> {
             self.choices += 1;
             // `impl From<Cow<B>> for Arc<B> where Arc<B>: From<..>` would lead to the same choice again and again.
             let looks_ahead = self.choices <= 2;
+            let mut stopped = Ok(());
             for one in found {
-                let applies =
-                    self.probe(|this| this.apply(one, goal).is_ok() && (!looks_ahead || this.finish() != Answer::No));
-                if applies {
-                    applicable.push(one);
-                    if applicable.len() == 2 {
-                        break;
-                    }
+                let applies = self.probe(|this| match verdict(this.apply(one, goal))? {
+                    Answer::Yes if looks_ahead => this.finish(),
+                    answer => Ok(answer),
+                });
+                match applies {
+                    Ok(Answer::No) => {}
+                    Ok(_) => applicable.push(one),
+                    Err(stop) => stopped = Err(stop),
+                }
+                if applicable.len() == 2 || stopped.is_err() {
+                    break;
                 }
             }
             self.choices -= 1;
+            stopped?;
             found = applicable;
         }
         Ok(match found[..] {
@@ -529,30 +708,34 @@ impl<L: Loader> Infer<'_, '_, L> {
             return self.project_open(alias);
         }
         let cache = self.cache(alias);
-        if let Some(&known) = self.projections[cache].get(&alias) {
+        if let Some(known) = self.recall(self.projections[cache].get(&alias).copied()) {
             return Ok(Some(known));
         }
-        if self.active.len() > 100 {
-            return Err(Stop::Unsupported("types nested too deeply"));
+        if self.cycle(alias).is_some() {
+            return Ok(None);
         }
-        self.active.push(alias);
-        let choices = std::mem::replace(&mut self.choices, 0);
+        let Some(level) = self.descend(alias) else { return Ok(None) };
         let known = self.probe(|this| {
             let Some(known) = this.project_open(alias)? else { return Ok(None) };
             // Something like `T` in `impl<I: Iterator<Item = T>, T> Trait for Type<I>` is known only now.
             this.select()?;
             Ok(Some(this.resolve(known)))
         });
-        self.choices = choices;
-        self.active.pop();
-        let known = known?;
-        if let Some(known) = known {
-            if self.types.has(known, Flags::INFER) {
-                return Err(Stop::Unknown("an associated type stays open"));
-            }
-            self.projections[cache].insert(alias, known);
+        let ground = self.ascend(level);
+        match ground {
+            Some(Ground { relied_on: Some(first), .. }) if known.is_ok() => self.assumed.rely(level.assumed, first),
+            _ => drop(self.assumed.take(level.assumed)),
         }
-        Ok(known)
+        let depth = ground.filter(|ground| ground.relied_on.is_none()).map(|ground| ground.depth);
+        let Some(value) = known? else { return Ok(None) };
+        if self.types.has(value, Flags::INFER) {
+            // A goal that would decide it is open itself, because of a cycle or the limit.
+            return if depth.is_none() { Ok(None) } else { Err(Stop::Unknown("an associated type stays open")) };
+        }
+        if let Some(depth) = depth {
+            self.projections[cache].insert(alias, Kept { value, depth });
+        }
+        Ok(Some(value))
     }
 
     fn project_open(&mut self, alias: Term) -> Checks<Option<Term>> {
@@ -715,5 +898,297 @@ impl<L: Loader> Infer<'_, '_, L> {
                 Some(Some(value))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use frc_base::{Interner, Terms};
+
+    use super::*;
+    use crate::facts::{
+        Adt, DynShape, Fast, Field, Generics, Impl, Impls, Lookup, Member, Signature, Trait, TypeHead, Variant, World,
+    };
+    use crate::types::{Name, Types};
+
+    /// `auto trait Auto {}` and `trait Plain { type Out; }`.
+    const AUTO: Def = Def(0);
+    const PLAIN: Def = Def(1);
+    const OUT: Def = Def(2);
+    const IMPLS: u32 = 10;
+    const STRUCTS: u32 = 100;
+    /// As in rustc, if a crate asks for nothing else.
+    const LIMIT: usize = 256;
+
+    /// `impl Trait for Struct where .. { type Out = ..; }`
+    struct SmallImpl {
+        header: Term,
+        of: Def,
+        on: TypeHead,
+        clauses: Vec<Clause>,
+        out: Option<Term>,
+    }
+
+    /// A world of structs without parameters. For each of them, the types of its fields.
+    struct Small {
+        structs: Vec<Vec<Term>>,
+        impls: Vec<SmallImpl>,
+        unit: Term,
+    }
+
+    impl Loader for Small {
+        fn generics(&self, item: Def) -> Generics {
+            let parent = (item == OUT).then_some(PLAIN);
+            let count = usize::from(item.0 < IMPLS);
+            Generics { parent, outer: usize::from(parent.is_some()), params: vec![ParamKind::Type; count] }
+        }
+
+        fn clauses(&self, item: Def) -> Vec<Clause> {
+            self.impls[(item.0 - IMPLS) as usize].clauses.clone()
+        }
+
+        fn adt(&self, adt: Def) -> Adt {
+            let fields = &self.structs[(adt.0 - STRUCTS) as usize];
+            let fields = fields.iter().map(|&ty| Field { name: Name(0), ty, visible_in: None }).collect();
+            Adt {
+                variants: vec![Variant { fields }],
+                is_enum: false,
+                is_box: false,
+                is_phantom: false,
+                sized_if: None,
+                discriminant: self.unit,
+            }
+        }
+
+        fn a_trait(&self, of: Def) -> Trait {
+            Trait { members: HashMap::default(), supers: vec![], known: None, is_auto: of == AUTO, is_alias: false }
+        }
+
+        fn implementation(&self, of: Def) -> Impl {
+            let SmallImpl { header, out, .. } = &self.impls[(of.0 - IMPLS) as usize];
+            let types = out.iter().map(|&out| (OUT, out)).collect();
+            Impl { trait_ref: Some(*header), self_type: self.unit, is_negative: false, types }
+        }
+
+        fn impls(&self, of: Def) -> Impls {
+            let mut found = Impls::default();
+            for (number, one) in (IMPLS..).zip(&self.impls).filter(|(_, one)| one.of == of) {
+                found.by_head.entry(one.on).or_default().push(Def(number));
+            }
+            found
+        }
+
+        fn signature(&self, _: Def) -> Signature {
+            unreachable!("no goal is about functions")
+        }
+
+        fn type_of(&self, _: Def) -> Term {
+            unreachable!("no goal is about constants")
+        }
+
+        fn inherent(&self, _: TypeHead) -> HashMap<Name, Vec<Member>, Fast> {
+            unreachable!("nothing looks up methods")
+        }
+
+        fn in_scope(&self, _: Lookup) -> Vec<Member> {
+            unreachable!("nothing looks up methods")
+        }
+
+        fn bounds(&self, _: Def) -> Vec<Clause> {
+            unreachable!("there are no opaque types")
+        }
+
+        fn shape(&self, _: u32) -> DynShape {
+            unreachable!("there are no trait objects")
+        }
+    }
+
+    impl Small {
+        fn new(types: &Types<'_>, structs: Vec<Vec<Term>>) -> Self {
+            Small { structs, impls: vec![], unit: types.common.unit }
+        }
+
+        /// Adds an impl for the type that the goal is about.
+        fn with(mut self, types: &Types<'_>, header: Term, clauses: &[Term], out: Option<Term>) -> Self {
+            let on = types.head(types.arg(header, 0)).unwrap();
+            let clauses = clauses.iter().map(|&clause| Clause::Trait(clause)).collect();
+            self.impls.push(SmallImpl { header, of: types.def(header), on, clauses, out });
+            self
+        }
+    }
+
+    fn holds(types: &mut Types<'_>, on: Term, of: Def) -> Term {
+        types.make(Kind::Trait, of.0, &[on])
+    }
+
+    /// Asks one solver for all goals, each in its own body, once starting with each of them.
+    fn always(small: Small, terms: &Terms, goals: &[Term], expected: &[Answer]) {
+        let world = World::new(small, LIMIT, |_, _| None);
+        for first in 0..goals.len() {
+            let mut infer = Infer::new(&world, Interner::new(terms));
+            for n in (first..goals.len()).chain(0..first) {
+                infer.next_body(&[]);
+                assert_eq!(infer.prove(goals[n]), Ok(expected[n]), "goal {n}, starting with {first}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cycle_of_auto_traits_holds() {
+        // struct A(B); struct B(A);
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let [a, b] = [0, 1].map(|n| types.leaf(Kind::Adt, STRUCTS + n));
+        let goals = [a, b].map(|on| holds(types, on, AUTO));
+        always(Small::new(types, vec![vec![b], vec![a]]), &terms, &goals, &[Answer::Yes; 2]);
+    }
+
+    /// rustc rejects a program that needs one of these goals: "overflow evaluating the requirement".
+    #[test]
+    fn a_cycle_through_another_trait_stays_open() {
+        // struct A(B); struct B; impl Auto for B where A: Plain {} impl Plain for A where A: Auto {}
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let [a, b] = [0, 1].map(|n| types.leaf(Kind::Adt, STRUCTS + n));
+        let [auto_a, auto_b] = [a, b].map(|on| holds(types, on, AUTO));
+        let plain_a = holds(types, a, PLAIN);
+        let small = Small::new(types, vec![vec![b], vec![]]);
+        let small = small.with(types, auto_b, &[plain_a], None).with(types, plain_a, &[auto_a], None);
+        always(small, &terms, &[auto_a, auto_b, plain_a], &[Answer::Maybe; 3]);
+    }
+
+    /// There are 11! ways through these cycles, which is more than the limit on the number of goals.
+    #[test]
+    fn a_goal_in_a_cycle_is_answered_once() {
+        // struct S0(S0, S1, ..); struct S1(S0, S1, ..); and so on
+        const COUNT: usize = 12;
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let all: Vec<_> = (0..COUNT as u32).map(|n| types.leaf(Kind::Adt, STRUCTS + n)).collect();
+        let goals: Vec<_> = all.iter().map(|&on| holds(types, on, AUTO)).collect();
+        let world = World::new(Small::new(types, vec![all.clone(); COUNT]), LIMIT, |_, _| None);
+        let mut infer = Infer::new(&world, Interner::new(&terms));
+        infer.next_body(&[]);
+        assert_eq!(infer.prove(goals[0]), Ok(Answer::Yes));
+        assert_eq!(infer.steps as usize, COUNT * COUNT, "one for each field");
+        // The others hold with it.
+        for &goal in &goals {
+            infer.next_body(&[]);
+            assert_eq!((infer.prove(goal), infer.steps), (Ok(Answer::Yes), 0));
+        }
+        always(Small::new(types, vec![all; COUNT]), &terms, &goals, &[Answer::Yes; COUNT]);
+    }
+
+    #[test]
+    fn what_relied_on_a_goal_that_fails_is_forgotten() {
+        // struct A(B, C); struct B(A); struct C; impl Auto for C where C: Plain {}
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let [a, b, c] = [0, 1, 2].map(|n| types.leaf(Kind::Adt, STRUCTS + n));
+        let goals = [a, b, c].map(|on| holds(types, on, AUTO));
+        let plain_c = holds(types, c, PLAIN);
+        let small = Small::new(types, vec![vec![b, c], vec![a], vec![]]);
+        let small = small.with(types, goals[2], &[plain_c], None);
+        always(small, &terms, &goals, &[Answer::No; 3]);
+    }
+
+    /// `B: Auto` holds if `A: Auto` does, but the second way to it leads through a trait whose cycles do not hold.
+    #[test]
+    fn what_is_assumed_counts_only_if_the_cycle_holds_from_there() {
+        // struct A(B, C); struct B(A); struct C; impl Auto for C where C: Plain {} impl Plain for C where B: Auto {}
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let [a, b, c] = [0, 1, 2].map(|n| types.leaf(Kind::Adt, STRUCTS + n));
+        let [auto_a, auto_b, auto_c] = [a, b, c].map(|on| holds(types, on, AUTO));
+        let plain_c = holds(types, c, PLAIN);
+        let small = Small::new(types, vec![vec![b, c], vec![a], vec![]]);
+        let small = small.with(types, auto_c, &[plain_c], None).with(types, plain_c, &[auto_b], None);
+        always(small, &terms, &[auto_a, auto_b, auto_c, plain_c], &[Answer::Maybe; 4]);
+    }
+
+    /// While `A: Auto` is not answered yet, `Out` has a value only because of the cycle. That must not be kept.
+    #[test]
+    fn a_type_from_an_open_cycle_is_not_kept() {
+        // struct A(<A as Plain>::Out, B); struct B; impl Plain for A where A: Auto { type Out = (); }
+        // impl Auto for B where B: Plain {}
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let [a, b] = [0, 1].map(|n| types.leaf(Kind::Adt, STRUCTS + n));
+        let out = types.make(Kind::Alias, OUT.0, &[a]);
+        let [auto_a, auto_b] = [a, b].map(|on| holds(types, on, AUTO));
+        let [plain_a, plain_b] = [a, b].map(|on| holds(types, on, PLAIN));
+        let small = Small::new(types, vec![vec![out, b], vec![]]);
+        let unit = types.common.unit;
+        let small = small.with(types, plain_a, &[auto_a], Some(unit)).with(types, auto_b, &[plain_b], None);
+        let world = World::new(small, LIMIT, |_, _| None);
+        for goal_first in [true, false] {
+            let mut infer = Infer::new(&world, Interner::new(&terms));
+            if goal_first {
+                infer.next_body(&[]);
+                assert_eq!(infer.prove(auto_a), Ok(Answer::No));
+            }
+            infer.next_body(&[]);
+            assert_eq!(infer.project(out), Err(Stop::Mismatch("a goal does not hold")), "{goal_first}");
+        }
+    }
+
+    #[test]
+    fn the_limit_does_not_depend_on_what_is_kept() {
+        // struct S0(S1); struct S1(S2); and so on
+        const COUNT: usize = LIMIT + 50;
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let all: Vec<_> = (0..COUNT as u32).map(|n| types.leaf(Kind::Adt, STRUCTS + n)).collect();
+        let small = Small::new(types, (1..=COUNT).map(|n| all.get(n).copied().into_iter().collect()).collect());
+        let goals: Vec<_> = all.iter().map(|&on| holds(types, on, AUTO)).collect();
+        let world = World::new(small, LIMIT, |_, _| None);
+        for backwards in [false, true] {
+            let mut infer = Infer::new(&world, Interner::new(&terms));
+            for n in 0..COUNT {
+                let n = if backwards { COUNT - 1 - n } else { n };
+                infer.next_body(&[]);
+                let expected = if COUNT - 1 - n <= LIMIT { Answer::Yes } else { Answer::Maybe };
+                assert_eq!(infer.prove(goals[n]), Ok(expected), "S{n}, backwards: {backwards}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_supported_is_not_a_no() {
+        // struct A; struct B; struct C(B); impl Plain for A {} without its `Out`.
+        // impl Auto for B where <A as Plain>::Out: Auto {}
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let [a, b, c] = [0, 1, 2].map(|n| types.leaf(Kind::Adt, STRUCTS + n));
+        let out = types.make(Kind::Alias, OUT.0, &[a]);
+        let [auto_out, auto_b, auto_c] = [out, b, c].map(|on| holds(types, on, AUTO));
+        let plain_a = holds(types, a, PLAIN);
+        let small = Small::new(types, vec![vec![], vec![], vec![b]]);
+        let small = small.with(types, plain_a, &[], None).with(types, auto_b, &[auto_out], None);
+        let world = World::new(small, LIMIT, |_, _| None);
+        let mut infer = Infer::new(&world, Interner::new(&terms));
+        // Twice, because nothing may be kept.
+        for goal in [auto_b, auto_c, auto_b, auto_c] {
+            infer.next_body(&[]);
+            assert_eq!(infer.prove(goal), Err(Stop::Unsupported("an associated type without a value")));
+        }
+    }
+
+    #[test]
+    fn what_one_body_assumes_does_not_hold_in_others() {
+        // struct A; fn one() where A: Plain {} fn other() {}
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let a = types.leaf(Kind::Adt, STRUCTS);
+        let goal = holds(types, a, PLAIN);
+        let world = World::new(Small::new(types, vec![vec![]]), LIMIT, |_, _| None);
+        let assumed: &[Clause] = &[Clause::Trait(goal)];
+        let mut infer = Infer::new(&world, Interner::new(&terms));
+        for (environment, expected) in [(assumed, Answer::Yes), (&assumed[1..], Answer::No), (assumed, Answer::Yes)] {
+            infer.next_body(environment);
+            assert_eq!(infer.prove(goal), Ok(expected));
+        }
     }
 }

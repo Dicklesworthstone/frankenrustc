@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use frc_base::{Flags, Interner, Term};
 
 use crate::facts::{Clause, Fast, Loader, World};
-use crate::solve::Answer;
+use crate::solve::{Answer, Assumed, Kept, verdict};
 use crate::types::{ALIAS, Def, Kind, Types};
 
 /// Why a body was not checked to its end.
@@ -74,13 +74,19 @@ pub(crate) struct Infer<'w, 's, L> {
     /// Types of expressions that never end. They become `!` if nothing else decides.
     pub diverging: Vec<Term>,
     /// Answers for goals without variables, for all bodies and for this body.
-    pub answers: [HashMap<Term, Answer, Fast>; 2],
+    pub answers: [HashMap<Term, Kept<Answer>, Fast>; 2],
     /// The same for normalized associated types.
-    pub projections: [HashMap<Term, Term, Fast>; 2],
-    /// Goals without variables that are being answered, for cycles.
+    pub projections: [HashMap<Term, Kept<Term>, Fast>; 2],
+    /// Whether this body has clauses that mention no parameter.
+    pub is_special: bool,
+    /// Goals and associated types without variables that are being answered, for cycles.
     pub active: Vec<Term>,
     /// The first active goal that an answer since then has relied on.
     pub relied_on: usize,
+    /// How deep goals were nested since then. It is above the limit if something was cut off.
+    pub deepest: usize,
+    /// Goals that hold if active goals hold which are not answered yet.
+    pub assumed: Assumed,
     /// How many goals this body has tried, to stop before it takes forever.
     pub steps: u32,
     /// How many variables got a value.
@@ -107,8 +113,11 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             diverging: Vec::new(),
             answers: Default::default(),
             projections: Default::default(),
+            is_special: false,
             active: Vec::new(),
             relied_on: usize::MAX,
+            deepest: 0,
+            assumed: Assumed::default(),
             steps: 0,
             bound: 0,
             refused: Vec::new(),
@@ -129,8 +138,14 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.diverging.clear();
         self.answers[1].clear();
         self.projections[1].clear();
+        self.is_special = environment.iter().any(|&clause| {
+            let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
+            !self.types.has(about, Flags::PARAM)
+        });
         self.active.clear();
         self.relied_on = usize::MAX;
+        self.deepest = 0;
+        self.assumed.clear();
         self.steps = 0;
         self.choices = 0;
         self.unequal = None;
@@ -368,6 +383,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
                 if !self.is_stalled(&pending) {
                     self.steps += 1;
                     if self.steps > 200_000 {
+                        self.deepest = usize::MAX;
                         return Err(Stop::Unsupported("too many goals"));
                     }
                     if self.marks == 0 {
@@ -403,12 +419,11 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
     }
 
     /// The answer to all goals of a [`Infer::probe`] together.
-    pub fn finish(&mut self) -> Answer {
-        match self.select() {
-            Err(_) => Answer::No,
-            Ok(()) if self.goals.is_empty() => Answer::Yes,
-            Ok(()) => Answer::Maybe,
-        }
+    pub fn finish(&mut self) -> Checks<Answer> {
+        Ok(match verdict(self.select())? {
+            Answer::Yes if !self.goals.is_empty() => Answer::Maybe,
+            answer => answer,
+        })
     }
 
     fn is_stalled(&self, pending: &Pending) -> bool {

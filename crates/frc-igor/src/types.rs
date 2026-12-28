@@ -73,11 +73,19 @@ fn checker<'w, 's, L: Loader>(world: &'w World<L>, terms: &'s Terms, wrong: bool
     checker
 }
 
-/// The text of a file: one line for the crate, the lines of the replay, then up to twenty examples for each reason why
-/// bodies were left out. The first one of a reason has their number. Columns are separated by tabs.
+/// The facts about the items of a crate, none of them loaded yet.
+fn new_world<'tcx, 's>(tcx: TyCtxt<'tcx>, terms: &'s Terms) -> World<Items<'tcx, 's>> {
+    // Like rustc, which tries again with twice the limit and then only warns.
+    let depth = 2 * tcx.recursion_limit().0;
+    World::new(Items::new(tcx, terms), depth, |items, one| known(items.tcx, one).map(|item| items.def(item)))
+}
+
+/// The text of a file: one line for the crate, what [`memory`] says and the lines of the replay if there is one, then up to
+/// twenty examples for each reason why bodies were left out. The first one of a reason has their number. Columns are
+/// separated by tabs.
 pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let terms = Terms::new(None);
-    let mut world = World::new(Items::new(tcx, &terms), |items, one| known(items.tcx, one).map(|item| items.def(item)));
+    let mut world = new_world(tcx, &terms);
     let items = &world.loader;
 
     let mut left_out: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
@@ -155,6 +163,9 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     }
     out.push('\n');
     if let Some(rounds) = rounds() {
+        if let [Some(ours), Some(theirs)] = memory(tcx, &defs) {
+            let _ = writeln!(out, "memory\t{ours}\t{theirs}");
+        }
         // The items have the numbers of all definitions, so the replay needs these and no new ones.
         let items = std::mem::replace(&mut world.loader, Items::new(tcx, &terms));
         let Replayed { lines, changes } = replay(world, &items, &Work { terms: &terms, bodies, expected, rounds });
@@ -190,6 +201,44 @@ fn time_rustc(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> [u64; 2] {
         }
     }
     sums(&shortest)
+}
+
+/// How many kilobytes Cortex and rustc add to this process while they check these bodies and keep the results. Cortex
+/// starts with nothing and also loads its facts and converts the bodies. rustc has loaded what it needs, and starts with
+/// an empty cache of its solver. Only Linux tells.
+///
+/// Memory that was free before does not count, so both numbers can be too small.
+fn memory(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> [Option<u64>; 2] {
+    let ours = peak(|| {
+        let terms = Terms::new(None);
+        let world = new_world(tcx, &terms);
+        let bodies: Vec<_> = bodies.iter().filter_map(|&def| convert(&world.loader, def).ok()).collect();
+        let mut checker = checker(&world, &terms, false);
+        let results = bodies.iter().map(|body| checker.check(&body.body).is_ok().then(|| found(checker.output())));
+        black_box(results.collect::<Vec<_>>());
+    });
+    // What the old cache has must not become free, or the new one would use that memory.
+    let old = tcx.with_global_cache(std::mem::take);
+    let theirs = peak(|| {
+        for &def in bodies {
+            black_box(rustc_hir_typeck::inspect_typeck(tcx, def, |_, _, _| {}));
+        }
+    });
+    tcx.with_global_cache(|cache| *cache = old);
+    [ours, theirs]
+}
+
+/// How many kilobytes the process has at most during the work, more than before.
+fn peak(work: impl FnOnce()) -> Option<u64> {
+    let resident = |field| {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| line.strip_prefix(field))?.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    // From now on the system looks for a new peak.
+    std::fs::write("/proc/self/clear_refs", "5").ok()?;
+    let before = resident("VmRSS:")?;
+    work();
+    Some(resident("VmHWM:")?.saturating_sub(before))
 }
 
 /// Everything that the checker finds in a body.
@@ -496,19 +545,18 @@ impl Comparison<'_, '_, '_> {
                 continue;
             };
             self.one(types, id, "type", ours, ty(theirs));
-            // How rustc calls a closure depends on what it captures.
-            if is_callee[n] && types.kind(ours) == Kind::Closure {
-                continue;
-            }
+            let adjusted = out.adjusted[n].unwrap_or(ours);
+            // How rustc borrows a closure for a call depends on what the closure captures. Cortex does not find that out.
+            let is_called_closure = is_callee[n] && types.kind(adjusted) == Kind::Closure;
             let mut adjustments = self.typeck.adjustments().get(id).map_or(&[][..], |all| all);
-            if is_operand[n]
+            if (is_operand[n] || is_called_closure)
                 && let [before @ .., last] = adjustments
                 && let Adjust::Borrow(AutoBorrow::Ref(_)) = last.kind
             {
                 adjustments = before;
             }
             let theirs = adjustments.last().map_or(theirs, |last| last.target);
-            self.one(types, id, "adjusted type", out.adjusted[n].unwrap_or(ours), ty(theirs));
+            self.one(types, id, "adjusted type", adjusted, ty(theirs));
         }
         for (ours, &id) in out.pats.iter().zip(pats) {
             let (Some(ours), Some(theirs)) = (*ours, self.typeck.node_type_opt(id)) else {

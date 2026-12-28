@@ -73,11 +73,9 @@ impl<L: Loader> Infer<'_, '_, L> {
     /// Whether nothing speaks against a trait goal. It has no effect.
     pub fn may_hold(&mut self, goal: Term) -> Checks<bool> {
         let goal = self.resolve(goal);
-        let answer = self.probe(|this| {
-            Ok(match this.prove(goal)? {
-                Answer::Yes => this.finish(),
-                other => other,
-            })
+        let answer = self.probe(|this| match this.prove(goal)? {
+            Answer::Yes => this.finish(),
+            other => Ok(other),
         })?;
         Ok(answer != Answer::No)
     }
@@ -333,13 +331,13 @@ impl<L: Loader> Infer<'_, '_, L> {
             }
             if is_impl {
                 this.register_clauses(clauses, &args)?;
-                return Ok(this.finish());
+                return this.finish();
             }
             let goal = this.types.make(Kind::Trait, of.0, &args[..count]);
-            Ok(match this.prove(goal)? {
+            match this.prove(goal)? {
                 Answer::Yes => this.finish(),
-                other => other,
-            })
+                other => Ok(other),
+            }
         })?;
         Ok(answer != Answer::No)
     }

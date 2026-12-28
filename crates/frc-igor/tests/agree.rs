@@ -1605,8 +1605,15 @@ fn the_replay_notices_other_types() {
         }
         let (all, same, lines) = types("types", name, igor);
         assert_eq!(same, all, "{lines:#?}");
-        let columns = lines.iter().map(|line| line.split('\t').collect::<Vec<_>>());
-        let (replay, others): (Vec<_>, Vec<_>) = columns.partition(|columns| columns[0] == "replay");
+        let mut columns: Vec<Vec<&str>> = lines.iter().map(|line| line.split('\t').collect()).collect();
+        if cfg!(target_os = "linux") {
+            let memory = columns.remove(0);
+            assert_eq!((memory[0], memory.len()), ("memory", 3), "{lines:#?}");
+            // rustc may find enough free memory for a program this small.
+            let [ours, _] = [1, 2].map(|n| memory[n].parse::<u64>().unwrap());
+            assert!(ours > 0, "{lines:#?}");
+        }
+        let (replay, others): (Vec<_>, Vec<_>) = columns.into_iter().partition(|columns| columns[0] == "replay");
         assert!(replay.iter().all(|columns| columns.len() == 13), "{lines:#?}");
         // It says which body it is and what differs.
         let named = |columns: &Vec<&str>| {

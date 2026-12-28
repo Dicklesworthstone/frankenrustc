@@ -43,7 +43,8 @@ impl Expected {
 #[derive(Default)]
 pub struct Output {
     pub exprs: Vec<Option<Term>>,
-    /// The type after coercions, automatic references and dereferencing, where it differs.
+    /// The type after coercions, automatic references and dereferencing, where it differs. For a closure that is called, the
+    /// last reference is missing: what it is depends on what the closure captures.
     pub adjusted: Vec<Option<Term>>,
     pub pats: Vec<Option<Term>>,
     /// The function with its generic arguments for method calls and for paths such as `Type::name`.
@@ -887,7 +888,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             let kind = self.infer.types.kind(ty);
             match kind {
                 Kind::FnDef | Kind::FnPtr | Kind::Closure => {
-                    if ty != start && kind != Kind::Closure {
+                    if ty != start {
                         self.out.adjusted[callee.index()] = Some(ty);
                     }
                     let is_variadic = match kind {

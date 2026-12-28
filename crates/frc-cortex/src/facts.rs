@@ -264,6 +264,8 @@ impl<T> Facts<T> {
 /// All facts that were asked for until now.
 pub struct World<L> {
     pub loader: L,
+    /// How deeply goals and associated types may be nested. rustc allows `recursion_limit`, or twice that with a warning.
+    pub depth: usize,
     known: Vec<Option<Def>>,
     generics: Facts<Generics>,
     clauses: Facts<Vec<Clause>>,
@@ -281,10 +283,11 @@ pub struct World<L> {
 
 impl<L: Loader> World<L> {
     /// `known` finds the items with rules of their own.
-    pub fn new(loader: L, known: impl Fn(&L, Known) -> Option<Def>) -> Self {
+    pub fn new(loader: L, depth: usize, known: impl Fn(&L, Known) -> Option<Def>) -> Self {
         World {
             known: Known::ALL.iter().map(|&one| known(&loader, one)).collect(),
             loader,
+            depth,
             generics: Facts::new(),
             clauses: Facts::new(),
             signatures: Facts::new(),
@@ -304,6 +307,7 @@ impl<L: Loader> World<L> {
     pub fn with_loader<M: Loader>(self, loader: M) -> World<M> {
         World {
             loader,
+            depth: self.depth,
             known: self.known,
             generics: self.generics,
             clauses: self.clauses,
