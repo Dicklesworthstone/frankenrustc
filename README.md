@@ -57,6 +57,8 @@ These cases will be measured and published with the rest.
 
 The main target may also turn out to be too high. Two other AI models reviewed this design independently, and both doubt it for builds from nothing. One expects 15 to 30 times for a mostly-Rust project against a well-tuned nightly. The other would not promise 50 times for complex projects. Both find 50 times realistic for small edits. Those are estimates too. The first gate exists to settle the question before the compiler is built.
 
+Our own measurements have already lowered what the plan requires. On 28 December 2026 the prototype of the borrow checker turned out 5.7 to 6.6 times cheaper than `rustc`'s, and not 7 times. The plan had said in advance what follows from that: a build from nothing now has to be 45 times faster when optimized (it was 50), 40 times for a dev build (50) and 30 times for `cargo check` (40). The 50 to 100 times above stay the goal. Close to half of the work in a `cargo check` has not been measured yet, so these numbers can fall again.
+
 ## Why it could work
 
 In December 2026 Rysana released [FTLC](https://github.com/rysana-os/ftlc), a C and C++ compiler that drops the traditional pipeline. Daniel Lemire [measured it](https://lemire.me/blog/2026/12/26/a-c-compiler-that-is-40-times-faster-than-gcc/) at about 40 times faster than GCC on one core, with generated code about 8% slower. He also found projects whose tests no longer passed, and wrote that he would not ship software compiled with it today.
@@ -143,6 +145,7 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-reflex/`](./crates/frc-reflex/) | A first code generator for dev builds. It turns Igor's exports into object files for Linux on x86-64 and, so far tested only with small programs, AArch64. With `FRC_IGOR_CODEGEN=1`, Igor uses it inside an ordinary `cargo build`, so far without variables and types in the debug information. Functions that it cannot do go to LLVM |
 | [`crates/frc-scalpel/`](./crates/frc-scalpel/) | The lexer, and a pass that finds the items of a file and steps over their bodies. It does not parse signatures or bodies, expand macros or resolve names |
 | [`crates/frc-cortex/`](./crates/frc-cortex/) | A prototype of the type checker for function bodies, with a trait solver. It works on what Igor writes down, not on source code |
+| [`crates/frc-custody/`](./crates/frc-custody/) | A prototype of the borrow checker. Igor gives it the bodies, and says what types demand from lifetimes |
 | [`crates/frc-spark/`](./crates/frc-spark/) | The compute lane: compile tasks on every core, inside one CPU scope of asupersync |
 | [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, and reads ELF objects and archives. It is not a linker yet |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |

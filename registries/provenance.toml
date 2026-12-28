@@ -206,6 +206,13 @@ paths = ["compiler/rustc_trait_selection/src/traits/outlives_for_liveness.rs", "
 changes = "When a type is well formed, outlives a region, is alive, or fits another type. Read off erased types with numbered regions, without the solver where the declarations are enough."
 
 [[port]]
+file = "crates/frc-igor/src/structure/matching.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_next_trait_solver/src/solve/assembly/mod.rs", "compiler/rustc_next_trait_solver/src/solve/trait_goals.rs"]
+changes = "Which bound or `impl` answers a goal. Only the order of candidates follows rustc. The goal is known to hold, so the first one that fits is taken, and several that fit are left to the solver."
+
+[[port]]
 file = "crates/frc-reflex/src/program.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"

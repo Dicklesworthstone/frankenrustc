@@ -73,6 +73,8 @@ struct Same {
     points: u64,
     loans: u64,
     tiers: Tiers,
+    /// Bodies by the dearest tier that one of their loans needed: none, classes, directions, flow.
+    accepted: [u64; 4],
     /// Nanoseconds: Custody, rustc for the first time, and rustc with everything it asked for in its caches.
     times: [u64; 3],
 }
@@ -110,6 +112,7 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
                 total.tiers.by_class += same.tiers.by_class;
                 total.tiers.by_direction += same.tiers.by_direction;
                 total.tiers.by_flow += same.tiers.by_flow;
+                total.accepted = std::array::from_fn(|n| total.accepted[n] + same.accepted[n]);
                 total.times = std::array::from_fn(|n| total.times[n] + same.times[n]);
                 continue;
             }
@@ -120,7 +123,7 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
         reasons.entry(reason).or_default().push(example);
     }
 
-    let Same { bodies, points, loans, tiers, times } = total;
+    let Same { bodies, points, loans, tiers, accepted, times } = total;
     let facts = &planner.facts;
     let mut out = format!("{crate_name}\t{} functions\t{} compared\t{bodies} bodies", functions[0], functions[1]);
     let _ = write!(out, "\t{points} points\t{loans} loans\t{}", tiers.ignored);
@@ -130,7 +133,11 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
     }
     let _ = write!(out, "\t{} types\t{} constants", facts.types.len(), facts.constants.len());
     let _ = write!(out, "\t{} calls\t{} casts", facts.calls.len(), facts.casts.len());
-    let _ = writeln!(out, "\t{} asked", planner.asked.iter().sum::<u64>());
+    let _ = write!(out, "\t{} asked", planner.asked.iter().sum::<u64>());
+    for (count, tier) in accepted.into_iter().zip(["no tier", "classes", "directions", "flow"]) {
+        let _ = write!(out, "\t{count} bodies by {tier}");
+    }
+    out.push('\n');
     for (why, examples) in reasons {
         for (n, example) in examples.iter().enumerate().take(20) {
             let count = if n == 0 { examples.len() } else { 0 };
@@ -238,6 +245,8 @@ fn function<'tcx>(
         same.tiers.by_class += tiers.by_class;
         same.tiers.by_direction += tiers.by_direction;
         same.tiers.by_flow += tiers.by_flow;
+        let needed = [tiers.by_class, tiers.by_direction, tiers.by_flow].iter().rposition(|&count| count > 0);
+        same.accepted[needed.map_or(0, |tier| tier + 1)] += 1;
     }
     same.times = [u64::MAX, first, u64::MAX];
     for _ in 0..TRIES {

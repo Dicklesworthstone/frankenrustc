@@ -2,6 +2,10 @@
 //!
 //! Type checking has found that every clause holds that is asked about here, if regions do not count. So it is enough to
 //! find the one bound or `impl` that fits. In frc, type checking remembers which one it chose.
+//!
+//! Bounds of the item come first, then those of associated types, then `impl`s. That is the order in
+//! `rustc_next_trait_solver/src/solve/trait_goals.rs` and `rustc_next_trait_solver/src/solve/assembly/mod.rs` at 6f5af70d5
+//! (MIT or Apache-2.0).
 
 use std::ops::ControlFlow;
 use std::rc::Rc;

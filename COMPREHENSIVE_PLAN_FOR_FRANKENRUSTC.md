@@ -125,7 +125,7 @@ There is one outside check. ftlc's own build costs about 52 µs of one core per 
 
 All `[TARGET]`, with the lanes in §23.2 and gates in §26.2.
 
-1. `frc build --release` on a 300-crate workspace with an empty store finishes at least 50× sooner than `cargo build --release` on the same 64-core machine, if the workspace does not wait for a C compiler (§10.10).
+1. `frc build --release` on a 300-crate workspace with an empty store finishes at least 45× sooner than `cargo build --release` on the same 64-core machine, if the workspace does not wait for a C compiler (§10.10).
 2. A one-line edit in the middle of that graph produces a runnable dev executable at least 50× sooner than `cargo`, and in under 100 ms. On a small project, where `cargo` needs about one second, 50× means about 20 ms.
 3. Every program that `rustc` rejects is rejected. Every program that `rustc` accepts builds, at worst at `rustc` speed.
 4. Release output runs within 10% of LLVM `-O3`, geometric mean.
@@ -185,14 +185,29 @@ So the back end does not need a code generator ten times faster than LLVM. It ne
 | One process | Start-up, metadata encoding and decoding, and repeated interning, once per crate | `[HYPOTHESIS]`. K1 reads the share from self-profiles. |
 | No query system on hot paths (DEC-06) | Hashing, locking and dependency recording per query | `[HYPOTHESIS]`, K1 |
 | Verdict only (DEC-14) | Diagnostic data that is built and never printed, blame tracking in borrow checking | `[HYPOTHESIS]`, `CUS.01` |
-| Region constraints without types (§12.10) | Most of the 72 to 77% of borrow checking that collects them. Borrow checking is 23 and 27% of a `check` build in two crates. | `[OBSERVED, busy host]` for the shares, `[HYPOTHESIS]` for the design, K8 (`CUS.08`) |
+| Region constraints without types (§12.10) | Most of the 72 to 77% of borrow checking that collects them. Borrow checking is 23 and 27% of a `check` build in two crates, and 15 to 19% in whole projects. | `[OBSERVED, busy host]`: K8 measured a factor of 5.7 to 6.6 for all of borrow checking. |
 | Fast answers for common trait goals (§11.13) | 96 to 97% of trait goals, but only 18 to 28% of the time in `rustc`'s solver. With the redesign of §11.13 more than half of that time. | `[OBSERVED, busy host]` for the first part, K6. `[MODEL]` for the second. |
 | Compact data, one arena per body | Cache misses and page faults | `[HYPOTHESIS]`, `CTX.10` |
 | Check bodies that differ only in names once (§11.8) | At most 30 to 41% of the tokens after expansion, so a factor of at most 1.4 to 1.7 | `[OBSERVED]` upper bound, K2. `CTX.15` measures how much of it is left. |
 
 **Spike K7** (`CTX.10`) attacks the question directly. It checks real bodies from `regex-automata`, `serde_core` and an async crate with a minimal version of our design, with outlines supplied by Igor, and compares the CPU time with `rustc`'s for the same bodies. If K1, K6 and K7 together cannot make the factor plausible, the cold targets come down at G0, before the front end is written. The edit, second-checkout and test lanes rest on reuse and do not depend on this factor.
 
-**What K7 found, and what it does not cover.** On a busy host Cortex needs 8 to 12 times less CPU time than `rustc`'s type checker for the bodies of ripgrep and asupersync with all their libraries, and gives the same types for all 177,579 bodies without inline assembly `[OBSERVED, busy host]`. So the factor of 7 is met for type checking of bodies, and only there. `rustc` does more in that time: it converts written types, checks that types are well formed, finds what closures capture and runs lints. Nobody has measured how much that is, so the true factor is lower by an unknown amount. Type checking of bodies is 17, 20 and 28% of the CPU time of a `check` build of ripgrep, nushell and asupersync (K1). If it cost nothing, these builds would need 1.2, 1.2 and 1.4 times less. With a factor of 10 there, the rest of the front end must become 6 to 6.5 times cheaper for a factor of 7 in all. K8 measures borrow checking and K9 names. Signatures, item checks and building MIR have no spike yet.
+**What K7 found, and what it does not cover.** On a busy host Cortex needs 8 to 12 times less CPU time than `rustc`'s type checker for the bodies of ripgrep and asupersync with all their libraries, and gives the same types for all 177,579 bodies without inline assembly `[OBSERVED, busy host]`. So the factor of 7 is met for type checking of bodies, and only there. `rustc` does more in that time: it converts written types, checks that types are well formed, finds what closures capture and runs lints. Nobody has measured how much that is, so the true factor is lower by an unknown amount. Type checking of bodies is 17, 20 and 28% of the CPU time of a `check` build of ripgrep, nushell and asupersync (K1). If it cost nothing, these builds would need 1.2, 1.2 and 1.4 times less. With a factor of 10 there, the rest of the front end must become 6 to 6.5 times cheaper for a factor of 7 in all.
+
+**K8 and K9 miss their thresholds, so the cold targets come down.** Custody checks borrows with 5.7 (ripgrep) and 6.6 times (asupersync) less CPU time than `rustc` `[OBSERVED, busy host]`, and K8 asked for 7. Reading names is 20 to 30 times cheaper, and K9 asked for 28 everywhere (§26.3). The table puts what was measured into the model of this section: 35 busy cores for frc and 7 for `cargo`, a factor of 10 for the types of bodies (K7), 5.7 for borrows (K8), 10.8 for the back end of dev builds (K5), and the 12 assumed above for release. The rest of the front end is what nobody has measured. It stands in the table with 5.7, the lowest factor found so far, and with the 7 of the thresholds. Shares are from the self-profiles of K1, split by the names of the activities:
+
+| Build | Types of bodies | Borrows | Rest of the front end | Back end, tools included | Faster by, rest at 5.7 | Rest at 7 |
+|---|---|---|---|---|---|---|
+| ripgrep, check | 21% | 19% | 46% | 14% | 34× | 38× |
+| nushell, check | 22% | 17% | 40% | 21% | 35× | 39× |
+| asupersync, check | 30% | 15% | 40% | 15% | 36× | 39× |
+| ripgrep, dev | 7% | 4% | 21% | 68% | 44× | 47× |
+| nushell, dev | 9% | 7% | 18% | 66% | 44× | 46× |
+| eza, release | 6% | 6% | 14% | 74% | 49× | 51× |
+| just, release | 3% | 3% | 7% | 87% | 54× | 55× |
+| ripgrep, release | 3% | 2% | 5% | 91% | 56× | 57× |
+
+The new targets of §23.2 are the lowest value of each kind of build with the rest at 5.7, rounded down to a multiple of five: 30× for `check`, 40× for dev and 45× for release. They were 40×, 50× and 50×, which stay as the stretch. `[MODEL]` is all that this is. It leaves out the chain, which K1 found too long, the 7 busy cores are an assumption until `BAS.03` has run on a quiet host, and no part of the release back end exists. **Close to half of a `check` build still has no measurement:** signatures, checks of items, building MIR, imports and macros. Spike K10 (`CTX.19`) takes the largest part of it next. If it stays under 5.7, the targets come down again.
 
 ### 0.9 What this section does not claim
 
@@ -1341,7 +1356,7 @@ The pinned nightly uses **Polonius alpha** by default `[OBSERVED]`. It accepts m
 
 ### 12.4 Budget and evidence
 
-At least 85% of corpus bodies accepted by tiers 0 to 2 `[HYPOTHESIS]`, measured on Igor's MIR in G1 before tier 3 is written. 10 µs for a median body.
+Tiers 0 to 2 accept all 160,048 bodies that K8 compared in ripgrep, asupersync and their libraries `[OBSERVED]`. 69% have no loan at all or none that anything could conflict with. Classes are enough for another 20%, and 11% need directions. The plan had assumed 85% for the three tiers together. Coroutines are not among these bodies, and `CUS.01` counts them. The budget is 10 µs for a median body.
 
 Wrong acceptance here is a memory-safety hole in every program built. So this subsystem has the strictest promotion rule in §22.4, including a corpus of rejecting programs made by mutation: take accepted bodies, delete a `clone`, reorder a use and a move, extend a borrow, and require that frc and `rustc` agree.
 
@@ -1413,14 +1428,18 @@ The tiers of §12.5 make the second half of borrow checking cheaper: whether a l
 
 To collect the constraints, `rustc` checks the types of the MIR a second time. It first gives every region in every type of the body a new variable. So each of these types is new and has to be interned, and each goal runs through a query with its own copy of the types.
 
-**The design to test** `[HYPOTHESIS]`:
+**The design,** which K8 has tested:
 
 - **A type in a body is an erased type and a run of slots.** Cortex already knows the erased type. The slots are consecutive small numbers, one for each place in the type where a region stands. No type with a region is ever interned.
 - **A plan says what an operation demands.** What a call, a field access or a constant demands from regions depends on its erased types and on nothing else, because trait selection ignores regions, in `rustc` as well. So it is worked out once per erased type, as a list of pairs of slots. Using it in a body means adding an offset to each number.
 - **Tier 1 needs no list of constraints.** Using a plan merges classes of slots. Only bodies that tier 1 does not accept need the directions, and they come from the same plan.
 - **A closure passes the merges among its captured regions to its parent,** which applies them like a plan.
 
-Spike K8 (`CUS.08`) measures this design and counts the bodies that each tier accepts.
+**What K8 (`CUS.08`) found** `[OBSERVED, busy host]`. The design gives the right answers: in 143,675 functions each loan ends at the points where `rustc`'s ends. It is 5.7 to 6.6 times cheaper than `rustc`, which is less than K8 asked for (§26.3). Three things came out differently than planned:
+
+- **Plans are read off the structure of the types.** The first version asked `rustc`'s solver what each operation demands. The declarations are enough for nearly everything: which bound or `impl` fits, and what it requires. The solver is left for the rare cases, and a comparison of both found no difference. Type checking has already chosen that bound or `impl`. So in frc the trace of the body (§11.12) hands the choice over, and Custody does not look for it again.
+- **Tier 3 runs per loan, and not per body.** Nothing that tier 2 accepts has to be looked at again. In the two projects no loan got that far.
+- **The checker is no longer the largest part.** It takes 30% of the time. The rest is reading signatures and making plans, once per crate. Two crates seldom need the same plan, so sharing plans between crates would save only 4 to 6%.
 
 **Work items**
 
@@ -2252,9 +2271,9 @@ frc is built by the pinned `rustc`, giving compiler A. A builds frc, giving B. B
 
 | Lane | What is timed | Target against default `[TARGET]` |
 |---|---|---|
-| **P1 cold release** | Empty store, `build --release`, corpus L | ≥ 50×, stretch 100× |
-| **P2 cold dev** | Empty store, `build`, corpus L | ≥ 50× |
-| **P3 cold check** | Empty store, `check`, corpus L | ≥ 40× |
+| **P1 cold release** | Empty store, `build --release`, corpus L | ≥ 45×, stretch 50 to 100× |
+| **P2 cold dev** | Empty store, `build`, corpus L | ≥ 40×, stretch 50× |
+| **P3 cold check** | Empty store, `check`, corpus L | ≥ 30×, stretch 40× |
 | **P4 body edit** | One function body changed in a middle crate, dev, runnable output. Reported separately for plain functions and for functions under an attribute macro, where the macro must run again | ≥ 50×, and an absolute bound per corpus: 30 ms on S, 60 ms on M, 100 ms on L. The bounds are provisional until `BAS.03` measures what `cargo` needs. |
 | **P5 signature edit** | A public signature changed in a crate with many dependents | ≥ 30× |
 | **P6 second checkout** | Store filled by another worktree of the same repository | ≥ 100× |
@@ -2265,7 +2284,9 @@ frc is built by the pinned `rustc`, giving compiler A. A builds frc, giving B. B
 
 **Foreign work.** Some builds spend much of their time in a C compiler started by a build script, for example on SQLite. No Rust compiler can remove that from a cold build. So each project's report gives its *foreign floor*: the critical chain with all Rust work set to zero, counting only programs that frc cannot replace. Small build scripts matter too. Many only ask `rustc` what it supports, and on a small project a few such process starts can use up the whole 50× budget. frc must answer these probes itself, and they then no longer count as foreign. P1 to P3 are reported both as total time and with foreign compilers subtracted from both sides, always together. The targets of P1, P2, P3 and P7 apply to projects whose floor is at most 1/100 of `cargo`'s wall time. The geometric mean over **all** projects is always published beside it, and no headline omits the condition.
 
-**Outside estimates.** Two independent reviewers of this design, both different models from the authors, doubt the cold targets `[REPORTED: reviews, 2026-12-26 and 2026-12-27]`. The first estimates, against an idle machine with a tuned nightly, 15 to 30× for a cold release build of a pure-Rust project such as ripgrep, 10 to 25× for a cold dev build, and 1.4 to 12× for projects with much C code or many procedural macros. The second would fund an experiment on 50× for selected Rust-heavy programs but would not promise 50× for complex Cargo projects, and finds cold dev harder than cold release. Both consider 50× realistic for body edits. These are estimates, as is our own model in §0.5. K1 to K9 and the lanes decide, and G0 may lower the targets. K7 met its threshold for type checking of bodies, which is 17 to 28% of a `check` build (§0.8). That is no evidence for P3 as a whole.
+**Outside estimates.** Two independent reviewers of this design, both different models from the authors, doubt the cold targets `[REPORTED: reviews, 2026-12-26 and 2026-12-27]`. The first estimates, against an idle machine with a tuned nightly, 15 to 30× for a cold release build of a pure-Rust project such as ripgrep, 10 to 25× for a cold dev build, and 1.4 to 12× for projects with much C code or many procedural macros. The second would fund an experiment on 50× for selected Rust-heavy programs but would not promise 50× for complex Cargo projects, and finds cold dev harder than cold release. Both consider 50× realistic for body edits. These are estimates, as is our own model in §0.5. The spikes and the lanes decide, and G0 may lower the targets. K7 met its threshold for type checking of bodies, which is 17 to 28% of a `check` build (§0.8). That is no evidence for P3 as a whole.
+
+**The cold targets came down on 2026-12-28.** P1 to P3 were 50×, 50× and 40×. K8 said in advance that a factor below 7 lowers them, and it found 5.7 to 6.6. §0.8 has the sum behind the new numbers. The chain (R-01) keeps the budget of a 50× build, because that budget does not depend on K8.
 
 **The standard-library image.** `rustc` ships `std` prebuilt, and so does frc (DEC-16). Ours also holds machine code for common generic instances, which `rustc`'s does not. That goes further than `rustc`, so P1 and P2 are also published with those instances disabled. Lanes that use prebuilt images of other crates are separate and labelled.
 
@@ -2404,7 +2425,7 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 
 **G0, Numbers.** The plan's assumptions are tested before the compiler is built.
 1. Baselines exist for all lanes on both machines under §23.1.
-2. The nine spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
+2. The ten spikes of §26.3 have results, and each affected bet is confirmed, changed or dropped.
 3. `scripts/check.py` runs, and the registries have readers.
 
 **G1, Complete.** Every program builds.
@@ -2439,8 +2460,9 @@ A gate is passed when all its criteria are, with evidence on the committed tree.
 | **K5 emission** | Emit machine code for 10,000 real MIR bodies through a minimal Reflex | ≥ 8× LLVM `-O0` per core (R-03) | Cranelift as an interim generator while Reflex is redesigned. **Met on x86-64 at 10.8×, see below.** AArch64 is still to come. |
 | **K6 trait goals** | Replay about 10,000 real trait goals through the solver snapshot and through our fast table. What share does the table answer, and what does the rest cost? | Together within the inference budget of §23.3 | Redesign the tables around the solver before `CTX.02` starts. **Missed, see below.** |
 | **K7 front-end cost** | Check real bodies from `regex-automata`, `serde_core` and one async crate with a minimal version of our design, with outlines supplied by Igor. How much CPU time does it need next to `rustc` for the same bodies, and what does the missing part probably cost? | ≥ 7× less CPU time than `rustc`, the factor §0.8 needs, on bodies where both reach the same types | Lower the cold targets P1 to P3 at G0. The edit and reuse lanes stay. **Met for type checking of bodies, on a busy host: 8 to 12×, see §0.8.** |
-| **K8 borrow checking** | 72 to 77% of `rustc`'s borrow checking collects region constraints. How cheap does that become with slots and plans (§12.10)? Which share of bodies does tier 1 accept, and which tier 2? | ≥ 7× less CPU time than `rustc`'s `mir_borrowck` for the same bodies, with the cost of new plans included. No loan that `rustc` keeps alive at a point may be missing there | Take `rustc`'s cost for this part into the budget, and lower the cold targets P1 to P3 at G0 |
+| **K8 borrow checking** | 72 to 77% of `rustc`'s borrow checking collects region constraints. How cheap does that become with slots and plans (§12.10)? Which share of bodies does tier 1 accept, and which tier 2? | ≥ 7× less CPU time than `rustc`'s `mir_borrowck` for the same bodies, with the cost of new plans included. No loan that `rustc` keeps alive at a point may be missing there | Take `rustc`'s cost for this part into the budget, and lower the cold targets P1 to P3 at G0. **Missed at 5.7 to 6.6×, see below.** |
 | **K9 names** | What does it cost to read a crate's files as far as its items, with every body skipped in one step? Scalpel's lexer and item skeletons run on each file that `rustc` loads, in Igor, next to `rustc`'s own lexer and parser in the same process | ≥ 28× less CPU time than `rustc`'s `parse_crate` and `expand_crate` for the same crates, in the first round and in the fastest, on every project of K1, and only if tokens and items equal `rustc`'s on every file that `rustc` accepts. That is a quarter of what a factor of 7 leaves. The rest is for macro calls at module level and for imports | Names have to be closed by module from the start (§5.3, §9.10). **Missed, see below.** |
+| **K10 items and bodies** (`CTX.19`) | What do the parts cost that no spike has measured? First, from written types to signatures, and the checks of items: well-formedness, `impl` items against their trait, overlap. Second, from a type-checked body to MIR, with patterns checked. Cortex's tables and solver do both for real crates, with names resolved by Igor | ≥ 5.7× less CPU time than the queries of `rustc` that do the same, for both parts together, and only for items and bodies where the results are equal. That is what the targets of §23.2 assume for this part (§0.8) | The targets P1 to P3 come down again, with the measured factor in the table of §0.8 |
 
 K1 and K2 need only `rustc` and its exports, so they start first.
 
@@ -2562,6 +2584,29 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 
 *What it does not show.* Expansion of macros at module level and imports are in `rustc`'s time and not in ours. 15 to 19% of the files call macros where items stand, and these calls are 2 to 5% of the bytes. `rustc`'s time includes the bodies that it parses and expands, and Scalpel has to pay for them later, when somebody asks for them.
 
+**K8 misses its threshold, and the cold targets come down because of it** `[OBSERVED, busy host]`. Custody (`crates/frc-custody`) and `rustc`'s `mir_borrowck` check the same bodies in one process, Igor's phase `borrows`. `rustc` goes first and finds empty caches. Then both are repeated, and the fastest time counts:
+
+| | ripgrep and libraries | asupersync and libraries |
+|---|---|---|
+| Crates / functions / bodies compared | 40 / 16,780 / 17,797 | 131 / 126,895 / 142,251 |
+| Functions left out | 25 | 2,854 |
+| Loans, all with the same ends as in `rustc` | 27,369 | 335,202 |
+| Bodies without a conflict to look for / accepted by classes / by directions / by flow | 12,724 / 3,506 / 1,567 / 0 | 97,912 / 28,385 / 15,954 / 0 |
+| `rustc`, empty caches, per body | 168.6 µs | 279.3 µs |
+| Custody: checking / signatures / plans and other facts about types, per body | 8.7 / 7.2 / 13.3 µs | 12.4 / 9.6 / 20.5 µs |
+| **`rustc` / Custody, empty caches** | **5.8×** | **6.6×** |
+| Full caches on both sides, so checking alone | 8.7× | 9.7× |
+
+*Verdict: missed.* The threshold was 7. Four more runs on ripgrep gave 5.7 to 5.8, and one on asupersync under three times the load gave 6.6. So the load changes the times and hardly the factor. The model of §0.5 allows 25 µs per body for borrow checking, and Custody needs 29 and 42.
+
+*The answers are right.* Neither checker accepts what the other rejects. For each loan the points where it ends are the same. In the 913 files of `tests/ui/borrowck` and `tests/ui/nll` that were compared, both accept 2,121 functions and reject 1,235, for conflicts, moves, regions and mutability. Another 223 were left out, most of them with hidden types. Every fact that is read off the types was also asked from `rustc`'s solver, with no difference. For 5 calls only the solver had no answer. A plan without its last pair is the planted fault, and both comparisons report it.
+
+*What was left out,* on both sides: 2,339 coroutines, 215 functions with a hidden type of their own signature, 108 inline constants, 94 constants that `rustc` had already used up, 75 functions with inline assembly, and 48 others. So nothing here is about `async` bodies.
+
+*What the factor leaves out.* Custody gets its bodies from `rustc`'s MIR. That conversion takes 31 to 47 µs per body and is not counted, because frc's own bodies will have this form from the start (K10 measures that). Facts that have nothing to do with regions, such as what a projection stands for, are not counted either: type checking already knows them. They would cost 5.9 µs per body, and with them the factors are 4.8 and 5.8. `rustc` also prepares messages and the lint for unused `mut` in its time.
+
+*What follows.* P1 to P3 come down to 45×, 40× and 30× (§23.2), by the sum in §0.8. Most of the time is now in signatures and plans. Type checking has signatures in the same form and has already chosen the `impl` behind each plan, so `CTX.15` hands both over (§12.10). How much that saves is for `CUS.01` to measure, and until then it changes no target.
+
 ### 26.4 Tasks
 
 **How gates use tasks.** A gate waits for every task in its column of the table, whether or not another task names it as a dependency. A task can be cut only by a recorded decision that also changes the plan. The front end (`CTX.01`) does not start before the spikes that could cancel or reshape it. The bridge, the back end and the store are useful in any outcome and do not wait.
@@ -2618,6 +2663,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | SCL.06 | Built-in macros, derives and `format_args!` | SCL.04 | G2 | L |
 | SCL.07 | Path resolution inside bodies | SCL.04 | G2 | M |
 | SCL.08 | Attributes, `cfg`, editions and attribute-macro ordering | SCL.04 | G2 | M |
+| SCL.09 | Spike K9: read real files as far as their items | IGR.01 | G0 | M |
 | MAR.01 | Macro host process and `proc_macro` server | SPK.03 | G2 | L |
 | MAR.02 | Sandbox and purity observation | MAR.01 | G2 | M |
 | MAR.03 | Expansion reuse | MAR.02, MRG.03 | G2 | M |
@@ -2625,7 +2671,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | MAR.05 | Compile macros with Reflex, reachable part first | MAR.01, RFX.03, CLI.10 | G2 | M |
 | MAR.06 | Answer `$RUSTC` probes from build scripts | MAR.04, CLI.02 | G2 | M |
 | MAR.07 | Run C compilers beside the build instead of in front of it | MAR.04, SUT.03 | G3 | L |
-| CTX.01 | Type tables and rustc's `Interner` interface | MEM.02, IGR.02, CTX.11, CTX.10, BAS.03, CUS.08 | G2 | L |
+| CTX.01 | Type tables and rustc's `Interner` interface | MEM.02, IGR.02, CTX.11, CTX.10, BAS.03, CUS.08, CTX.19 | G2 | L |
 | CTX.02 | Port of the shared trait solver | CTX.01, CTX.11, GOV.04 | G2 | L |
 | CTX.03 | Impl index, fast answers, shared answer cache | CTX.02, MRG.03, SPK.02 | G2 | L |
 | CTX.04 | Signatures, generics, variances, inferred bounds | CTX.01, SCL.04, INQ.03 | G2 | L |
@@ -2642,6 +2688,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | CTX.15 | The body task: from tokens to verdict, trace and generic body | CTX.06, CTX.07, CUS.02, CUS.05, CUS.06, CUS.07, SNW.02, MRG.03, SCL.05, SCL.06, SCL.08, CTX.05, CTX.18 | G2 | L |
 | CTX.17 | Privacy, stability and item-level passes | CTX.04 | G2 | M |
 | CTX.18 | Layout and argument conventions | CTX.01, CEV.02 | G2 | M |
+| CTX.19 | Spike K10: signatures, item checks and building bodies | IGR.01, CTX.10 | G0 | L |
 | CEV.01 | Sinew interpreter | SNW.01 | G1 | L |
 | CEV.02 | Constants, statics and promotion with rustc's rules | CEV.01, CTX.01, SNW.02 | G2 | L |
 | CUS.01 | Acceptance tiers 0 to 2, measured on Igor's MIR | IGR.03, CUS.08 | G1 | M |
@@ -2651,7 +2698,7 @@ Even LLVM's fastest run against Reflex's slowest gives 6.5×, and the medians di
 | CUS.05 | Moves, initialization, mutability | CUS.01 | G2 | M |
 | CUS.06 | Universal regions, type tests, closure requirements | CUS.02, CTX.02 | G2 | L |
 | CUS.07 | Unsafety checker and rules for const bodies | CTX.06 | G2 | S |
-| CUS.08 | Spike K8: borrow-check real bodies with slots and plans | IGR.01, MEM.02 | G0 | L |
+| CUS.08 | Spike K8: borrow-check real bodies with slots and plans | IGR.01 | G0 | L |
 | SNW.01 | IR definition, builder, verifier, text form | MEM.01 | G1 | M |
 | SNW.02 | Lowering from checked bodies, drop elaboration | SNW.01, CTX.06, CTX.07, CEV.01 | G2 | L |
 | SNW.03 | Parallel instance discovery | SNW.01, SPK.02 | G1 | M |
