@@ -1,6 +1,7 @@
 //! rustc accepts all of this, and every loan has to end where rustc's does. See `../borrows.rs`.
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
@@ -118,6 +119,16 @@ pub fn higher(f: for<'x> fn(&'x u8) -> &'x u8, x: &u8) -> u8 {
 pub fn written<'a>(x: &'a u8) -> &'a u8 {
     let y: &'a u8 = x;
     std::convert::identity::<&'a u8>(y)
+}
+
+/// `Cell::new` stands here for some `Cell<_>`, and it is another one each time. Only the first has to live for ever.
+pub fn written_twice() -> (&'static u8, u8) {
+    let long = Cell::new(&1);
+    let mut byte = 2;
+    let short = Cell::new(&byte);
+    short.get();
+    byte += 1;
+    (long.get(), byte)
 }
 
 pub union Either {

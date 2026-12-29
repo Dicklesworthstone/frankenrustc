@@ -131,6 +131,8 @@ pub struct Graph {
     pub locals: Vec<Variable>,
     /// See [`Built::named`].
     pub named: Vec<Local>,
+    /// See [`Built::written`].
+    written: Vec<u32>,
     /// The ascriptions that belong to declarations of variables. In [`Body::ascriptions`], they come first.
     pub declared: Vec<Ascription>,
     /// The ones that belong to an [`Action::Ascribe`], which has the number that they have here.
@@ -146,12 +148,17 @@ pub struct Graph {
 pub struct Built {
     pub body: Body,
     /// What the borrow checker does not need to know about each action: the operator, the fault or the reason, plus one. For
-    /// a switch, where its values begin. For a drop, whether its last successor is for a coroutine that is dropped.
+    /// a switch, where its values begin.
     pub notes: Vec<u32>,
     /// The values for all successors of the switches but the last one.
     pub values: Vec<u128>,
     /// The variables that the program can name, except for arguments.
     pub named: Vec<Local>,
+    /// The types that the program wrote, by their numbers in the [`super::tree::Tree`]. The body refers to them by their
+    /// places in this list, and so do the promoted constants. The same type stands here again for each place where it is
+    /// written, because the regions that it leaves open are others each time. What a type demands counts even if no action
+    /// refers to it: the program never gets there, or it is the type of a `_`.
+    pub written: Vec<u32>,
     /// What [`Operand::Promoted`] stands for, see [`super::promote`].
     pub promoted: Vec<Built>,
 }
@@ -165,8 +172,16 @@ impl Graph {
         self.operands.clear();
         self.locals.clear();
         self.named.clear();
+        self.written.clear();
         self.declared.clear();
         self.ascriptions.clear();
+    }
+
+    /// Enters a type that the program wrote at one place, and says what the body calls it.
+    #[inline]
+    pub fn write(&mut self, ty: u32) -> u32 {
+        self.written.push(ty);
+        self.written.len() as u32 - 1
     }
 
     #[inline]
@@ -350,9 +365,10 @@ impl Graph {
             kept += 1;
         }
 
-        let Built { body, notes, values, named, promoted } = out;
+        let Built { body, notes, values, named, written, promoted } = out;
         promoted.clear();
         std::mem::swap(named, &mut self.named);
+        std::mem::swap(written, &mut self.written);
         body.blocks.clear();
         body.successors.clear();
         body.actions.clear();
@@ -407,7 +423,7 @@ impl Graph {
                     (Action::Call { callee, arguments, destination, returns: target != NONE }, 0)
                 }
                 Exit::Drop { place, is_replaced, dropped, .. } => {
-                    (Action::Drop { place, is_replaced }, u32::from(dropped != NONE))
+                    (Action::Drop { place, is_replaced, has_way_out: dropped != NONE }, 0)
                 }
                 Exit::Yield { value, given, .. } => (Action::Yield { value, given }, 0),
                 Exit::Dropped => (Action::Dropped, 0),

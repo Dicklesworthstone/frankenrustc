@@ -504,6 +504,17 @@ pub fn shared(pair: Rc<Pair>, mut other: Rc<Vec<u8>>) -> String {
     pair.describe() + &pair.one
 }
 
+/// A written type counts wherever it stands: for nothing, where nobody gets, and once more for each place.
+pub fn written_types(n: usize) -> usize {
+    let _: Vec<&str>;
+    let (a, _): (Option<&u8>, Option<&str>) = (None, None::<&str>);
+    if n == 0 {
+        return size_of::<&str>();
+        size_of::<&u8>();
+    }
+    size_of::<&str>() + size_of::<&str>() + a.is_some() as usize
+}
+
 pub union Bits {
     pub int: u32,
     pub float: f32,

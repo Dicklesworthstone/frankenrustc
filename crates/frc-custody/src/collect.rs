@@ -733,7 +733,7 @@ impl Collector<'_> {
                 self.operand(frame, point, operand)?;
             }
             Action::Return => self.uses(frame, point, 0, UseKind::Use),
-            Action::Drop { place, is_replaced } => {
+            Action::Drop { place, is_replaced, .. } => {
                 let kind = if place.len == 0 { UseKind::Drop } else { UseKind::Use };
                 self.uses(frame, point, place.local.0, kind);
                 self.event(frame, point, place, if is_replaced { What::Replace } else { What::Drop });

@@ -43,26 +43,34 @@ fn compare(program: &str, run: &str, with: &[(&str, &str)]) -> Compared {
     }
 }
 
+/// Custody checks rustc's bodies, and those that it builds itself.
+const SOURCES: [(&str, &[(&str, &str)]); 2] = [("theirs", &[]), ("ours", &[OWN_BODIES])];
+const OWN_BODIES: (&str, &str) = ("FRC_IGOR_OWN_BODIES", "1");
+
 #[test]
 fn loans_end_where_those_of_rustc_do() {
-    let result = compare("accept", "accept", &[]);
-    assert!(result.accepted_by_rustc);
-    assert!(result.others.is_empty(), "{:#?}", result.others);
-    assert_eq!(result.compared, result.functions);
-    assert!(result.compared >= 18, "only {} functions", result.compared);
-    // Only an associated type with a region of its own that need not be alive is still a question, and where a clause is
-    // about a type without parameters.
-    let is_known = |line: &String| line.contains("::Lender::Item") || line.contains("Near<");
-    assert!(result.asked.iter().all(is_known), "{:#?}", result.asked);
+    for (source, with) in SOURCES {
+        let result = compare("accept", &format!("accept-{source}"), with);
+        assert!(result.accepted_by_rustc);
+        assert!(result.others.is_empty(), "{source}: {:#?}", result.others);
+        assert_eq!(result.compared, result.functions);
+        assert!(result.compared >= 18, "only {} functions", result.compared);
+        // Only an associated type with a region of its own that need not be alive is still a question, and where a clause
+        // is about a type without parameters.
+        let is_known = |line: &String| line.contains("::Lender::Item") || line.contains("Near<");
+        assert!(result.asked.iter().all(is_known), "{source}: {:#?}", result.asked);
+    }
 }
 
 #[test]
 fn loans_of_coroutines_end_where_those_of_rustc_do() {
-    let result = compare("coroutines", "coroutines", &[]);
-    assert!(result.accepted_by_rustc);
-    assert!(result.others.is_empty(), "{:#?}", result.others);
-    assert_eq!(result.compared, result.functions);
-    assert!(result.compared >= 12, "only {} functions", result.compared);
+    for (source, with) in SOURCES {
+        let result = compare("coroutines", &format!("coroutines-{source}"), with);
+        assert!(result.accepted_by_rustc);
+        assert!(result.others.is_empty(), "{source}: {:#?}", result.others);
+        assert_eq!(result.compared, result.functions);
+        assert!(result.compared >= 12, "only {} functions", result.compared);
+    }
 }
 
 /// Every fact that is read off the structure of types is also asked from rustc's solver, and has to be the same.
@@ -79,18 +87,29 @@ fn the_solver_says_what_the_structure_says() {
 #[test]
 fn what_rustc_rejects_is_rejected() {
     for program in ["reject", "coroutines_rejected"] {
-        let result = compare(program, program, &[]);
-        assert!(!result.accepted_by_rustc);
-        let (rejected, others): (Vec<_>, Vec<_>) =
-            result.others.iter().partition(|line| line.contains("rejected by both"));
-        assert!(others.is_empty(), "{others:#?}");
-        assert_eq!(rejected.len() + result.compared, result.functions);
-        // Everything else is there only for others to use.
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/borrows/{program}.rs"));
-        let source = std::fs::read_to_string(file).unwrap();
-        let faults = source.lines().filter(|line| line.starts_with("pub fn ")).count();
-        assert_eq!(rejected.len(), faults, "{rejected:#?}");
+        for (source, with) in SOURCES {
+            let result = compare(program, &format!("{program}-{source}"), with);
+            assert!(!result.accepted_by_rustc);
+            let (rejected, others): (Vec<_>, Vec<_>) =
+                result.others.iter().partition(|line| line.contains("rejected by both"));
+            assert!(others.is_empty(), "{source}: {others:#?}");
+            assert_eq!(rejected.len() + result.compared, result.functions);
+            // Everything else is there only for others to use.
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/borrows/{program}.rs"));
+            let text = std::fs::read_to_string(file).unwrap();
+            let faults = text.lines().filter(|line| line.starts_with("pub fn ")).count();
+            assert_eq!(rejected.len(), faults, "{source}: {rejected:#?}");
+        }
     }
+}
+
+/// If the builder makes a copy out of a move, the borrow checker misses that something is used after it has moved.
+#[test]
+fn a_spoiled_body_is_noticed() {
+    let result = compare("reject", "spoiled", &[OWN_BODIES, ("FRC_IGOR_WRONG_BODIES", "move")]);
+    assert!(result.others.iter().any(|line| line.contains("only rustc rejects it")), "{:#?}", result.others);
+    let result = compare("accept", "spoiled-accept", &[OWN_BODIES, ("FRC_IGOR_WRONG_BODIES", "move")]);
+    assert!(result.others.iter().any(|line| line.contains("different: another body")), "{:#?}", result.others);
 }
 
 /// If the plan of every call lacks one demand, some loans end elsewhere, and the solver says something else.

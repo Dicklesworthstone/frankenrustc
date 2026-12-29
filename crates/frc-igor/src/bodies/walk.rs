@@ -18,9 +18,18 @@ pub struct Difference {
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-struct Walk<'a> {
+/// The types that the program wrote in a body. Its promoted constants refer to them as well.
+struct Written<'a> {
+    /// See [`Built::written`].
+    lists: [&'a [u32]; 2],
+    /// What each of them is called on the other side.
+    names: [Vec<Option<u32>>; 2],
+}
+
+struct Walk<'a, 'w> {
     ours: &'a Built,
     theirs: &'a Built,
+    written: &'w mut Written<'a>,
     /// What each variable is called on the other side.
     locals: [Vec<Option<u32>>; 2],
     blocks: [Vec<Option<u32>>; 2],
@@ -38,12 +47,45 @@ pub enum Unused {
     DoNotCount,
 }
 
-/// The table gives the numbers of both bodies their names in messages.
-pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built, unused: Unused) -> std::result::Result<(), Difference> {
+/// Says which blocks belong together. Their actions do so one by one. The table gives the numbers of both bodies their names
+/// in messages.
+pub fn compare(
+    table: &Table<'_>,
+    ours: &Built,
+    theirs: &Built,
+    unused: Unused,
+) -> std::result::Result<Vec<(u32, u32)>, Difference> {
+    let lists = [&ours.written[..], &theirs.written[..]];
+    let mut written = Written { lists, names: lists.map(|list| vec![None; list.len()]) };
+    let order = compare_inside(table, ours, theirs, &mut written, unused)?;
+    // The others belong to nothing in the body, but they count as well.
+    let rest = [0, 1].map(|side: usize| {
+        let all = lists[side].iter().zip(&written.names[side]);
+        let mut rest: Vec<_> = all.filter(|(_, name)| name.is_none()).map(|(&ty, _)| ty).collect();
+        rest.sort_unstable();
+        rest
+    });
+    if rest[0] != rest[1] {
+        let show = |&ty: &u32| format!("{:?}", table.written_of(ty));
+        let sides = rest.map(|rest| rest.iter().map(show).collect::<Vec<_>>().join("; "));
+        return Err(Difference { what: "the types that are written for nothing", at: None, sides });
+    }
+    Ok(order)
+}
+
+fn compare_inside<'a>(
+    table: &Table<'_>,
+    ours: &'a Built,
+    theirs: &'a Built,
+    written: &mut Written<'a>,
+    unused: Unused,
+) -> std::result::Result<Vec<(u32, u32)>, Difference> {
     let sizes = |of: fn(&Built) -> usize| [vec![None; of(ours)], vec![None; of(theirs)]];
+    let lists = written.lists;
     let mut walk = Walk {
         ours,
         theirs,
+        written,
         locals: sizes(|built| built.body.locals.len()),
         blocks: sizes(|built| built.body.blocks.len()),
         order: Vec::new(),
@@ -64,21 +106,22 @@ pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built, unused: Unused) 
     while let Some(&(our, their)) = walk.order.get(next) {
         next += 1;
         if let Err((what, n)) = walk.actions(our as usize, their as usize) {
-            let sides = [show(table, ours, our as usize, n), show(table, theirs, their as usize, n)];
+            let ours = show(table, lists[0], ours, our as usize, n);
+            let sides = [ours, show(table, lists[1], theirs, their as usize, n)];
             return Err(Difference { what, at: Some((their as usize, n)), sides });
         }
     }
     if let Err(what) = walk.declared() {
-        let all = |built: &Built| {
+        let all = |built: &Built, written: &[u32]| {
             let declared = &built.body.ascriptions[..built.body.declared as usize];
             let show = |of: &Ascription| {
                 let steps = built.body.path(of.place).len();
                 let name = variable(table, built, of.place.local.0);
-                format!("{name} with {steps} steps is {:?}", table.written_of(of.written))
+                format!("{name} with {steps} steps is {:?}", table.written_of(written[of.written as usize]))
             };
             declared.iter().map(show).collect::<Vec<_>>().join("; ")
         };
-        return Err(whole(what, [all(ours), all(theirs)]));
+        return Err(whole(what, [all(ours, lists[0]), all(theirs, lists[1])]));
     }
     let counts = [ours, theirs].map(|built| built.promoted.len());
     if counts[0] != counts[1] || walk.promoted.len() != counts[0] {
@@ -86,13 +129,14 @@ pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built, unused: Unused) 
     }
     for &(our, their) in &walk.promoted {
         let (our, their) = (&ours.promoted[our as usize], &theirs.promoted[their as usize]);
-        compare(table, our, their, Unused::Count).map_err(|difference| Difference { at: None, ..difference })?;
+        compare_inside(table, our, their, walk.written, Unused::Count)
+            .map_err(|difference| Difference { at: None, ..difference })?;
     }
     if one.blocks.len() != other.blocks.len() {
         return Err(whole("the number of blocks", [one, other].map(|body| body.blocks.len().to_string())));
     }
     if unused == Unused::DoNotCount {
-        return Ok(());
+        return Ok(walk.order);
     }
     // Nothing tells which of the unused variables belong together, so all of them are compared at once.
     let unused = [ours, theirs].map(|built| {
@@ -107,7 +151,7 @@ pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built, unused: Unused) 
         let sides = unused.map(|all| all.iter().map(show).collect::<Vec<_>>().join("; "));
         return Err(whole("the variables that nothing uses", sides));
     }
-    Ok(())
+    Ok(walk.order)
 }
 
 fn variable(table: &Table<'_>, built: &Built, n: u32) -> String {
@@ -116,7 +160,8 @@ fn variable(table: &Table<'_>, built: &Built, n: u32) -> String {
 }
 
 /// The actions of a block up to the one with this number, and the variables in that one.
-fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
+fn show(table: &Table<'_>, written: &[u32], built: &Built, block: usize, n: usize) -> String {
+    let written_of = |n: u32| table.written_of(written[n as usize]);
     let body = &built.body;
     let points = body.blocks[block].points.clone();
     let first = (points.start as usize + n).saturating_sub(4).max(points.start as usize);
@@ -135,7 +180,7 @@ fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
         Operand::Copy(place) => format!("copy {}", path(place)),
         Operand::Move(place) => format!("move {}", path(place)),
         Operand::Constant(constant, written) => {
-            let written = written.map(|written| format!(" written {:?}", table.written_of(written)));
+            let written = written.map(|n| format!(" written {:?}", written_of(n)));
             format!("{:?}{}", table.constant_of(constant), written.unwrap_or_default())
         }
         Operand::Promoted(n) => format!("promoted {n}"),
@@ -155,7 +200,7 @@ fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
                     Value::Compute(all) => format!("operator {note}({})", operands(all)),
                     Value::Discriminant(place) => format!("discriminant {}", path(place)),
                     Value::Aggregate { variant, field, operands: all, written } => {
-                        let written = written.map(|written| table.written_of(written));
+                        let written = written.map(written_of);
                         format!("variant {variant} {field:?} {written:?} {{{}}}", operands(all))
                     }
                     Value::Closure { body, operands: all } => format!("closure {body} {{{}}}", operands(all)),
@@ -170,7 +215,7 @@ fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
             Action::Ascribe(number) => {
                 let of = body.ascriptions[number as usize];
                 let steps = body.path(Place { first: of.first, len: of.len, ..of.place });
-                format!("ascribe {} {:?} {:?} {steps:?}", path(of.place), of.variance, table.written_of(of.written))
+                format!("ascribe {} {:?} {:?} {steps:?}", path(of.place), of.variance, written_of(of.written))
             }
             Action::Consume(on) => format!("consume {}", operand(&on)),
             Action::Nothing => format!("exit {note}"),
@@ -180,7 +225,9 @@ fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
             }
             Action::Return => "return".into(),
             Action::Resume => "resume".into(),
-            Action::Drop { place, is_replaced } => format!("drop {} {is_replaced}", path(place)),
+            Action::Drop { place, is_replaced, has_way_out } => {
+                format!("drop {} {is_replaced} {has_way_out}", path(place))
+            }
             Action::Call { callee, arguments, destination, returns } => {
                 let (callee, arguments) = (operand(&callee), operands(arguments));
                 format!("{} = call {callee}({arguments}) returns {returns}", path(destination))
@@ -217,7 +264,21 @@ fn same<T: PartialEq>(one: T, other: T, what: &'static str) -> Result<()> {
     if one == other { Ok(()) } else { Err(what) }
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
+    fn written(&mut self, our: u32, their: u32) -> Result<()> {
+        let Written { lists, names } = &mut *self.written;
+        // rustc finds out what a written type leaves open for each entry, so it matters whether two places share one.
+        pair(names, our, their).ok_or("which places share a written type")?;
+        same(lists[0][our as usize], lists[1][their as usize], "a written type")
+    }
+
+    fn may_be_written(&mut self, our: Option<u32>, their: Option<u32>) -> Result<()> {
+        match (our, their) {
+            (Some(our), Some(their)) => self.written(our, their),
+            _ => same(our, their, "whether a type is written"),
+        }
+    }
+
     fn local(&mut self, our: Local, their: Local) -> Result<()> {
         let is_new = pair(&mut self.locals, our.0, their.0).ok_or("another variable")?;
         if is_new {
@@ -264,7 +325,7 @@ impl Walk<'_> {
             }
             (Operand::Constant(our, one), Operand::Constant(their, other)) => {
                 same(our, their, "a constant")?;
-                same(one, other, "the type that is written for a constant")
+                self.may_be_written(one, other)
             }
             (Operand::Promoted(our), Operand::Promoted(their)) => {
                 self.promoted.push((our, their));
@@ -309,7 +370,7 @@ impl Walk<'_> {
             ) => {
                 same(our, their, "the variant of a value")?;
                 same(one, other, "the field of a union")?;
-                same(here, there, "the type that is written for a value")?;
+                self.may_be_written(here, there)?;
                 self.operands(ours, theirs)
             }
             (Value::Closure { body: our, operands: ours }, Value::Closure { body: their, operands: theirs }) => {
@@ -325,7 +386,7 @@ impl Walk<'_> {
         let (one, other) = (&self.ours.body, &self.theirs.body);
         let (our, their) = (one.ascriptions[our as usize], other.ascriptions[their as usize]);
         self.place(our.place, their.place)?;
-        same(our.written, their.written, "a written type")?;
+        self.written(our.written, their.written)?;
         same(our.variance, their.variance, "how a written type is compared")?;
         let steps = |place: Place, first, len| Place { local: place.local, first, len };
         let (ours, theirs) = (steps(our.place, our.first, our.len), steps(their.place, their.first, their.len));
@@ -360,8 +421,12 @@ impl Walk<'_> {
                 self.operand(our, their)?;
                 self.place(to, at)?;
             }
-            (Action::Drop { place: our, is_replaced: one }, Action::Drop { place: their, is_replaced: other }) => {
+            (
+                Action::Drop { place: our, is_replaced: one, has_way_out },
+                Action::Drop { place: their, is_replaced: other, has_way_out: is_there_one },
+            ) => {
                 same(one, other, "whether something new follows a drop")?;
+                same(has_way_out, is_there_one, "whether a coroutine can be dropped during a drop")?;
                 self.place(our, their)?;
             }
             (

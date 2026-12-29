@@ -373,7 +373,7 @@ impl Loans {
                 if has_to_end {
                     return Some(terminator);
                 }
-                for &next in body.successors(block as usize) {
+                for &next in body.flows_to(block as usize) {
                     let seen = &mut self.seen[2 * next as usize + usize::from(is_active)];
                     if std::mem::replace(seen, self.round) != self.round {
                         self.stack.push((next, is_active));

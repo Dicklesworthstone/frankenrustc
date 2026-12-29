@@ -8,7 +8,7 @@
 //! `rustc_mir_build/src/builder/expr/as_temp.rs`, `rustc_mir_build/src/builder/expr/stmt.rs` and
 //! `rustc_mir_build/src/builder/expr/category.rs`.
 
-use crate::body::{Action, Borrow, Local, Operand, Place, Pointer, Step, Ty, Value, Variance};
+use crate::body::{Action, Borrow, Constant, Local, Operand, Place, Pointer, Step, Ty, Value, Variance};
 
 use super::graph::{At, Exit, Fault, NONE, Reason};
 use super::regions::Scope;
@@ -235,7 +235,7 @@ impl<T: Types> Builder<'_, T> {
             }
             Kind::Call(callee, arguments) => {
                 let callee = match callee {
-                    Callee::Named(constant, written) => Operand::Constant(constant, written),
+                    Callee::Named(constant, written) => self.constant(constant, written),
                     Callee::Value(callee) => {
                         let scope = self.scopes.top();
                         self.operand(at, scope, Node::of(callee), Needs::Maybe)
@@ -390,6 +390,7 @@ impl<T: Types> Builder<'_, T> {
         let field = is_union.then(|| self.pending_fields[first].0);
         self.pending_fields.truncate(first);
         let operands = (first_operand, self.graph.operands.len() as u32 - first_operand);
+        let written = written.map(|ty| self.graph.write(ty));
         self.graph.assign(*at, to.0, Value::Aggregate { variant, field, operands, written });
     }
 
@@ -478,7 +479,7 @@ impl<T: Types> Builder<'_, T> {
         if let Some((constant, written)) = constant
             && (needs == Needs::Nothing || !self.types.needs_drop(self.tree.type_at(node)))
         {
-            return Operand::Constant(constant, written);
+            return self.constant(constant, written);
         }
         Operand::Move(whole(self.temp(at, ends, node, true)))
     }
@@ -586,7 +587,13 @@ impl<T: Types> Builder<'_, T> {
         ty
     }
 
+    /// A constant for which the program may have written types, as in `size_of::<&str>`.
+    fn constant(&mut self, constant: Constant, written: Option<u32>) -> Operand {
+        Operand::Constant(constant, written.map(|ty| self.graph.write(ty)))
+    }
+
     pub(super) fn ascribe(&mut self, at: At, place: Place, written: u32, variance: Variance) {
+        let written = self.graph.write(written);
         let number = self.graph.ascriptions.len() as u32;
         self.graph.ascriptions.push(crate::body::Ascription { place, variance, written, first: 0, len: 0 });
         self.graph.push(at, Action::Ascribe(number));
@@ -695,7 +702,7 @@ impl<T: Types> Builder<'_, T> {
                 self.aggregate(first)
             }
             View::Address(constant) => Value::Use(Operand::Constant(constant, None)),
-            View::Is(Kind::Constant(constant, written)) => Value::Use(Operand::Constant(constant, written)),
+            View::Is(Kind::Constant(constant, written)) => Value::Use(self.constant(constant, written)),
             View::Is(Kind::Cast(Casting::Plain(kind), on, _)) => {
                 Value::Cast(kind, self.operand(at, ends, Node::of(on), Needs::Nothing), ty)
             }

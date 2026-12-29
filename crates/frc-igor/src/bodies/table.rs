@@ -19,10 +19,11 @@ use frc_custody::patterns::{Rest, Shape, Values};
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxIndexMap, FxIndexSet};
+use rustc_hir::Safety;
 use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::{DefId, LocalDefId, LocalModId};
 use rustc_middle::mir::interpret::Scalar;
-use rustc_middle::mir::{self, CastKind, ConstValue};
+use rustc_middle::mir::{self, CastKind, CoercionSource, ConstValue};
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::inhabitedness::InhabitedPredicate;
 use rustc_middle::ty::util::IntTypeExt;
@@ -236,6 +237,23 @@ pub fn cast(kind: CastKind) -> u8 {
         CastKind::Transmute => 16,
         _ => 17,
     }
+}
+
+/// The kind that has a number, as far as the borrow checker asks for it. All those that demand nothing from regions become
+/// the same one.
+pub fn kind(number: u8) -> CastKind {
+    let safety = |first| if number == first { Safety::Safe } else { Safety::Unsafe };
+    let coercion = match number {
+        6 => return CastKind::PtrToPtr,
+        8 | 9 => PointerCoercion::ReifyFnPointer(safety(8)),
+        10 | 11 => PointerCoercion::ClosureFnPointer(safety(10)),
+        12 => PointerCoercion::UnsafeFnPointer,
+        13 => PointerCoercion::MutToConstPointer,
+        14 => PointerCoercion::ArrayToPointer,
+        15 => PointerCoercion::Unsize,
+        _ => return CastKind::IntToInt,
+    };
+    CastKind::PointerCoercion(coercion, CoercionSource::Implicit)
 }
 
 /// The same for a coercion of a pointer.

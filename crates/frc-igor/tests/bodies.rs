@@ -123,7 +123,7 @@ fn bodies_are_those_of_rustc() {
     ];
     assert_eq!(others, expected);
     // All bodies in the program: a new one has to be counted here.
-    assert_eq!((run.bodies, run.same, run.again), (88, 79, 76));
+    assert_eq!((run.bodies, run.same, run.again), (89, 80, 77));
     // Cortex says what types are like. rustc is only asked in the function that returns an `impl Trait`.
     let by_rustc: Vec<_> = run.by_rustc.iter().map(|why| &why[..]).collect();
     assert_eq!(by_rustc, ["an `impl Trait` in a body that knows what it is"]);
@@ -160,7 +160,7 @@ fn a_body_without_its_clauses_is_noticed() {
     let run = run("rules", "clauses", &[("FRC_IGOR_WRONG_BODIES", "clauses")]);
     let different = run.others.iter().filter(|(_, why, _)| why.starts_with("different: "));
     let messages: Vec<_> = different.map(|(count, why, example)| format!("{count} {why}: {example}")).collect();
-    assert_eq!((run.different(), run.same), (5, 74), "{messages:#?}");
+    assert_eq!((run.different(), run.same), (5, 75), "{messages:#?}");
 }
 
 /// The borrow checker rejects many of these. Their bodies are the same all the same.
@@ -189,7 +189,7 @@ fn unusual_bodies_are_those_of_rustc_with_both_solvers() {
         assert!(run.by_rustc.contains("a clause about types without parameters"), "{options:?}: {:?}", run.by_rustc);
     }
     let run = run_with("rules", "rules-old", &[], &old);
-    assert_eq!((run.different(), run.same), (0, 79), "{:#?}", run.others);
+    assert_eq!((run.different(), run.same), (0, 80), "{:#?}", run.others);
 }
 
 /// Constants that a body borrows get a body of their own. The program needs that for many of them to be valid at all.
@@ -260,7 +260,7 @@ fn patterns_that_take_too_long_are_those_of_rustc() {
 #[test]
 fn the_order_does_not_matter() {
     let run = run("rules", "custody-first", &[("FRC_IGOR_BUILT_FIRST", "1")]);
-    assert_eq!((run.different(), run.same), (0, 79), "{:#?}", run.others);
+    assert_eq!((run.different(), run.same), (0, 80), "{:#?}", run.others);
 }
 
 /// One wrong thing in a body is enough: a missing drop, two ways out in the wrong order, a copy where rustc moves, and a
@@ -287,6 +287,18 @@ fn a_wrong_body_is_noticed() {
             });
         }
     });
+}
+
+/// Each place where a type is written has an entry of its own. rustc finds out for each entry what the type leaves open, so
+/// it is not the same if two places share one.
+#[test]
+fn a_shared_entry_for_two_written_types_is_noticed() {
+    let run = run("rules", "written", &[("FRC_IGOR_WRONG_BODIES", "written")]);
+    // As many functions give a variable a type.
+    assert_eq!(run.different(), 4, "{:#?}", run.others);
+    for (_, why, example) in run.others.iter().filter(|(_, why, _)| why.starts_with("different: ")) {
+        assert_eq!(why, "different: which places share a written type", "{example}");
+    }
 }
 
 /// Custody does not see the last arm of each `match`, or no guards. A value is left over then, or an arm behind a guard

@@ -25,7 +25,7 @@
 
 mod convert;
 mod patterns;
-mod table;
+pub mod table;
 mod theirs;
 mod walk;
 
@@ -184,8 +184,15 @@ enum Outcome {
     Different(String, String),
 }
 
+/// Why there is no body for the borrow checker.
+pub enum Missing {
+    LeftOut(String),
+    /// A bug in Custody.
+    Bug(String),
+}
+
 /// Custody, with memory that every body uses.
-struct Custody<'tcx> {
+pub struct Custody<'tcx> {
     table: Table<'tcx>,
     patterns: Patterns,
     rules: Rules,
@@ -217,6 +224,8 @@ enum Wrong {
     Move,
     /// The last variable is `mut` if it was not, or the other way round.
     Mut,
+    /// Places where the same type is written share an entry in [`Built::written`].
+    Written,
     /// Custody does not see the last arm of each `match` as it checks patterns.
     Arm,
     /// Custody does not see guards as it checks patterns.
@@ -234,6 +243,7 @@ fn wrong(tcx: TyCtxt<'_>) -> Option<Wrong> {
         ("edge", Wrong::Edge),
         ("move", Wrong::Move),
         ("mut", Wrong::Mut),
+        ("written", Wrong::Written),
         ("arm", Wrong::Arm),
         ("guard", Wrong::Guard),
         ("clauses", Wrong::Clauses),
@@ -398,6 +408,63 @@ impl<'tcx> Custody<'tcx> {
         (result.map(|()| flaws), time, self.table.take_asked())
     }
 
+    /// For [`Custody::finished`], where nothing is on a clock.
+    pub fn for_borrows(tcx: TyCtxt<'tcx>) -> Self {
+        watch_panics();
+        Custody::new(tcx, Facts::new(tcx), wrong(tcx))
+    }
+
+    /// Knows what the numbers in the bodies stand for.
+    pub fn table(&self) -> &Table<'tcx> {
+        &self.table
+    }
+
+    /// Builds a body and moves constants out of it. This has to happen before rustc builds the same body.
+    pub fn finished(&mut self, tcx: TyCtxt<'tcx>, def: LocalDefId) -> Result<Built, Missing> {
+        let left_out = |why: &str| Err(Missing::LeftOut(why.to_owned()));
+        if let Some(why) = why_not(tcx, def) {
+            return left_out(why);
+        }
+        if tcx.is_intrinsic_that_must_be_overridden(def) {
+            return left_out("an intrinsic without a body that means anything");
+        }
+        let Ok((thir, value)) = tcx.thir_body(def) else { return left_out("a body with errors in it") };
+        if thir.is_stolen() {
+            return left_out("rustc has already consumed the body");
+        }
+        self.receive(tcx, def, (&thir.borrow(), value)).map_err(Missing::LeftOut)?;
+        self.work(def).and_then(|done| done.result).map_err(Missing::Bug)?;
+        if let Some(wrong) = self.wrong {
+            spoil(&mut self.built, wrong);
+        }
+        self.promote(tcx, def).0.map_err(Missing::Bug)?;
+        Ok(std::mem::take(&mut self.built))
+    }
+
+    /// Where each action of a body that [`Custody::finished`] has made is in rustc's. An error says how they differ.
+    pub fn places(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        def: LocalDefId,
+        ours: &Built,
+    ) -> Result<Vec<mir::Location>, (String, String)> {
+        let (mir, promoted) = tcx.mir_promoted(def);
+        let (mir, promoted) = (mir.borrow(), promoted.borrow());
+        let mut theirs = Built::default();
+        let known = theirs::read_promoted(tcx, (&mir, &promoted), &mut self.table, &mut theirs);
+        let known = known.map_err(|why| (why, tcx.def_path_str(def)))?;
+        let pairs = walk::compare(&self.table, ours, &theirs, Unused::DoNotCount);
+        let pairs = pairs.map_err(|difference| (difference.what.to_owned(), show(tcx, def, &mir, difference)))?;
+        let mut places = vec![mir::Location::START; ours.body.actions.len()];
+        for (our, their) in pairs {
+            let points = |built: &Built, block: u32| built.body.blocks[block as usize].points.clone();
+            for (our, their) in points(ours, our).zip(points(&theirs, their)) {
+                places[our as usize] = known[their as usize];
+            }
+        }
+        Ok(places)
+    }
+
     /// What is wrong with the patterns.
     fn check(&mut self) -> Vec<Finding> {
         let mut spoiled = None;
@@ -416,6 +483,17 @@ impl<'tcx> Custody<'tcx> {
     }
 }
 
+/// Why rustc cannot be asked for a body.
+fn why_not(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<&'static str> {
+    if is_in_a_type(tcx, def) {
+        return Some("a constant inside of a type");
+    }
+    if matches!(tcx.def_kind(def), DefKind::Const | DefKind::AssocConst) && tcx.const_of_item(def).is_some() {
+        return Some("a constant that rustc keeps as a part of the type system");
+    }
+    tcx.typeck(def).tainted_by_errors.map(|_| "a body with errors in it")
+}
+
 fn body<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
@@ -425,14 +503,8 @@ fn body<'tcx>(
     findings: &mut String,
 ) -> Outcome {
     let left_out = |why: &str| Outcome::LeftOut(why.to_owned());
-    if is_in_a_type(tcx, def) {
-        return left_out("a constant inside of a type");
-    }
-    if matches!(tcx.def_kind(def), DefKind::Const | DefKind::AssocConst) && tcx.const_of_item(def).is_some() {
-        return left_out("a constant that rustc keeps as a part of the type system");
-    }
-    if tcx.typeck(def).tainted_by_errors.is_some() {
-        return left_out("a body with errors in it");
+    if let Some(why) = why_not(tcx, def) {
+        return left_out(why);
     }
     let is_timed = !has_begun(def);
     let (thir, lower, aside) = cpu_of_rustc(|| tcx.thir_body(def));
@@ -658,6 +730,13 @@ fn spoil(built: &mut Built, wrong: Wrong) {
         Wrong::Mut => {
             let variable = body.locals.last_mut().expect("there is one for the result");
             variable.is_mutable = !variable.is_mutable;
+        }
+        Wrong::Written => {
+            let written = &built.written;
+            for ascription in &mut body.ascriptions {
+                let ty = written[ascription.written as usize];
+                ascription.written = written.iter().position(|&other| other == ty).expect("it is in there") as u32;
+            }
         }
         // These have been wrong before the body was built.
         Wrong::Arm | Wrong::Guard | Wrong::Clauses => {}

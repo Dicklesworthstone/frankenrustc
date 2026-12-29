@@ -8,6 +8,11 @@
 //! types and to find out what a signature implies has columns of its own, by kind of [`Work`], because rustc does that
 //! work in the same time. A second file ending in `.facts` lists all facts, so that those that several crates need can be
 //! counted once.
+//!
+//! The bodies are rustc's, or with `FRC_IGOR_OWN_BODIES` those that Custody builds itself from rustc's THIR. Then rustc's
+//! are only read to say where the loans of both sides are. No column has the time that building them takes.
+
+mod ours;
 
 use std::fmt::Write;
 use std::hint::black_box;
@@ -17,6 +22,7 @@ use frc_custody::body::{
     self, Action, Ascription, Block, Body, Borrow, Capture, Coroutine, Operand, Outlives, Part, Place, Point, STATIC,
     SUBTYPE, Slot, SlotKind, Step, Value, Variable, Variance, Written,
 };
+use frc_custody::build::graph::Built;
 use frc_custody::{Accepted, Checker, Fault, Needs, Tiers};
 use rustc_borrowck::consumers::{
     BodyWithBorrowckFacts, ConsumerOptions, calculate_borrows_out_of_scope_at_location, get_bodies_with_borrowck_facts,
@@ -38,6 +44,9 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::type_op::TypeOp;
 
+use crate::bodies::table::Table;
+use crate::bodies::table::constants::constants_in_order;
+use crate::bodies::{Custody, Missing};
 use crate::clock::{self, Class, Spent};
 use crate::plans::{DEFINES_HIDDEN, Demands, Named, Planner, Result, Root, Work, regions, says_same};
 use crate::structure::{CoroutineParts, Spelled, Web, coroutine_parts, count};
@@ -100,15 +109,31 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
     let mut reasons: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
     let mut total = Same::default();
     let mut functions = [0_u64; 2];
-    for def in tcx.hir_body_owners().filter(|&def| !tcx.is_typeck_child(def.to_def_id())) {
-        // rustc lowers and computes a constant inside of a type together with the type, before it checks any body. Of a
-        // trivial constant it keeps only the value.
-        if tcx.def_kind(def) == DefKind::AnonConst || tcx.is_trivial_const(def) {
+    // rustc lowers and computes a constant inside of a type together with the type, before it checks any body.
+    let is_function = |def: LocalDefId| {
+        let is_child = tcx.is_typeck_child(def.to_def_id());
+        !is_child && tcx.def_kind(def) != DefKind::AnonConst
+    };
+    let mut builder = std::env::var_os("FRC_IGOR_OWN_BODIES").is_some().then(|| Builder::new(tcx));
+    if let Some(builder) = &mut builder {
+        // Functions ask what the values of constants have in them. And rustc consumes the body of a constant to compute it.
+        for def in constants_in_order(tcx).into_iter().filter(|&def| is_function(def)) {
+            let bodies = builder.build(tcx, def);
+            builder.constants.insert(def, bodies);
+        }
+    }
+    for def in tcx.hir_body_owners().filter(|&def| is_function(def)) {
+        let ours = builder.as_mut().map(|builder| {
+            let bodies = builder.constants.remove(&def).unwrap_or_else(|| builder.build(tcx, def));
+            (&mut builder.custody, bodies)
+        });
+        // Of a trivial constant, rustc keeps only the value. It has to lower the body to find that out.
+        if tcx.is_trivial_const(def) {
             continue;
         }
         functions[0] += 1;
         let name = tcx.def_path_str(def);
-        let (reason, example) = match function(tcx, def, &mut planner, &mut checker, provider) {
+        let (reason, example) = match function(tcx, def, &mut planner, &mut checker, provider, ours) {
             Outcome::Same(same) => {
                 functions[1] += 1;
                 total.bodies += same.bodies;
@@ -168,15 +193,78 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
     [out, made]
 }
 
+/// The bodies of a function that Custody has built, or why there are none.
+type OwnBodies = std::result::Result<Vec<Built>, Missing>;
+
+/// Builds bodies with Custody, so that they can be checked in place of rustc's.
+struct Builder<'tcx> {
+    custody: Custody<'tcx>,
+    constants: FxHashMap<LocalDefId, OwnBodies>,
+}
+
+impl<'tcx> Builder<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>) -> Self {
+        Builder { custody: Custody::for_borrows(tcx), constants: FxHashMap::default() }
+    }
+
+    fn build(&mut self, tcx: TyCtxt<'tcx>, def: LocalDefId) -> OwnBodies {
+        with_everything_inside(tcx, def).into_iter().map(|def| self.custody.finished(tcx, def)).collect()
+    }
+}
+
+/// The bodies that rustc checks together. Those inside come first.
+fn with_everything_inside(tcx: TyCtxt<'_>, def: LocalDefId) -> Vec<LocalDefId> {
+    tcx.nested_bodies_within(def).iter().chain([def]).collect()
+}
+
+/// Where the points of a body are in rustc's.
+struct Places {
+    locations: Vec<mir::Location>,
+    /// The same the other way round, in rustc's order.
+    points: Vec<(mir::Location, Point)>,
+}
+
+impl Places {
+    fn new(locations: Vec<mir::Location>) -> Self {
+        let mut points: Vec<_> = locations.iter().copied().zip(0..).collect();
+        points.sort_unstable();
+        Places { locations, points }
+    }
+
+    /// For a body that was converted from rustc's one by one.
+    fn same(body: &Body) -> Self {
+        let blocks = body.blocks.iter().enumerate();
+        let locations = blocks.flat_map(|(block, Block { points, .. })| {
+            let block = mir::BasicBlock::from_usize(block);
+            (0..points.len()).map(move |statement_index| mir::Location { block, statement_index })
+        });
+        Places::new(locations.collect())
+    }
+
+    /// Custody has no point for a statement that does nothing. A loan that ends there ends at the next point.
+    fn point(&self, body: &mir::Body<'_>, mut at: mir::Location) -> Point {
+        loop {
+            let next = self.points.partition_point(|&(location, _)| location < at);
+            match self.points.get(next) {
+                Some(&(location, point)) if location.block == at.block => return point,
+                _ => {
+                    let mut behind = body.basic_blocks[at.block].terminator.successors();
+                    at = behind.next().expect("only a block that leads somewhere is left out").start_location();
+                }
+            }
+        }
+    }
+}
+
 fn function<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
     planner: &mut Planner<'tcx>,
     checker: &mut Checker,
     provider: Provider,
+    ours: Option<(&mut Custody<'tcx>, OwnBodies)>,
 ) -> Outcome {
-    // Those inside come first.
-    let defs: Vec<_> = tcx.nested_bodies_within(def).iter().chain([def]).collect();
+    let defs = with_everything_inside(tcx, def);
     if defs.iter().any(|&def| tcx.mir_promoted(def).0.is_stolen()) {
         return Outcome::LeftOut("rustc has consumed the body to compute a constant".into());
     }
@@ -191,6 +279,12 @@ fn function<'tcx>(
     if !tcx.opaque_types_defined_by(def).is_empty() {
         return Outcome::LeftOut(DEFINES_HIDDEN.into());
     }
+    let mut ours = match ours {
+        Some((custody, Ok(bodies))) => Some((custody, bodies)),
+        Some((_, Err(Missing::LeftOut(why)))) => return Outcome::LeftOut(format!("not built: {why}")),
+        Some((_, Err(Missing::Bug(why)))) => return Outcome::Different(why, String::new()),
+        None => None,
+    };
 
     let rustc = || {
         let start = Instant::now();
@@ -201,8 +295,9 @@ fn function<'tcx>(
     let is_second = std::env::var_os("FRC_IGOR_BORROWS_FIRST").is_some();
     let before = (!is_second).then(rustc);
     let mut root = Root::new(tcx, def, planner);
-    let act = |root: &mut Root<'_, '_>| {
-        let bodies = convert(root, &defs)?;
+    let built = ours.as_ref().map(|(custody, bodies)| (custody.table(), &bodies[..]));
+    let act = |root: &mut Root<'_, 'tcx>| {
+        let bodies = convert(root, &defs, built)?;
         Ok::<_, String>((check(root, checker, &bodies)?, bodies))
     };
     let (checked, _) = root.spend(Work::Bodies, act);
@@ -211,17 +306,32 @@ fn function<'tcx>(
         Ok(checked) => checked,
         Err(why) => return Outcome::LeftOut(why),
     };
+    if !is_right {
+        return match accepted {
+            Ok(_) => Outcome::Different("only rustc rejects it".into(), String::new()),
+            Err((_, fault)) => Outcome::Rejected(kind(fault).into()),
+        };
+    }
+    let places = match &mut ours {
+        None => Ok(bodies.iter().map(Places::same).collect()),
+        Some((custody, built)) => {
+            let places = |(&def, built)| custody.places(tcx, def, built).map(Places::new);
+            defs.iter().zip(&*built).map(places).collect::<std::result::Result<Vec<_>, _>>()
+        }
+    };
+    let places = match places {
+        Ok(places) => places,
+        Err((what, example)) => return Outcome::Different(format!("another body: {what}"), example),
+    };
     let place = |n: usize, point: Point| {
         let (body, _) = tcx.mir_promoted(defs[n]);
         let body = body.borrow();
-        let span = body.source_info(location(&bodies[n], point)).span;
+        let span = body.source_info(places[n].locations[point as usize]).span;
         tcx.sess.source_map().span_to_diagnostic_string(span)
     };
-    let accepted = match (accepted, is_right) {
-        (Ok(accepted), true) => accepted,
-        (Ok(_), false) => return Outcome::Different("only rustc rejects it".into(), String::new()),
-        (Err((_, fault)), false) => return Outcome::Rejected(kind(fault).into()),
-        (Err((n, fault)), true) => {
+    let accepted = match accepted {
+        Ok(accepted) => accepted,
+        Err((n, fault)) => {
             let at = match fault {
                 Fault::Impossible(at) | Fault::Moved(at) | Fault::NotMovable(at) | Fault::NotMutable(at) => {
                     place(n, at)
@@ -239,16 +349,20 @@ fn function<'tcx>(
     for (n, body) in bodies.iter().enumerate() {
         let ours = checker.scopes(&planner.facts, &needs, body).expect("it was accepted before");
         let ours: FxHashMap<Point, Vec<Point>> = ours.into_iter().collect();
-        for (loan, theirs) in scopes(body, &facts[&defs[n]]) {
+        for (loan, theirs) in scopes(&places[n], &facts[&defs[n]]) {
             same.loans += 1;
             let Some(ours) = ours.get(&loan) else {
                 return Outcome::Different("a loan that Custody does not know".into(), place(n, loan));
             };
             if *ours != theirs {
-                let show = |points: &[Point]| {
-                    points.iter().take(3).map(|&point| place(n, point)).collect::<Vec<_>>().join(", ")
+                let only = |these: &[Point], others: &[Point]| {
+                    let points = these.iter().filter(|point| !others.contains(point)).take(3);
+                    let show =
+                        |&point: &Point| format!("{} {:?}", place(n, point), places[n].locations[point as usize]);
+                    points.map(show).collect::<Vec<_>>().join(", ")
                 };
-                let what = format!("{}: [{}] and not [{}]", place(n, loan), show(ours), show(&theirs));
+                let (ours, theirs) = (only(ours, &theirs), only(&theirs, ours));
+                let what = format!("{}: only ours [{ours}], only rustc's [{theirs}]", place(n, loan));
                 return Outcome::Different("another end of a loan".into(), format!("{what} {:?}", (n, loan)));
             }
         }
@@ -324,36 +438,41 @@ fn check(root: &mut Root<'_, '_>, checker: &mut Checker, bodies: &[Body]) -> Res
     Ok((Ok(accepted), needs))
 }
 
-fn location(body: &Body, point: Point) -> mir::Location {
-    let block = body.blocks.partition_point(|block| block.points.end <= point);
-    let statement_index = (point - body.blocks[block].points.start) as usize;
-    mir::Location { block: mir::BasicBlock::from_usize(block), statement_index }
-}
-
-fn point(body: &Body, location: mir::Location) -> Point {
-    body.blocks[location.block.as_usize()].points.start + location.statement_index as u32
-}
-
 /// Where rustc's loans end because of their regions, by the point where they begin.
-fn scopes(body: &Body, facts: &BodyWithBorrowckFacts<'_>) -> Vec<(Point, Vec<Point>)> {
+fn scopes(places: &Places, facts: &BodyWithBorrowckFacts<'_>) -> Vec<(Point, Vec<Point>)> {
     let mut ends: FxHashMap<_, Vec<Point>> = FxHashMap::default();
     let borrows = &facts.borrow_set;
     let all = calculate_borrows_out_of_scope_at_location(&facts.body, &facts.region_inference_context, borrows);
     for (at, borrows) in &all {
         for &borrow in borrows {
-            ends.entry(borrow).or_default().push(point(body, *at));
+            ends.entry(borrow).or_default().push(places.point(&facts.body, *at));
         }
     }
     let mut scopes = Vec::new();
     for (borrow, data) in borrows.iter_enumerated() {
         let mut ends = ends.remove(&borrow).unwrap_or_default();
         ends.sort_unstable();
-        scopes.push((point(body, data.reserve_location()), ends));
+        ends.dedup();
+        scopes.push((places.point(&facts.body, data.reserve_location()), ends));
     }
     scopes
 }
 
-fn convert<'tcx>(root: &mut Root<'_, 'tcx>, defs: &[LocalDefId]) -> Result<Vec<Body>> {
+/// What a body itself says about its signature.
+struct Frame<'tcx> {
+    /// The types of the result and the arguments.
+    types: Vec<Ty<'tcx>>,
+    /// What it hands out as a coroutine, if it says that.
+    yields: Option<Ty<'tcx>>,
+}
+
+/// Brings all bodies of a function into the form that Custody checks. They are those of rustc, or those that Custody has
+/// built itself.
+fn convert<'tcx>(
+    root: &mut Root<'_, 'tcx>,
+    defs: &[LocalDefId],
+    ours: Option<(&Table<'tcx>, &[Built])>,
+) -> Result<Vec<Body>> {
     let numbers: FxHashMap<_, _> = (0..).zip(defs).map(|(n, &def)| (def, n)).collect();
     let mut bodies = Vec::new();
     let tcx = root.tcx;
@@ -362,32 +481,33 @@ fn convert<'tcx>(root: &mut Root<'_, 'tcx>, defs: &[LocalDefId]) -> Result<Vec<B
     if defs.len() > 1 && root.known.iter().any(|bound| bound.no_bound_vars().is_none()) {
         return Err("a closure below a type that has to outlive the region of a `for`".into());
     }
-    for &def in defs {
-        let (body, promoted) = root.tcx.mir_promoted(def);
-        let (body, promoted) = (&*body.borrow(), &*promoted.borrow());
+    for (n, &def) in defs.iter().enumerate() {
+        let ours = ours.map(|(table, bodies)| (table, &bodies[n]));
+        let frame = match ours {
+            Some((table, built)) => Frame { types: ours::types(table, &built.body), yields: None },
+            None => {
+                let body = tcx.mir_promoted(def).0.borrow();
+                let types = body.local_decls.iter().take(1 + body.arg_count).map(|local| local.ty).collect();
+                Frame { types, yields: body.yield_ty() }
+            }
+        };
         let Signature { body: mut out, universals, bounds } = root
             .spend(Work::Signatures, |root| {
-                let read = |root: &mut Root<'_, 'tcx>| signature_from_structure(root, def, body);
+                let read = |root: &mut Root<'_, 'tcx>| signature_from_structure(root, def, &frame);
                 root.derive(
                     "signature",
                     &def,
                     read,
-                    |root| signature_by_solver(root, def, body),
+                    |root| signature_by_solver(root, def, &frame),
                     |_, one, other| one.says_same(other, tcx),
                 )
             })
             .0?;
         root.universals = universals;
-        let mut converter = Converter { root, numbers: &numbers, annotations: &body.user_type_annotations };
-        converter.body(body, &mut out)?;
-        out.promoted = promoted
-            .iter()
-            .map(|body| {
-                let mut out = Body::default();
-                converter.body(body, &mut out)?;
-                Ok(out)
-            })
-            .collect::<Result<_>>()?;
+        match ours {
+            Some((table, built)) => ours::convert(root, table, &numbers, def, built, &mut out)?,
+            None => convert_theirs(root, &numbers, def, &mut out)?,
+        }
         let is_known = |known, region| {
             let is_same = known == Slot::universal(region);
             is_same || known == STATIC || outlives(&out.universals, known, Slot::universal(region))
@@ -402,6 +522,69 @@ fn convert<'tcx>(root: &mut Root<'_, 'tcx>, defs: &[LocalDefId]) -> Result<Vec<B
         bodies.push(out);
     }
     Ok(bodies)
+}
+
+/// Fills in everything but the signature from rustc's body.
+fn convert_theirs<'tcx>(
+    root: &mut Root<'_, 'tcx>,
+    numbers: &FxHashMap<LocalDefId, u32>,
+    def: LocalDefId,
+    out: &mut Body,
+) -> Result<()> {
+    let (body, promoted) = root.tcx.mir_promoted(def);
+    let (body, promoted) = (&*body.borrow(), &*promoted.borrow());
+    let mut converter = Converter { root, numbers, annotations: &body.user_type_annotations };
+    converter.body(body, out)?;
+    for body in promoted {
+        let mut one = Body::default();
+        converter.body(body, &mut one)?;
+        out.promoted.push(one);
+    }
+    out.captures = captures(root.tcx, def);
+    Ok(())
+}
+
+/// What a closure or a coroutine has captured.
+fn captures(tcx: TyCtxt<'_>, def: LocalDefId) -> Vec<Capture> {
+    if !tcx.is_closure_like(def.to_def_id()) {
+        return Vec::new();
+    }
+    let capture = |captured: &&ty::CapturedPlace<'_>| Capture {
+        is_mutable: captured.mutability.is_mut(),
+        by_reference: captured.is_by_ref(),
+    };
+    tcx.closure_captures(def).iter().map(capture).collect()
+}
+
+/// What rustc demands from the regions of a constant depends on what kind of constant it is.
+fn named<'tcx>(tcx: TyCtxt<'tcx>, constant: mir::Const<'tcx>) -> Result<Named<'tcx>> {
+    let ty = constant.ty();
+    let named = match constant {
+        mir::Const::Unevaluated(item, _) => Named::Item(item.def, item.args, ty),
+        mir::Const::Ty(_, value) if matches!(value.kind(), ty::ConstKind::Alias(..)) => {
+            return Err("a constant in a type".into());
+        }
+        _ => {
+            let operand = mir::ConstOperand { span: DUMMY_SP, user_ty: None, const_: constant };
+            match operand.check_static_ptr(tcx) {
+                Some(item) => Named::Static(item, ty),
+                None => Named::Value(ty),
+            }
+        }
+    };
+    if let Named::Item(item, ..) = named
+        && tcx.is_typeck_child(item)
+    {
+        return Err("an inline constant".into());
+    }
+    Ok(named)
+}
+
+/// Whether the type that the program wrote for a constant says more than the constant's own type.
+fn says_more(written: &ty::CanonicalUserType<'_>) -> bool {
+    let written = written.value;
+    let has_self = matches!(written.kind, ty::UserTypeKind::TypeOf(_, args) if args.user_self_ty.is_some());
+    written.has_free_regions() || written.has_aliases() || has_self
 }
 
 fn outlives(universals: &[Vec<Slot>], longer: Slot, shorter: Slot) -> bool {
@@ -485,7 +668,7 @@ impl<'tcx> Signature<'tcx> {
 fn signature_from_structure<'tcx>(
     root: &mut Root<'_, 'tcx>,
     def: LocalDefId,
-    mir: &mir::Body<'tcx>,
+    frame: &Frame<'tcx>,
 ) -> Result<Signature<'tcx>> {
     let tcx = root.tcx;
     let kind = tcx.def_kind(def);
@@ -553,7 +736,7 @@ fn signature_from_structure<'tcx>(
                     types.extend(own(resumes_with)?);
                     types.extend(own(returns)?);
                     let yields = own(yields)?;
-                    out.coroutine = Some(coroutine(root, def, mir, &yields[0], &types[1])?);
+                    out.coroutine = Some(coroutine(root, def, frame, &yields[0], &types[1])?);
                     types
                 }
                 _ => return Err(ASYNC_CLOSURE.into()),
@@ -600,8 +783,7 @@ fn signature_from_structure<'tcx>(
     }
     let (output, inputs) = types.split_last().expect("there is a result");
     for (n, Spelled { ty, slots }) in [output].into_iter().chain(inputs).enumerate() {
-        let local = mir.local_decls[mir::Local::from_usize(n)].ty;
-        if root.erased(local) != *ty {
+        if root.erased(frame.types[n]) != *ty {
             return Err("a signature with other types than the body".into());
         }
         if slots.iter().any(|slot| matches!(slot.kind(), SlotKind::Local(_))) {
@@ -616,11 +798,11 @@ fn signature_from_structure<'tcx>(
 fn coroutine<'tcx>(
     root: &mut Root<'_, 'tcx>,
     def: LocalDefId,
-    mir: &mir::Body<'tcx>,
+    frame: &Frame<'tcx>,
     yields: &Spelled<'tcx>,
     resumes_with: &Spelled<'tcx>,
 ) -> Result<Coroutine> {
-    if mir.yield_ty().map(|ty| root.erased(ty)) != Some(yields.ty) {
+    if frame.yields.is_some_and(|ty| root.erased(ty) != yields.ty) {
         return Err("a signature with other types than the body".into());
     }
     let is_movable = root.tcx.coroutine_movability(def.to_def_id()) == Movability::Movable;
@@ -636,7 +818,7 @@ fn coroutine<'tcx>(
 fn signature_by_solver<'tcx>(
     root: &mut Root<'_, 'tcx>,
     def: LocalDefId,
-    mir: &mir::Body<'tcx>,
+    frame: &Frame<'tcx>,
 ) -> Result<Signature<'tcx>> {
     let mut out = Body::default();
     let tcx = root.tcx;
@@ -733,12 +915,11 @@ fn signature_by_solver<'tcx>(
     if let Some(yields) = yields {
         let named = |ty| Ok::<_, String>(Spelled { ty: root.erased(ty), slots: root.names(&[], ty, &demands)? });
         let (yields, resumes_with) = (named(yields)?, named(normalized[1])?);
-        out.coroutine = Some(coroutine(root, def, mir, &yields, &resumes_with)?);
+        out.coroutine = Some(coroutine(root, def, frame, &yields, &resumes_with)?);
     }
     let output = normalized.pop().expect("there is a result");
     for (n, ty) in [output].into_iter().chain(normalized).enumerate() {
-        let local = mir.local_decls[mir::Local::from_usize(n)].ty;
-        if root.ty(local)? != root.ty(ty)? {
+        if root.ty(frame.types[n])? != root.ty(ty)? {
             return Err("a signature with other types than the body".into());
         }
         out.signature.push((body::Local(n as u32), root.names(&[], ty, &demands)?));
@@ -874,12 +1055,6 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
                 }
             }
             out.declared = out.ascriptions.len() as u32;
-            if let Some(def) = mir.source.def_id().as_local().filter(|&def| tcx.is_closure_like(def.to_def_id())) {
-                out.captures.extend(tcx.closure_captures(def).iter().map(|captured| Capture {
-                    is_mutable: captured.mutability.is_mut(),
-                    by_reference: captured.is_by_ref(),
-                }));
-            }
         }
         for data in mir.basic_blocks.iter() {
             let (first, first_successor) = (out.actions.len() as u32, out.successors.len() as u32);
@@ -981,36 +1156,16 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
             }
             mir::Operand::Constant(constant) => constant,
         };
-        let ty = constant.const_.ty();
-        let written = self.written(constant);
-        let named = match constant.const_ {
-            mir::Const::Unevaluated(item, _) => match item.promoted {
-                Some(n) => return Ok(Operand::Promoted(n.as_u32())),
-                None => Named::Item(item.def, item.args, ty),
-            },
-            mir::Const::Ty(_, value) if matches!(value.kind(), ty::ConstKind::Alias(..)) => {
-                return Err("a constant in a type".into());
-            }
-            _ => match constant.check_static_ptr(tcx) {
-                Some(item) => Named::Static(item, ty),
-                None => Named::Value(ty),
-            },
-        };
-        if let Named::Item(item, ..) = named
-            && tcx.is_typeck_child(item)
-        {
-            return Err("an inline constant".into());
+        if let mir::Const::Unevaluated(mir::UnevaluatedConst { promoted: Some(n), .. }, _) = constant.const_ {
+            return Ok(Operand::Promoted(n.as_u32()));
         }
-        Ok(Operand::Constant(self.root.constant(named)?, written.map(|n| n.as_u32())))
+        let written = self.written(constant).map(|n| n.as_u32());
+        Ok(Operand::Constant(self.root.constant(named(tcx, constant.const_)?)?, written))
     }
 
     /// The type that the program wrote for a constant, if it says more than the constant's own type.
     fn written(&self, constant: &mir::ConstOperand<'tcx>) -> Option<ty::UserTypeAnnotationIndex> {
-        constant.user_ty.filter(|&n| {
-            let written = self.annotations[n].user_ty.value;
-            let has_self = matches!(written.kind, ty::UserTypeKind::TypeOf(_, args) if args.user_self_ty.is_some());
-            written.has_free_regions() || written.has_aliases() || has_self
-        })
+        constant.user_ty.filter(|&n| says_more(&self.annotations[n].user_ty))
     }
 
     fn operands<'o>(
@@ -1163,11 +1318,12 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
             TerminatorKind::UnwindResume => Action::Resume,
             TerminatorKind::Return => Action::Return,
             TerminatorKind::SwitchInt { discr, .. } => Action::Switch(self.operand(mir, out, discr)?),
-            TerminatorKind::Drop { place, replace, .. } => {
+            TerminatorKind::Drop { place, replace, drop, .. } => {
                 if place.projection.is_empty() {
                     self.root.dropped(mir.local_decls[place.local].ty)?;
                 }
-                Action::Drop { place: self.place(mir, out, *place)?, is_replaced: *replace }
+                let place = self.place(mir, out, *place)?;
+                Action::Drop { place, is_replaced: *replace, has_way_out: drop.is_some() }
             }
             TerminatorKind::Assert { cond, msg, .. } => Action::Assert(match &**msg {
                 mir::AssertKind::BoundsCheck { len, index } => self.operands(mir, out, [cond, len, index])?,

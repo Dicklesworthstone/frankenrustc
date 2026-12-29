@@ -24,12 +24,14 @@
 //!   caches of rustc's solver as empty as rustc finds them otherwise. `FRC_IGOR_BUILT_FIRST` does the same for `built`.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
 //!   `FRC_IGOR_PHASES` asks for one. Cargo does not notice that this changes, so use a target folder of its own.
+//! - `FRC_IGOR_OWN_BODIES`: set to let Custody check the borrows of bodies that it has built itself, for `borrows`.
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
 //!   workers.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
 //! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
-//!   before the comparison, which has to notice it. With `arm` or `guard`, Custody does not see the last arm of a `match`
-//!   or its guards as it checks patterns. With `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
+//!   before the comparison, which has to notice it. With `written`, places where the same type is written share an entry.
+//!   With `arm` or `guard`, Custody does not see the last arm of a `match` or its guards as it checks patterns. With
+//!   `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
 
 #![feature(rustc_private)]
 

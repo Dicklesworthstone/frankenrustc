@@ -1,5 +1,5 @@
 //! Each function has one fault that rustc finds, and Custody has to find it as well. See `../borrows.rs`.
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code, unreachable_code, unused_variables)]
 
 pub fn use_after_move() -> usize {
     let s = String::new();
@@ -91,6 +91,18 @@ pub fn cannot_be_written<'a, 'b>(x: &mut &'a str, y: &'b str) {
 
 pub fn written_static(x: &u8) {
     let y: &'static u8 = x;
+}
+
+/// A written type counts even if the program never gets there.
+pub fn written_and_never_reached<'a>(x: &'a u8) {
+    fn wants<T: 'static>() {}
+    return;
+    wants::<&'a u8>();
+}
+
+/// The same if it belongs to no variable and no value.
+pub fn written_for_nothing<'a>(x: &'a u8) {
+    let _: &'static &'a u8;
 }
 
 pub fn closure_with_written_type<'a>(x: &u8) {

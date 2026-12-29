@@ -358,6 +358,8 @@ pub enum Action {
         place: Place,
         /// The place gets a new value right after.
         is_replaced: bool,
+        /// The last successor is where a coroutine goes on that is dropped while this drop waits for something.
+        has_way_out: bool,
     },
     Call {
         callee: Operand,
@@ -484,6 +486,18 @@ impl Body {
     pub fn successors(&self, block: usize) -> &[u32] {
         let Range { start, end } = self.blocks[block].successors;
         &self.successors[start as usize..end as usize]
+    }
+
+    /// The successors that the values and the loans of a block get to. A drop that does not wait never takes its way out, so
+    /// `rustc` lets nothing flow there. That a loan ends and that a variable is alive are still followed through all
+    /// [`Body::successors`]. See `rustc_middle/src/mir/terminator.rs`: `successors` and `edges`.
+    #[inline]
+    pub fn flows_to(&self, block: usize) -> &[u32] {
+        let all = self.successors(block);
+        match self.actions[self.terminator(block) as usize] {
+            Action::Drop { has_way_out: true, .. } => &all[..all.len() - 1],
+            _ => all,
+        }
     }
 
     /// The point of the terminator of a block.

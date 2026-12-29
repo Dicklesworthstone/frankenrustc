@@ -18,13 +18,22 @@ struct Reader<'a, 'tcx> {
     table: &'a mut Table<'tcx>,
     /// The numbers of rustc's blocks here, see [`Reader::behind_notes`].
     numbers: IndexVec<mir::BasicBlock, u32>,
+    /// Where each action is.
+    places: Vec<mir::Location>,
     out: &'a mut Built,
 }
 
-/// What it says is laid out as in [`Built`], notes and all.
-pub fn read<'tcx>(tcx: TyCtxt<'tcx>, mir: &mir::Body<'tcx>, table: &mut Table<'tcx>, out: &mut Built) -> Result<()> {
+/// What it says is laid out as in [`Built`], notes and all. The result says where each action is in rustc's body.
+pub fn read<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mir: &mir::Body<'tcx>,
+    table: &mut Table<'tcx>,
+    out: &mut Built,
+) -> Result<Vec<mir::Location>> {
     *out = Built::default();
-    Reader { tcx, mir, written: &mir.user_type_annotations, table, numbers: IndexVec::new(), out }.body()
+    let written = &mir.user_type_annotations;
+    out.written.extend(written.iter().map(|one| table.written(&one.user_ty, one.inferred_ty)));
+    Reader { tcx, mir, written, table, numbers: IndexVec::new(), places: Vec::new(), out }.body()
 }
 
 /// The same after constants have been moved out of the body. The second part are their own bodies.
@@ -33,15 +42,15 @@ pub fn read_promoted<'tcx>(
     (mir, promoted): (&mir::Body<'tcx>, &IndexSlice<mir::Promoted, mir::Body<'tcx>>),
     table: &mut Table<'tcx>,
     out: &mut Built,
-) -> Result<()> {
-    read(tcx, mir, table, out)?;
+) -> Result<Vec<mir::Location>> {
+    let places = read(tcx, mir, table, out)?;
     let written = &mir.user_type_annotations;
     for mir in promoted {
         let mut one = Built::default();
-        Reader { tcx, mir, written, table, numbers: IndexVec::new(), out: &mut one }.body()?;
+        Reader { tcx, mir, written, table, numbers: IndexVec::new(), places: Vec::new(), out: &mut one }.body()?;
         out.promoted.push(one);
     }
-    Ok(())
+    Ok(places)
 }
 
 fn left_out<T>(why: &str) -> Result<T> {
@@ -53,7 +62,7 @@ fn local(local: mir::Local) -> Local {
 }
 
 impl<'tcx> Reader<'_, 'tcx> {
-    fn body(mut self) -> Result<()> {
+    fn body(mut self) -> Result<Vec<mir::Location>> {
         let mir = self.mir;
         self.out.body.arguments = mir.arg_count as u32;
         for declaration in &mir.local_decls {
@@ -85,25 +94,26 @@ impl<'tcx> Reader<'_, 'tcx> {
             }
             let first = self.out.body.actions.len() as u32;
             let first_successor = self.out.body.successors.len() as u32;
-            for statement in &data.statements {
-                if let Some((action, note)) = self.statement(&statement.kind)? {
-                    self.push(action, note);
+            for (statement_index, statement) in data.statements.iter().enumerate() {
+                if let Some(action) = self.statement(&statement.kind)? {
+                    self.push(action, mir::Location { block, statement_index });
                 }
             }
-            let (action, note) = self.terminator(&data.terminator.kind)?;
-            self.push(action, note);
+            let action = self.terminator(&data.terminator.kind)?;
+            self.push(action, mir.terminator_loc(block));
             let body = &mut self.out.body;
             body.blocks.push(Block {
                 points: first..body.actions.len() as u32,
                 successors: first_successor..body.successors.len() as u32,
             });
         }
-        Ok(())
+        Ok(self.places)
     }
 
-    fn push(&mut self, action: Action, note: u32) {
+    fn push(&mut self, (action, note): (Action, u32), place: mir::Location) {
         self.out.body.actions.push(action);
         self.out.notes.push(note);
+        self.places.push(place);
     }
 
     fn ascribe(
@@ -112,10 +122,9 @@ impl<'tcx> Reader<'_, 'tcx> {
         written: &mir::UserTypeProjection<'tcx>,
         how: ty::Variance,
     ) -> Result<u32> {
-        let annotation = &self.written[written.base];
-        let number = self.table.written(&annotation.user_ty, annotation.inferred_ty);
+        let number = written.base.as_u32();
         let place = self.place(place)?;
-        let mut ty = PlaceTy::from_ty(annotation.inferred_ty);
+        let mut ty = PlaceTy::from_ty(self.written[written.base].inferred_ty);
         let mut steps = Vec::with_capacity(written.projs.len());
         for step in &written.projs {
             let of = ty;
@@ -184,11 +193,7 @@ impl<'tcx> Reader<'_, 'tcx> {
                 if let mir::Const::Unevaluated(mir::UnevaluatedConst { promoted: Some(n), .. }, _) = constant.const_ {
                     return Ok(Operand::Promoted(n.as_u32()));
                 }
-                let written = constant.user_ty.map(|written| {
-                    let annotation = &self.written[written];
-                    self.table.written(&annotation.user_ty, annotation.inferred_ty)
-                });
-                Operand::Constant(self.table.constant(constant.const_), written)
+                Operand::Constant(self.table.constant(constant.const_), constant.user_ty.map(|n| n.as_u32()))
             }
             mir::Operand::RuntimeChecks(_) => return left_out("a check that only the standard library asks for"),
         })
@@ -295,10 +300,7 @@ impl<'tcx> Reader<'_, 'tcx> {
                         variant: variant.as_u32(),
                         field: field.map(|field| field.as_u32()),
                         operands,
-                        written: written.map(|written| {
-                            let annotation = &self.written[written];
-                            self.table.written(&annotation.user_ty, annotation.inferred_ty)
-                        }),
+                        written: written.map(|n| n.as_u32()),
                     },
                     mir::AggregateKind::Closure(def, _)
                     | mir::AggregateKind::Coroutine(def, _)
@@ -378,7 +380,8 @@ impl<'tcx> Reader<'_, 'tcx> {
                 if let Some(dropped) = drop {
                     next(self, *dropped);
                 }
-                (Action::Drop { place: self.place(*place)?, is_replaced: *replace }, u32::from(drop.is_some()))
+                let place = self.place(*place)?;
+                (Action::Drop { place, is_replaced: *replace, has_way_out: drop.is_some() }, 0)
             }
             TerminatorKind::Yield { value, resume, resume_arg, drop } => {
                 next(self, *resume);

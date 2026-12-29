@@ -271,6 +271,26 @@ fn a_loan_ends_before_a_waiting_coroutine_does() {
     assert_eq!(tiers(&body), Err(Fault::Conflict { loan: 1, at: 5 }));
 }
 
+/// A coroutine can be dropped during a drop that waits. No drop does so here, and what would come next is not checked.
+#[test]
+fn nothing_flows_along_the_way_out_of_a_drop() {
+    let with = |has_way_out, later: &[Action]| {
+        let drop = Action::Drop { place: Y, is_replaced: false, has_way_out };
+        let blocks: [(&[Action], &[u32]); 3] = [
+            (&[Action::Assign(X, ONE), Action::Assign(A, shared(X)), drop], &[1, 2]),
+            (&[Action::Assign(RESULT, ONE), Action::Return], &[]),
+            (&[later, &[Action::Dropped]].concat(), &[]),
+        ];
+        tiers(&coroutine(false, &blocks)).map(|_| ())
+    };
+    let conflict = [Action::Assign(X, ONE), Action::Look(A)];
+    assert_eq!(with(false, &conflict), Err(Fault::Conflict { loan: 1, at: 5 }));
+    assert_eq!(with(true, &conflict), Ok(()));
+    let no_value = [Action::Consume(Operand::Copy(C))];
+    assert_eq!(with(false, &no_value), Err(Fault::Moved(5)));
+    assert_eq!(with(true, &no_value), Ok(()));
+}
+
 #[test]
 fn a_coroutine_is_given_a_value_for_the_one_it_yields() {
     let with_later = |later| {

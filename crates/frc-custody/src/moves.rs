@@ -60,7 +60,7 @@ fn has(set: &[u64], n: u32) -> bool {
     set[n as usize / 64] >> (n % 64) & 1 != 0
 }
 
-/// Whether the second point can be reached from the first one.
+/// Whether a value gets from the first point to the second one.
 fn is_before(body: &Body, one: Point, other: Point) -> bool {
     let block_of = |point| body.blocks.partition_point(|block| block.points.end <= point);
     let (first, last) = (block_of(one), block_of(other));
@@ -68,10 +68,10 @@ fn is_before(body: &Body, one: Point, other: Point) -> bool {
         return true;
     }
     let mut seen = vec![false; body.blocks.len()];
-    let mut stack = body.successors(first).to_vec();
+    let mut stack = body.flows_to(first).to_vec();
     while let Some(block) = stack.pop() {
         if !std::mem::replace(&mut seen[block as usize], true) {
-            stack.extend(body.successors(block as usize));
+            stack.extend(body.flows_to(block as usize));
         }
     }
     seen[last]
@@ -256,7 +256,7 @@ impl Moves {
                         result = Some(self.found[n].path);
                     }
                 }
-                let successors = body.successors(block);
+                let successors = body.flows_to(block);
                 for &next in successors.iter().skip(usize::from(result.is_some())) {
                     self.join(next as usize, &state);
                 }

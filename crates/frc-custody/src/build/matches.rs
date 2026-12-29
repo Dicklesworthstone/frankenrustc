@@ -488,7 +488,7 @@ impl<T: Types> Builder<'_, T> {
         let around = self.matching.around.len();
         for written in pat.written.of(&tree.written) {
             let steps = self.matching.around_steps.len() as u32;
-            self.matching.around.push((written.ty, steps));
+            self.matching.around.push((self.graph.write(written.ty), steps));
         }
         match pat.kind {
             PatKind::Wild | PatKind::Never | PatKind::Constant(..) | PatKind::Range(_) => {}

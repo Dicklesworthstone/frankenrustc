@@ -110,6 +110,25 @@ pub fn dropped_while_it_waits(name: String) {
     drop(name);
 }
 
+/// A drop in a coroutine has a way out for the case that the coroutine is dropped during it. It leads to the next drop, but
+/// no value gets there, so this next drop does not keep a loan alive. A wait in the block would hide that.
+pub fn drops_one_after_the_other(name: String, other: String) -> bool {
+    poll_once(async move {
+        {
+            let _noisy = Noisy(&name);
+            let _other = other;
+        }
+        std::future::ready(()).await;
+    })
+}
+
+pub fn a_guard_in_a_statement(cell: std::cell::RefCell<Option<String>>, text: String) -> bool {
+    poll_once(async move {
+        *cell.borrow_mut() = Some(text);
+        std::future::ready(()).await;
+    })
+}
+
 pub fn moved_in_and_out(name: String) -> bool {
     poll_once(async move {
         let mut name = name;
