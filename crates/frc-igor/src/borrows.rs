@@ -187,6 +187,10 @@ fn function<'tcx>(
     if defs.iter().any(is_tainted) || tcx.ensure_result().check_coroutine_obligations(def).is_err() {
         return Outcome::LeftOut("a body that rustc does not check either".into());
     }
+    // Only in this function does the solver look behind the type, so no fact from here may be kept for others.
+    if !tcx.opaque_types_defined_by(def).is_empty() {
+        return Outcome::LeftOut(DEFINES_HIDDEN.into());
+    }
 
     let rustc = || {
         let start = Instant::now();

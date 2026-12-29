@@ -173,6 +173,33 @@ pub fn ordered(flag: bool) -> u8 {
     two
 }
 
+pub struct Near<'a>(&'a u8);
+
+pub trait Reads {
+    type Read;
+    fn read(self) -> Self::Read;
+}
+
+impl<'a> Reads for Near<'a> {
+    type Read = &'a u8;
+    fn read(self) -> &'a u8 {
+        self.0
+    }
+}
+
+/// The solver takes the clause and not the `impl`, so it finds that there is only one region that fits.
+pub fn a_clause_wants_more<'a>(x: Near<'a>)
+where
+    Near<'a>: Reads,
+{
+    x.read();
+}
+
+/// That does not count here, where every region fits.
+pub fn read_both<'a, 'b>(one: Near<'a>, two: Near<'b>) -> (&'a u8, &'b u8) {
+    (one.read(), two.read())
+}
+
 pub struct Exact<'a>(&'a mut &'a u8);
 
 /// The `None` has the type of the other arm, so the loan is alive there as well.

@@ -50,8 +50,9 @@ fn loans_end_where_those_of_rustc_do() {
     assert!(result.others.is_empty(), "{:#?}", result.others);
     assert_eq!(result.compared, result.functions);
     assert!(result.compared >= 18, "only {} functions", result.compared);
-    // Only an associated type with a region of its own that need not be alive is still a question.
-    let is_known = |line: &String| line.contains("::Lender::Item");
+    // Only an associated type with a region of its own that need not be alive is still a question, and where a clause is
+    // about a type without parameters.
+    let is_known = |line: &String| line.contains("::Lender::Item") || line.contains("Near<");
     assert!(result.asked.iter().all(is_known), "{:#?}", result.asked);
 }
 

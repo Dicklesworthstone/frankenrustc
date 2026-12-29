@@ -134,6 +134,27 @@ pub fn behind_a_for(x: &i32) {
     wants_all(x);
 }
 
+pub struct Near<'a>(&'a u8);
+pub trait Reads {}
+impl Reads for Near<'_> {}
+
+fn reads(_: impl Reads) {}
+
+/// Here the `impl` counts, which wants nothing from the regions. What was found out for this must not be used below.
+fn read_both(one: Near<'_>, two: Near<'_>) {
+    reads(one);
+    reads(two);
+}
+
+/// The solver takes the clause and not the `impl`, so both have to be of one region.
+pub fn a_clause_wants_more<'a>(one: Near<'a>, two: Near<'_>)
+where
+    Near<'a>: Reads,
+{
+    reads(one);
+    reads(two);
+}
+
 pub fn not_mut() {
     let v = Vec::<u8>::new();
     v.push(1);

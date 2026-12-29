@@ -234,6 +234,9 @@ pub struct Root<'p, 'tcx> {
     /// The regions of the signature of the body at hand. The first ones stand for those in `early`.
     pub universals: Vec<ty::Region<'tcx>>,
     pub known: Vec<ty::PolyTypeOutlivesClause<'tcx>>,
+    /// Whether the bounds say something about a type without parameters, such as `Foo<'a>: Trait`. The solver takes that and
+    /// not the `impl`, so what it says about such types then holds only here.
+    has_closed_bounds: bool,
     pub planner: &'p mut Planner<'tcx>,
 }
 
@@ -370,8 +373,15 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         early_regions(tcx, def.to_def_id(), &mut early);
         let known = env.caller_bounds().non_trait_clauses().iter().filter_map(|bound| bound.as_type_outlives_clause());
         let known = known.collect();
+        let is_closed = |clause: ty::Binder<'tcx, ty::ClauseKind<'tcx>>| {
+            let kind = clause.skip_binder();
+            !clause.has_non_region_param()
+                && !matches!(kind, ty::ClauseKind::RegionOutlives(_) | ty::ClauseKind::TypeOutlives(_))
+        };
+        let has_closed_bounds = env.caller_bounds().all_clauses(tcx).iter().any(is_closed);
         planner.clock.leave(before);
-        Root { tcx, def, env, infcx: OnceCell::new(), universals: early.clone(), early, known, planner }
+        let universals = early.clone();
+        Root { tcx, def, env, infcx: OnceCell::new(), universals, early, known, has_closed_bounds, planner }
     }
 
     /// For questions to the solver. Most functions need none.
@@ -646,7 +656,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
     }
 
     pub fn key<T>(&self, has_param: bool, of: T) -> Key<'tcx, T> {
-        (has_param.then_some(self.env), of)
+        ((has_param || self.has_closed_bounds).then_some(self.env), of)
     }
 
     /// The type that a number stands for.
