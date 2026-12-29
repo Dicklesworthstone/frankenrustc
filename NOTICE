@@ -50,10 +50,43 @@ crates/frc-cortex/src/collect.rs
     What a written type, clause or lifetime means, and which clauses nobody has to write. Works on
     our own input and types, keeps lifetimes in a list next to each type, and has no messages.
 
+crates/frc-cortex/src/exact.rs
+    from compiler/rustc_hir_analysis/src/outlives/implicit_infer.rs
+    from compiler/rustc_hir_analysis/src/outlives/utils.rs
+    from compiler/rustc_type_ir/src/outlives.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which parts of a type have to outlive a lifetime, and the `T: 'a` that nobody has to write for a
+    field. Works on our own types with lifetimes. The rest of the file, how lifetimes are kept,
+    follows nothing.
+
 crates/frc-cortex/src/infer.rs
     from compiler/rustc_hir_typeck/src/fallback.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What a variable becomes that nothing decides. Only `fall_back` follows that file.
+
+crates/frc-cortex/src/lifetimes.rs
+    from compiler/rustc_hir_analysis/src/check/wfcheck.rs
+    from compiler/rustc_hir_analysis/src/impl_wf_check.rs
+    from compiler/rustc_infer/src/infer/lexical_region_resolve/mod.rs
+    from compiler/rustc_infer/src/infer/outlives/verify.rs
+    from compiler/rustc_trait_selection/src/traits/query/type_op/implied_outlives_bounds.rs
+    from compiler/rustc_trait_selection/src/traits/wf.rs
+    from compiler/rustc_ty_utils/src/implied_bounds.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What has to outlive what in an item, and what is known about that. The same rules, but what a
+    type needs is found once for all lifetimes that it may have, and there are no messages.
+
+crates/frc-cortex/src/lifetimes/against.rs
+    from compiler/rustc_hir_analysis/src/check/compare_impl_item.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What an item of an `impl` may differ in from the trait's, as far as lifetimes go. Works on our
+    own types and solver, and compares nothing if both are the same but for names.
+
+crates/frc-cortex/src/lifetimes/required.rs
+    from compiler/rustc_hir_analysis/src/check/wfcheck.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which bounds a generic associated type has to have. The same rule on our own types and solver,
+    without messages.
 
 crates/frc-cortex/src/method.rs
     from compiler/rustc_hir_typeck/src/method/confirm.rs
@@ -83,6 +116,12 @@ crates/frc-cortex/src/solve.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     When a cycle of goals holds, and the cache for goals inside open cycles. The cache keeps only
     the answer yes, and goals are interned terms without regions.
+
+crates/frc-cortex/src/variance.rs
+    from compiler/rustc_hir_analysis/src/variance/constraints.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    How a type depends on its parameters. The same rules, found by going over the types of a crate
+    until nothing changes, without a list of constraints.
 
 crates/frc-cortex/src/wellformed.rs
     from compiler/rustc_hir_analysis/src/check/always_applicable.rs
