@@ -39,7 +39,7 @@ impl<'w, 's, A: Abroad + Loader> Coherence<'w, 's, A> {
         world: &'w World<Home<'w, 's, A>>,
         terms: &'s Terms,
     ) -> Self {
-        let mut infer = Infer::new(world, Interner::new(terms));
+        let mut infer = Infer::new(world, Interner::with_cache(terms, 0));
         infer.in_coherence = true;
         let mut named: HashMap<_, Vec<_>, _> = HashMap::default();
         for (number, item) in (0..).zip(&written.items) {
@@ -52,8 +52,15 @@ impl<'w, 's, A: Abroad + Loader> Coherence<'w, 's, A> {
         Coherence { infer, written, outline, named }
     }
 
-    /// Looks at an `impl`. Of two that overlap, the later one is refused.
-    pub fn check(&mut self, id: ItemId) -> Checks<()> {
+    /// Looks at an `impl`. Of two that overlap, the later one is refused. Meanwhile it uses the cache of `lender`.
+    pub fn check(&mut self, id: ItemId, lender: &mut Interner<'s>) -> Checks<()> {
+        lender.trade_cache(&mut self.infer.types.terms);
+        let result = self.look_at(id);
+        lender.trade_cache(&mut self.infer.types.terms);
+        result
+    }
+
+    fn look_at(&mut self, id: ItemId) -> Checks<()> {
         let item = self.written.item(id);
         let ItemKind::Impl { is_unsafe, members, .. } = item.kind else { return Ok(()) };
         self.infer.steps = 0;

@@ -84,7 +84,8 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         self.refused = None;
         self.current = Some(id);
         let result = self.enter(id).and_then(|()| self.item(id)).and_then(|()| self.compare(id));
-        let result = result.and_then(|()| self.close()).and_then(|()| self.lifetimes.check());
+        let result = result.and_then(|()| self.close());
+        let result = result.and_then(|()| self.lifetimes.check(&mut self.infer.types.terms));
         if result.is_err() {
             self.fine[1].clear();
             self.infer.next_body(self.infer.environment);
@@ -527,7 +528,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 if !item.params.places().is_empty() {
                     self.constrained(item.def, about)?;
                 }
-                self.coherence.check(id)?;
+                self.coherence.check(id, &mut self.infer.types.terms)?;
                 self.clauses(id)
             }
             ItemKind::Const { has_value, .. } => {

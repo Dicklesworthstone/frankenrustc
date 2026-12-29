@@ -658,12 +658,14 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
         outline.abroad.spent.set(0);
         results.clear();
         let ((), all, share) = clock::with_share(|| {
+            // These two make a term now and then, for a fact that somebody asks for the first time.
+            let few = || Interner::with_cache(&terms, 256);
             let world = world.get_or_init(|| {
-                let home = Home::new(&written, &outline, Interner::new(&terms));
+                let home = Home::new(&written, &outline, few());
                 World::new(home, depth, |_, one| all_known[one as usize])
             });
             let exact = exact.get_or_init(|| {
-                let exact = Exact::new(world, &written, &outline, Interner::new(&terms));
+                let exact = Exact::new(world, &written, &outline, few());
                 World::new(exact, depth, |_, one| all_known[one as usize])
             });
             let checker = checker.get_or_insert_with(|| Checker::new(&written, &outline, world, exact, &terms));

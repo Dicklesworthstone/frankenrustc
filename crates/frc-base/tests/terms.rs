@@ -125,15 +125,23 @@ fn one_worker_agrees_with_a_map() {
         let mut random = Random(seed);
         let session = Terms::new(None);
         for size in [0, 1, 16, Interner::CACHE] {
+            // The second one has variables of its own, and both take turns with one cache.
             let mut interner = Interner::with_cache(&session, size);
+            let mut other = Interner::with_cache(&session, 0);
             for body in 0..3 {
                 interner.next_body();
-                let plans = plans(&mut random, 600, true);
-                let mut terms = Vec::new();
-                for plan in &plans {
+                other.next_body();
+                let (plans, others) = (plans(&mut random, 600, true), plans(&mut random, 600, true));
+                let (mut terms, mut other_terms) = (Vec::new(), Vec::new());
+                for (plan, other_plan) in plans.iter().zip(&others) {
                     terms.push(intern(&mut interner, plan, &terms));
+                    interner.trade_cache(&mut other);
+                    other_terms.push(intern(&mut other, other_plan, &other_terms));
+                    interner.trade_cache(&mut other);
                 }
-                check(&interner, &plans, &terms, &format!("seed {seed}, cache {size}, body {body}"));
+                let context = format!("seed {seed}, cache {size}, body {body}");
+                check(&interner, &plans, &terms, &context);
+                check(&other, &others, &other_terms, &context);
             }
         }
     }

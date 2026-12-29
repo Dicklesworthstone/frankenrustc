@@ -505,6 +505,14 @@ impl<'s> Interner<'s> {
         }
     }
 
+    /// Swaps the caches of two interners for the same session. A worker that has several, because each has variables of its
+    /// own, needs only one cache and gives it to the one that it uses next. So that one finds what the others looked up, and
+    /// the second-level cache holds it once.
+    pub fn trade_cache(&mut self, other: &mut Self) {
+        assert!(std::ptr::eq(self.terms, other.terms), "handles of another session");
+        std::mem::swap(&mut self.cache, &mut other.cache);
+    }
+
     /// How often each layer had the answer until now.
     pub fn counts(&self) -> Counts {
         self.counts

@@ -110,7 +110,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         world: &'w World<Exact<'w, 's, A>>,
         terms: &'s Terms,
     ) -> Self {
-        let mut infer = Infer::new(world, Interner::new(terms));
+        let mut infer = Infer::new(world, Interner::with_cache(terms, 0));
         infer.is_exact = true;
         Lifetimes {
             infer,
@@ -141,12 +141,15 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         }
     }
 
-    /// Whether the item is right about its lifetimes, if it is right about everything else.
-    pub fn check(&mut self) -> Checks<()> {
+    /// Whether the item is right about its lifetimes, if it is right about everything else. Meanwhile it uses the cache of
+    /// `lender`.
+    pub fn check(&mut self, lender: &mut Interner<'s>) -> Checks<()> {
         let mut spots = std::mem::take(&mut self.spots);
         spots.clear();
         self.any.clear();
+        lender.trade_cache(&mut self.infer.types.terms);
         let result = self.look_at(&mut spots);
+        lender.trade_cache(&mut self.infer.types.terms);
         self.spots = spots;
         if result.is_err() {
             self.needs[1].clear();
