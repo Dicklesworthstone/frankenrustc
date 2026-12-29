@@ -287,6 +287,8 @@ pub(crate) enum Provided {
     End(Vec<u8>),
     /// The first byte of the program.
     Head,
+    /// Where the block of thread-local variables starts. Code asks for it once if it uses several of them.
+    Threads,
     EndOfCode,
     EndOfData,
     /// After the zeros.
@@ -301,6 +303,7 @@ impl Provided {
         }
         Some(match name {
             b"__ehdr_start" | b"__executable_start" => Provided::Head,
+            b"_TLS_MODULE_BASE_" => Provided::Threads,
             b"_DYNAMIC" => Provided::Start(b".dynamic".into()),
             b"_GLOBAL_OFFSET_TABLE_" => Provided::Start(b".got".into()),
             b"__GNU_EH_FRAME_HDR" => Provided::Start(b".eh_frame_hdr".into()),
@@ -328,6 +331,7 @@ impl Provided {
             Provided::Start(name) => find(outputs, name).map_or(0, |output| output.address),
             Provided::End(name) => find(outputs, name).map_or(0, Output::end),
             Provided::Head => 0,
+            Provided::Threads => threads(outputs).0,
             Provided::EndOfCode => end(&|output| output.segment() == Segment::Execute),
             Provided::EndOfData => end(&|output| !output.is_empty_in_file()),
             Provided::EndOfAll => end(&|output| !(output.is_empty_in_file() && output.is_thread_local())),

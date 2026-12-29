@@ -194,6 +194,7 @@ pub fn link<'a>(
                     Ok(if is_open { Class::Import } else { class })
                 }
                 Choice::Library { .. } => Ok(Class::Import),
+                Choice::Undefined if known.provided.get(number) == Some(&Provided::Threads) => Ok(Class::ThreadLocal),
                 Choice::Undefined if known.provided.contains_key(number) => Ok(Class::Placed),
                 // Whoever loads the library may have it.
                 Choice::Undefined if is_library && name.visibility == 0 => Ok(Class::Import),

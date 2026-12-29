@@ -36,7 +36,7 @@ pub(crate) struct Exported<'a> {
 pub(crate) struct Tables<'a> {
     /// Names of symbols, libraries and versions, each with a zero at its end.
     pub names: Vec<u8>,
-    /// For each symbol the number of its version.
+    /// For each symbol the number of its version, if one of them has a version.
     pub versions: Vec<u8>,
     pub versions_needed: Vec<u8>,
     pub libraries_with_versions: u32,
@@ -93,6 +93,10 @@ impl<'a> Tables<'a> {
             }));
         }
         versions.extend(exports.iter().map(|_| 1));
+        if needed.is_empty() {
+            // The loader of glibc takes this table as a promise that there are versions, and crashes if there are none.
+            versions.clear();
+        }
         let mut versions_needed = Vec::new();
         for (n, (library, versions)) in needed.iter().enumerate() {
             let is_last = |n: usize, len: usize| n + 1 == len;

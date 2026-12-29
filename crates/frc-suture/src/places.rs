@@ -51,18 +51,21 @@ pub(crate) enum Slot {
     Module(Who),
     /// The same for the variables of the program itself, without one in particular.
     ThisModule,
+    /// Two words that the loader fills in: a function that says where a thread-local variable is, seen from the thread
+    /// pointer, and what the function has to know (TLSDESC).
+    Finder(Who),
 }
 
 impl Slot {
     pub fn who(self) -> Option<Who> {
         match self {
-            Slot::Address(who) | Slot::Offset(who) | Slot::Module(who) => Some(who),
+            Slot::Address(who) | Slot::Offset(who) | Slot::Module(who) | Slot::Finder(who) => Some(who),
             Slot::ThisModule => None,
         }
     }
 
     pub fn words(self) -> u64 {
-        if matches!(self, Slot::Module(_) | Slot::ThisModule) { 2 } else { 1 }
+        if matches!(self, Slot::Address(_) | Slot::Offset(_)) { 1 } else { 2 }
     }
 }
 
@@ -117,6 +120,10 @@ mod x64 {
     pub const OFFSET_FROM_THREAD_32: u32 = 23;
     pub const DISTANCE_64: u32 = 24;
     pub const DISTANCE_TO_SLOTS: u32 = 26;
+    pub const SLOT_OF_FINDER: u32 = 34;
+    /// Marks the call of the function in such a slot, for linkers that change the instructions. We leave them as they are.
+    pub const CALL_OF_FINDER: u32 = 35;
+    pub const FINDER: u32 = 36;
     /// Like `SLOT`, for instructions that a linker may change if they need no slot. We leave them as they are.
     pub const SLOT_OR_LESS: u32 = 41;
     pub const SLOT_OR_LESS_WIDE: u32 = 42;
@@ -322,6 +329,8 @@ impl<'a> Places<'a> {
             (Slot::Address(_), Some(Class::Placed | Class::Import)) => 1,
             (Slot::Offset(_), Some(Class::Import)) => 1,
             (Slot::Module(_), Some(Class::Import)) => 2,
+            // Only the loader knows the function.
+            (Slot::Finder(_), _) => 1,
             // A program is always the first module, right before the thread pointer. Where a library is, only the loader
             // knows.
             (Slot::Offset(_), Some(Class::ThreadLocal)) if self.is_library => 1,
@@ -347,7 +356,8 @@ impl<'a> Places<'a> {
                         load(at, x64::MODULE);
                         load(at + 8, x64::OFFSET_IN_MODULE);
                     }
-                    _ => load(at, x64::GLOB_DAT),
+                    Slot::Finder(_) => load(at, x64::FINDER),
+                    Slot::Address(_) | Slot::ThisModule => load(at, x64::GLOB_DAT),
                 }
                 [0, 0]
             } else {
@@ -370,6 +380,10 @@ impl<'a> Places<'a> {
                     Slot::Module(_) | Slot::ThisModule => {
                         load(x64::MODULE, 0);
                         [u64::from(!is_loaded), if slot == Slot::ThisModule { 0 } else { in_module }]
+                    }
+                    Slot::Finder(_) => {
+                        load(x64::FINDER, in_module);
+                        [0, 0]
                     }
                 }
             };
@@ -525,7 +539,7 @@ impl<'a> Places<'a> {
             return put(field, gone, if matches!(kind, x64::ADDRESS | x64::OFFSET_IN_MODULE) { 8 } else { 4 });
         }
         match kind {
-            x64::NONE => Ok(0),
+            x64::NONE | x64::CALL_OF_FINDER => Ok(0),
             // The loader writes the address of something in a library.
             x64::ADDRESS => put(field, if import.is_some() { 0 } else { to() }, 8),
             x64::DISTANCE | x64::CALL => {
@@ -537,6 +551,7 @@ impl<'a> Places<'a> {
             x64::SLOT_OF_MODULE => put_signed(field, slot(Slot::Module(who))?),
             x64::SLOT_OF_THIS_MODULE => put_signed(field, slot(Slot::ThisModule)?),
             x64::SLOT_OF_OFFSET => put_signed(field, slot(Slot::Offset(who))?),
+            x64::SLOT_OF_FINDER => put_signed(field, slot(Slot::Finder(who))?),
             x64::DISTANCE_TO_SLOTS => put_signed(field, distance(self.got)),
             x64::OFFSET_IN_MODULE => put(field, to().wrapping_sub(self.threads.0), 8),
             x64::OFFSET_IN_MODULE_32 => put_signed(field, to().wrapping_sub(self.threads.0)),
@@ -582,6 +597,11 @@ impl Uses {
         }
         match relocation.kind {
             x64::NONE | x64::OFFSET_IN_MODULE_32 | x64::OFFSET_IN_MODULE | x64::DISTANCE_TO_SLOTS => {}
+            x64::CALL_OF_FINDER => {}
+            x64::SLOT_OF_FINDER if !matches!(class, Class::ThreadLocal | Class::Import) => {
+                return Err("the place of a thread-local variable that is nowhere");
+            }
+            x64::SLOT_OF_FINDER => self.slots.push(Slot::Finder(to)),
             x64::ADDRESS if class == Class::Absolute => {}
             x64::ADDRESS if class == Class::ThreadLocal => return Err("the address of a thread-local variable"),
             x64::ADDRESS if !from.is_writable => return Err("an address in memory that cannot be written"),

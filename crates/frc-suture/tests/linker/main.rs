@@ -58,10 +58,14 @@ fn generate(random: &mut Random, file: usize) -> String {
 }
 
 fn compile(folder: &Path, name: &str, ir: &str) -> PathBuf {
+    compile_with(&[], folder, name, ir)
+}
+
+fn compile_with(more: &[&str], folder: &Path, name: &str, ir: &str) -> PathBuf {
     let (from, to) = (folder.join(format!("{name}.ll")), folder.join(format!("{name}.o")));
     fs::write(&from, ir).unwrap();
     let options = ["-filetype=obj", "-relocation-model=pic", "-data-sections", "-function-sections", "-o"];
-    let mut args: Vec<&OsStr> = options.iter().map(OsStr::new).collect();
+    let mut args: Vec<&OsStr> = more.iter().chain(&options).map(OsStr::new).collect();
     args.extend([to.as_os_str(), from.as_os_str()]);
     run(&tool("llc"), &args);
     to
@@ -266,9 +270,8 @@ fn the_same_definitions_as_lld() {
     assert!(count < 200 || has_all && outcomes["linked"] >= count / 4, "{outcomes:?}");
 }
 
-/// `rustc` for one of the programs, with a C compiler that finds our linker in this folder under the name `ld`. No other
-/// linker does what ours cannot do.
-fn compiler(folder: &Path, name: &str) -> Command {
+/// The option for the C compiler that makes it find our linker in this folder, under the name `ld`.
+fn place_linker(folder: &Path) -> String {
     let linker = folder.join("ld");
     match std::os::unix::fs::symlink(OURS, &linker) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -279,7 +282,12 @@ fn compiler(folder: &Path, name: &str) -> Command {
     let place = format!("-B{}", folder.display());
     let used = run(Path::new("cc"), &[place.as_ref(), "-print-prog-name=ld".as_ref()]);
     assert_eq!(used.trim(), linker.to_str().unwrap(), "the C compiler takes another linker");
+    place
+}
 
+/// `rustc` for one of the programs, with a C compiler that uses our linker. No other linker does what ours cannot do.
+fn compiler(folder: &Path, name: &str) -> Command {
+    let place = place_linker(folder);
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linker/programs").join(format!("{name}.rs"));
     let mut command = Command::new(rustc());
     command.args(["--edition=2024", "-Clinker-features=-lld"]).arg(format!("-Clink-arg={place}")).arg(source);
@@ -600,6 +608,76 @@ fn libraries_are_like_those_of_lld() {
         let error = link(program, first, "wrong", &[&wrong]).unwrap_err();
         assert!(error.contains("from_nobody"), "{}: {error}", program.display());
     }
+}
+
+/// Has thread-local variables itself, and changes one of the library before it asks for the sum.
+const USER_OF_THREADS: &str = "
+@format = private constant [13 x i8] c\"%013ld %d%d\\0A\\00\"
+@from_program = global i32 9
+@first = thread_local global i32 6
+@second = internal thread_local(localdynamic) global i32 7
+@third = internal thread_local(localdynamic) global i32 1
+@counter = external thread_local global i32
+declare i64 @sum()
+declare i32 @printf(ptr, ...)
+declare ptr @llvm.threadlocal.address.p0(ptr)
+
+define i32 @main() {
+  %counter = call ptr @llvm.threadlocal.address.p0(ptr @counter)
+  %old = load volatile i32, ptr %counter
+  store volatile i32 2, ptr %counter
+  %sum = call i64 @sum()
+  %first = call ptr @llvm.threadlocal.address.p0(ptr @first)
+  %a = load volatile i32, ptr %first
+  %second = call ptr @llvm.threadlocal.address.p0(ptr @second)
+  %b = load volatile i32, ptr %second
+  %third = call ptr @llvm.threadlocal.address.p0(ptr @third)
+  %c = load volatile i32, ptr %third
+  %ab = add i32 %a, %b
+  %abc = add i32 %ab, %c
+  call i32 (ptr, ...) @printf(ptr @format, i64 %sum, i32 %old, i32 %abc)
+  ret i32 0
+}
+";
+
+/// Functions that the loader chooses say where thread-local variables are (TLSDESC). Our code generator asks for them in
+/// every crate that may end up in a library, and LLVM only if it is told to.
+#[test]
+fn the_loader_finds_thread_local_variables() {
+    let place = folder("linker/threads");
+    let object = |name: &str, ir: &str| {
+        let object = compile_with(&["-enable-tlsdesc"], &place, name, &format!("{TARGET}{ir}"));
+        let relocations = run(&tool("llvm-readobj"), &["--relocations".as_ref(), object.as_ref()]);
+        for wanted in ["R_X86_64_GOTPC32_TLSDESC", "R_X86_64_TLSDESC_CALL", "_TLS_MODULE_BASE_"] {
+            assert!(relocations.contains(wanted), "no {wanted} in {name}: {relocations}");
+        }
+        object
+    };
+    let (library, user) = (object("library", LIBRARY), object("user", USER_OF_THREADS));
+    let lld = tool("rust-lld");
+    let mut printed = Vec::new();
+    for (who, linker, first) in [("theirs", &*lld, &["-flavor", "gnu"][..]), ("ours", Path::new(OURS), &[])] {
+        let folder = folder(&format!("linker/threads/{who}"));
+        let (shown, program) = (folder.join("libshown.so"), folder.join("user"));
+        let mut command = Command::new(linker);
+        command.args(first).args(["-shared", "-z", "now", "--hash-style=gnu", "-soname=libshown.so", "-o"]);
+        let out = command.args([&shown, &library]).env("FRC_LD_OTHER", "").output().unwrap();
+        assert!(out.status.success(), "{who}: {}", String::from_utf8_lossy(&out.stderr));
+        let loads = run(&tool("llvm-readobj"), &["--dyn-relocations".as_ref(), shown.as_ref()]);
+        assert!(loads.contains("R_X86_64_TLSDESC counter"), "{who}: {loads}");
+
+        let mut command = Command::new("cc");
+        if who == "ours" {
+            command.arg(place_linker(&folder));
+        }
+        let out = command.args([&user, &shown]).arg("-o").arg(&program).env("FRC_LD_OTHER", "").output().unwrap();
+        assert!(out.status.success(), "{who}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(&program).env("LD_LIBRARY_PATH", &folder).output().unwrap(); // ubs:ignore[rust.security.command-executable]
+        assert!(out.status.success(), "{who}: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+        printed.push(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    // The fifth digit is what the program wrote into the variable of the library.
+    assert_eq!(printed, ["1234267892302 514\n"; 2]);
 }
 
 #[test]

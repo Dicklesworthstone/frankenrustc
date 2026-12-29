@@ -169,7 +169,9 @@ pub fn resolve<'a>(w: &Worker, inputs: &[Input<'a>], needed: &[&'a [u8]]) -> Res
     let Events { states, mut is_used, dropped, .. } = events;
     is_used.pop();
 
-    let files: Vec<usize> = (0..inputs.len()).filter(|&file| is_used[file]).collect();
+    // What a library defines gives way to the program, however strong it is.
+    let is_object = |file: usize| matches!(inputs[file].file, File::Object { .. });
+    let files: Vec<usize> = (0..inputs.len()).filter(|&file| is_used[file] && is_object(file)).collect();
     let problems = par_map(
         w,
         &files,
