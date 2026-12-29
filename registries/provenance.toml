@@ -217,7 +217,7 @@ file = "crates/frc-custody/src/build/expr.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_mir_build/src/builder/block.rs", "compiler/rustc_mir_build/src/builder/expr/as_operand.rs", "compiler/rustc_mir_build/src/builder/expr/as_place.rs", "compiler/rustc_mir_build/src/builder/expr/as_rvalue.rs", "compiler/rustc_mir_build/src/builder/expr/as_temp.rs", "compiler/rustc_mir_build/src/builder/expr/category.rs", "compiler/rustc_mir_build/src/builder/expr/into.rs", "compiler/rustc_mir_build/src/builder/expr/stmt.rs", "compiler/rustc_mir_build/src/builder/misc.rs"]
-changes = "In which order an expression is evaluated, and what gets a temporary. The same decisions over a tree and actions of our own, without source scopes, lints and coroutines."
+changes = "In which order an expression is evaluated, and what gets a temporary. The same decisions over a tree and actions of our own, without source scopes and lints."
 
 [[port]]
 file = "crates/frc-custody/src/build/flaws.rs"
@@ -259,7 +259,7 @@ file = "crates/frc-custody/src/build/scopes.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_mir_build/src/builder/scope.rs"]
-changes = "What is dropped on every way out of a scope, and which ways share it. Works on our own blocks, without source scopes and coroutines."
+changes = "What is dropped on every way out of a scope, and which ways share it, in coroutines too. Works on our own blocks, without source scopes and lints."
 
 [[port]]
 file = "crates/frc-custody/src/build/tree.rs"
