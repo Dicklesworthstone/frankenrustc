@@ -224,7 +224,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         if kind == Kind::Opaque && body.defines.contains(&Def(data)) {
             let args = self.infer.types.args(ty);
             let hidden = self.infer.variable();
-            for &bound in self.infer.world.bounds(Def(data)) {
+            for &bound in self.infer.world.bounds(Def(data)).all() {
                 let bound = match bound {
                     Clause::Trait(of) => {
                         let of = self.about(of, &args, ty, hidden);
@@ -1244,7 +1244,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             Kind::Opaque => {
                 let args = self.infer.types.args(ty);
                 let mut found = None;
-                for &bound in world.bounds(self.infer.types.def(ty)) {
+                for &bound in world.bounds(self.infer.types.def(ty)).own() {
                     let bound = self.infer.clause(bound, &args)?;
                     found = found.or(self.signature_from(bound, output)?);
                 }
@@ -1290,13 +1290,10 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
 
 /// Whether an expression names a place in memory.
 fn is_place(body: &Body, id: ExprId) -> bool {
-    match &body.tree.exprs[id.index()] {
-        Expr::Path(Path::Local(_) | Path::Static(_))
-        | Expr::Unary(Unary::Deref, _)
-        | Expr::Field(..)
-        | Expr::Index(..) => true,
-        _ => false,
-    }
+    matches!(
+        &body.tree.exprs[id.index()],
+        Expr::Path(Path::Local(_) | Path::Static(_)) | Expr::Unary(Unary::Deref, _) | Expr::Field(..) | Expr::Index(..)
+    )
 }
 
 impl Binary {

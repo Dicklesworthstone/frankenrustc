@@ -1538,6 +1538,8 @@ fn types(program: &'static str, name: &str, igor: Command) -> (usize, usize, Vec
     let text = std::fs::read_to_string(out.join(file).with_extension("types")).unwrap();
     let mut lines = text.lines();
     let counts: Vec<_> = lines.next().unwrap().split('\t').map(|column| column.split(' ').next().unwrap()).collect();
+    // The one question about types that Cortex leaves to rustc.
+    let lines = lines.filter(|line| !line.contains("\tis frozen: what an opaque type or a coroutine holds\t"));
     (counts[1].parse().unwrap(), counts[2].parse().unwrap(), lines.map(String::from).collect())
 }
 
@@ -1582,8 +1584,8 @@ fn a_wrong_type_of_cortex_is_noticed() {
     assert!(found, "{left_out:#?}");
 }
 
-/// Cortex also says about each type whether something happens when a value goes away, whether it is copied and whether
-/// there can be one. If it does not hear of `T: Copy`, that is noticed.
+/// Cortex also says about each type whether something happens when a value goes away, whether it is copied, whether there can
+/// be one and whether it is frozen. If it does not hear of `T: Copy`, that is noticed.
 #[test]
 fn a_wrong_answer_about_a_type_is_noticed() {
     let mut igor = igor_program();

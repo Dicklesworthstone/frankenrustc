@@ -544,3 +544,61 @@ pub fn named() -> usize {
     let again = (length.clone(), one, one);
     again.0() + length()
 }
+
+/// Its definition knows that `F::Word` is `Copy`. For `Self::Elf` that is `Self::Word`, and nothing says so about it.
+pub trait File {
+    type Word: Copy;
+}
+
+pub struct Words<F: File> {
+    pub at: F::Word,
+}
+
+pub trait Section {
+    type Elf: File<Word = Self::Word>;
+    type Word: Into<u64>;
+
+    fn words(&self) -> Option<Words<Self::Elf>> {
+        None
+    }
+
+    /// As the type of a whole value, its definition does not count.
+    fn some_words(words: Words<Self::Elf>, pair: (Words<Self::Elf>, u8)) -> Option<Option<Words<Self::Elf>>> {
+        let (first, _) = pair;
+        let some = [Some(words), Some(first)];
+        some.into_iter().next()
+    }
+
+    fn word(&self, word: Self::Word) -> u64 {
+        let word = word;
+        word.into()
+    }
+}
+
+/// `Copy` is said about `This`. A clause that makes `Inner` the same type does not say it about `Inner`.
+pub trait Itself {
+    type This: ?Sized;
+}
+
+pub trait Outer {
+    type Inner: Itself<This: Copy>;
+}
+
+pub fn passed<T: Outer>(one: T::Inner) -> T::Inner
+where
+    T::Inner: Itself<This = T::Inner>,
+{
+    let two = one;
+    two
+}
+
+pub type Shared<T> = (std::cell::Cell<u8>, T);
+
+pub fn frozen<T, U: Copy>(one: Shared<T>, two: &Shared<U>, many: [Option<std::cell::RefCell<U>>; 2]) -> usize {
+    let marker = std::marker::PhantomData::<Shared<T>>;
+    let pointer: *const Shared<T> = &one;
+    let boxed = Box::new(std::sync::atomic::AtomicUsize::new(1));
+    let read = || two.0.get();
+    let all = (marker, pointer, boxed, read, two.1);
+    many.len() + usize::from(all.3())
+}

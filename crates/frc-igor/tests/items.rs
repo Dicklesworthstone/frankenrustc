@@ -76,7 +76,7 @@ fn what_rustc_rejects_is_not_accepted() {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
     // One for each comment in the program.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 36 + 1, "{}", run.messages);
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 37 + 1, "{}", run.messages);
     // E0221: the signature of this one is not even made.
     let [other] = &run.checks.others[..] else { panic!("{:#?}", run.checks.others) };
     assert!(other.contains("both at ") && other.contains("left out: an associated type that several bounds have"));

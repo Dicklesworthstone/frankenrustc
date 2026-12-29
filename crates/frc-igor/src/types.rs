@@ -23,7 +23,8 @@ use asupersync::types::Budget;
 use frc_base::{Flags, Interner, Term, Terms};
 use frc_cortex::check::{Checker, Output};
 use frc_cortex::facts::{
-    Adt, Clause, DynShape, Fast, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait, TypeHead, World,
+    Adt, Bounds, Clause, DynShape, Fast, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait, TypeHead,
+    World,
 };
 use frc_cortex::infer::Stop;
 use frc_cortex::tree::{Body, Expr, ExprId, Unary};
@@ -499,7 +500,7 @@ impl Loader for Remote {
         self.ask(move |items| items.in_scope(of))
     }
 
-    fn bounds(&self, of: Def) -> Vec<Clause> {
+    fn bounds(&self, of: Def) -> Bounds {
         self.ask(move |items| items.bounds(of))
     }
 

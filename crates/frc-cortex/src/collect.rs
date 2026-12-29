@@ -1635,7 +1635,7 @@ pub(crate) fn is_identity(types: &Types<'_>, term: Term, count: usize) -> bool {
     view.args().zip(0..).take(count).all(|(arg, number)| {
         let arg = types.view(arg);
         match Kind::of(&arg) {
-            Kind::Param => arg.data() == number,
+            Kind::Param | Kind::Life => arg.data() == number,
             kind => kind == Kind::Erased,
         }
     })

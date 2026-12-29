@@ -1,5 +1,6 @@
 //! Compares what Cortex says about types with rustc's answers: whether something happens when a value goes away, whether it
-//! is copied, and whether there can be one. Whoever builds a body asks this (plan §26.3, spike K10).
+//! is copied, whether there can be one, and whether it can change behind a shared reference. Whoever builds a body asks this
+//! (plan §26.3, spike K10).
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -16,7 +17,7 @@ use rustc_middle::ty::{self, Ty, TypeVisitableExt};
 use crate::facts::{Aliases, Items};
 use crate::tree::Converted;
 
-/// Three questions for every type of a body, and nanoseconds for all of them.
+/// Four questions for every type of a body, and nanoseconds for all of them.
 #[derive(Default)]
 pub struct Asked {
     pub questions: u64,
@@ -26,7 +27,7 @@ pub struct Asked {
     pub theirs: u64,
 }
 
-const QUESTIONS: [&str; 3] = ["needs drop", "is copied", "can exist"];
+const QUESTIONS: [&str; 4] = ["needs drop", "is copied", "can exist", "is frozen"];
 
 /// The types of a body.
 struct Types<'a, 'tcx> {
@@ -81,10 +82,10 @@ pub fn compare<'tcx, 's>(
             for (closure, types) in captures {
                 nature.capture(*closure, types.clone());
             }
-            let mut answers: Vec<[Checks<bool>; 3]> = Vec::with_capacity(all.len());
+            let mut answers: Vec<[Checks<bool>; 4]> = Vec::with_capacity(all.len());
             let start = Instant::now();
             for &(_, ty) in all {
-                answers.push([nature.needs_drop(ty), nature.is_copy(ty), nature.can_exist(ty)]);
+                answers.push([nature.needs_drop(ty), nature.is_copy(ty), nature.can_exist(ty), nature.is_frozen(ty)]);
             }
             asked.ours[round] += start.elapsed().as_nanos() as u64;
             let answers = black_box(answers);
@@ -97,10 +98,11 @@ pub fn compare<'tcx, 's>(
             let start = Instant::now();
             for &(ty, _) in all {
                 let is_copy = tcx.type_is_copy_modulo_regions(env, ty);
-                expected.push([ty.needs_drop(tcx, env), is_copy, ty.is_inhabited_from(tcx, module, env)]);
+                let can_exist = ty.is_inhabited_from(tcx, module, env);
+                expected.push([ty.needs_drop(tcx, env), is_copy, can_exist, ty.is_freeze(tcx, env)]);
             }
             asked.theirs += start.elapsed().as_nanos() as u64;
-            asked.questions += 3 * all.len() as u64;
+            asked.questions += (QUESTIONS.len() * all.len()) as u64;
             for ((ours, theirs), (ty, _)) in answers.into_iter().zip(expected).zip(all) {
                 for ((question, ours), theirs) in QUESTIONS.into_iter().zip(ours).zip(theirs) {
                     let why = match ours {

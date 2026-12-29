@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use frc_base::{Interner, Term, Terms};
 use frc_cortex::facts::{
-    Adt, Clause, DynShape, Fast, Field, Generics, Impl, Impls, Known, Loader, Lookup, Member, MemberKind, ParamKind,
-    Signature, Trait, TypeHead, Variant,
+    Adt, Bounds, Clause, DynShape, Fast, Field, Generics, Impl, Impls, Known, Loader, Lookup, Member, MemberKind,
+    ParamKind, Signature, Trait, TypeHead, Variant,
 };
 use frc_cortex::types::{Def, Kind, Name, OTHER_VALUES, Types};
 use rustc_abi::ExternAbi;
@@ -156,6 +156,7 @@ pub fn known(tcx: TyCtxt<'_>, one: Known) -> Option<DefId> {
         Known::DynMetadata => item(LangItem::DynMetadata),
         Known::LegacyReceiver => item(LangItem::LegacyReceiver),
         Known::ManuallyDrop => item(LangItem::ManuallyDrop),
+        Known::Freeze => item(LangItem::Freeze),
     }
 }
 
@@ -663,7 +664,7 @@ impl Loader for Items<'_, '_> {
         found
     }
 
-    fn bounds(&self, item: Def) -> Vec<Clause> {
+    fn bounds(&self, item: Def) -> Bounds {
         let bounds = self.tcx.item_bounds(self.def_id(item)).instantiate_identity().skip_norm_wip();
         // They are asked for only where the type itself is known to be rigid.
         let args = self.args(ty::GenericArgs::identity_for_item(self.tcx, self.def_id(item)), Aliases::Open);
@@ -678,7 +679,7 @@ impl Loader for Items<'_, '_> {
                 }
             }));
         }
-        found
+        self.with_types(|types| Bounds::new(types, item, found))
     }
 
     fn shape(&self, dynamic: u32) -> DynShape {

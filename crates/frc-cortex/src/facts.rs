@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use frc_base::Term;
 
-use crate::types::{Def, Kind, Name};
+use crate::collect::is_identity;
+use crate::types::{Def, Kind, Name, Types};
 
 /// Where facts come from. The terms in them mention the generic parameters of the item by number.
 pub trait Loader {
@@ -30,7 +32,7 @@ pub trait Loader {
     /// The members that a lookup finds in traits.
     fn in_scope(&self, lookup: Lookup) -> Vec<Member>;
     /// What an associated or opaque type is declared to be, about the type with the generic parameters of the item.
-    fn bounds(&self, item: Def) -> Vec<Clause>;
+    fn bounds(&self, item: Def) -> Bounds;
     fn shape(&self, dynamic: u32) -> DynShape;
     /// Whether an item belongs to the crate that is checked. For a wrong "no", more is left to rustc.
     fn is_local(&self, item: Def) -> bool;
@@ -42,6 +44,46 @@ pub trait Loader {
     /// What a trait implies about lifetimes where it holds, or an associated type is declared to outlive.
     fn promises(&self, _item: Def) -> Vec<Limit> {
         Vec::new()
+    }
+}
+
+/// What an associated or opaque type is declared to be.
+#[derive(Debug, Default)]
+pub struct Bounds {
+    /// Those about the type itself come first.
+    all: Vec<Clause>,
+    own: usize,
+}
+
+impl Bounds {
+    pub fn new(types: &Types<'_>, item: Def, all: Vec<Clause>) -> Self {
+        let is_own = |clause: &Clause| {
+            let (Clause::Trait(about) | Clause::Projection(about, _)) = *clause;
+            let about = types.arg(about, 0);
+            let kind = types.kind(about);
+            matches!(kind, Kind::Alias | Kind::Rigid | Kind::Opaque)
+                && types.def(about) == item
+                && is_identity(types, about, types.view(about).len())
+        };
+        let (mut all, mut inner): (Vec<_>, Vec<_>) = all.into_iter().partition(is_own);
+        let own = all.len();
+        all.append(&mut inner);
+        Bounds { all, own }
+    }
+
+    pub fn all(&self) -> &[Clause] {
+        &self.all
+    }
+
+    /// Those about the type itself.
+    pub fn own(&self) -> &[Clause] {
+        &self.all[..self.own]
+    }
+
+    /// Those about associated types of it, as in `type Outer: Trait<Inner: Copy>`. They say nothing about the type itself,
+    /// even if a clause says that it is the same as one of them.
+    pub fn inner(&self) -> &[Clause] {
+        &self.all[self.own..]
     }
 }
 
@@ -233,7 +275,7 @@ known! {
     Index, IndexOutput, IndexMut, Add, Sub, Mul, Div, Rem, BitXor, BitAnd, BitOr, Shl, Shr, AddOutput, SubOutput,
     MulOutput, DivOutput, RemOutput, BitXorOutput, BitAndOutput, BitOrOutput, ShlOutput, ShrOutput, AddAssign, SubAssign,
     MulAssign, DivAssign, RemAssign, BitXorAssign, BitAndAssign, BitOrAssign, ShlAssign, ShrAssign, PartialEq, PartialOrd,
-    Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata, LegacyReceiver, ManuallyDrop,
+    Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata, LegacyReceiver, ManuallyDrop, Freeze,
 }
 
 /// Hashes small keys that nobody chose to collide.
@@ -283,6 +325,7 @@ impl Hasher for FastHasher {
 }
 
 type Page<T> = Box<[OnceLock<T>]>;
+type Folder<T> = Box<[OnceLock<Page<T>>]>;
 
 /// Facts by number. The table grows without moving anything, so references into it stay valid.
 ///
@@ -290,7 +333,7 @@ type Page<T> = Box<[OnceLock<T>]>;
 /// few of them are asked for. So only pages that somebody uses are made. Each folder has twice as many pages as the one
 /// before it.
 pub(crate) struct Facts<T> {
-    folders: [OnceLock<Box<[OnceLock<Page<T>>]>>; 28 - FIRST.trailing_zeros() as usize],
+    folders: [OnceLock<Folder<T>>; 28 - FIRST.trailing_zeros() as usize],
 }
 
 /// How many facts a page has.
@@ -369,10 +412,13 @@ pub struct World<L> {
     impls: Facts<Impls>,
     inherent: Facts<HashMap<Name, Vec<Member>, Fast>>,
     in_scope: Facts<Vec<Member>>,
-    bounds: Facts<Vec<Clause>>,
+    bounds: Facts<Bounds>,
     shapes: Facts<DynShape>,
     limits: Facts<Vec<Limit>>,
     promises: Facts<Vec<Limit>>,
+    /// What holds inside of items, as [`World::keep`] got it, and how many of these lists there are.
+    lists: Facts<Vec<Clause>>,
+    count: AtomicU32,
 }
 
 impl<L: Loader> World<L> {
@@ -396,6 +442,8 @@ impl<L: Loader> World<L> {
             shapes: Facts::new(),
             limits: Facts::new(),
             promises: Facts::new(),
+            lists: Facts::new(),
+            count: AtomicU32::new(0),
         }
     }
 
@@ -419,7 +467,14 @@ impl<L: Loader> World<L> {
             shapes: self.shapes,
             limits: self.limits,
             promises: self.promises,
+            lists: self.lists,
+            count: self.count,
         }
+    }
+
+    /// Keeps the clauses that hold in some place for as long as the facts.
+    pub(crate) fn keep(&self, clauses: Vec<Clause>) -> &[Clause] {
+        self.lists.get(self.count.fetch_add(1, Ordering::Relaxed), || clauses)
     }
 
     pub fn known(&self, one: Known) -> Option<Def> {
@@ -470,7 +525,7 @@ impl<L: Loader> World<L> {
         self.in_scope.get(lookup.0, || self.loader.in_scope(lookup))
     }
 
-    pub fn bounds(&self, item: Def) -> &[Clause] {
+    pub fn bounds(&self, item: Def) -> &Bounds {
         self.bounds.get(item.0, || self.loader.bounds(item))
     }
 

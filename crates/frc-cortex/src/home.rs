@@ -8,8 +8,8 @@ use frc_base::{Interner, Term};
 
 use crate::collect::{Abroad, Fact, Outline};
 use crate::facts::{
-    Adt, Clause, DynShape, Fast, Field, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait, TypeHead,
-    Variant,
+    Adt, Bounds, Clause, DynShape, Fast, Field, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait,
+    TypeHead, Variant,
 };
 use crate::types::{Def, Kind, Name, Types};
 use crate::written::{AdtSort, Item, ItemKind, MemberKind, Place, Written};
@@ -175,7 +175,7 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
         self.outline.abroad.in_scope(lookup)
     }
 
-    fn bounds(&self, item: Def) -> Vec<Clause> {
+    fn bounds(&self, item: Def) -> Bounds {
         let (Some(bounds), Some(generics)) = (self.outline.bounds(item), self.outline.generics(item)) else {
             return self.outline.abroad.bounds(item);
         };
@@ -190,7 +190,7 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
                 self.outline.any_supers(of).clauses.list.iter().filter_map(self::clause)
             });
         }
-        all
+        Bounds::new(&types, item, all)
     }
 
     fn shape(&self, dynamic: u32) -> DynShape {

@@ -12,14 +12,14 @@ use frc_cortex::collect::{
 };
 use frc_cortex::exact::Exact;
 use frc_cortex::facts::{
-    Adt, Clause, DynShape, Fast, Generics, Impl, Impls, Known, Loader, Lookup, Member, ParamKind, Signature, Trait,
-    TypeHead, World,
+    Adt, Bounds, Clause, DynShape, Fast, Generics, Impl, Impls, Known, Loader, Lookup, Member, ParamKind, Signature,
+    Trait, TypeHead, World,
 };
 use frc_cortex::home::Home;
 use frc_cortex::infer::Stop;
 use frc_cortex::types::{Def, Name, Types};
 use frc_cortex::variance::Use;
-use frc_cortex::wellformed::{Checker, Rooms};
+use frc_cortex::wellformed::Checker;
 use frc_cortex::written::{Item, ItemId, ItemKind};
 use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
@@ -165,7 +165,7 @@ impl Loader for Elsewhere<'_, '_, '_> {
         self.clocked(|| self.items.in_scope(lookup))
     }
 
-    fn bounds(&self, item: Def) -> Vec<Clause> {
+    fn bounds(&self, item: Def) -> Bounds {
         self.clocked(|| self.items.bounds(item))
     }
 
@@ -651,7 +651,6 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
     let all_known: Vec<_> = Known::ALL.iter().map(|&one| trait_of(one)).collect();
     // As for bodies.
     let depth = 2 * tcx.recursion_limit().0;
-    let rooms = Rooms::default();
     let (world, exact) = (OnceCell::new(), OnceCell::new());
     let mut checker = None;
     let mut results = Vec::with_capacity(ids.len());
@@ -667,7 +666,7 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
                 let exact = Exact::new(world, &written, &outline, Interner::new(&terms));
                 World::new(exact, depth, |_, one| all_known[one as usize])
             });
-            let checker = checker.get_or_insert_with(|| Checker::new(&written, &outline, world, exact, &rooms, &terms));
+            let checker = checker.get_or_insert_with(|| Checker::new(&written, &outline, world, exact, &terms));
             results.extend(ids.iter().map(|&id| checker.check(id).map_err(|stop| (stop, checker.refused()))));
         });
         *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;

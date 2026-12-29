@@ -131,7 +131,7 @@ enum Choice {
     Many,
 }
 
-impl<L: Loader> Infer<'_, '_, L> {
+impl<'w, L: Loader> Infer<'w, '_, L> {
     pub fn step(&mut self, goal: Goal) -> Checks<Answer> {
         match goal {
             Goal::Clause(Clause::Trait(of)) => self.prove(of),
@@ -433,19 +433,28 @@ impl<L: Loader> Infer<'_, '_, L> {
     /// What the declarations of associated and opaque types say. `type Outer: Trait<Inner: Bound>` is a bound of the outer
     /// type about the inner one, so the search goes outwards.
     fn by_bounds(&mut self, me: Term, goal: Term) -> Checks<Option<Answer>> {
-        let mut ty = me;
-        while let Kind::Rigid | Kind::Opaque = self.types.kind(ty) {
-            let args = self.types.args(ty);
-            let bounds = self.world.bounds(self.types.def(ty));
+        let mut next = Some(me);
+        while let Some((bounds, args)) = self.bounds_of(me, &mut next) {
             if let Some(answer) = self.by_clauses(bounds, Some(&args), goal)? {
                 return Ok(Some(answer));
             }
-            match args.first() {
-                Some(&outer) => ty = outer,
-                None => break,
-            }
         }
         Ok(None)
+    }
+
+    /// The bounds of the next type on the way outwards that may be about the innermost one, `me`, and its arguments.
+    fn bounds_of(&self, me: Term, next: &mut Option<Term>) -> Option<(&'w [Clause], Vec<Term>)> {
+        let ty = next.take()?;
+        let kind = self.types.kind(ty);
+        if !matches!(kind, Kind::Rigid | Kind::Opaque) {
+            return None;
+        }
+        let bounds = self.world.bounds(self.types.def(ty));
+        let args = self.types.args(ty);
+        if kind == Kind::Rigid {
+            *next = Some(args[0]);
+        }
+        Some((if ty == me { bounds.own() } else { bounds.inner() }, args))
     }
 
     /// Whether two terms could become equal. Parameters stand for themselves here.
@@ -575,8 +584,17 @@ impl<L: Loader> Infer<'_, '_, L> {
         match kind {
             Kind::Param | Kind::Rigid | Kind::Dyn | Kind::Foreign => return Ok(Answer::No),
             Kind::Coroutine if world.is(of, Known::Unpin) => return Ok(Answer::No),
-            // Its hidden type decides, which another body knows.
+            // The hidden type decides, and what lives across an `await`. Only the body that they come from tells.
+            Kind::Opaque | Kind::Coroutine if world.is(of, Known::Freeze) => {
+                return Err(Stop::Unknown("what an opaque type or a coroutine holds"));
+            }
             Kind::Opaque => return Ok(Answer::Yes),
+            // The checker of types does not know yet what it captures, and takes any.
+            Kind::Closure => {
+                if let Some(parts) = self.captures.get(&self.types.def(me)).cloned() {
+                    self.parts(of, &parts);
+                }
+            }
             Kind::Ref | Kind::Ptr | Kind::Slice | Kind::Array | Kind::Pattern => {
                 let to = self.types.arg(me, 0);
                 self.parts(of, &[to]);
@@ -875,16 +893,10 @@ impl<L: Loader> Infer<'_, '_, L> {
         };
         match kind {
             Kind::Rigid | Kind::Opaque => {
-                let mut ty = me;
-                while let Kind::Rigid | Kind::Opaque = self.types.kind(ty) {
-                    let outer = self.types.args(ty);
-                    let bounds = world.bounds(self.types.def(ty));
+                let mut next = Some(me);
+                while let Some((bounds, outer)) = self.bounds_of(me, &mut next) {
                     if let Some(found) = self.projection_by_clauses(bounds, Some(&outer), alias)? {
                         return Ok(found);
-                    }
-                    match outer.first() {
-                        Some(&outer) => ty = outer,
-                        None => break,
                     }
                 }
                 if !is_given {
@@ -1029,7 +1041,8 @@ mod tests {
 
     use super::*;
     use crate::facts::{
-        Adt, DynShape, Fast, Field, Generics, Impl, Impls, Lookup, Member, Signature, Trait, TypeHead, Variant, World,
+        Adt, Bounds, DynShape, Fast, Field, Generics, Impl, Impls, Lookup, Member, Signature, Trait, TypeHead, Variant,
+        World,
     };
     use crate::types::{Name, Types};
 
@@ -1132,7 +1145,7 @@ mod tests {
             unreachable!("nothing looks up methods")
         }
 
-        fn bounds(&self, _: Def) -> Vec<Clause> {
+        fn bounds(&self, _: Def) -> Bounds {
             unreachable!("there are no opaque types")
         }
 

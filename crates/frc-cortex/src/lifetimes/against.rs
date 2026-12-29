@@ -3,18 +3,20 @@
 //!
 //! What is compared follows `rustc_hir_analysis/src/check/compare_impl_item.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
-use frc_base::Term;
+use std::rc::Rc;
+
+use frc_base::{Flags, Term};
 
 use super::{Case, Lifetimes, Role};
-use crate::collect::{Abroad, Fact};
-use crate::exact::{BOUND, open};
+use crate::collect::{Abroad, Fact, Outline, Region, Whole, is_identity};
+use crate::exact::{BOUND, open, places};
 use crate::facts::{Clause, Known, Limit, Loader};
 use crate::home::each;
 use crate::infer::{Checks, Stop};
 use crate::types::{Def, Kind, LOOSE, Types};
 use crate::variance::Use;
 use crate::wellformed::NO_OUTLINE;
-use crate::written::ItemKind;
+use crate::written::{ItemKind, Member, MemberKind};
 
 impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
     /// Whether the current item fits what the trait declares. `is_free` says that nothing in the item needs anything.
@@ -28,10 +30,15 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
             Fact::Trait(of) => types.def(of.term) == sized,
             _ => matches!(fact, Fact::ConstType(..)),
         });
+        let mut is_read = false;
         let pair = match item.kind {
             ItemKind::Function { .. } => {
                 let regions = &outline.function(item.def).ok_or(NO_OUTLINE)?.pointer.regions;
-                if regions.is_empty() && is_free && is_plain {
+                if is_plain && regions.is_empty() && is_free {
+                    return Ok(());
+                }
+                is_read = self.is_as_declared(declared)?;
+                if is_plain && is_read {
                     return Ok(());
                 }
                 Some((world.signature(item.def).pointer, world.signature(declared).pointer))
@@ -48,7 +55,7 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
         let (args, identity) = self.arguments_of(item.def)?;
         let types = &mut self.infer.types;
         let pair = pair.map(|(ours, theirs)| (ours, types.instantiate(theirs, &args)));
-        let is_same = pair.is_none_or(|(ours, theirs)| same(types, ours, theirs, &mut Vec::new()));
+        let is_same = is_read || pair.is_none_or(|(ours, theirs)| same(types, ours, theirs, &mut Vec::new()));
         if is_same && is_plain {
             return Ok(());
         }
@@ -78,7 +85,7 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
         let needs = if is_new {
             let mut all = world.clauses(around).to_vec();
             all.extend(clauses);
-            let environment = self.infer.close_over(self.rooms, &all)?;
+            let environment = self.infer.close_over(&all)?;
             self.infer.next_body(environment);
             self.infer.is_special |= self.is_special;
             self.is_ready = true;
@@ -94,6 +101,42 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
             self.is_ready = false;
         }
         result
+    }
+
+    /// Whether the signature of the current function says what the trait says, with what the `impl` is for in its place. That
+    /// is so for most of them, and it takes no new terms to see it.
+    fn is_as_declared(&mut self, declared: Def) -> Checks<bool> {
+        let (written, outline) = (self.written, self.outline);
+        let item = written.item(self.current);
+        let parent = written.item(item.parent.ok_or(NO_OUTLINE)?);
+        let ItemKind::Impl { of_trait: Some((of, _)), members, .. } = parent.kind else { return Ok(false) };
+        let Some(Some(header)) = outline.header(parent.def) else { return Err(NO_OUTLINE) };
+        let ours = outline.function(item.def).ok_or(NO_OUTLINE)?;
+        let theirs = match outline.function(declared) {
+            Some(own) => own,
+            None => &**self.declarations.entry(declared).or_insert_with(|| Rc::new(outline.abroad.function(declared))),
+        };
+        let types = &self.infer.types;
+        let mut at = 0;
+        let mut given = Vec::new();
+        for term in types.view(header.term).args() {
+            let end = at + if at == header.regions.len() { 0 } else { places(types, term) };
+            given.push((term, &header.regions[at..end]));
+            at = end;
+        }
+        let mut reading = Reading {
+            types,
+            outline,
+            of,
+            members: &written.members[members],
+            given,
+            outer: self.infer.world.generics(item.def).outer as u32,
+            ours: &ours.pointer.regions,
+            theirs: &theirs.pointer.regions,
+            late: [&ours.late, &theirs.late],
+            names: Vec::new(),
+        };
+        Ok(reading.is_same(ours.pointer.term, theirs.pointer.term))
     }
 
     fn fits(
@@ -196,8 +239,18 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
 
     /// What has to hold so that a method can be called on its `self`. The type is written without lifetimes in the right
     /// form already.
-    pub(super) fn receiver(&mut self, method: Def, of: Def) -> Checks<Vec<Limit>> {
+    pub(super) fn receiver(&mut self, method: Def, of: Def, whole: &Whole) -> Checks<Vec<Limit>> {
         let world = self.infer.world;
+        // Mostly it is written as the type itself or as references to it.
+        let pointer = &self.outline.function(method).ok_or(NO_OUTLINE)?.pointer;
+        let types = &self.infer.types;
+        let (mut ty, mut regions) = (types.arg(pointer.term, 0), &pointer.regions[..]);
+        while ty != whole.term && types.kind(ty) == Kind::Ref {
+            (ty, regions) = (types.arg(ty, 0), &regions[1..]);
+        }
+        if ty == whole.term && regions.starts_with(&whole.regions) {
+            return Ok(Vec::new());
+        }
         let (pointer, itself) = (world.signature(method).pointer, world.type_of(of));
         let types = &self.infer.types;
         let receiver = types.arg(pointer, 0);
@@ -232,6 +285,110 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
             }
             Err(Stop::Unsupported("a method on something else, because of its lifetimes"))
         })
+    }
+}
+
+/// Reads a signature in an `impl` next to that in the trait. A "no" may be wrong.
+struct Reading<'a, 't, A> {
+    types: &'a Types<'t>,
+    outline: &'a Outline<A>,
+    /// The trait.
+    of: Def,
+    /// Those of the `impl`.
+    members: &'a [Member],
+    /// The arguments of the trait, each with its lifetimes.
+    given: Vec<(Term, &'a [Region])>,
+    /// How many parameters the item has from the `impl`.
+    outer: u32,
+    /// The lifetimes that were not read yet.
+    ours: &'a [Region],
+    theirs: &'a [Region],
+    /// Those that the two functions declare for their callers, and which of them stand for each other.
+    late: [&'a [Def]; 2],
+    names: Vec<(Def, Def)>,
+}
+
+impl<A: Abroad> Reading<'_, '_, A> {
+    fn is_same(&mut self, one: Term, other: Term) -> bool {
+        let types = self.types;
+        if self.ours.is_empty() && self.theirs.is_empty() && !types.has(other, Flags::PARAM) {
+            return one == other;
+        }
+        let (view, second) = (types.view(one), types.view(other));
+        let (kind, data) = (Kind::of(&second), second.data());
+        let (our_kind, our_data) = (Kind::of(&view), view.data());
+        match kind {
+            Kind::Param => match self.given.get(data as usize) {
+                Some(&(term, regions)) => one == term && self.reads(regions),
+                None => our_kind == kind && our_data == self.own(data),
+            },
+            Kind::Erased => our_kind == kind && self.is_same_lifetime(),
+            Kind::Alias if (our_kind, our_data) != (kind, data) => self.is_value(one, other),
+            _ => {
+                (our_kind, our_data, view.len()) == (kind, data, second.len())
+                    && (kind != Kind::Ref || self.is_same_lifetime())
+                    && view.args().zip(second.args()).all(|(one, other)| self.is_same(one, other))
+                    && (kind != Kind::Dyn || self.is_same_lifetime())
+            }
+        }
+    }
+
+    /// The number here of a parameter that the function in the trait declares.
+    fn own(&self, number: u32) -> u32 {
+        number - self.given.len() as u32 + self.outer
+    }
+
+    /// Whether these lifetimes come next on our side.
+    fn reads(&mut self, regions: &[Region]) -> bool {
+        let rest = self.ours.strip_prefix(regions);
+        self.ours = rest.unwrap_or_default();
+        rest.is_some()
+    }
+
+    fn is_same_lifetime(&mut self) -> bool {
+        let ([one, ours @ ..], [other, theirs @ ..]) = (self.ours, self.theirs) else { return false };
+        (self.ours, self.theirs) = (ours, theirs);
+        match (*one, *other) {
+            (one, Region::Param(number)) => match self.given.get(number as usize) {
+                Some(&(_, given)) => given == [one],
+                None => one == Region::Param(self.own(number)),
+            },
+            (Region::Bound(one), Region::Bound(other)) => {
+                // Which type binds a lifetime is not written next to it, so those are left to the solver.
+                if !self.late[0].contains(&one) || !self.late[1].contains(&other) {
+                    return false;
+                }
+                let known = self.names.iter().find(|name| name.0 == one || name.1 == other).copied();
+                if known.is_none() {
+                    self.names.push((one, other));
+                }
+                known.is_none_or(|known| known == (one, other))
+            }
+            (one, other) => one == other,
+        }
+    }
+
+    /// Whether our side is what the `impl` says for an associated type of the trait.
+    fn is_value(&mut self, one: Term, other: Term) -> bool {
+        let types = self.types;
+        let count = self.given.len();
+        if types.view(other).len() != count || !is_identity(types, other, count) {
+            return false;
+        }
+        for (arg, number) in types.view(other).args().zip(0..) {
+            if types.kind(arg) == Kind::Erased {
+                let Some((Region::Param(found), rest)) = self.theirs.split_first() else { return false };
+                if *found != number {
+                    return false;
+                }
+                self.theirs = rest;
+            }
+        }
+        let declared = &self.outline.any_supers(self.of).members;
+        let Some(declared) = declared.iter().find(|one| one.def == types.def(other)) else { return false };
+        let value = self.members.iter().find(|one| one.kind == MemberKind::Type && one.name == declared.name);
+        let value = value.and_then(|value| self.outline.whole(value.def));
+        value.is_some_and(|value| one == value.term && self.reads(&value.regions))
     }
 }
 

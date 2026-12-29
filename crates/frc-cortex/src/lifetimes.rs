@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use frc_base::{Flags, Interner, Term, Terms};
 
-use crate::collect::{Abroad, Clauses, Fact, Outline, Part, Region, Whole};
+use crate::collect::{Abroad, Clauses, Fact, Function, Outline, Part, Region, Whole};
 use crate::exact::{Exact, arguments, components, escapes, exact, identity, lifetime, open, open_all, places, rename};
 use crate::facts::{Clause, Fast, Known, Limit, Loader, ParamKind, World};
 use crate::home::each;
@@ -25,7 +25,7 @@ use crate::infer::{Checks, Goal, Infer, Stop};
 use crate::solve::Answer;
 use crate::types::{ALIAS, Def, Kind, LOOSE, Types};
 use crate::variance::Use;
-use crate::wellformed::{NO_OUTLINE, Rooms};
+use crate::wellformed::NO_OUTLINE;
 use crate::written::{ItemId, ItemKind, Written};
 
 const TOO_SHORT: Stop = Stop::Mismatch("something that may not live long enough");
@@ -63,6 +63,15 @@ struct Spot<'w> {
     role: Role,
 }
 
+/// What a term needs as far as one can see without the solver.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Glance {
+    Nothing,
+    /// At most what its definitions ask for.
+    Own,
+    Unknown,
+}
+
 /// What is known and what has to follow from it.
 #[derive(Default)]
 struct Case {
@@ -74,7 +83,6 @@ pub(crate) struct Lifetimes<'w, 's, A> {
     infer: Infer<'w, 's, Exact<'w, 's, A>>,
     written: &'w Written,
     outline: &'w Outline<A>,
-    rooms: &'w Rooms,
     /// By item, with lifetimes.
     environments: Vec<Option<&'w [Clause]>>,
     /// By term, for all items and for those with the current clauses.
@@ -91,6 +99,8 @@ pub(crate) struct Lifetimes<'w, 's, A> {
     /// Lifetimes that stand for any that there may be, each with the number of those that were to be found out before. Those
     /// cannot depend on it.
     any: Vec<(Term, u32)>,
+    /// Functions of traits in other crates.
+    declarations: HashMap<Def, Rc<Function>, Fast>,
 }
 
 impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
@@ -98,7 +108,6 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         written: &'w Written,
         outline: &'w Outline<A>,
         world: &'w World<Exact<'w, 's, A>>,
-        rooms: &'w Rooms,
         terms: &'s Terms,
     ) -> Self {
         let mut infer = Infer::new(world, Interner::new(terms));
@@ -107,7 +116,6 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             infer,
             written,
             outline,
-            rooms,
             environments: vec![None; written.items.len()],
             needs: Default::default(),
             nothing: Rc::default(),
@@ -117,6 +125,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             is_ready: false,
             is_special: false,
             any: Vec::new(),
+            declarations: HashMap::default(),
         }
     }
 
@@ -137,7 +146,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         let mut spots = std::mem::take(&mut self.spots);
         spots.clear();
         self.any.clear();
-        let result = self.collect(&mut spots).and_then(|()| self.look_at(&spots));
+        let result = self.look_at(&mut spots);
         self.spots = spots;
         if result.is_err() {
             self.needs[1].clear();
@@ -146,9 +155,21 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         result
     }
 
-    fn look_at(&mut self, spots: &[Spot<'w>]) -> Checks<()> {
-        let (mut is_done, mut is_free) = (true, true);
-        for &spot in spots {
+    fn look_at(&mut self, spots: &mut Vec<Spot<'w>>) -> Checks<()> {
+        let whole = self.whole_function()?;
+        let (mut is_done, mut is_free) = (true, whole != Glance::Own);
+        if whole == Glance::Unknown {
+            self.collect(spots)?;
+        }
+        for &spot in &*spots {
+            match self.glance(spot) {
+                Glance::Nothing => continue,
+                Glance::Own if matches!(spot.role, Role::Given | Role::Assumed) => {
+                    is_free = false;
+                    continue;
+                }
+                _ => {}
+            }
             let needs = self.needs_of(spot)?;
             is_free &= needs.own.is_empty() && needs.asked.is_empty();
             is_done &= needs.asked.is_empty()
@@ -160,15 +181,115 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         }
         let asked = self.others()?;
         if !is_done || !asked.is_empty() {
-            let mut all = spots.to_vec();
-            if let Some(parent) = self.written.item(self.current).parent {
-                self.header(parent, Role::Given, &mut all)?;
+            if whole != Glance::Unknown {
+                self.collect(spots)?;
             }
-            let mut case = self.case(&all, asked)?;
+            if let Some(parent) = self.written.item(self.current).parent {
+                self.header(parent, Role::Given, spots)?;
+            }
+            let mut case = self.case(spots, asked)?;
             self.known(&mut case.given)?;
             self.hold(&case.given, case.asked)?;
         }
         if self.declared.is_some() { self.compare(is_free) } else { Ok(()) }
+    }
+
+    /// The same as [`Lifetimes::glance`] for all types in a function, if its clauses ask for nothing.
+    fn whole_function(&self) -> Checks<Glance> {
+        let item = self.written.item(self.current);
+        let ItemKind::Function { .. } = item.kind else { return Ok(Glance::Unknown) };
+        let clauses = self.outline.clauses(item.def).ok_or(NO_OUTLINE)?;
+        if clauses.list.iter().any(|fact| !self.asks_nothing(fact)) {
+            return Ok(Glance::Unknown);
+        }
+        Ok(self.glance_over(self.outline.function(item.def).ok_or(NO_OUTLINE)?.pointer.term))
+    }
+
+    /// Looks at a term without its lifetimes. That is enough if no definition in it has a clause.
+    fn glance_over(&self, term: Term) -> Glance {
+        let (types, world) = (&self.infer.types, self.infer.world);
+        let view = types.view(term);
+        let kind = Kind::of(&view);
+        let mut found = match kind {
+            Kind::Adt | Kind::Alias | Kind::Rigid | Kind::Opaque | Kind::Trait => {
+                let def = Def(view.data());
+                let is_sized =
+                    |clause: &Clause| matches!(*clause, Clause::Trait(of) if world.is(types.def(of), Known::Sized));
+                match world.clauses(def).iter().all(is_sized) {
+                    true if world.limits(def).is_empty() => Glance::Nothing,
+                    true => Glance::Own,
+                    false => return Glance::Unknown,
+                }
+            }
+            Kind::Ref | Kind::Dyn => Glance::Own,
+            _ => Glance::Nothing,
+        };
+        for arg in view.args() {
+            found = found.max(self.glance_over(arg));
+            if found == Glance::Unknown {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Looks at a term with its own lifetimes. Most clauses that its definitions ask for are among those of the item, word for
+    /// word, such as `D: Deserializer<'de>` for `D::Error`. Or they are what the `impl` around it is for, as for `Self::Value`.
+    fn glance(&mut self, spot: Spot<'w>) -> Glance {
+        let (written, world) = (self.written, self.infer.world);
+        let types = &self.infer.types;
+        let is_fixed = spot.regions.iter().all(|&one| one == Region::Static) && !types.has(spot.term, Flags::PARAM);
+        if is_fixed || types.kind(spot.term) == Kind::Param {
+            return Glance::Nothing;
+        }
+        match self.glance_over(spot.term) {
+            Glance::Own if !matches!(spot.role, Role::Given | Role::Assumed) => {}
+            Glance::Unknown => {}
+            found => return found,
+        }
+        let term = exact(&mut self.infer.types, spot.term, spot.regions, spot.free);
+        let item = written.item(self.current);
+        let around = item.parent.map(|parent| written.item(parent));
+        let around = around.filter(|around| matches!(around.kind, ItemKind::Impl { .. }));
+        let header = around.and_then(|around| world.implementation(around.def).trait_ref);
+        self.glance_at(term, world.clauses(item.def), header.map(Clause::Trait))
+    }
+
+    fn glance_at(&mut self, term: Term, said: &[Clause], header: Option<Clause>) -> Glance {
+        let view = self.infer.types.view(term);
+        if view.is_empty() || !view.flags().has_any(Flags::PARAM.with(LOOSE)) {
+            return Glance::Nothing;
+        }
+        let (kind, def) = (Kind::of(&view), Def(view.data()));
+        let args = self.infer.types.args(term);
+        let mut found = match kind {
+            Kind::Adt | Kind::Alias | Kind::Rigid | Kind::Opaque | Kind::Trait => {
+                let world = self.infer.world;
+                let types = &mut self.infer.types;
+                for &clause in world.clauses(def) {
+                    let (Clause::Trait(one) | Clause::Projection(one, _)) = clause;
+                    let is_left =
+                        world.is(types.def(one), Known::Sized) || kind == Kind::Trait && is_about_self(types, one);
+                    if is_left {
+                        continue;
+                    }
+                    let clause = each(clause, |term| types.instantiate(term, &args));
+                    if header != Some(clause) && !said.contains(&clause) {
+                        return Glance::Unknown;
+                    }
+                }
+                if world.limits(def).is_empty() { Glance::Nothing } else { Glance::Own }
+            }
+            Kind::Ref | Kind::Dyn => Glance::Own,
+            _ => Glance::Nothing,
+        };
+        for arg in args {
+            found = found.max(self.glance_at(arg, said, header));
+            if found == Glance::Unknown {
+                break;
+            }
+        }
+        found
     }
 
     /// Puts together what is given and asked for because of these types, with what is asked for already.
@@ -268,14 +389,11 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
     }
 
     fn clauses(&self, clauses: &'w Clauses, spots: &mut Vec<Spot<'w>>) {
-        let sized = self.outline.sizes.sized;
-        let types = &self.infer.types;
         let mut add = |part: Part| {
             spots.push(Spot { term: part.term, regions: clauses.regions(part), free: &[], role: Role::Required });
         };
-        for fact in &clauses.list {
+        for fact in clauses.list.iter().filter(|fact| !self.asks_nothing(fact)) {
             match *fact {
-                Fact::Trait(of) if types.def(of.term) == sized && types.kind(types.arg(of.term, 0)) == Kind::Param => {}
                 Fact::Trait(of) | Fact::Outlives(of, _) | Fact::WellFormed(of) => add(of),
                 Fact::Projection(of, to) => {
                     add(of);
@@ -283,6 +401,18 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
                 }
                 Fact::Longer(..) | Fact::ConstType(..) => {}
             }
+        }
+    }
+
+    /// Whether no type in a clause has to be well formed for it.
+    fn asks_nothing(&self, fact: &Fact) -> bool {
+        let types = &self.infer.types;
+        match *fact {
+            Fact::Trait(of) => {
+                types.def(of.term) == self.outline.sizes.sized && types.kind(types.arg(of.term, 0)) == Kind::Param
+            }
+            Fact::Longer(..) | Fact::ConstType(..) => true,
+            Fact::Projection(..) | Fact::Outlives(..) | Fact::WellFormed(_) => false,
         }
     }
 
@@ -443,7 +573,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         let is_new = own.list.iter().any(|fact| matches!(fact, Fact::Trait(_) | Fact::Projection(..)));
         let found = match item.parent {
             Some(parent) if !is_new => self.environment(parent)?,
-            _ => self.infer.close_over(self.rooms, self.infer.world.clauses(item.def))?,
+            _ => self.infer.close_over(self.infer.world.clauses(item.def))?,
         };
         self.environments[id.0 as usize] = Some(found);
         Ok(found)
@@ -475,7 +605,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
                 let parent = written.item(parent);
                 let ItemKind::Impl { .. } = parent.kind else { return Ok(Vec::new()) };
                 let itself = outline.whole(parent.def).ok_or(NO_OUTLINE)?;
-                if itself.regions.is_empty() { Ok(Vec::new()) } else { self.receiver(item.def, parent.def) }
+                if itself.regions.is_empty() { Ok(Vec::new()) } else { self.receiver(item.def, parent.def, itself) }
             }
             _ => Ok(Vec::new()),
         }
@@ -573,7 +703,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         let sized = self.outline.sizes.sized;
         let is_sized = |clause: &Clause| matches!(*clause, Clause::Trait(one) if types.def(one) == sized);
         let is_plain = whole.regions.is_empty() && !types.has(whole.term, Flags::PARAM)
-            || world.bounds(declared).iter().all(is_sized) && world.promises(declared).is_empty();
+            || world.bounds(declared).all().iter().all(is_sized) && world.promises(declared).is_empty();
         let (clauses, limits) = world.own(declared);
         if is_plain && limits.is_empty() && clauses.iter().all(is_sized) {
             return Ok(Vec::new());
@@ -587,7 +717,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             // The bounds are about the type as it is used, so it has to exist whenever the `impl` says so.
             infer.register_clauses(clauses, &args)?;
             infer.register_limits(limits, &args)?;
-            for &clause in world.bounds(declared) {
+            for &clause in world.bounds(declared).all() {
                 let types = &mut infer.types;
                 let clause = each(clause, |term| {
                     let term = types.instantiate(term, &args);
@@ -824,11 +954,7 @@ impl<L: Loader> Infer<'_, '_, L> {
             // What the trait says about `Self` holds with the clause.
             Kind::Trait => self.needed_by(def, &args, own, |types, clause, _| {
                 let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
-                let mut about = types.arg(about, 0);
-                while types.kind(about) == Kind::Alias {
-                    about = types.arg(about, 0);
-                }
-                types.kind(about) != Kind::Param || types.data(about) != 0
+                !is_about_self(types, about)
             })?,
             Kind::Ref if !escapes(&self.types, ty, 0) => {
                 let to = self.normalize(args[0])?;
@@ -900,6 +1026,15 @@ impl<L: Loader> Infer<'_, '_, L> {
             Limit::Equal(one, other) => one == other,
         }
     }
+}
+
+/// Whether a clause of a trait, given by its trait or associated type, is about `Self` or one of its associated types.
+fn is_about_self(types: &Types<'_>, about: Term) -> bool {
+    let mut about = types.arg(about, 0);
+    while types.kind(about) == Kind::Alias {
+        about = types.arg(about, 0);
+    }
+    types.kind(about) == Kind::Param && types.data(about) == 0
 }
 
 /// The numbers of the parameters that a term mentions, each once. An associated type does not tell for what it is one, so

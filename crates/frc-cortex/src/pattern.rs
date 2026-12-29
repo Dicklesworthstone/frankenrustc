@@ -47,14 +47,13 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
             Pat::Wild | Pat::Bind { .. } | Pat::Ref(..) | Pat::Or(_) => false,
         };
         let (mut expected, mut mode) = (expected, mode);
-        while looks_through {
+        if looks_through {
             expected = self.infer.known(expected)?;
-            if self.infer.types.kind(expected) != Kind::Ref {
-                break;
+            while self.infer.types.kind(expected) == Kind::Ref {
+                let mutable = self.infer.types.data(expected) == 1 && mode != Mode::Ref { mutable: false };
+                mode = Mode::Ref { mutable };
+                expected = self.infer.known(self.infer.types.arg(expected, 0))?;
             }
-            let mutable = self.infer.types.data(expected) == 1 && mode != Mode::Ref { mutable: false };
-            mode = Mode::Ref { mutable };
-            expected = self.infer.types.arg(expected, 0);
         }
         let ty = self.pat_of(body, pat, expected, mode)?;
         self.out.pats[id.index()] = Some(ty);

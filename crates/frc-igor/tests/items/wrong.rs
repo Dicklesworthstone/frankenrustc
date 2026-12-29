@@ -200,6 +200,19 @@ pub trait Held {
 }
 pub fn hold(_: &dyn Held) {}
 
+// E0277: `Copy` is said about `This`, and not about `Kept`, which a clause makes the same.
+pub trait Itself {
+    type This: ?Sized;
+}
+pub trait Keeps {
+    type Kept: Itself<This: Copy>;
+}
+pub fn kept<T: Keeps>(_: Copied<T::Kept>)
+where
+    T::Kept: Itself<This = T::Kept>,
+{
+}
+
 // E0277: every type is `Whole2`, and with that `Partial2`, but not `Copy`.
 pub trait Partial2: Copy {}
 pub trait Whole2: Partial2 {}

@@ -1,5 +1,5 @@
-//! What building a body asks about types: whether something happens when a value goes away, whether a value is copied, and
-//! whether there can be one at all (plan §12, and spike K10 in §26.3).
+//! What building a body asks about types: whether something happens when a value goes away, whether a value is copied,
+//! whether there can be one at all, and whether it can change behind a shared reference (plan §12, and spike K10 in §26.3).
 //!
 //! The rules follow rustc at 6f5af70d5 (MIT or Apache-2.0): `rustc_ty_utils/src/needs_drop.rs`,
 //! `rustc_middle/src/ty/util.rs`, `rustc_middle/src/ty/inhabitedness/mod.rs` and
@@ -26,7 +26,16 @@ const DEPTH: usize = 200;
 enum Loss {
     Always,
     /// If it does for one of these types.
-    If(Rc<[Term]>),
+    If(Rc<[Part]>),
+}
+
+/// A type in a definition that matters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Part {
+    ty: Term,
+    /// Whether it is a parameter that is the type of a whole field. If that turns out to be a `struct` or an `enum`, what its
+    /// definition knows about its own parts counts there, and otherwise only what the body knows.
+    is_field: bool,
 }
 
 /// When there can be a value.
@@ -79,16 +88,21 @@ impl Exists {
 /// Answers for the types of one body after the other. An error means that rustc has to answer.
 pub struct Nature<'w, 's, L> {
     infer: Infer<'w, 's, L>,
+    /// The same with the clauses of a definition.
+    inside: Infer<'w, 's, L>,
     /// The module of the body and those around it.
     modules: &'w [Def],
     /// Whether a clause of the body says that something other than a parameter is `Copy`.
     says_copy: bool,
     losses: HashMap<Def, Loss, Fast>,
+    /// The same without what is `Copy` because the clauses of the definition say so.
+    known_losses: HashMap<Def, Loss, Fast>,
     existences: HashMap<Def, Exists, Fast>,
     /// For instances: those that mean the same in all bodies, and those of this one.
     lost: [HashMap<Term, bool, Fast>; 2],
     copied: [HashMap<Term, bool, Fast>; 2],
     existing: [HashMap<Term, bool, Fast>; 2],
+    frozen: [HashMap<Term, bool, Fast>; 2],
     /// Whether the module mattered for the last answer about existence.
     is_private: bool,
 }
@@ -97,13 +111,16 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
     pub fn new(world: &'w World<L>, terms: &'s Terms) -> Self {
         Nature {
             infer: Infer::new(world, Interner::new(terms)),
+            inside: Infer::new(world, Interner::new(terms)),
             modules: &[],
             says_copy: false,
             losses: HashMap::default(),
+            known_losses: HashMap::default(),
             existences: HashMap::default(),
             lost: Default::default(),
             copied: Default::default(),
             existing: Default::default(),
+            frozen: Default::default(),
             is_private: false,
         }
     }
@@ -121,7 +138,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
             }
             Clause::Projection(..) => false,
         });
-        for kept in [&mut self.lost, &mut self.copied, &mut self.existing] {
+        for kept in [&mut self.lost, &mut self.copied, &mut self.existing, &mut self.frozen] {
             kept[1].clear();
         }
     }
@@ -147,6 +164,30 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
     /// Whether there can be a value of this type, as far as the module of the body may know.
     pub fn can_exist(&mut self, ty: Term) -> Checks<bool> {
         self.exists(ty, 0)
+    }
+
+    /// Whether nothing in a value of this type can change behind a shared reference, but for what pointers in it lead to.
+    pub fn is_frozen(&mut self, ty: Term) -> Checks<bool> {
+        let types = &self.infer.types;
+        let mut inner = ty;
+        while let Kind::Array | Kind::Slice | Kind::Pattern = types.kind(inner) {
+            inner = types.arg(inner, 0);
+        }
+        match types.kind(inner) {
+            Kind::Bool | Kind::Char | Kind::Int | Kind::Uint | Kind::Float | Kind::Never | Kind::Str => {
+                return Ok(true);
+            }
+            Kind::Ref | Kind::Ptr | Kind::FnDef | Kind::FnPtr => return Ok(true),
+            Kind::Closure if !self.infer.captures.contains_key(&types.def(inner)) => return Err(UNKNOWN_CLOSURE),
+            _ => {}
+        }
+        let cache = self.infer.cache(ty);
+        if let Some(&known) = self.frozen[cache].get(&ty) {
+            return Ok(known);
+        }
+        let is_frozen = holds(&mut self.infer, Known::Freeze, ty)?;
+        self.frozen[cache].insert(ty, is_frozen);
+        Ok(is_frozen)
     }
 
     fn normal(&mut self, ty: Term) -> Checks<Term> {
@@ -186,13 +227,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
                 if let Some(&known) = self.copied[cache].get(&ty) {
                     return Ok(known);
                 }
-                let copy = self.infer.world.known(Known::Copy).ok_or(Stop::Unsupported("a `core` without `Copy`"))?;
-                let goal = self.infer.types.make(Kind::Trait, copy.0, &[ty]);
-                let is_copied = match self.infer.prove(goal)? {
-                    Answer::Yes => true,
-                    Answer::No => false,
-                    Answer::Maybe => return Err(Stop::Unknown("whether a type is `Copy`")),
-                };
+                let is_copied = holds(&mut self.infer, Known::Copy, ty)?;
                 self.copied[cache].insert(ty, is_copied);
                 Ok(is_copied)
             }
@@ -226,8 +261,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
                     Loss::If(parts) => {
                         let mut is_lost = false;
                         for &part in &*parts {
-                            let part = self.instance(part, &args)?;
-                            if self.loses(part, deeper(depth)?)? {
+                            if self.part_loses(part, &args, deeper(depth)?)? {
                                 is_lost = true;
                                 break;
                             }
@@ -243,6 +277,23 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         }
     }
 
+    /// The same for a type in a definition, for these arguments.
+    fn part_loses(&mut self, part: Part, args: &[Term], depth: usize) -> Checks<bool> {
+        let ty = self.infer.types.instantiate(part.ty, args);
+        if !part.is_field || self.infer.types.kind(ty) != Kind::Adt {
+            let ty = self.normal(ty)?;
+            return self.loses(ty, depth);
+        }
+        let (adt, args) = (self.infer.types.def(ty), self.infer.types.args(ty));
+        let Loss::If(parts) = self.known_loss(adt, depth)? else { return Ok(true) };
+        for &part in &*parts {
+            if self.part_loses(part, &args, deeper(depth)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The same field by field, for bodies in which a clause may say something about one of them.
     fn loses_directly(&mut self, adt: Def, args: &[Term], depth: usize) -> Checks<bool> {
         let world = self.infer.world;
@@ -254,8 +305,7 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
             return Ok(false);
         }
         for field in facts.variants.iter().flat_map(|variant| &variant.fields) {
-            let field = self.instance(field.ty, args)?;
-            if self.loses(field, deeper(depth)?)? {
+            if self.part_loses(Part { ty: field.ty, is_field: true }, args, deeper(depth)?)? {
                 return Ok(true);
             }
         }
@@ -295,7 +345,8 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         } else {
             let mut is_always = false;
             for field in facts.variants.iter().flat_map(|variant| &variant.fields).filter(|_| !facts.is_union) {
-                is_always = is_always || self.gather(field.ty, &mut parts, deeper(depth)?)?;
+                let field = Part { ty: field.ty, is_field: true };
+                is_always = is_always || self.gather(field, &mut parts, deeper(depth)?)?;
             }
             is_always
         };
@@ -304,22 +355,62 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         Ok(loss)
     }
 
+    /// The same for a definition that is the type of a field in another one.
+    fn known_loss(&mut self, adt: Def, depth: usize) -> Checks<Loss> {
+        if let Some(known) = self.known_losses.get(&adt) {
+            return Ok(known.clone());
+        }
+        let mut loss = self.loss(adt, depth)?;
+        if let Loss::If(parts) = &loss {
+            loss = Loss::If(self.without_copied(adt, parts)?.into());
+        }
+        self.known_losses.insert(adt, loss.clone());
+        Ok(loss)
+    }
+
+    /// Leaves out the types that are `Copy` because the clauses of a definition say so. It may be impossible to see that where
+    /// the definition is used: `F: File` tells that `F::Word` is `Copy`, but there this type may have another name.
+    fn without_copied(&mut self, adt: Def, parts: &[Part]) -> Checks<Vec<Part>> {
+        let parts = parts.iter().map(|part| Part { is_field: false, ..*part });
+        let inside = &mut self.inside;
+        let clauses = inside.world.clauses(adt);
+        let is_sized = |clause: &Clause| match *clause {
+            Clause::Trait(of) => inside.world.is(inside.types.def(of), Known::Sized),
+            Clause::Projection(..) => false,
+        };
+        if parts.len() == 0 || clauses.iter().all(is_sized) {
+            return Ok(parts.collect());
+        }
+        let environment = inside.close_over(clauses)?;
+        inside.next_body(environment);
+        let mut left = Vec::new();
+        for part in parts {
+            let ty = inside.normal(part.ty)?;
+            if !holds(inside, Known::Copy, ty)? {
+                left.push(part);
+            }
+        }
+        Ok(left)
+    }
+
     /// Collects the types in a definition that matter. The result is whether something always happens.
-    fn gather(&mut self, ty: Term, parts: &mut Vec<Term>, depth: usize) -> Checks<bool> {
+    fn gather(&mut self, part: Part, parts: &mut Vec<Part>, depth: usize) -> Checks<bool> {
         let types = &self.infer.types;
+        let ty = part.ty;
+        let inner = |ty| Part { ty, is_field: false };
         match types.kind(ty) {
-            Kind::Slice | Kind::Pattern => self.gather(types.arg(ty, 0), parts, deeper(depth)?),
+            Kind::Slice | Kind::Pattern => self.gather(inner(types.arg(ty, 0)), parts, deeper(depth)?),
             Kind::Array => match types.known_length(types.arg(ty, 1)) {
                 Some(0) => Ok(false),
-                Some(_) => self.gather(types.arg(ty, 0), parts, deeper(depth)?),
+                Some(_) => self.gather(inner(types.arg(ty, 0)), parts, deeper(depth)?),
                 None => {
-                    parts.push(ty);
+                    parts.push(inner(ty));
                     Ok(false)
                 }
             },
             Kind::Tuple => {
-                for part in types.args(ty) {
-                    if self.gather(part, parts, deeper(depth)?)? {
+                for ty in types.args(ty) {
+                    if self.gather(inner(ty), parts, deeper(depth)?)? {
                         return Ok(true);
                     }
                 }
@@ -327,18 +418,21 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
             }
             Kind::Adt => {
                 let (adt, args) = (types.def(ty), types.args(ty));
-                let Loss::If(theirs) = self.loss(adt, deeper(depth)?)? else { return Ok(true) };
+                let depth = deeper(depth)?;
+                let loss = if part.is_field { self.known_loss(adt, depth)? } else { self.loss(adt, depth)? };
+                let Loss::If(theirs) = loss else { return Ok(true) };
                 for &part in &*theirs {
-                    let part = self.infer.types.instantiate(part, &args);
-                    if self.gather(part, parts, deeper(depth)?)? {
+                    let part = Part { ty: self.infer.types.instantiate(part.ty, &args), ..part };
+                    if self.gather(part, parts, depth)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
-            Kind::Param | Kind::Alias | Kind::Rigid | Kind::Opaque => {
-                if !parts.contains(&ty) {
-                    parts.push(ty);
+            kind @ (Kind::Param | Kind::Alias | Kind::Rigid | Kind::Opaque) => {
+                let part = Part { ty, is_field: part.is_field && kind == Kind::Param };
+                if !parts.contains(&part) {
+                    parts.push(part);
                 }
                 Ok(false)
             }
@@ -473,6 +567,17 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
 }
 
 const UNKNOWN_CLOSURE: Stop = Stop::Unknown("what a closure captures");
+
+/// Whether a type has a trait.
+fn holds<L: Loader>(infer: &mut Infer<'_, '_, L>, of: Known, ty: Term) -> Checks<bool> {
+    let of = infer.world.known(of).ok_or(Stop::Unsupported("a trait that `core` does not have"))?;
+    let goal = infer.types.make(Kind::Trait, of.0, &[ty]);
+    match infer.prove(goal)? {
+        Answer::Yes => Ok(true),
+        Answer::No => Ok(false),
+        Answer::Maybe => Err(Stop::Unknown("whether a type has a trait")),
+    }
+}
 
 fn deeper(depth: usize) -> Checks<usize> {
     if depth < DEPTH { Ok(depth + 1) } else { Err(Stop::Unsupported("a type that contains itself")) }

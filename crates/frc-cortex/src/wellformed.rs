@@ -10,7 +10,6 @@
 //! An item is accepted, or rustc decides about it. rustc leaves out what mentions the lifetimes of a `for<'a>`, and this
 //! does not, so it may ask for more.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use frc_base::{Flags, Interner, Term, Terms};
@@ -18,33 +17,13 @@ use frc_base::{Flags, Interner, Term, Terms};
 use crate::coherence::Coherence;
 use crate::collect::{Abroad, Fact, Outline, Part, Region, Whole, is_identity};
 use crate::exact::Exact;
-use crate::facts::{Clause, Facts, Fast, Known, Loader, ParamKind, World};
+use crate::facts::{Clause, Fast, Known, Loader, ParamKind, World};
 use crate::home::{Home, add_with_supers, clause, each, is_sized_by_kind};
 use crate::infer::{Checks, Goal, Infer, Stop};
 use crate::lifetimes::Lifetimes;
 use crate::solve::Answer;
 use crate::types::{ALIAS, Def, Kind, Types};
 use crate::written::{AdtSort, ItemId, ItemKind, Many, Member, MemberKind, Needed, Place, Written};
-
-/// What holds inside of items. Those that add nothing to the item around them share its clauses.
-pub struct Rooms {
-    lists: Facts<Vec<Clause>>,
-    count: Cell<u32>,
-}
-
-impl Default for Rooms {
-    fn default() -> Self {
-        Rooms { lists: Facts::new(), count: Cell::new(0) }
-    }
-}
-
-impl Rooms {
-    pub(crate) fn keep(&self, clauses: Vec<Clause>) -> &[Clause] {
-        let number = self.count.get();
-        self.count.set(number + 1);
-        self.lists.get(number, || clauses)
-    }
-}
 
 type Seen = HashSet<Term, Fast>;
 
@@ -54,7 +33,6 @@ pub struct Checker<'w, 's, A> {
     lifetimes: Lifetimes<'w, 's, A>,
     written: &'w Written,
     outline: &'w Outline<A>,
-    rooms: &'w Rooms,
     /// By item.
     environments: Vec<Option<&'w [Clause]>>,
     /// Types that are well formed: everywhere, because they mention no parameters, and in the current item.
@@ -76,16 +54,14 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         outline: &'w Outline<A>,
         world: &'w World<Home<'w, 's, A>>,
         exact: &'w World<Exact<'w, 's, A>>,
-        rooms: &'w Rooms,
         terms: &'s Terms,
     ) -> Self {
         Checker {
             infer: Infer::new(world, Interner::new(terms)),
             coherence: Coherence::new(written, outline, world, terms),
-            lifetimes: Lifetimes::new(written, outline, exact, rooms, terms),
+            lifetimes: Lifetimes::new(written, outline, exact, terms),
             written,
             outline,
-            rooms,
             environments: vec![None; written.items.len()],
             fine: Default::default(),
             dyns: HashMap::default(),
@@ -146,7 +122,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
 
     fn close_over(&mut self, clauses: &[Clause]) -> Checks<&'w [Clause]> {
         self.fine[1].clear();
-        self.infer.close_over(self.rooms, clauses)
+        self.infer.close_over(clauses)
     }
 
     /// Whatever still waits has to hold now.
@@ -938,7 +914,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
     /// `identity` has those of the item where the type is written.
     fn bounds(&mut self, of: Def, args: &[Term], ty: Term, identity: &[Term]) -> Checks<()> {
         let itself = self.infer.types.make(Kind::Rigid, of.0, args);
-        for &clause in self.infer.world.bounds(of) {
+        for &clause in self.infer.world.bounds(of).all() {
             let types = &mut self.infer.types;
             let clause = each(clause, |term| {
                 let term = types.instantiate(term, args);
@@ -1101,7 +1077,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
 impl<'w, L: Loader> Infer<'w, '_, L> {
     /// Clauses with what they imply, and with their associated types normalized. Those without parameters are left out,
     /// because the `impl` that makes them true says more. Whatever was known about the clauses before is forgotten.
-    pub fn close_over(&mut self, rooms: &'w Rooms, clauses: &[Clause]) -> Checks<&'w [Clause]> {
+    pub fn close_over(&mut self, clauses: &[Clause]) -> Checks<&'w [Clause]> {
         let world = self.world;
         let mut all = Vec::new();
         for &clause in clauses {
@@ -1123,7 +1099,7 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
             }
         };
         if !all.iter().any(is_open) {
-            return Ok(rooms.keep(all));
+            return Ok(world.keep(all));
         }
         // To normalize one clause takes the others. So it begins with all associated types as they are written, and is
         // done when nothing changes any more.
@@ -1135,7 +1111,7 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
                 Clause::Projection(types.make(Kind::Alias, types.data(of), &args), make_rigid(types, to))
             }
         });
-        let mut known = rooms.keep(first.collect());
+        let mut known = world.keep(first.collect());
         for _ in 0..4 {
             self.next_body(known);
             let mut next = Vec::with_capacity(all.len());
@@ -1159,7 +1135,7 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
             if next == known {
                 return Ok(known);
             }
-            known = rooms.keep(next);
+            known = world.keep(next);
         }
         Err(Stop::Unsupported("clauses that depend on each other"))
     }

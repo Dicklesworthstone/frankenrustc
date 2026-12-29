@@ -16,7 +16,7 @@ use frc_base::{Flags, Interner, Term};
 
 use crate::collect::{Abroad, Clauses, Fact, Outline, Part, Region, Whole};
 use crate::facts::{
-    Adt, Clause, DynShape, Facts, Fast, Field, Generics, Impl, Impls, Limit, Loader, Lookup, Member, ParamKind,
+    Adt, Bounds, Clause, DynShape, Facts, Fast, Field, Generics, Impl, Impls, Limit, Loader, Lookup, Member, ParamKind,
     Signature, Trait, TypeHead, Variant, World,
 };
 use crate::home::{Home, each};
@@ -870,7 +870,7 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
         self.plain.loader.in_scope(lookup)
     }
 
-    fn bounds(&self, item: Def) -> Vec<Clause> {
+    fn bounds(&self, item: Def) -> Bounds {
         let mut all = Vec::new();
         let mut add = |clause| {
             if !all.contains(&clause) {
@@ -887,7 +887,7 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
                 supers.iter().for_each(|&more| add(each(more, |term| types.instantiate(term, &args))));
             }
         }
-        all
+        Bounds::new(&self.types.borrow(), item, all)
     }
 
     fn shape(&self, dynamic: u32) -> DynShape {
