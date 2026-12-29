@@ -45,6 +45,8 @@ pub enum Fault {
     Outlives(u32, u32),
     /// A generic parameter has to outlive a region of the signature.
     Generic(Generic, u32),
+    /// This is no mistake in the program: nothing here knows yet how to check a coroutine.
+    Coroutine(Point),
     /// The loan made at the first point is alive at the second one, which touches what is borrowed.
     Conflict { loan: Point, at: Point },
 }

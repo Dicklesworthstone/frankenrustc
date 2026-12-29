@@ -281,6 +281,7 @@ fn kind(fault: Fault) -> &'static str {
         Fault::NotMutable(_) => "not mutable",
         Fault::Outlives(..) => "a region of the signature is too short",
         Fault::Generic(..) => "a generic type may not live long enough",
+        Fault::Coroutine(_) => "a coroutine",
         Fault::Conflict { .. } => "a conflict with a loan",
     }
 }

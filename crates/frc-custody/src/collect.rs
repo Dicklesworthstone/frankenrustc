@@ -745,6 +745,7 @@ impl Collector<'_> {
                     self.operand(frame, point, operand)?;
                 }
             }
+            Action::Yield { .. } | Action::Dropped => return Err(Fault::Coroutine(point)),
         }
         Ok(())
     }

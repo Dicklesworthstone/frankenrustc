@@ -367,6 +367,14 @@ pub enum Action {
         returns: bool,
     },
     Assert(Operands),
+    /// A coroutine stops here and hands out the operand. If it goes on, the place gets what it was given. That is the first
+    /// successor. If there is a second one, it is what happens if the coroutine is dropped instead.
+    Yield {
+        value: Operand,
+        given: Place,
+    },
+    /// The end of dropping a coroutine that has stopped.
+    Dropped,
 }
 
 #[derive(Clone, Debug)]
