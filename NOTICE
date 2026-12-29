@@ -155,7 +155,7 @@ crates/frc-custody/src/build/expr.rs
     from compiler/rustc_mir_build/src/builder/misc.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     In which order an expression is evaluated, and what gets a temporary. The same decisions over a
-    tree and actions of our own, without source scopes, lints and coroutines.
+    tree and actions of our own, without source scopes and lints.
 
 crates/frc-custody/src/build/flaws.rs
     from compiler/rustc_const_eval/src/check_consts/check.rs
@@ -199,8 +199,8 @@ crates/frc-custody/src/build/regions.rs
 crates/frc-custody/src/build/scopes.rs
     from compiler/rustc_mir_build/src/builder/scope.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    What is dropped on every way out of a scope, and which ways share it. Works on our own blocks,
-    without source scopes and coroutines.
+    What is dropped on every way out of a scope, and which ways share it, in coroutines too. Works
+    on our own blocks, without source scopes and lints.
 
 crates/frc-custody/src/build/tree.rs
     from compiler/rustc_mir_build/src/thir/cx/expr.rs
