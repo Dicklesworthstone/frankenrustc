@@ -105,7 +105,7 @@ impl Collected {
         let first = self.first_pair[point as usize];
         let end = self.first_pair.get(point as usize + 1).copied().unwrap_or(self.outlives.len() as u32);
         let pairs = |range: Range<u32>| &self.outlives[range.start as usize..range.end as usize];
-        self.everywhere.iter().cloned().chain([first..end]).flat_map(pairs).copied()
+        self.everywhere.iter().cloned().chain(std::iter::once(first..end)).flat_map(pairs).copied()
     }
 }
 

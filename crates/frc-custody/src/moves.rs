@@ -202,10 +202,9 @@ impl Moves {
             if let Some((&Step::Field(..), base)) = steps.split_last()
                 && !found.is_exact
                 && matches!(event.what, What::Move | What::Assign | What::Return(_))
+                && facts.ty(path_type(facts, body, event.place.local.0, base)).shape == Shape::Union
             {
-                if facts.ty(path_type(facts, body, event.place.local.0, base)).shape == Shape::Union {
-                    found = self.find(event.place.local.0, base);
-                }
+                found = self.find(event.place.local.0, base);
             }
             self.found.push(found);
         }
