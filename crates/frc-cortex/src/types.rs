@@ -76,6 +76,15 @@ kinds! {
     FloatVar,
     /// `Self: Trait<..>`. The data is the trait, the first argument is `Self`.
     Trait,
+    /// `'static`. This and the next three are lifetimes. Only the terms of [`crate::exact`] have them: there, a reference
+    /// has its lifetime behind its type, and a `dyn` type has one behind its arguments.
+    Static,
+    /// A lifetime that is a generic parameter of the item, by its number.
+    Life,
+    /// A lifetime of a `for<'a>`, see [`crate::exact::BOUND`].
+    Late,
+    /// A lifetime that is to be found out, by its number.
+    Open,
 }
 
 impl Kind {
@@ -95,6 +104,10 @@ impl Kind {
         matches!(self, Kind::Float | Kind::FloatVar)
     }
 
+    pub fn is_lifetime(self) -> bool {
+        matches!(self, Kind::Static | Kind::Life | Kind::Late | Kind::Open)
+    }
+
     pub fn is_scalar(self) -> bool {
         self.is_integral()
             || self.is_float()
@@ -107,6 +120,10 @@ pub const OTHER_VALUES: u32 = 1 << 31;
 
 /// Mentions a [`Kind::Alias`]. Regions are erased, so their flag is free for this.
 pub const ALIAS: Flags = Flags::REGION;
+
+/// Mentions a lifetime that is no parameter and not `'static`. Nothing in Cortex has a term for an error, so that flag is
+/// free as well.
+pub const LOOSE: Flags = Flags::ERROR;
 
 /// The interner with constructors for types.
 pub struct Types<'s> {
@@ -127,12 +144,15 @@ pub struct Common {
     pub i32: Term,
     pub f64: Term,
     pub erased: Term,
+    /// The lifetime `'static`.
+    pub forever: Term,
 }
 
 fn leaf(terms: &mut Interner<'_>, kind: Kind, data: u32) -> Term {
     let own = match kind {
         // A hole has the flag of parameters, because both stand for something to be put there.
-        Kind::Param | Kind::Hole => Flags::PARAM,
+        Kind::Param | Kind::Hole | Kind::Life => Flags::PARAM,
+        Kind::Late | Kind::Open => LOOSE,
         Kind::Var | Kind::IntVar | Kind::FloatVar => Flags::INFER,
         _ => Flags::NONE,
     };
@@ -153,6 +173,7 @@ impl<'s> Types<'s> {
             i32: one(Kind::Int, 4),
             f64: one(Kind::Float, 8),
             erased: one(Kind::Erased, 0),
+            forever: one(Kind::Static, 0),
         };
         Types { terms, common }
     }
@@ -200,6 +221,12 @@ impl<'s> Types<'s> {
     #[inline]
     pub fn has(&self, term: Term, flags: Flags) -> bool {
         self.view(term).flags().has_any(flags)
+    }
+
+    /// Whether a leaf is anywhere in the term.
+    pub fn mentions(&self, term: Term, kind: Kind, data: u32) -> bool {
+        let view = self.view(term);
+        Kind::of(&view) == kind && view.data() == data || view.args().any(|arg| self.mentions(arg, kind, data))
     }
 
     pub fn reference(&mut self, to: Term, mutable: bool) -> Term {
@@ -266,7 +293,7 @@ impl<'s> Types<'s> {
     /// Puts arguments in the place of the generic parameters. `args` may be longer than needed, never shorter.
     #[inline]
     pub fn instantiate(&mut self, term: Term, args: &[Term]) -> Term {
-        self.terms
-            .replace(term, Flags::PARAM, &mut |kind, data| (kind == Kind::Param as u8).then(|| args[data as usize]))
+        let is_param = |kind| kind == Kind::Param as u8 || kind == Kind::Life as u8;
+        self.terms.replace(term, Flags::PARAM, &mut |kind, data| is_param(kind).then(|| args[data as usize]))
     }
 }

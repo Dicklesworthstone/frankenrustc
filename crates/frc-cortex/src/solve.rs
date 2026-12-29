@@ -7,9 +7,10 @@ use std::collections::HashMap;
 
 use frc_base::{Flags, Term};
 
+use crate::exact::rename;
 use crate::facts::{Clause, Fast, Known, Loader, ParamKind};
 use crate::infer::{Checks, Goal, Infer, Stop};
-use crate::types::{ALIAS, Def, Kind};
+use crate::types::{ALIAS, Def, Kind, Types};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
@@ -233,8 +234,17 @@ impl<L: Loader> Infer<'_, '_, L> {
         if self.types.has(goal, Flags::INFER) {
             return self.candidates(goal);
         }
+        if self.is_exact {
+            return self.with_any_lifetimes(goal, Self::answer, |_, answer, _| answer);
+        }
+        self.answer(goal)
+    }
+
+    /// The same for a goal without variables. If terms have lifetimes, those of this one are all open.
+    fn answer(&mut self, goal: Term) -> Checks<Answer> {
         let cache = self.cache(goal);
         if let Some(known) = self.recall(self.answers[cache].get(&goal).copied()) {
+            self.recall_demands(cache, goal);
             return Ok(known);
         }
         if let Some(answer) = self.cycle(goal) {
@@ -244,11 +254,20 @@ impl<L: Loader> Infer<'_, '_, L> {
             return Ok(answer);
         }
         let Some(level) = self.descend(goal) else { return Ok(Answer::Maybe) };
+        let (first, mut limits) = (self.opened, Vec::new());
         let answer = self.probe(|this| match this.candidates(goal)? {
-            Answer::Yes => this.finish(),
+            Answer::Yes => {
+                let answer = this.finish();
+                limits = std::mem::take(&mut this.limits);
+                answer
+            }
             other => Ok(other),
         });
         let holds = answer == Ok(Answer::Yes);
+        if holds {
+            self.limits = limits;
+            self.settle(&mut [], first);
+        }
         match self.ascend(level) {
             Some(Ground { depth, relied_on: Some(first) }) if holds => {
                 self.assumed.push(goal, depth);
@@ -261,8 +280,10 @@ impl<L: Loader> Infer<'_, '_, L> {
                         self.refused.push(goal);
                     }
                     self.answers[cache].insert(goal, Kept { value, depth });
-                    // The cycles are complete: whatever relied on this goal holds with it.
-                    for one in inside.into_iter().filter(|_| holds) {
+                    self.keep_demands(cache, goal, first);
+                    // The cycles are complete: whatever relied on this goal holds with it. What each of them demands of
+                    // lifetimes is not known.
+                    for one in inside.into_iter().filter(|_| holds && !self.is_exact) {
                         let cache = self.cache(one);
                         self.answers[cache].insert(one, Kept { value, depth });
                     }
@@ -329,7 +350,9 @@ impl<L: Loader> Infer<'_, '_, L> {
                         // The type itself and an `impl` for it may have different answers.
                         return Ok(Answer::Maybe);
                     }
-                    let args = self.principal_args(me, shape.args);
+                    let inside = self.unbind(me);
+                    let mut args = self.principal_args(inside, shape.args);
+                    args[0] = me;
                     let answer = if principal == of {
                         let itself = self.types.make(Kind::Trait, of.0, &args);
                         self.by_clauses(&[Clause::Trait(itself)], None, goal)?
@@ -400,7 +423,10 @@ impl<L: Loader> Infer<'_, '_, L> {
         Ok(match found {
             None => None,
             Some(_) if several => Some(Answer::Maybe),
-            Some(clause) => Some(self.equal(clause, goal)),
+            Some(clause) => {
+                let [clause] = self.for_some([clause]);
+                Some(self.equal(clause, goal))
+            }
         })
     }
 
@@ -432,6 +458,7 @@ impl<L: Loader> Infer<'_, '_, L> {
         match (Kind::of(&view), Kind::of(&other)) {
             (Kind::Var | Kind::Alias, _) | (_, Kind::Var | Kind::Alias) => true,
             (Kind::Opaque, _) | (_, Kind::Opaque) if self.in_coherence => true,
+            (kind, other_kind) if kind.is_lifetime() && other_kind.is_lifetime() => true,
             (Kind::IntVar, kind) | (kind, Kind::IntVar) => kind.is_integral(),
             (Kind::FloatVar, kind) | (kind, Kind::FloatVar) => kind.is_float(),
             (kind, other_kind) => {
@@ -580,10 +607,11 @@ impl<L: Loader> Infer<'_, '_, L> {
             Kind::FnDef => {
                 let args = self.types.args(ty);
                 let signature = self.world.signature(self.types.def(ty));
-                self.instance(signature.pointer, &args)?
+                let pointer = self.instance(signature.pointer, &args)?;
+                self.for_some([pointer])[0]
             }
             Kind::Closure => self.types.arg(ty, 0),
-            Kind::FnPtr => ty,
+            Kind::FnPtr => self.unbind(ty),
             _ => return Ok(None),
         };
         let mut inputs = self.types.args(pointer);
@@ -673,7 +701,7 @@ impl<L: Loader> Infer<'_, '_, L> {
         let (view, other) = (self.types.view(pattern), self.types.view(term));
         let (kind, other_kind) = (Kind::of(&view), Kind::of(&other));
         match (kind, other_kind) {
-            (Kind::Param, _) => {
+            (Kind::Param | Kind::Life, _) => {
                 let slot = &mut found[view.data() as usize];
                 let bound = *slot.get_or_insert(term);
                 if bound == term {
@@ -686,6 +714,13 @@ impl<L: Loader> Infer<'_, '_, L> {
             }
             (Kind::Alias, _) | (_, Kind::Var) => Fit::Open,
             (Kind::Opaque, _) | (_, Kind::Opaque) if self.in_coherence => Fit::Open,
+            _ if kind.is_lifetime() && other_kind.is_lifetime() => {
+                if pattern == term {
+                    Fit::Yes
+                } else {
+                    Fit::Open
+                }
+            }
             (_, Kind::IntVar) if kind.is_integral() => Fit::Open,
             (_, Kind::FloatVar) if kind.is_float() => Fit::Open,
             _ if kind != other_kind || view.data() != other.data() || view.len() != other.len() => Fit::No,
@@ -710,6 +745,7 @@ impl<L: Loader> Infer<'_, '_, L> {
         for (n, param) in world.generics(of).params.iter().enumerate() {
             args.push(match (known(n), param) {
                 (Some(known), _) => known,
+                (None, ParamKind::Region) if self.is_exact => self.lifetime(),
                 (None, ParamKind::Region) => self.types.common.erased,
                 (None, _) => self.variable(),
             });
@@ -733,6 +769,9 @@ impl<L: Loader> Infer<'_, '_, L> {
             }
         };
         self.register_clauses(world.clauses(found), &args)?;
+        if self.is_exact {
+            self.register_limits(world.limits(found), &args)?;
+        }
         Ok(args)
     }
 
@@ -742,18 +781,32 @@ impl<L: Loader> Infer<'_, '_, L> {
         if self.types.has(alias, Flags::INFER) {
             return self.project_open(alias);
         }
+        if self.is_exact {
+            let put = |types: &mut Types<'_>, known: Option<Term>, table: &[Term]| {
+                known.map(|known| rename(types, known, table))
+            };
+            return self.with_any_lifetimes(alias, Self::project_closed, put);
+        }
+        self.project_closed(alias)
+    }
+
+    /// The same for one without variables. If terms have lifetimes, those of this one are all open.
+    fn project_closed(&mut self, alias: Term) -> Checks<Option<Term>> {
         let cache = self.cache(alias);
         if let Some(known) = self.recall(self.projections[cache].get(&alias).copied()) {
+            self.recall_demands(cache, alias);
             return Ok(Some(known));
         }
         if self.cycle(alias).is_some() {
             return Ok(None);
         }
         let Some(level) = self.descend(alias) else { return Ok(None) };
+        let (first, mut limits) = (self.opened, Vec::new());
         let known = self.probe(|this| {
             let Some(known) = this.project_open(alias)? else { return Ok(None) };
             // Something like `T` in `impl<I: Iterator<Item = T>, T> Trait for Type<I>` is known only now.
             this.select()?;
+            limits = std::mem::take(&mut this.limits);
             // If a clause of the implementation stays open, because of a cycle or the limit, so does this.
             Ok(if this.waits() { None } else { Some(this.resolve(known)) })
         });
@@ -763,18 +816,39 @@ impl<L: Loader> Infer<'_, '_, L> {
             _ => drop(self.assumed.take(level.assumed)),
         }
         let depth = ground.filter(|ground| ground.relied_on.is_none()).map(|ground| ground.depth);
-        let Some(value) = known? else { return Ok(None) };
+        let Some(mut value) = known? else { return Ok(None) };
+        self.limits = limits;
+        self.settle(std::slice::from_mut(&mut value), first);
         if self.types.has(value, Flags::INFER) {
             // A goal that would decide it is open itself, because of a cycle or the limit.
             return if depth.is_none() { Ok(None) } else { Err(Stop::Unknown("an associated type stays open")) };
         }
         if let Some(depth) = depth {
             self.projections[cache].insert(alias, Kept { value, depth });
+            self.keep_demands(cache, alias, first);
         }
         Ok(Some(value))
     }
 
     fn project_open(&mut self, alias: Term) -> Checks<Option<Term>> {
+        let known = self.value_of(alias)?;
+        let of = self.types.def(alias);
+        if self.is_exact
+            && let Some(value) = known
+            && (self.types.kind(value), self.types.data(value)) != (Kind::Rigid, of.0)
+        {
+            // Whoever replaces the type has to know that it exists for these arguments.
+            let (clauses, limits) = self.world.own(of);
+            if !clauses.is_empty() || !limits.is_empty() {
+                let args = self.types.args(alias);
+                self.register_clauses(clauses, &args)?;
+                self.register_limits(limits, &args)?;
+            }
+        }
+        Ok(known)
+    }
+
+    fn value_of(&mut self, alias: Term) -> Checks<Option<Term>> {
         let world = self.world;
         let of = self.types.def(alias);
         let args = self.types.args(alias);
@@ -824,13 +898,14 @@ impl<L: Loader> Infer<'_, '_, L> {
             Kind::Dyn if !is_given => {
                 let shape = world.shape(self.types.data(me));
                 if let Some(at) = shape.types.iter().position(|&given| given == of) {
+                    let inside = self.unbind(me);
                     if shape.principal == Some(parent) {
-                        let principal = self.principal_args(me, shape.args);
-                        for (&one, two) in args.iter().zip(principal) {
+                        let principal = self.principal_args(inside, shape.args);
+                        for (&one, two) in args.iter().zip(principal).skip(1) {
                             self.unify(one, two)?;
                         }
                     }
-                    return Ok(Some(self.types.arg(me, shape.args + at)));
+                    return Ok(Some(self.types.arg(inside, shape.args + at)));
                 }
             }
             _ => {}
@@ -938,6 +1013,7 @@ impl<L: Loader> Infer<'_, '_, L> {
             None => None,
             Some(_) if several => Some(None),
             Some((about, value)) => {
+                let [about, value] = self.for_some([about, value]);
                 self.unify(about, alias)?;
                 Some(Some(value))
             }

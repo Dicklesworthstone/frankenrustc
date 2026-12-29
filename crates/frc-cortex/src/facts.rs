@@ -34,6 +34,15 @@ pub trait Loader {
     fn shape(&self, dynamic: u32) -> DynShape;
     /// Whether an item belongs to the crate that is checked. For a wrong "no", more is left to rustc.
     fn is_local(&self, item: Def) -> bool;
+    /// What has to hold for lifetimes where the item is used, with that of the item around it. Without lifetimes in the
+    /// terms there is nothing to say.
+    fn limits(&self, _item: Def) -> Vec<Limit> {
+        Vec::new()
+    }
+    /// What a trait implies about lifetimes where it holds, or an associated type is declared to outlive.
+    fn promises(&self, _item: Def) -> Vec<Limit> {
+        Vec::new()
+    }
 }
 
 /// The number of a pair: a name, and the traits that are in scope where it is used.
@@ -64,6 +73,16 @@ pub enum Clause {
     Trait(Term),
     /// An associated type is this type.
     Projection(Term, Term),
+}
+
+/// What has to hold for lifetimes, or holds. The terms are those of [`crate::exact`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Limit {
+    /// Everything in the type lives as long as the lifetime.
+    Type(Term, Term),
+    /// The first lifetime lives as long as the second one.
+    Longer(Term, Term),
+    Equal(Term, Term),
 }
 
 #[derive(Debug)]
@@ -352,6 +371,8 @@ pub struct World<L> {
     in_scope: Facts<Vec<Member>>,
     bounds: Facts<Vec<Clause>>,
     shapes: Facts<DynShape>,
+    limits: Facts<Vec<Limit>>,
+    promises: Facts<Vec<Limit>>,
 }
 
 impl<L: Loader> World<L> {
@@ -373,6 +394,8 @@ impl<L: Loader> World<L> {
             in_scope: Facts::new(),
             bounds: Facts::new(),
             shapes: Facts::new(),
+            limits: Facts::new(),
+            promises: Facts::new(),
         }
     }
 
@@ -394,6 +417,8 @@ impl<L: Loader> World<L> {
             in_scope: self.in_scope,
             bounds: self.bounds,
             shapes: self.shapes,
+            limits: self.limits,
+            promises: self.promises,
         }
     }
 
@@ -451,5 +476,22 @@ impl<L: Loader> World<L> {
 
     pub fn shape(&self, dynamic: u32) -> &DynShape {
         self.shapes.get(dynamic, || self.loader.shape(dynamic))
+    }
+
+    pub fn limits(&self, item: Def) -> &[Limit] {
+        self.limits.get(item.0, || self.loader.limits(item))
+    }
+
+    pub fn promises(&self, item: Def) -> &[Limit] {
+        self.promises.get(item.0, || self.loader.promises(item))
+    }
+
+    /// What an item says itself, without the `impl` or trait around it.
+    pub fn own(&self, item: Def) -> (&[Clause], &[Limit]) {
+        let (clauses, limits) = (self.clauses(item), self.limits(item));
+        match self.generics(item).parent {
+            Some(parent) => (&clauses[self.clauses(parent).len()..], &limits[self.limits(parent).len()..]),
+            None => (clauses, limits),
+        }
     }
 }

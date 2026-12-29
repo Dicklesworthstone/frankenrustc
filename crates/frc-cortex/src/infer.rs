@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use frc_base::{Flags, Interner, Term};
 
-use crate::facts::{Clause, Fast, Loader, World};
+use crate::exact::Demands;
+use crate::facts::{Clause, Fast, Limit, Loader, World};
 use crate::solve::{Answer, Assumed, Kept, verdict};
 use crate::types::{ALIAS, Def, Kind, Types};
 
@@ -56,6 +57,7 @@ pub(crate) struct Mark {
     variables: usize,
     goals: usize,
     diverging: usize,
+    limits: usize,
     dirty: bool,
 }
 
@@ -102,6 +104,14 @@ pub(crate) struct Infer<'w, 's, L> {
     pub choices: u32,
     /// What closures hold, for whoever asks after the types of the body are found.
     pub captures: HashMap<Def, Vec<Term>, Fast>,
+    /// Whether terms have their lifetimes, see [`crate::exact`]. This never changes either.
+    pub is_exact: bool,
+    /// What the answers since the current goal demand of lifetimes. It goes away with the attempt that they belong to.
+    pub limits: Vec<Limit>,
+    /// How many lifetimes are to be found out in the current goal.
+    pub opened: u32,
+    /// What the answers and associated types that are kept demand.
+    pub demands: [HashMap<Term, Demands, Fast>; 2],
 }
 
 impl<'w, 's, L: Loader> Infer<'w, 's, L> {
@@ -130,6 +140,10 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             unequal: None,
             choices: 0,
             captures: HashMap::default(),
+            is_exact: false,
+            limits: Vec::new(),
+            opened: 0,
+            demands: Default::default(),
         }
     }
 
@@ -147,8 +161,12 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.projections[1].clear();
         self.is_special = environment.iter().any(|&clause| {
             let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
-            !self.types.has(about, Flags::PARAM)
+            // Goals are kept without their lifetimes, so parameters that are lifetimes do not count.
+            !self.types.has(about, Flags::PARAM) || self.is_exact && !self.has_type_param(about)
         });
+        self.demands[1].clear();
+        self.limits.clear();
+        self.opened = 0;
         self.active.clear();
         self.relied_on = usize::MAX;
         self.deepest = 0;
@@ -156,6 +174,12 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.steps = 0;
         self.choices = 0;
         self.unequal = None;
+    }
+
+    fn has_type_param(&self, term: Term) -> bool {
+        let view = self.types.view(term);
+        Kind::of(&view) == Kind::Param
+            || view.flags().has_any(Flags::PARAM) && view.args().any(|arg| self.has_type_param(arg))
     }
 
     #[inline]
@@ -239,6 +263,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             (_, Kind::IntVar) if kind.is_integral() => return self.bind(b, a),
             (Kind::FloatVar, _) if other_kind.is_float() => return self.bind(a, b),
             (_, Kind::FloatVar) if kind.is_float() => return self.bind(b, a),
+            _ if self.is_exact && kind.is_lifetime() && other_kind.is_lifetime() => return self.same_lifetime(a, b),
             _ => {}
         }
         if kind != other_kind || view.data() != other.data() || view.len() != other.len() || view.is_empty() {
@@ -286,6 +311,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             variables: self.variables.len(),
             goals: self.goals.len(),
             diverging: self.diverging.len(),
+            limits: self.limits.len(),
             dirty: self.dirty,
         }
     }
@@ -298,6 +324,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.variables.truncate(mark.variables);
         self.goals.truncate(mark.goals);
         self.diverging.truncate(mark.diverging);
+        self.limits.truncate(mark.limits);
         self.dirty = mark.dirty;
         self.marks -= 1;
     }
@@ -407,6 +434,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
                         self.refused.clear();
                     }
                     let (added, dirty, bound) = (self.goals.len(), self.dirty, self.bound);
+                    let limits = self.limits.len();
                     match self.step(pending.goal)? {
                         Answer::Yes => continue,
                         Answer::No => {
@@ -419,6 +447,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
                             if self.bound == bound {
                                 // Goals of an attempt that led to nothing. The next one makes them again.
                                 self.goals.truncate(added);
+                                self.limits.truncate(limits);
                                 self.dirty = dirty;
                             }
                             self.stall(&mut pending);

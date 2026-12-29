@@ -3,7 +3,8 @@
 //!
 //! [`collect::Collector`] takes the items of a crate as [`written::Written`] and makes their generics, clauses, signatures
 //! and bounds, with their lifetimes. [`wellformed::Checker`] checks what can be checked without bodies, and
-//! [`home::Home`] makes facts for the solver from what was collected. Spike K10 measures these.
+//! [`home::Home`] makes facts for the solver from what was collected. [`exact::Exact`] makes the same facts with their
+//! lifetimes, for the few places where these matter. Spike K10 measures all of this.
 //!
 //! [`check::Checker`] takes a body as a [`tree::Body`], in which names are resolved, and asks [`facts::World`] for
 //! everything it has to know about items. It reports no errors to users yet, and does not look at lifetimes, at what a
@@ -14,14 +15,17 @@ pub mod check;
 mod coerce;
 mod coherence;
 pub mod collect;
+pub mod exact;
 pub mod facts;
 pub mod home;
 pub mod infer;
+mod lifetimes;
 mod method;
 pub mod nature;
 mod pattern;
 mod solve;
 pub mod tree;
 pub mod types;
+pub mod variance;
 pub mod wellformed;
 pub mod written;

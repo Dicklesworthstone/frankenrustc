@@ -17,6 +17,7 @@ use frc_base::{Interner, Term};
 
 use crate::facts::{DynShape, Facts, Generics, ParamKind};
 use crate::types::{Def, Kind, Name, Types};
+use crate::variance::Use;
 use crate::written::{
     Arg, Args, Bound, Bounded, Const, Constraint, ItemId, ItemKind, Lifetime, Many, Member, MemberKind, ParamId, Place,
     Says, Ty, TyId, Written,
@@ -147,6 +148,10 @@ pub struct Fields {
 }
 
 impl Fields {
+    pub fn new(list: Vec<Part>, regions: Vec<Region>) -> Self {
+        Fields { list, regions }
+    }
+
     pub fn regions(&self, part: Part) -> &[Region] {
         &self.regions[part.range()]
     }
@@ -161,6 +166,19 @@ pub trait Abroad {
     fn supers(&self, of: Def) -> Supers;
     /// The number of a shape. Equal shapes have equal numbers.
     fn dynamic(&self, shape: DynShape) -> u32;
+    /// Everything that has to hold where the item is used, with that of the item around it and what the fields of a type
+    /// need.
+    fn rules(&self, item: Def) -> Clauses;
+    /// What an associated type is declared to be.
+    fn declared(&self, item: Def) -> Clauses;
+    fn function(&self, function: Def) -> Function;
+    fn fields(&self, adt: Def) -> Fields;
+    /// How a type uses each of its parameters.
+    fn uses(&self, adt: Def) -> Vec<Use>;
+    /// The trait that an `impl` is for, with its arguments.
+    fn header(&self, of: Def) -> Option<Whole>;
+    /// The associated types in an `impl`, each with its definition in the trait.
+    fn values(&self, of: Def) -> Vec<(Def, Whole)>;
 }
 
 /// Traits with rules of their own here.

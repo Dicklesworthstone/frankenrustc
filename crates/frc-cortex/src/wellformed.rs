@@ -1,5 +1,6 @@
 //! Checks items without their bodies: whether every type in them satisfies what its definition asks for, and whether an
-//! `impl` has what its trait asks for (plan §11, and spike K10 in §26.3). Lifetimes are not looked at here.
+//! `impl` has what its trait asks for (plan §11, and spike K10 in §26.3). [`crate::lifetimes`] looks at the lifetimes of what
+//! holds without them.
 //!
 //! What has to hold follows rustc at 6f5af70d5 (MIT or Apache-2.0): `rustc_hir_analysis/src/check/wfcheck.rs`,
 //! `rustc_hir_analysis/src/check/check.rs`, `rustc_hir_analysis/src/check/compare_impl_item.rs`,
@@ -16,9 +17,11 @@ use frc_base::{Flags, Interner, Term, Terms};
 
 use crate::coherence::Coherence;
 use crate::collect::{Abroad, Fact, Outline, Part, Region, Whole, is_identity};
+use crate::exact::Exact;
 use crate::facts::{Clause, Facts, Fast, Known, Loader, ParamKind, World};
 use crate::home::{Home, add_with_supers, clause, each, is_sized_by_kind};
 use crate::infer::{Checks, Goal, Infer, Stop};
+use crate::lifetimes::Lifetimes;
 use crate::solve::Answer;
 use crate::types::{ALIAS, Def, Kind, Types};
 use crate::written::{AdtSort, ItemId, ItemKind, Many, Member, MemberKind, Needed, Place, Written};
@@ -36,7 +39,7 @@ impl Default for Rooms {
 }
 
 impl Rooms {
-    fn keep(&self, clauses: Vec<Clause>) -> &[Clause] {
+    pub(crate) fn keep(&self, clauses: Vec<Clause>) -> &[Clause] {
         let number = self.count.get();
         self.count.set(number + 1);
         self.lists.get(number, || clauses)
@@ -48,6 +51,7 @@ type Seen = HashSet<Term, Fast>;
 pub struct Checker<'w, 's, A> {
     infer: Infer<'w, 's, Home<'w, 's, A>>,
     coherence: Coherence<'w, 's, A>,
+    lifetimes: Lifetimes<'w, 's, A>,
     written: &'w Written,
     outline: &'w Outline<A>,
     rooms: &'w Rooms,
@@ -66,17 +70,19 @@ pub struct Checker<'w, 's, A> {
 pub(crate) const NO_OUTLINE: Stop = Stop::Unsupported("an item without an outline");
 
 impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
-    /// The outlines of all items are there already.
+    /// The outlines of all items are there already. `exact` has the same facts as `world`, with lifetimes.
     pub fn new(
         written: &'w Written,
         outline: &'w Outline<A>,
         world: &'w World<Home<'w, 's, A>>,
+        exact: &'w World<Exact<'w, 's, A>>,
         rooms: &'w Rooms,
         terms: &'s Terms,
     ) -> Self {
         Checker {
             infer: Infer::new(world, Interner::new(terms)),
             coherence: Coherence::new(written, outline, world, terms),
+            lifetimes: Lifetimes::new(written, outline, exact, rooms, terms),
             written,
             outline,
             rooms,
@@ -102,7 +108,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         self.refused = None;
         self.current = Some(id);
         let result = self.enter(id).and_then(|()| self.item(id)).and_then(|()| self.compare(id));
-        let result = result.and_then(|()| self.close());
+        let result = result.and_then(|()| self.close()).and_then(|()| self.lifetimes.check());
         if result.is_err() {
             self.fine[1].clear();
             self.infer.next_body(self.infer.environment);
@@ -113,10 +119,12 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
     /// Makes the clauses of the item those that hold. What is known stays if they are the same as before.
     fn enter(&mut self, id: ItemId) -> Checks<()> {
         let environment = self.environment(id)?;
-        if !std::ptr::eq(environment, self.infer.environment) {
+        let is_new = !std::ptr::eq(environment, self.infer.environment);
+        if is_new {
             self.fine[1].clear();
             self.infer.next_body(environment);
         }
+        self.lifetimes.enter(id, is_new, self.infer.is_special);
         self.infer.steps = 0;
         Ok(())
     }
@@ -136,69 +144,9 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         Ok(found)
     }
 
-    /// Clauses with what they imply, and with their associated types normalized. Those without parameters are left out,
-    /// because the `impl` that makes them true says more.
     fn close_over(&mut self, clauses: &[Clause]) -> Checks<&'w [Clause]> {
-        let world = self.infer.world;
-        let mut all = Vec::new();
-        for &clause in clauses {
-            add_with_supers(&mut all, clause, &mut self.infer.types, |of| world.a_trait(of).supers.iter().copied());
-        }
-        let types = &self.infer.types;
-        all.retain(|&clause| match clause {
-            Clause::Trait(of) => {
-                let def = types.def(of);
-                // These two hold for every type that Cortex has.
-                types.has(of, Flags::PARAM) && !world.is(def, Known::MetaSized) && !world.is(def, Known::PointeeSized)
-            }
-            Clause::Projection(of, _) => types.has(of, Flags::PARAM),
-        });
-        let is_open = |clause: &Clause| match *clause {
-            Clause::Trait(of) => types.has(of, ALIAS),
-            Clause::Projection(of, to) => {
-                types.has(to, ALIAS) || types.view(of).args().any(|arg| types.has(arg, ALIAS))
-            }
-        };
-        if !all.iter().any(is_open) {
-            return Ok(self.rooms.keep(all));
-        }
-        // To normalize one clause takes the others. So it begins with all associated types as they are written, and is
-        // done when nothing changes any more.
-        let types = &mut self.infer.types;
-        let first = all.iter().map(|&clause| match clause {
-            Clause::Trait(of) => Clause::Trait(make_rigid(types, of)),
-            Clause::Projection(of, to) => {
-                let args: Vec<_> = types.args(of).into_iter().map(|arg| make_rigid(types, arg)).collect();
-                Clause::Projection(types.make(Kind::Alias, types.data(of), &args), make_rigid(types, to))
-            }
-        });
-        let mut known = self.rooms.keep(first.collect());
-        for _ in 0..4 {
-            self.fine[1].clear();
-            self.infer.next_body(known);
-            let mut next = Vec::with_capacity(all.len());
-            for &clause in &all {
-                let clause = match clause {
-                    Clause::Trait(of) => Clause::Trait(self.normal(of)?),
-                    Clause::Projection(of, to) => {
-                        let mut args = self.infer.types.args(of);
-                        for arg in &mut args {
-                            *arg = self.normal(*arg)?;
-                        }
-                        let of = self.infer.types.make(Kind::Alias, self.infer.types.data(of), &args);
-                        Clause::Projection(of, self.normal(to)?)
-                    }
-                };
-                if !next.contains(&clause) {
-                    next.push(clause);
-                }
-            }
-            if next == known {
-                return Ok(known);
-            }
-            known = self.rooms.keep(next);
-        }
-        Err(Stop::Unsupported("clauses that depend on each other"))
+        self.fine[1].clear();
+        self.infer.close_over(self.rooms, clauses)
     }
 
     /// Whatever still waits has to hold now.
@@ -906,6 +854,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         let one = written.members[members].iter().find(|one| one.def == item.def).ok_or(NO_OUTLINE)?;
         let other = outline.any_supers(of).members.iter().find(|other| is_for(one, other));
         let other = other.ok_or(Stop::Mismatch("the trait does not have such an item"))?;
+        self.lifetimes.declared = Some(other.def);
 
         let (ours, theirs) = (world.generics(item.def), world.generics(other.def));
         let own = &ours.params[ours.outer..];
@@ -1146,6 +1095,73 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             ty = self.normal(inner)?;
         }
         Err(Stop::Mismatch("a method on something else"))
+    }
+}
+
+impl<'w, L: Loader> Infer<'w, '_, L> {
+    /// Clauses with what they imply, and with their associated types normalized. Those without parameters are left out,
+    /// because the `impl` that makes them true says more. Whatever was known about the clauses before is forgotten.
+    pub fn close_over(&mut self, rooms: &'w Rooms, clauses: &[Clause]) -> Checks<&'w [Clause]> {
+        let world = self.world;
+        let mut all = Vec::new();
+        for &clause in clauses {
+            add_with_supers(&mut all, clause, &mut self.types, |of| world.a_trait(of).supers.iter().copied());
+        }
+        let types = &self.types;
+        all.retain(|&clause| match clause {
+            Clause::Trait(of) => {
+                let def = types.def(of);
+                // These two hold for every type that Cortex has.
+                types.has(of, Flags::PARAM) && !world.is(def, Known::MetaSized) && !world.is(def, Known::PointeeSized)
+            }
+            Clause::Projection(of, _) => types.has(of, Flags::PARAM),
+        });
+        let is_open = |clause: &Clause| match *clause {
+            Clause::Trait(of) => types.has(of, ALIAS),
+            Clause::Projection(of, to) => {
+                types.has(to, ALIAS) || types.view(of).args().any(|arg| types.has(arg, ALIAS))
+            }
+        };
+        if !all.iter().any(is_open) {
+            return Ok(rooms.keep(all));
+        }
+        // To normalize one clause takes the others. So it begins with all associated types as they are written, and is
+        // done when nothing changes any more.
+        let types = &mut self.types;
+        let first = all.iter().map(|&clause| match clause {
+            Clause::Trait(of) => Clause::Trait(make_rigid(types, of)),
+            Clause::Projection(of, to) => {
+                let args: Vec<_> = types.args(of).into_iter().map(|arg| make_rigid(types, arg)).collect();
+                Clause::Projection(types.make(Kind::Alias, types.data(of), &args), make_rigid(types, to))
+            }
+        });
+        let mut known = rooms.keep(first.collect());
+        for _ in 0..4 {
+            self.next_body(known);
+            let mut next = Vec::with_capacity(all.len());
+            for &clause in &all {
+                let clause = match clause {
+                    Clause::Trait(of) => Clause::Trait(self.normal(of)?),
+                    Clause::Projection(of, to) => {
+                        let mut args = self.types.args(of);
+                        for arg in &mut args {
+                            *arg = self.normal(*arg)?;
+                        }
+                        let of = self.types.make(Kind::Alias, self.types.data(of), &args);
+                        Clause::Projection(of, self.normal(to)?)
+                    }
+                };
+                let clause = self.settle_clause(clause)?;
+                if !next.contains(&clause) {
+                    next.push(clause);
+                }
+            }
+            if next == known {
+                return Ok(known);
+            }
+            known = rooms.keep(next);
+        }
+        Err(Stop::Unsupported("clauses that depend on each other"))
     }
 }
 
