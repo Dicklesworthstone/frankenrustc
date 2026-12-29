@@ -232,7 +232,11 @@ impl<T: Constants> Flow<'_, '_, T> {
             // Constants have no `Drop` of their own to run.
             Action::Drop { .. } => {}
             Action::Look(_) | Action::Mention(_) | Action::Ascribe(_) | Action::StorageLive(_) => {}
-            Action::Nothing | Action::Return | Action::Resume => {}
+            Action::Nothing | Action::Return | Action::Resume | Action::Dropped => {}
+            Action::Yield { value, given } => {
+                self.operand(value);
+                self.assign(given, true);
+            }
         }
     }
 

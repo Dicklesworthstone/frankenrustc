@@ -389,7 +389,8 @@ impl Looker<'_> {
                 self.value(value, at);
             }
             Action::Look(place) | Action::Mention(place) => self.place(place, Use::Read, at),
-            Action::StorageLive(_) | Action::StorageDead(_) | Action::Nothing | Action::Resume => {}
+            Action::StorageLive(_) | Action::StorageDead(_) | Action::Nothing => {}
+            Action::Resume | Action::Dropped => {}
             Action::Ascribe(number) => self.indices(self.body.ascriptions[number as usize].place, at),
             Action::Consume(operand) | Action::Switch(operand) => self.operand(operand, at),
             Action::Return => self.local(Local(0), Use::Read, at),
@@ -402,6 +403,10 @@ impl Looker<'_> {
                 self.place(destination, Use::Write, at);
             }
             Action::Assert(operands) => self.operands(operands, at),
+            Action::Yield { value, given } => {
+                self.operand(value, at);
+                self.place(given, Use::Change, at);
+            }
         }
     }
 

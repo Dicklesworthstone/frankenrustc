@@ -133,6 +133,9 @@ impl Types for World {
     fn needs_drop(&mut self, _: Ty) -> bool {
         unreachable!()
     }
+    fn can_wait(&mut self, _: Ty) -> bool {
+        unreachable!()
+    }
     fn is_sized(&mut self, _: Ty) -> bool {
         unreachable!()
     }

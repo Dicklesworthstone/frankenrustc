@@ -3,6 +3,9 @@
 //! Ported from `compiler/rustc_mir_build/src/builder/scope.rs` of Rust commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
 //! (MIT or Apache-2.0). Drops that several ways out have in common are built once. For that, they form a tree with the last
 //! drop at the root.
+//!
+//! A coroutine has one way out more: it is dropped where it has stopped. That happens at a `yield`, and also while it waits
+//! for the end of a drop inside of it. In a coroutine, unwinding ends the storage of variables too.
 
 use crate::body::{Action, Local, Operand, Place, Ty};
 
@@ -14,6 +17,14 @@ use super::regions::Scope;
 struct End {
     local: Local,
     is_value: bool,
+    /// The coroutine may be dropped while it drops this value.
+    can_wait: bool,
+}
+
+impl End {
+    fn storage(local: Local) -> End {
+        End { local, is_value: false, can_wait: false }
+    }
 }
 
 #[derive(Default)]
@@ -24,6 +35,15 @@ struct Frame {
     moved: Vec<Local>,
     /// The node of [`Scopes::unwind`] where unwinding out of this scope begins, if it is known.
     unwind: Option<u32>,
+    /// The same for [`Scopes::dropped`].
+    dropped: Option<u32>,
+}
+
+impl Frame {
+    fn forget_ways(&mut self) {
+        self.unwind = None;
+        self.dropped = None;
+    }
 }
 
 struct Node {
@@ -37,6 +57,14 @@ struct Node {
 
 /// The last thing that happens, which is nothing.
 const ROOT: u32 = 0;
+
+/// How blocks get to the drops of an [`Ends`].
+#[derive(Clone, Copy)]
+enum Way {
+    Leaves,
+    Unwinds,
+    IsDropped,
+}
 
 struct Ends {
     nodes: Vec<Node>,
@@ -56,7 +84,7 @@ impl Ends {
     fn clear(&mut self) {
         self.nodes.clear();
         self.entries.clear();
-        let end = End { local: Local(NONE), is_value: false };
+        let end = End::storage(Local(NONE));
         self.nodes.push(Node { end, next: NONE, child: NONE, sibling: NONE });
     }
 
@@ -76,7 +104,7 @@ impl Ends {
     }
 
     /// Builds a block for every node that needs one. If there is a block for the root, it is there already.
-    fn build(&mut self, graph: &mut Graph, root: At, is_unwinding: bool, blocks: &mut Vec<At>, needs: &mut Vec<u32>) {
+    fn build(&mut self, graph: &mut Graph, root: At, way: Way, blocks: &mut Vec<At>, needs: &mut Vec<u32>) {
         // What a node needs: nothing yet, its own block, or that of the only node before it.
         const OWN: u32 = NONE - 1;
         blocks.clear();
@@ -93,11 +121,11 @@ impl Ends {
                 blocks[node] = graph.block();
             }
             needs[node] = OWN;
-            if is_unwinding {
-                unwind_to(graph, from, blocks[node]);
-            } else {
-                debug_assert!(matches!(graph.exit(from), Exit::Leaves));
-                *graph.exit(from) = Exit::Jump(blocks[node]);
+            match (way, graph.exit(from)) {
+                (Way::Unwinds, _) => unwind_to(graph, from, blocks[node]),
+                (Way::Leaves, exit @ Exit::Leaves) => *exit = Exit::Jump(blocks[node]),
+                (Way::IsDropped, Exit::Drop { dropped, .. } | Exit::Yield { dropped, .. }) => *dropped = blocks[node],
+                (_, other) => unreachable!("nothing leaves from {other:?}"),
             }
         }
         self.entries.clear();
@@ -122,8 +150,7 @@ impl Ends {
             }
             let target = blocks[node.next as usize];
             if node.end.is_value {
-                let place = Place { local: node.end.local, first: 0, len: 0 };
-                graph.end(at, Exit::Drop { place, is_replaced: false, target, unwind: NONE });
+                graph.end(at, drop_whole(node.end.local, target));
             } else {
                 graph.push(at, Action::StorageDead(node.end.local));
                 if target != at {
@@ -132,6 +159,12 @@ impl Ends {
             }
         }
     }
+}
+
+/// Where unwinding and a dropped coroutine go on is not known yet.
+fn drop_whole(local: Local, target: At) -> Exit {
+    let place = Place { local, first: 0, len: 0 };
+    Exit::Drop { place, is_replaced: false, target, unwind: NONE, dropped: NONE }
 }
 
 fn unwind_to(graph: &mut Graph, from: At, to: At) {
@@ -173,6 +206,9 @@ pub struct Scopes {
     targets: Vec<Target>,
     choices: Vec<Choice>,
     unwind: Ends,
+    is_coroutine: bool,
+    /// What happens to a coroutine that is dropped where it has stopped.
+    dropped: Ends,
     spare: Vec<Ends>,
     // Room for `Ends::build`.
     blocks: Vec<At>,
@@ -180,11 +216,13 @@ pub struct Scopes {
 }
 
 impl Scopes {
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, is_coroutine: bool) {
         self.len = 0;
         self.targets.clear();
         self.choices.clear();
         self.unwind.clear();
+        self.is_coroutine = is_coroutine;
+        self.dropped.clear();
     }
 
     #[inline]
@@ -196,7 +234,7 @@ impl Scopes {
         frame.scope = Some(scope);
         frame.ends.clear();
         frame.moved.clear();
-        frame.unwind = None;
+        frame.forget_ways();
         self.len += 1;
     }
 
@@ -223,22 +261,32 @@ impl Scopes {
     fn end_all(&mut self, graph: &mut Graph, at: &mut At) {
         let top = self.len - 1;
         let has_values = self.frames[top].ends.iter().any(|end| end.is_value);
+        let can_wait = self.frames[top].ends.iter().any(|end| end.can_wait);
         let mut unwind = if has_values { self.diverge(top) } else { ROOT };
+        let mut dropped = if can_wait { self.way_if_dropped(top) } else { ROOT };
         let frame = &self.frames[top];
         for end in frame.ends.iter().rev() {
+            if has_values && (end.is_value || self.is_coroutine) {
+                debug_assert_eq!(self.unwind.nodes[unwind as usize].end, *end);
+                unwind = self.unwind.nodes[unwind as usize].next;
+            }
+            if can_wait {
+                debug_assert_eq!(self.dropped.nodes[dropped as usize].end, *end);
+                dropped = self.dropped.nodes[dropped as usize].next;
+            }
             if !end.is_value {
                 graph.push(*at, Action::StorageDead(end.local));
                 continue;
             }
-            debug_assert_eq!(self.unwind.nodes[unwind as usize].end, *end);
-            unwind = self.unwind.nodes[unwind as usize].next;
             if frame.moved.contains(&end.local) {
                 continue;
             }
             self.unwind.entries.push((unwind, *at));
+            if end.can_wait {
+                self.dropped.entries.push((dropped, *at));
+            }
             let target = graph.block();
-            let place = Place { local: end.local, first: 0, len: 0 };
-            graph.end(*at, Exit::Drop { place, is_replaced: false, target, unwind: NONE });
+            graph.end(*at, drop_whole(end.local, target));
             *at = target;
         }
     }
@@ -248,8 +296,8 @@ impl Scopes {
             return;
         }
         for frame in self.frames[..self.len].iter_mut().rev() {
-            if end.is_value {
-                frame.unwind = None;
+            if end.is_value || self.is_coroutine {
+                frame.forget_ways();
             }
             if frame.scope == Some(scope) {
                 frame.ends.push(end);
@@ -261,12 +309,13 @@ impl Scopes {
 
     /// The storage of a variable ends with a scope.
     pub fn end_storage(&mut self, scope: Scope, local: Local) {
-        self.schedule(scope, End { local, is_value: false });
+        self.schedule(scope, End::storage(local));
     }
 
-    /// The value of a variable is dropped at the end of a scope. Only for types that need it.
-    pub fn end_value(&mut self, scope: Scope, local: Local) {
-        self.schedule(scope, End { local, is_value: true });
+    /// The value of a variable is dropped at the end of a scope. Only for types that need it. `can_wait` counts only in a
+    /// coroutine: whether that can be dropped itself in the meantime.
+    pub fn end_value(&mut self, scope: Scope, local: Local, can_wait: bool) {
+        self.schedule(scope, End { local, is_value: true, can_wait });
     }
 
     /// A call takes these values, which are whole variables of the innermost scope.
@@ -274,7 +323,7 @@ impl Scopes {
         let frame = &mut self.frames[self.len - 1];
         for operand in operands {
             if let &Operand::Move(Place { local, len: 0, .. }) = operand
-                && frame.ends.contains(&End { local, is_value: true })
+                && frame.ends.iter().any(|end| end.is_value && end.local == local)
             {
                 frame.moved.push(local);
             }
@@ -287,12 +336,32 @@ impl Scopes {
         let known = frames.iter().rposition(|frame| frame.unwind.is_some());
         let mut node = known.and_then(|known| frames[known].unwind).unwrap_or(ROOT);
         for frame in &mut frames[known.map_or(0, |known| known + 1)..] {
-            for end in frame.ends.iter().filter(|end| end.is_value) {
+            for end in frame.ends.iter().filter(|end| end.is_value || self.is_coroutine) {
                 node = self.unwind.add(*end, node);
             }
             frame.unwind = Some(node);
         }
         node
+    }
+
+    /// Where it begins if a coroutine is dropped in one of the scopes.
+    fn way_if_dropped(&mut self, frame: usize) -> u32 {
+        let frames = &mut self.frames[..=frame];
+        let known = frames.iter().rposition(|frame| frame.dropped.is_some());
+        let mut node = known.and_then(|known| frames[known].dropped).unwrap_or(ROOT);
+        for frame in &mut frames[known.map_or(0, |known| known + 1)..] {
+            for end in &frame.ends {
+                node = self.dropped.add(*end, node);
+            }
+            frame.dropped = Some(node);
+        }
+        node
+    }
+
+    /// The end of this block is a `yield`.
+    pub fn may_be_dropped(&mut self, at: At) {
+        let node = self.way_if_dropped(self.len - 1);
+        self.dropped.entries.push((node, at));
     }
 
     /// The end of this block may unwind.
@@ -385,7 +454,7 @@ impl Scopes {
         let mut met = root;
         if !ends.entries.is_empty() {
             let mut blocks = std::mem::take(&mut self.blocks);
-            ends.build(graph, root, false, &mut blocks, &mut self.needs);
+            ends.build(graph, root, Way::Leaves, &mut blocks, &mut self.needs);
             met = blocks[ROOT as usize];
             if ends.nodes.iter().any(|node| node.end.is_value) {
                 // The same drops may unwind. For each node: where unwinding goes on behind it.
@@ -396,9 +465,24 @@ impl Scopes {
                     let mut behind = self.needs[node.next as usize];
                     if node.end.is_value {
                         self.unwind.entries.push((behind, blocks[number]));
+                    }
+                    if node.end.is_value || self.is_coroutine {
                         behind = self.unwind.add(node.end, behind);
                     }
                     self.needs.push(behind);
+                }
+            }
+            if ends.nodes.iter().any(|node| node.end.can_wait) {
+                self.needs.clear();
+                let start = self.way_if_dropped(frame);
+                self.needs.push(start);
+                for (number, node) in ends.nodes.iter().enumerate().skip(1) {
+                    let behind = self.needs[node.next as usize];
+                    if node.end.can_wait {
+                        self.dropped.entries.push((behind, blocks[number]));
+                    }
+                    let own = self.dropped.add(node.end, behind);
+                    self.needs.push(own);
                 }
             }
             self.blocks = blocks;
@@ -412,16 +496,34 @@ impl Scopes {
     pub fn clear_arm(&mut self) {
         for frame in &mut self.frames[self.len - 2..self.len] {
             frame.ends.clear();
-            frame.unwind = None;
+            frame.forget_ways();
         }
     }
 
-    /// Builds what happens when the body unwinds.
+    /// Builds what happens when the body unwinds, and when it is a coroutine that is dropped where it has stopped.
     pub fn finish(&mut self, graph: &mut Graph) {
-        self.unwind.build(graph, NONE, true, &mut self.blocks, &mut self.needs);
-        let root = self.blocks[ROOT as usize];
-        if root != NONE {
-            graph.end(root, Exit::Resume);
+        let Scopes { unwind, dropped, blocks, needs, .. } = self;
+        if self.is_coroutine {
+            dropped.build(graph, NONE, Way::IsDropped, blocks, needs);
+            if blocks[ROOT as usize] != NONE {
+                graph.end(blocks[ROOT as usize], Exit::Dropped);
+            }
+            // The drops there may unwind themselves. That has blocks of its own, so that the coroutine does not have to
+            // remember which values are still there while it waits.
+            for (number, node) in dropped.nodes.iter().enumerate().filter(|(_, node)| node.end.is_value) {
+                if blocks[number] != NONE {
+                    dropped.entries.push((node.next, blocks[number]));
+                }
+            }
+        }
+        unwind.build(graph, NONE, Way::Unwinds, blocks, needs);
+        let mut resume = blocks[ROOT as usize];
+        if self.is_coroutine {
+            dropped.build(graph, resume, Way::Unwinds, blocks, needs);
+            resume = blocks[ROOT as usize];
+        }
+        if resume != NONE {
+            graph.end(resume, Exit::Resume);
         }
     }
 }

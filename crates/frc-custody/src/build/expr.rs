@@ -94,7 +94,8 @@ fn category(view: &View) -> Category {
             | Kind::Block(_)
             | Kind::Break(..)
             | Kind::Continue(_)
-            | Kind::Return(_) => Category::Into,
+            | Kind::Return(_)
+            | Kind::Yield(_) => Category::Into,
         },
     }
 }
@@ -277,6 +278,14 @@ impl<T: Types> Builder<'_, T> {
                 self.assign_unit(*at, to.0);
             }
             Kind::Break(..) | Kind::Continue(_) | Kind::Return(_) => self.statement(at, node, None),
+            Kind::Yield(value) => {
+                let scope = self.scopes.top();
+                let value = self.operand(at, scope, Node::of(value), Needs::Nothing);
+                let target = self.graph.block();
+                self.graph.end(*at, Exit::Yield { value, given: to.0, target, dropped: NONE });
+                self.scopes.may_be_dropped(*at);
+                *at = target;
+            }
             Kind::Let(..) => unreachable!("`let` stands only in conditions"),
             Kind::Static(..) | Kind::ThreadLocal(_) | Kind::Overloaded { .. } => {
                 unreachable!("the view of it is something else")
@@ -448,9 +457,7 @@ impl<T: Types> Builder<'_, T> {
             self.scopes.end_storage(ends, local);
         }
         self.into(at, (whole(local), ty), node);
-        if self.types.needs_drop(ty) {
-            self.scopes.end_value(ends, local);
-        }
+        self.end_value(ends, local, ty);
         local
     }
 
@@ -780,7 +787,7 @@ impl<T: Types> Builder<'_, T> {
         let operand = self.operand(at, ends, Node::of(value), Needs::Nothing);
         if let Operand::Move(place) = operand {
             let target = self.graph.block();
-            self.graph.end(*at, Exit::Drop { place, is_replaced: false, target, unwind: NONE });
+            self.graph.end(*at, Exit::Drop { place, is_replaced: false, target, unwind: NONE, dropped: NONE });
             self.scopes.may_unwind(*at);
             *at = target;
         }
@@ -923,7 +930,7 @@ impl<T: Types> Builder<'_, T> {
                     let (target, unwind) = (self.graph.block(), self.graph.block());
                     self.graph.push_noted(target, Action::Assign(place, value), note);
                     self.graph.push_noted(unwind, Action::Assign(place, value), note);
-                    self.graph.end(*at, Exit::Drop { place, is_replaced: true, target, unwind });
+                    self.graph.end(*at, Exit::Drop { place, is_replaced: true, target, unwind, dropped: NONE });
                     self.scopes.may_unwind(*at);
                     *at = target;
                 } else {

@@ -93,6 +93,9 @@ pub trait Types {
     fn of(&mut self, ty: Ty) -> Type;
     fn needs_drop(&mut self, ty: Ty) -> bool;
     fn is_copy(&mut self, ty: Ty) -> bool;
+    /// Whether a coroutine may have to wait until a value of this type is dropped. That is so for other coroutines, and for
+    /// types with an `AsyncDrop`. Asked only in coroutines.
+    fn can_wait(&mut self, ty: Ty) -> bool;
     /// Asked only about arguments, and only if [`tree::Tree::has_unsized_arguments`].
     fn is_sized(&mut self, ty: Ty) -> bool;
     fn common(&mut self) -> Common;
@@ -183,7 +186,7 @@ impl Room {
         let Room { graph, regions, scopes, matching, path, names, pending, pending_fields, temps, fakes } = self;
         graph.clear();
         regions.find(tree);
-        scopes.clear();
+        scopes.clear(tree.is_coroutine);
         matching.clear();
         path.clear();
         names.clear();
@@ -206,6 +209,14 @@ impl Room {
 }
 
 impl<T: Types> Builder<'_, T> {
+    /// At the end of a scope, the value of a variable is dropped, if its type needs that.
+    fn end_value(&mut self, scope: Scope, local: Local, ty: Ty) {
+        if self.types.needs_drop(ty) {
+            let can_wait = self.tree.is_coroutine && self.types.can_wait(ty);
+            self.scopes.end_value(scope, local, can_wait);
+        }
+    }
+
     fn body(&mut self) {
         let tree = self.tree;
         let to = (whole(Local(0)), tree.result);
@@ -225,9 +236,7 @@ impl<T: Types> Builder<'_, T> {
         }
         for (number, parameter) in (1..).zip(&tree.parameters) {
             let local = Local(number);
-            if self.types.needs_drop(parameter.ty) {
-                self.scopes.end_value(Scope::ARGUMENTS, local);
-            }
+            self.end_value(Scope::ARGUMENTS, local, parameter.ty);
             let Some(id) = parameter.pat else { continue };
             if let PatKind::Bind { var, is_mutable, by_reference: None, inner: None, .. } = tree.pat(id).kind {
                 self.graph.locals[number as usize].is_mutable = is_mutable;

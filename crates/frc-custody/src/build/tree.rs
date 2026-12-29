@@ -100,6 +100,8 @@ pub struct Tree {
     pub captured: List,
     /// The closure reads what it captured through a reference to itself.
     pub is_captured_by_reference: bool,
+    /// What the compiler makes out of an `async` block, for instance. It can stop, go on later, or be dropped instead.
+    pub is_coroutine: bool,
 }
 
 impl Default for Tree {
@@ -132,6 +134,7 @@ impl Default for Tree {
             has_unsized_arguments: false,
             captured: List::default(),
             is_captured_by_reference: false,
+            is_coroutine: false,
         }
     }
 }
@@ -363,6 +366,9 @@ pub enum Kind {
     Break(ExprId, Option<ExprId>),
     Continue(ExprId),
     Return(Option<ExprId>),
+    /// The coroutine stops and hands out the value. The value of this is what it gets when it goes on.
+    Yield(ExprId),
+    /// Also for coroutines, and for closures that return some.
     Closure {
         /// See [`crate::body::Value::Closure`].
         body: u32,

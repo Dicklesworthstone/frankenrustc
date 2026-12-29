@@ -53,7 +53,18 @@ pub enum Exit {
         is_replaced: bool,
         target: At,
         unwind: At,
+        /// Where a coroutine goes on that is dropped while it waits for the end of this drop.
+        dropped: At,
     },
+    /// See [`Action::Yield`].
+    Yield {
+        value: Operand,
+        given: Place,
+        target: At,
+        dropped: At,
+    },
+    /// See [`Action::Dropped`].
+    Dropped,
     Assert {
         /// The condition, then what the message shows.
         operands: Operands,
@@ -135,7 +146,7 @@ pub struct Graph {
 pub struct Built {
     pub body: Body,
     /// What the borrow checker does not need to know about each action: the operator, the fault or the reason, plus one. For
-    /// a switch, where its values begin.
+    /// a switch, where its values begin. For a drop, whether its last successor is for a coroutine that is dropped.
     pub notes: Vec<u32>,
     /// The values for all successors of the switches but the last one.
     pub values: Vec<u128>,
@@ -253,25 +264,23 @@ impl Graph {
     }
 
     fn successors(&self, exit: Exit, mut each: impl FnMut(At)) {
-        let mut both = |first: At, second: At| {
-            for at in [first, second] {
-                if at != NONE {
-                    each(at);
-                }
-            }
-        };
-        match exit {
+        let all = match exit {
             Exit::Open | Exit::Leaves => unreachable!("a block without an end is reached"),
-            Exit::Unreachable | Exit::Return | Exit::Resume => {}
-            Exit::Jump(to) => both(to, NONE),
-            Exit::FalseEdge { real, imaginary } => both(real, imaginary),
-            Exit::FalseUnwind { real, unwind } => both(real, unwind),
-            Exit::Call { target, unwind, .. }
-            | Exit::Drop { target, unwind, .. }
-            | Exit::Assert { target, unwind, .. } => both(target, unwind),
+            Exit::Unreachable | Exit::Return | Exit::Resume | Exit::Dropped => return,
+            Exit::Jump(to) => [to, NONE, NONE],
+            Exit::FalseEdge { real, imaginary } => [real, imaginary, NONE],
+            Exit::FalseUnwind { real, unwind } => [real, unwind, NONE],
+            Exit::Call { target, unwind, .. } | Exit::Assert { target, unwind, .. } => [target, unwind, NONE],
+            Exit::Drop { target, unwind, dropped, .. } => [target, unwind, dropped],
+            Exit::Yield { target, dropped, .. } => [target, dropped, NONE],
             Exit::Switch { cases: (first, len), otherwise, .. } => {
                 self.cases[first as usize..][..len as usize].iter().for_each(|&(_, to)| each(to));
-                each(otherwise);
+                [otherwise, NONE, NONE]
+            }
+        };
+        for at in all {
+            if at != NONE {
+                each(at);
             }
         }
     }
@@ -397,7 +406,11 @@ impl Graph {
                 Exit::Call { callee, arguments, destination: (destination, _), target, .. } => {
                     (Action::Call { callee, arguments, destination, returns: target != NONE }, 0)
                 }
-                Exit::Drop { place, is_replaced, .. } => (Action::Drop { place, is_replaced }, 0),
+                Exit::Drop { place, is_replaced, dropped, .. } => {
+                    (Action::Drop { place, is_replaced }, u32::from(dropped != NONE))
+                }
+                Exit::Yield { value, given, .. } => (Action::Yield { value, given }, 0),
+                Exit::Dropped => (Action::Dropped, 0),
                 Exit::Assert { operands, fault, .. } => (Action::Assert(operands), fault as u32 + 1),
             };
             body.actions.push(action);

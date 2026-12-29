@@ -460,7 +460,7 @@ impl<T: Types> Builder<'_, T> {
             for written in pat.written.of(&tree.written) {
                 self.ascribe(*at, whole(local), written.ty, Variance::Invariant);
             }
-            self.end_value(var, local);
+            self.end_variable(var, local);
         } else {
             let on = self.scrutinee(at, node);
             self.place_into_pattern(at, id, on);
@@ -587,7 +587,7 @@ impl<T: Types> Builder<'_, T> {
     pub(super) fn declare_without_value(&mut self, at: At, pat: PatId) {
         each_variable(self.tree, pat, &mut |var| {
             let local = self.live(at, var, false, true);
-            self.end_value(var, local);
+            self.end_variable(var, local);
         });
     }
 
@@ -605,11 +605,9 @@ impl<T: Types> Builder<'_, T> {
         local
     }
 
-    fn end_value(&mut self, var: Var, local: Local) {
-        if self.types.needs_drop(self.graph.locals[local.0 as usize].ty) {
-            let scope = self.name(var).scope;
-            self.scopes.end_value(scope, local);
-        }
+    fn end_variable(&mut self, var: Var, local: Local) {
+        let (scope, ty) = (self.name(var).scope, self.graph.locals[local.0 as usize].ty);
+        self.end_value(scope, local, ty);
     }
 
     // Patterns.
@@ -1439,7 +1437,7 @@ impl<T: Types> Builder<'_, T> {
     fn bind(&mut self, at: At, Binding { var, place, ty, by_reference }: Binding, ends: bool) {
         let local = self.live(at, var, false, ends);
         if ends {
-            self.end_value(var, local);
+            self.end_variable(var, local);
         }
         let value = match by_reference {
             None => Value::Use(self.consume(place, ty)),

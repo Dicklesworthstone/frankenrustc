@@ -185,9 +185,11 @@ impl Walk<'_> {
                 self.found.exprs[id.index()] = context.variables;
                 self.expr(value, context, false, false);
             }
-            Kind::Repeat { value: on, .. } | Kind::Unary(_, on) | Kind::Deref(on) | Kind::Field(on, _) => {
-                self.expr(on, context, false, false);
-            }
+            Kind::Repeat { value: on, .. }
+            | Kind::Unary(_, on)
+            | Kind::Deref(on)
+            | Kind::Field(on, _)
+            | Kind::Yield(on) => self.expr(on, context, false, false),
             Kind::Break(_, value) | Kind::Return(value) => {
                 if let Some(value) = value {
                     self.expr(value, context, false, false);
