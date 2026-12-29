@@ -456,6 +456,34 @@ where
     out
 }
 
+// Only the clauses of these bodies say that a value is copied, and that nothing happens when it goes away.
+
+pub fn twice<T: Copy>(value: T) -> (T, T) {
+    (value, value)
+}
+
+pub fn first_twice<I>(mut all: I) -> Option<(I::Item, I::Item)>
+where
+    I: Iterator,
+    I::Item: Copy,
+{
+    let first = all.next()?;
+    Some((first, first))
+}
+
+pub struct Few<T: Copy> {
+    pub one: T,
+    pub more: Option<(T, u8)>,
+}
+
+pub fn more<T: Copy>(few: Few<T>, or: T) -> T {
+    let get = move |is_first: bool| if is_first { few.one } else { few.more.map_or(or, |(value, _)| value) };
+    match few.more {
+        Some((value, 0)) => value,
+        _ => get(true),
+    }
+}
+
 pub trait Shape {
     const SIDES: u32;
     fn area(&self) -> f32;

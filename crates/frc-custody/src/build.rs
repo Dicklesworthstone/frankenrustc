@@ -8,6 +8,7 @@
 mod expr;
 pub mod graph;
 mod matches;
+pub mod promote;
 mod regions;
 mod scopes;
 pub mod tree;

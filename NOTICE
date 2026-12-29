@@ -175,6 +175,14 @@ crates/frc-custody/src/build/matches.rs
     Which tests a `match` makes in which order, and what the names in a pattern get. The same
     decisions with lists that are used again, and without the search for missing patterns.
 
+crates/frc-custody/src/build/promote.rs
+    from compiler/rustc_const_eval/src/check_consts/qualifs.rs
+    from compiler/rustc_mir_transform/src/promote_consts.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which borrowed values leave a body and live as long as the program, and in which order. The same
+    rules over our own actions, with one walk to find them and one to lay out what is left. A body
+    that borrows no temporary is not looked at.
+
 crates/frc-custody/src/build/regions.rs
     from compiler/rustc_hir_analysis/src/check/region.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf

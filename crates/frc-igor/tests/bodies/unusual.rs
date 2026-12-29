@@ -1,7 +1,7 @@
 //! Bodies that need more than most programs do: clauses about types without parameters, arguments without a size, statics
 //! that are wrong themselves, and types that only one of rustc's two trait solvers looks into. rustc rejects two of them.
 
-#![feature(intrinsics, trivial_bounds, unsized_fn_params)]
+#![feature(intrinsics, trivial_bounds, type_alias_impl_trait, unsized_fn_params)]
 #![allow(internal_features, trivial_bounds)]
 
 pub trait Same<Marker> {
@@ -65,6 +65,25 @@ struct Later<F: FnOnce()>(F, F::Output);
 /// The new solver knows here what `impl Sized` is, but not where it asks whether the value needs a drop.
 pub fn hidden() -> impl Sized {
     Later(hidden, ());
+}
+
+#[derive(Clone, Copy)]
+pub enum Never {}
+
+type Secret = impl Copy;
+
+/// Its name does not tell that there is an `impl Trait` inside.
+pub struct Holds(Secret);
+
+/// This body knows that `Holds` has no values, so nothing reaches the arm.
+#[define_opaque(Secret)]
+pub fn knows(never: Never) -> Secret {
+    if false {
+        match Holds(knows(never)) {
+            _ => {}
+        }
+    }
+    never
 }
 
 pub struct Named<'a> {

@@ -252,7 +252,7 @@ fn override_queries(_: &Session, providers: &mut Providers) {
     if phases().goals {
         providers.queries.typeck_root = goals::typeck_root;
     }
-    if phases().items || phases().borrows {
+    if phases().items || phases().borrows || phases().built {
         clock::install(providers);
     }
     if phases().built {

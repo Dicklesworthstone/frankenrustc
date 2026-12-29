@@ -55,6 +55,7 @@ pub enum Exit {
         unwind: At,
     },
     Assert {
+        /// The condition, then what the message shows.
         operands: Operands,
         fault: Fault,
         target: At,
@@ -117,6 +118,8 @@ pub struct Graph {
     pub steps: Vec<Step>,
     pub operands: Vec<Operand>,
     pub locals: Vec<Variable>,
+    /// See [`Built::named`].
+    pub named: Vec<Local>,
     /// The ascriptions that belong to declarations of variables. In [`Body::ascriptions`], they come first.
     pub declared: Vec<Ascription>,
     /// The ones that belong to an [`Action::Ascribe`], which has the number that they have here.
@@ -136,6 +139,10 @@ pub struct Built {
     pub notes: Vec<u32>,
     /// The values for all successors of the switches but the last one.
     pub values: Vec<u128>,
+    /// The variables that the program can name, except for arguments.
+    pub named: Vec<Local>,
+    /// What [`Operand::Promoted`] stands for, see [`super::promote`].
+    pub promoted: Vec<Built>,
 }
 
 impl Graph {
@@ -146,6 +153,7 @@ impl Graph {
         self.steps.clear();
         self.operands.clear();
         self.locals.clear();
+        self.named.clear();
         self.declared.clear();
         self.ascriptions.clear();
     }
@@ -229,10 +237,6 @@ impl Graph {
     #[inline]
     pub fn exit(&mut self, at: At) -> &mut Exit {
         &mut self.blocks[at as usize].exit
-    }
-
-    pub fn len(&self) -> usize {
-        self.blocks.len()
     }
 
     /// Past blocks that only jump on.
@@ -337,7 +341,9 @@ impl Graph {
             kept += 1;
         }
 
-        let Built { body, notes, values } = out;
+        let Built { body, notes, values, named, promoted } = out;
+        promoted.clear();
+        std::mem::swap(named, &mut self.named);
         body.blocks.clear();
         body.successors.clear();
         body.actions.clear();

@@ -336,7 +336,7 @@ impl<T: Types> Builder<'_, T> {
                 let scope = Scope::expr(node.expr);
                 self.scopes.push(scope);
                 self.condition(at, inner, temporaries, declares);
-                self.scopes.pop(&mut self.graph, scope, at);
+                self.scopes.pop(self.graph, scope, at);
             }
             View::Is(Kind::Logical { is_and: true, left, right }) => {
                 self.condition(at, Node::of(left), temporaries, declares);
@@ -345,15 +345,15 @@ impl<T: Types> Builder<'_, T> {
             View::Is(Kind::Logical { left, right, .. }) => {
                 self.scopes.enter_choice(self.scopes.top());
                 self.condition(at, Node::of(left), temporaries, false);
-                let mut other = self.scopes.leave_choice(&mut self.graph);
+                let mut other = self.scopes.leave_choice(self.graph);
                 self.condition(&mut other, Node::of(right), temporaries, false);
                 *at = self.join(*at, other);
             }
             View::Is(Kind::Unary(Operator::Not, on)) => {
                 self.scopes.enter_choice(self.scopes.top());
                 self.condition(at, Node::of(on), temporaries, false);
-                let no = self.scopes.leave_choice(&mut self.graph);
-                self.scopes.refuse(&mut self.graph, *at);
+                let no = self.scopes.leave_choice(self.graph);
+                self.scopes.refuse(self.graph, *at);
                 *at = no;
             }
             View::Is(Kind::Group(on) | Kind::Cast(Casting::Coercion, on, _)) => {
@@ -368,7 +368,7 @@ impl<T: Types> Builder<'_, T> {
                 let local = self.temp(at, scope, node, true);
                 let (yes, no) = (self.graph.block(), self.graph.block());
                 self.graph.choose(*at, Operand::Move(whole(local)), yes, no);
-                self.scopes.refuse(&mut self.graph, no);
+                self.scopes.refuse(self.graph, no);
                 *at = yes;
             }
         }
@@ -408,9 +408,9 @@ impl<T: Types> Builder<'_, T> {
             self.shared_temps = outer;
             self.into(&mut end, to, Node::of(arm.body));
             if let Some(guard) = guard {
-                self.scopes.pop(&mut self.graph, guard, &mut end);
+                self.scopes.pop(self.graph, guard, &mut end);
             }
-            self.scopes.pop(&mut self.graph, scope, &mut end);
+            self.scopes.pop(self.graph, scope, &mut end);
             self.matching.ends.push(end);
         }
         let after = self.graph.block();
@@ -440,7 +440,7 @@ impl<T: Types> Builder<'_, T> {
         self.matching.add(flat, false);
         let otherwise = self.decide(*at, on, false);
         self.path.truncate(on.first);
-        self.scopes.refuse(&mut self.graph, otherwise);
+        self.scopes.refuse(self.graph, otherwise);
         if let Some(variables) = variables {
             self.declare(pat, variables, false);
         }
@@ -449,7 +449,7 @@ impl<T: Types> Builder<'_, T> {
     }
 
     /// Evaluates an expression into a pattern that always fits.
-    pub(super) fn into_pattern(&mut self, at: &mut At, id: PatId, node: Node) {
+    pub(super) fn store_in_pattern(&mut self, at: &mut At, id: PatId, node: Node) {
         let tree = self.tree;
         let pat = tree.pat(id);
         if let PatKind::Bind { var, by_reference: None, inner: None, .. } = pat.kind {
@@ -500,6 +500,8 @@ impl<T: Types> Builder<'_, T> {
                         let reference = self.types.reference(ty);
                         self.graph.local(reference, false)
                     });
+                    self.graph.named.push(local);
+                    self.graph.named.extend(guard);
                     self.names[var.index()] = Some(Name { local, guard, is_in_guard: false, scope });
                 }
                 if let Some(inner) = inner {
@@ -1247,7 +1249,7 @@ impl<T: Types> Builder<'_, T> {
                     let Case::Constant(_, known) = test else { unreachable!("it is one") };
                     self.graph.assign(at, reference, Value::Use(value));
                     let bytes = tree.knowns[known.index()].order as u64;
-                    self.compare_bytes(at, place, reference.local, ty, bytes, yes, no);
+                    self.compare_bytes(at, (place, ty), reference.local, bytes, yes, no);
                 }
             }
             Case::Range(interval) => {
@@ -1328,7 +1330,7 @@ impl<T: Types> Builder<'_, T> {
     }
 
     /// Compares the bytes of two slices of the same length.
-    fn compare_bytes(&mut self, at: At, place: Place, wanted: Local, ty: Ty, bytes: u64, yes: At, no: At) {
+    fn compare_bytes(&mut self, at: At, (place, ty): (Place, Ty), wanted: Local, bytes: u64, yes: At, no: At) {
         let actual = self.pointer_to_bytes(at, place, ty);
         let wanted = self.graph.place(wanted, &[Step::Deref]);
         let wanted = self.pointer_to_bytes(at, wanted, ty);
@@ -1401,7 +1403,7 @@ impl<T: Types> Builder<'_, T> {
         }
         self.scopes.enter_choice(around);
         self.condition(&mut at, Node::of(guard), None, false);
-        let no = self.scopes.leave_choice(&mut self.graph);
+        let no = self.scopes.leave_choice(self.graph);
         if !ends {
             self.scopes.clear_arm();
         }

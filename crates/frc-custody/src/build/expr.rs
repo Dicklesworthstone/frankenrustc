@@ -129,7 +129,7 @@ impl<T: Types> Builder<'_, T> {
                 let scope = Scope::expr(node.expr);
                 self.scopes.push(scope);
                 self.into(at, to, inner);
-                self.scopes.pop(&mut self.graph, scope, at);
+                self.scopes.pop(self.graph, scope, at);
             }
             View::NeverToAny(source) => {
                 let scope = self.scopes.top();
@@ -200,8 +200,8 @@ impl<T: Types> Builder<'_, T> {
                 self.scopes.enter_choice(outer);
                 self.condition(at, Node::of(condition), Some(outer), true);
                 self.into(at, to, Node::of(then));
-                let mut no = self.scopes.leave_choice(&mut self.graph);
-                self.scopes.pop(&mut self.graph, scope, at);
+                let mut no = self.scopes.leave_choice(self.graph);
+                self.scopes.pop(self.graph, scope, at);
                 match otherwise {
                     Some(otherwise) => self.into(&mut no, to, Node::of(otherwise)),
                     None => self.assign_unit(no, to.0),
@@ -212,7 +212,7 @@ impl<T: Types> Builder<'_, T> {
                 let scope = self.scopes.top();
                 self.scopes.enter_choice(scope);
                 self.condition(at, Node::of(left), Some(scope), false);
-                let no = self.scopes.leave_choice(&mut self.graph);
+                let no = self.scopes.leave_choice(self.graph);
                 let (short, mut rest) = if is_and { (no, *at) } else { (*at, no) };
                 let known = if is_and { self.common.no } else { self.common.yes };
                 self.graph.assign(short, to.0, Value::Use(Operand::Constant(known, None)));
@@ -229,7 +229,7 @@ impl<T: Types> Builder<'_, T> {
                 let unit = self.unit_place();
                 self.block(&mut inside, unit, body);
                 self.graph.jump(inside, again);
-                *at = self.scopes.leave_target(&mut self.graph, NONE, again);
+                *at = self.scopes.leave_target(self.graph, NONE, again);
             }
             Kind::Call(callee, arguments) => {
                 let callee = match callee {
@@ -314,7 +314,7 @@ impl<T: Types> Builder<'_, T> {
                     let scope = Scope::expr(node.expr);
                     self.scopes.push(scope);
                     let operand = self.argument(at, ends, inner);
-                    self.scopes.pop(&mut self.graph, scope, at);
+                    self.scopes.pop(self.graph, scope, at);
                     return operand;
                 }
                 View::Deref(on) => Some(on),
@@ -417,7 +417,7 @@ impl<T: Types> Builder<'_, T> {
             let scope = Scope::expr(node.expr);
             self.scopes.push(scope);
             let local = self.temp(at, ends, inner, is_mutable);
-            self.scopes.pop(&mut self.graph, scope, at);
+            self.scopes.pop(self.graph, scope, at);
             return local;
         }
         let ty = self.tree.type_at(node);
@@ -459,7 +459,7 @@ impl<T: Types> Builder<'_, T> {
                 let scope = Scope::expr(node.expr);
                 self.scopes.push(scope);
                 let operand = self.operand(at, ends, inner, needs);
-                self.scopes.pop(&mut self.graph, scope, at);
+                self.scopes.pop(self.graph, scope, at);
                 return operand;
             }
             View::Is(Kind::Constant(constant, written)) => Some((constant, written)),
@@ -481,7 +481,7 @@ impl<T: Types> Builder<'_, T> {
                 let scope = Scope::expr(node.expr);
                 self.scopes.push(scope);
                 let place = self.place(at, inner, is_mutable, is_indexed);
-                self.scopes.pop(&mut self.graph, scope, at);
+                self.scopes.pop(self.graph, scope, at);
                 place
             }
             View::Deref(on) => {
@@ -672,7 +672,7 @@ impl<T: Types> Builder<'_, T> {
                 let scope = Scope::expr(node.expr);
                 self.scopes.push(scope);
                 let value = self.value(at, ends, inner);
-                self.scopes.pop(&mut self.graph, scope, at);
+                self.scopes.pop(self.graph, scope, at);
                 return value;
             }
             View::ThreadLocal => Value::ThreadLocal,
@@ -712,7 +712,7 @@ impl<T: Types> Builder<'_, T> {
                     let least = Operand::Constant(self.types.limits(ty).least, None);
                     let is_least = self.graph.local(self.common.bool, true);
                     self.graph.compute(*at, whole(is_least), Operator::Equal, &[copy(on), least]);
-                    self.assert(at, &[Operand::Move(whole(is_least))], Fault::Negate);
+                    self.assert(at, &[Operand::Move(whole(is_least)), copy(on)], Fault::Negate);
                 }
                 let operands = self.graph.operands(&[on]);
                 return (Value::Compute(operands), operator as u32 + 1);
@@ -848,7 +848,7 @@ impl<T: Types> Builder<'_, T> {
                     self.graph.compute(*at, whole(both), flagged, &[copy(left), copy(right)]);
                     let is_wrong = self.graph.place(both, &[Step::Field(1, self.common.bool)]);
                     let result = self.graph.place(both, &[Step::Field(0, ty)]);
-                    self.assert(at, &[Operand::Move(is_wrong)], fault);
+                    self.assert(at, &[Operand::Move(is_wrong), left, right], fault);
                     return (Value::Use(Operand::Move(result)), 0);
                 }
                 Operator::Shl | Operator::Shr if checks => {
@@ -864,7 +864,7 @@ impl<T: Types> Builder<'_, T> {
                     let bits = Operand::Constant(shift.bits, None);
                     self.graph.compute(*at, whole(is_fine), Operator::Less, &[amount, bits]);
                     let fault = if operator == Operator::Shl { Fault::Shl } else { Fault::Shr };
-                    self.assert(at, &[Operand::Move(whole(is_fine))], fault);
+                    self.assert(at, &[Operand::Move(whole(is_fine)), copy(left), copy(right)], fault);
                 }
                 Operator::Div | Operator::Rem => {
                     let limits = self.types.limits(ty);
@@ -873,14 +873,14 @@ impl<T: Types> Builder<'_, T> {
                         _ => (Fault::RemainderByZero, Fault::Rem),
                     };
                     let is_zero = self.is_equal(*at, right, limits.zero);
-                    self.assert(at, &[Operand::Move(is_zero)], by_zero);
+                    self.assert(at, &[Operand::Move(is_zero), copy(left)], by_zero);
                     if number == Number::Signed {
                         let is_minus_one = self.is_equal(*at, right, limits.minus_one);
                         let is_least = self.is_equal(*at, left, limits.least);
                         let is_wrong = whole(self.graph.local(self.common.bool, true));
                         let both = [Operand::Move(is_minus_one), Operand::Move(is_least)];
                         self.graph.compute(*at, is_wrong, Operator::BitAnd, &both);
-                        self.assert(at, &[Operand::Move(is_wrong)], fault);
+                        self.assert(at, &[Operand::Move(is_wrong), copy(left), copy(right)], fault);
                     }
                 }
                 _ => {}
@@ -904,7 +904,7 @@ impl<T: Types> Builder<'_, T> {
                 let own = Scope::expr(node.expr);
                 self.scopes.push(own);
                 self.statement(at, inner, scope);
-                self.scopes.pop(&mut self.graph, own, at);
+                self.scopes.pop(self.graph, own, at);
             }
             View::Is(Kind::Assign(left, right)) => {
                 let ty = tree.type_of(left);
@@ -962,7 +962,7 @@ impl<T: Types> Builder<'_, T> {
             (Some((place, _)), None) => self.assign_unit(*at, place),
             (None, _) => {}
         }
-        self.scopes.leave_early(&mut self.graph, *at, number, is_again);
+        self.scopes.leave_early(self.graph, *at, number, is_again);
         *at = self.graph.block();
     }
 
@@ -973,11 +973,11 @@ impl<T: Types> Builder<'_, T> {
         if is_target {
             self.scopes.enter_target(to, false);
             self.statements(at, to, id);
-            *at = self.scopes.leave_target(&mut self.graph, *at, NONE);
+            *at = self.scopes.leave_target(self.graph, *at, NONE);
         } else {
             self.statements(at, to, id);
         }
-        self.scopes.pop(&mut self.graph, scope, at);
+        self.scopes.pop(self.graph, scope, at);
     }
 
     fn statements(&mut self, at: &mut At, to: Target, id: BlockId) {
@@ -991,7 +991,7 @@ impl<T: Types> Builder<'_, T> {
                 Statement::Expr(value) => {
                     self.scopes.push(scope);
                     self.statement(at, Node::of(value), Some(scope));
-                    self.scopes.pop(&mut self.graph, scope, at);
+                    self.scopes.pop(self.graph, scope, at);
                 }
                 Statement::Let { pat, value, otherwise, .. } => {
                     let variables = self.regions.lets[number.index()];
@@ -1010,12 +1010,12 @@ impl<T: Types> Builder<'_, T> {
                         if otherwise.is_some() {
                             self.scopes.enter_choice(last);
                             self.fallible_let(at, pat, Node::of(value), None);
-                            let no = self.scopes.leave_choice(&mut self.graph);
-                            self.scopes.pop(&mut self.graph, scope, at);
+                            let no = self.scopes.leave_choice(self.graph);
+                            self.scopes.pop(self.graph, scope, at);
                             self.graph.jump(no, failure);
                         } else {
-                            self.into_pattern(at, pat, Node::of(value));
-                            self.scopes.pop(&mut self.graph, scope, at);
+                            self.store_in_pattern(at, pat, Node::of(value));
+                            self.scopes.pop(self.graph, scope, at);
                         }
                     } else {
                         self.declare_without_value(*at, pat);
@@ -1031,7 +1031,7 @@ impl<T: Types> Builder<'_, T> {
         }
         for number in numbers.rev() {
             if matches!(tree.statements[number.index()], Statement::Let { .. }) {
-                self.scopes.pop(&mut self.graph, Scope::rest(number), at);
+                self.scopes.pop(self.graph, Scope::rest(number), at);
             }
         }
     }

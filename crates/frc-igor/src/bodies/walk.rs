@@ -26,10 +26,20 @@ struct Walk<'a> {
     blocks: [Vec<Option<u32>>; 2],
     /// Pairs of blocks that belong together.
     order: Vec<(u32, u32)>,
+    /// The same for the bodies of promoted constants.
+    promoted: Vec<(u32, u32)>,
+}
+
+/// Which variables that nothing uses count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unused {
+    Count,
+    /// rustc has already taken some of them out, and nobody needs them any more.
+    DoNotCount,
 }
 
 /// The table gives the numbers of both bodies their names in messages.
-pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built) -> std::result::Result<(), Difference> {
+pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built, unused: Unused) -> std::result::Result<(), Difference> {
     let sizes = |of: fn(&Built) -> usize| [vec![None; of(ours)], vec![None; of(theirs)]];
     let mut walk = Walk {
         ours,
@@ -37,6 +47,7 @@ pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built) -> std::result::
         locals: sizes(|built| built.body.locals.len()),
         blocks: sizes(|built| built.body.blocks.len()),
         order: Vec::new(),
+        promoted: Vec::new(),
     };
     let whole = |what: &'static str, sides: [String; 2]| Difference { what, at: None, sides };
     let (one, other) = (&ours.body, &theirs.body);
@@ -69,6 +80,20 @@ pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built) -> std::result::
         };
         return Err(whole(what, [all(ours), all(theirs)]));
     }
+    let counts = [ours, theirs].map(|built| built.promoted.len());
+    if counts[0] != counts[1] || walk.promoted.len() != counts[0] {
+        return Err(whole("the number of promoted constants", counts.map(|count| count.to_string())));
+    }
+    for &(our, their) in &walk.promoted {
+        let (our, their) = (&ours.promoted[our as usize], &theirs.promoted[their as usize]);
+        compare(table, our, their, Unused::Count).map_err(|difference| Difference { at: None, ..difference })?;
+    }
+    if one.blocks.len() != other.blocks.len() {
+        return Err(whole("the number of blocks", [one, other].map(|body| body.blocks.len().to_string())));
+    }
+    if unused == Unused::DoNotCount {
+        return Ok(());
+    }
     // Nothing tells which of the unused variables belong together, so all of them are compared at once.
     let unused = [ours, theirs].map(|built| {
         let side = usize::from(std::ptr::eq(built, theirs));
@@ -81,9 +106,6 @@ pub fn compare(table: &Table<'_>, ours: &Built, theirs: &Built) -> std::result::
         let show = |&(ty, is_mutable): &(Ty, bool)| format!("{is_mutable} {}", table.type_of(ty));
         let sides = unused.map(|all| all.iter().map(show).collect::<Vec<_>>().join("; "));
         return Err(whole("the variables that nothing uses", sides));
-    }
-    if one.blocks.len() != other.blocks.len() {
-        return Err(whole("the number of blocks", [one, other].map(|body| body.blocks.len().to_string())));
     }
     Ok(())
 }
@@ -116,7 +138,7 @@ fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
             let written = written.map(|written| format!(" written {:?}", table.written_of(written)));
             format!("{:?}{}", table.constant_of(constant), written.unwrap_or_default())
         }
-        Operand::Promoted(_) => unreachable!("nothing is promoted yet"),
+        Operand::Promoted(n) => format!("promoted {n}"),
     };
     let operands = |all: Operands| body.operands(all).iter().map(operand).collect::<Vec<_>>().join(", ");
     let action = |n: usize| {
@@ -241,6 +263,10 @@ impl Walk<'_> {
             (Operand::Constant(our, one), Operand::Constant(their, other)) => {
                 same(our, their, "a constant")?;
                 same(one, other, "the type that is written for a constant")
+            }
+            (Operand::Promoted(our), Operand::Promoted(their)) => {
+                self.promoted.push((our, their));
+                Ok(())
             }
             (Operand::Copy(_) | Operand::Move(_), Operand::Copy(_) | Operand::Move(_)) => Err("whether it moves"),
             _ => Err("another operand"),

@@ -3,6 +3,7 @@
 use frc_custody::body::{self, Action, Ascription, Block, Body, Borrow, Local, Operand, Place, Step, Value, Variable};
 use frc_custody::build::graph::{Built, Fault, Reason};
 use frc_custody::build::tree::Operator;
+use rustc_index::IndexSlice;
 use rustc_middle::mir::{self, PlaceTy, Rvalue, StatementKind, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{self, TyCtxt};
 
@@ -12,6 +13,8 @@ use super::table::{self, Table};
 struct Reader<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     mir: &'a mir::Body<'tcx>,
+    /// The types that the program wrote. A constant that has moved out of a body still refers to those of the body.
+    written: &'a ty::CanonicalUserTypeAnnotations<'tcx>,
     table: &'a mut Table<'tcx>,
     out: &'a mut Built,
 }
@@ -19,7 +22,24 @@ struct Reader<'a, 'tcx> {
 /// What it says is laid out as in [`Built`], notes and all.
 pub fn read<'tcx>(tcx: TyCtxt<'tcx>, mir: &mir::Body<'tcx>, table: &mut Table<'tcx>, out: &mut Built) -> Result<()> {
     *out = Built::default();
-    Reader { tcx, mir, table, out }.body()
+    Reader { tcx, mir, written: &mir.user_type_annotations, table, out }.body()
+}
+
+/// The same after constants have been moved out of the body. The second part are their own bodies.
+pub fn read_promoted<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    (mir, promoted): (&mir::Body<'tcx>, &IndexSlice<mir::Promoted, mir::Body<'tcx>>),
+    table: &mut Table<'tcx>,
+    out: &mut Built,
+) -> Result<()> {
+    read(tcx, mir, table, out)?;
+    let written = &mir.user_type_annotations;
+    for mir in promoted {
+        let mut one = Built::default();
+        Reader { tcx, mir, written, table, out: &mut one }.body()?;
+        out.promoted.push(one);
+    }
+    Ok(())
 }
 
 fn left_out<T>(why: &str) -> Result<T> {
@@ -82,7 +102,7 @@ impl<'tcx> Reader<'_, 'tcx> {
         written: &mir::UserTypeProjection<'tcx>,
         how: ty::Variance,
     ) -> Result<u32> {
-        let annotation = &self.mir.user_type_annotations[written.base];
+        let annotation = &self.written[written.base];
         let number = self.table.written(&annotation.user_ty, annotation.inferred_ty);
         let place = self.place(place)?;
         let mut ty = PlaceTy::from_ty(annotation.inferred_ty);
@@ -151,8 +171,11 @@ impl<'tcx> Reader<'_, 'tcx> {
             mir::Operand::Copy(place) => Operand::Copy(self.place(*place)?),
             mir::Operand::Move(place) => Operand::Move(self.place(*place)?),
             mir::Operand::Constant(constant) => {
+                if let mir::Const::Unevaluated(mir::UnevaluatedConst { promoted: Some(n), .. }, _) = constant.const_ {
+                    return Ok(Operand::Promoted(n.as_u32()));
+                }
                 let written = constant.user_ty.map(|written| {
-                    let annotation = &self.mir.user_type_annotations[written];
+                    let annotation = &self.written[written];
                     self.table.written(&annotation.user_ty, annotation.inferred_ty)
                 });
                 Operand::Constant(self.table.constant(constant.const_), written)
@@ -263,7 +286,7 @@ impl<'tcx> Reader<'_, 'tcx> {
                         field: field.map(|field| field.as_u32()),
                         operands,
                         written: written.map(|written| {
-                            let annotation = &self.mir.user_type_annotations[written];
+                            let annotation = &self.written[written];
                             self.table.written(&annotation.user_ty, annotation.inferred_ty)
                         }),
                     },
@@ -349,8 +372,12 @@ impl<'tcx> Reader<'_, 'tcx> {
                     return Err(format!("rustc expects {expected} where it asserts {fault:?}"));
                 }
                 let operands = match &**msg {
-                    mir::AssertKind::BoundsCheck { len, index } => self.operands([cond, len, index])?,
-                    _ => self.operands([cond])?,
+                    mir::AssertKind::BoundsCheck { len: one, index: other }
+                    | mir::AssertKind::Overflow(_, one, other) => self.operands([cond, one, other])?,
+                    mir::AssertKind::OverflowNeg(one)
+                    | mir::AssertKind::DivisionByZero(one)
+                    | mir::AssertKind::RemainderByZero(one) => self.operands([cond, one])?,
+                    _ => unreachable!("they are left out above"),
                 };
                 next(self, *target);
                 self.unwind(*unwind);

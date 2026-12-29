@@ -10,6 +10,12 @@ struct Run {
     /// In how many bodies both looked at the patterns, and how many of them rustc rejects.
     checked: usize,
     rejected: usize,
+    /// How many bodies were compared again after constants had moved out, and how many constants these were.
+    again: usize,
+    promoted: usize,
+    /// How many questions about types Cortex answered while Custody built bodies, and why rustc had to answer others.
+    by_cortex: usize,
+    by_rustc: BTreeSet<String>,
     /// What Custody found in patterns: a name and a place.
     found: BTreeSet<(String, String)>,
     /// For each reason why bodies differ or were left out: how many there are, the reason, and the first of them. For one
@@ -54,6 +60,8 @@ fn run_with(program: &str, folder: &str, with: &[(&str, &str)], options: &[&str]
         let (name, place) = line.split_once('\t').unwrap();
         (name.to_owned(), place.to_owned())
     });
+    let by_rustc = others.lines().filter_map(|line| line.strip_prefix("0\tasked rustc for bodies: "));
+    let by_rustc = by_rustc.map(|line| line.split('\t').next().unwrap().to_owned()).collect();
     // The others with a 0 are more examples for the line before.
     let others = others.lines().filter(|line| !line.starts_with("0\t")).map(|line| {
         let mut columns = line.splitn(3, '\t').map(str::to_owned);
@@ -65,6 +73,10 @@ fn run_with(program: &str, folder: &str, with: &[(&str, &str)], options: &[&str]
         same: number(" the same"),
         checked: number(" checked"),
         rejected: number(" rejected"),
+        again: number(" again"),
+        promoted: number(" promoted"),
+        by_cortex: number(" for bodies by Cortex"),
+        by_rustc,
         found: found.collect(),
         others: others.collect(),
         messages,
@@ -102,14 +114,29 @@ fn said(messages: &str) -> BTreeSet<(String, String)> {
 fn bodies_are_those_of_rustc() {
     let run = run("rules", "rules", &[]);
     assert!(!run.messages.contains("error"), "{}", run.messages);
-    // rustc needs this constant for a pattern, and has consumed its body by then.
-    let [(1, why, name)] = &run.others[..] else { panic!("{:#?}", run.others) };
-    assert_eq!(
-        (&why[..], &name[..]),
-        ("left out: rustc has consumed the body to compute a constant", "whole_numbers::MIDDLE")
-    );
+    let mut others: Vec<_> = run.others.iter().map(|(count, why, name)| (*count, &why[..], &name[..])).collect();
+    others.sort();
+    let expected = [
+        // rustc needs this constant for a pattern, and has consumed its body by then.
+        (1, "left out: rustc has consumed the body to compute a constant", "whole_numbers::MIDDLE"),
+        (1, "not promoted: rustc reads the value of the constant from its body", "SIZE"),
+    ];
+    assert_eq!(others, expected);
     // All bodies in the program: a new one has to be counted here.
-    assert_eq!((run.bodies, run.same), (71, 70));
+    assert_eq!((run.bodies, run.same, run.again), (76, 75, 74));
+    // Cortex says what types are like. rustc is only asked in the function that returns an `impl Trait`.
+    let by_rustc: Vec<_> = run.by_rustc.iter().map(|why| &why[..]).collect();
+    assert_eq!(by_rustc, ["an `impl Trait` in a body that knows what it is"]);
+    assert!(run.by_cortex >= 300, "only {}", run.by_cortex);
+}
+
+/// Cortex does not hear what the clauses of a body say. Values of a type `T: Copy` are moved and dropped then.
+#[test]
+fn a_body_without_its_clauses_is_noticed() {
+    let run = run("rules", "clauses", &[("FRC_IGOR_WRONG_BODIES", "clauses")]);
+    let different = run.others.iter().filter(|(_, why, _)| why.starts_with("different: "));
+    let messages: Vec<_> = different.map(|(count, why, example)| format!("{count} {why}: {example}")).collect();
+    assert_eq!((run.different(), run.same), (5, 70), "{messages:#?}");
 }
 
 /// The borrow checker rejects many of these. Their bodies are the same all the same.
@@ -133,10 +160,44 @@ fn unusual_bodies_are_those_of_rustc_with_both_solvers() {
             assert!(run.messages.contains(expected), "{options:?}: no {expected} in {}", run.messages);
         }
         assert!(run.others.is_empty(), "{options:?}: {:#?}", run.others);
-        assert_eq!((run.bodies, run.same), (10, 10), "{options:?}");
+        assert_eq!((run.bodies, run.same), (12, 12), "{options:?}");
+        // One solver says that `String` is `Copy` under a clause that claims it. Cortex cannot tell, and has to say so.
+        assert!(run.by_rustc.contains("a clause about types without parameters"), "{options:?}: {:?}", run.by_rustc);
     }
     let run = run_with("rules", "rules-old", &[], &old);
-    assert_eq!((run.different(), run.same), (0, 70), "{:#?}", run.others);
+    assert_eq!((run.different(), run.same), (0, 75), "{:#?}", run.others);
+}
+
+/// Constants that a body borrows get a body of their own. The program needs that for many of them to be valid at all.
+#[test]
+fn promoted_constants_are_those_of_rustc() {
+    for (folder, with) in [("promoted", &[][..]), ("promoted-first", &[("FRC_IGOR_BUILT_FIRST", "1")])] {
+        let run = run("promoted", folder, with);
+        assert!(!run.messages.contains("error"), "{}", run.messages);
+        // The constant behind `thread_local!`.
+        let [(1, why, _)] = &run.others[..] else { panic!("{:#?}", run.others) };
+        assert_eq!(why, "not promoted: rustc reads the value of the constant from its body");
+        assert_eq!((run.bodies, run.same, run.again, run.promoted), (57, 57, 56, 47), "{folder}");
+    }
+}
+
+/// Custody does not see `UnsafeCell` as it moves constants out of a body, so `&Cell::new(1)` becomes a constant.
+#[test]
+fn a_wrong_promoted_constant_is_noticed() {
+    let run = run("promoted", "promoted-wrong", &[("FRC_IGOR_WRONG_BODIES", "cell")]);
+    let [(3, why, _), (1, ..)] = &run.others[..] else { panic!("{:#?}", run.others) };
+    assert_eq!(why, "different: after constants have moved out: another action");
+    assert_eq!((run.bodies, run.same, run.again), (57, 57, 53));
+}
+
+/// rustc still builds the bodies after it has rejected a type, or how one implements `Drop`.
+#[test]
+fn bodies_are_the_same_next_to_wrong_items() {
+    let run = run("wrong_items", "wrong-items", &[]);
+    assert!(run.messages.contains("E0366"), "{}", run.messages);
+    assert!(run.others.is_empty(), "{:#?}", run.others);
+    assert_eq!((run.bodies, run.same), (3, 3));
+    assert!(run.by_rustc.contains("a crate with a wrong type or a wrong `Drop`"), "{:?}", run.by_rustc);
 }
 
 /// Igor compares some of the findings with rustc's analysis. Here all of them are compared with what rustc prints, and so
@@ -168,7 +229,7 @@ fn patterns_that_take_too_long_are_those_of_rustc() {
 #[test]
 fn the_order_does_not_matter() {
     let run = run("rules", "custody-first", &[("FRC_IGOR_BUILT_FIRST", "1")]);
-    assert_eq!((run.different(), run.same), (0, 70), "{:#?}", run.others);
+    assert_eq!((run.different(), run.same), (0, 75), "{:#?}", run.others);
 }
 
 /// One wrong thing in a body is enough: a missing drop, two ways out in the wrong order, a copy where rustc moves, and a
