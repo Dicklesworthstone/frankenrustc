@@ -63,6 +63,7 @@ struct Entry<'tcx> {
     needs_drop: Answer,
     is_copy: Answer,
     can_exist: Answer,
+    can_wait: Answer,
     /// It can change behind a shared reference.
     has_cells: Answer,
     reference: u32,
@@ -444,6 +445,7 @@ impl<'tcx> Table<'tcx> {
                     needs_drop: Answer::default(),
                     is_copy: Answer::default(),
                     can_exist: Answer::default(),
+                    can_wait: Answer::default(),
                     has_cells: Answer::default(),
                     reference: NONE,
                     unique_reference: NONE,
@@ -552,6 +554,17 @@ impl<'tcx> Table<'tcx> {
             });
         self.entry_mut(ty).is_copy = Answer { is_so: is_copy, given_in: self.given_in(ty) };
         is_copy
+    }
+
+    #[cold]
+    fn find_whether_it_can_wait(&mut self, ty: body::Ty) -> bool {
+        let of = self.type_of(ty);
+        let can_wait = of.is_coroutine()
+            || self.ask_rustc("whether a drop may have to wait", |table| {
+                of.is_async_drop(table.tcx, table.env) || of.needs_async_drop(table.tcx, table.env)
+            });
+        self.entry_mut(ty).can_wait = Answer { is_so: can_wait, given_in: self.given_in(ty) };
+        can_wait
     }
 
     #[cold]
@@ -743,6 +756,11 @@ impl<'tcx> Types for Table<'tcx> {
     #[inline]
     fn is_copy(&mut self, ty: body::Ty) -> bool {
         self.known(self.entry(ty).is_copy).unwrap_or_else(|| self.find_whether_it_is_copy(ty))
+    }
+
+    #[inline]
+    fn can_wait(&mut self, ty: body::Ty) -> bool {
+        self.known(self.entry(ty).can_wait).unwrap_or_else(|| self.find_whether_it_can_wait(ty))
     }
 
     /// Only bodies with `#![feature(unsized_fn_params)]` ask this.

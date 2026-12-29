@@ -438,7 +438,7 @@ fn body<'tcx>(
     let (thir, lower, aside) = cpu_of_rustc(|| tcx.thir_body(def));
     let Ok((thir, value)) = thir else { return left_out("a body with errors in it") };
     if thir.is_stolen() {
-        return left_out("rustc has consumed the body to compute a constant");
+        return left_out("rustc has already consumed the body");
     }
 
     let origins = match custody.receive(tcx, def, (&thir.borrow(), value)) {
@@ -483,7 +483,7 @@ fn body<'tcx>(
     total.checked += 1;
     total.rejected += u64::from(is_rejected);
     if mir.is_stolen() {
-        return left_out("rustc has consumed the body to compute a constant");
+        return left_out("rustc has already consumed the body");
     }
     // rustc reads the value of such a constant from its body and does nothing else with that. It would only flatter us.
     let is_timed = is_timed && !tcx.is_trivial_const(def);
@@ -602,7 +602,7 @@ fn constants<'tcx>(
         fastest = fastest.min(custody.promote(tcx, def).1);
     }
     if mir.is_stolen() || promoted.is_stolen() {
-        return Outcome::NotPromoted("rustc has consumed the body to compute a constant");
+        return Outcome::NotPromoted("rustc has already consumed the body");
     }
     let (mir, promoted) = (mir.borrow(), promoted.borrow());
     if let Err(why) = theirs::read_promoted(tcx, (&mir, &promoted), &mut custody.table, theirs) {

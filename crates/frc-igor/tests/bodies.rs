@@ -40,7 +40,8 @@ fn run_with(program: &str, folder: &str, with: &[(&str, &str)], options: &[&str]
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "built");
     igor.envs(with.iter().copied());
-    igor.arg(format!("tests/bodies/{program}.rs")).args(["--edition=2024", "--crate-type=rlib", "--emit=metadata"]);
+    let edition = if program == "older" { "--edition=2021" } else { "--edition=2024" };
+    igor.arg(format!("tests/bodies/{program}.rs")).args([edition, "--crate-type=rlib", "--emit=metadata"]);
     igor.args(["--error-format=short", "--force-warn=unreachable_patterns", "--force-warn=irrefutable_let_patterns"]);
     igor.args(["--force-warn=overlapping_range_endpoints", "--force-warn=non_contiguous_range_endpoints"]);
     igor.args(options);
@@ -129,6 +130,30 @@ fn bodies_are_those_of_rustc() {
     assert!(run.by_cortex >= 300, "only {}", run.by_cortex);
 }
 
+/// What `async`, `gen` and `#[coroutine]` make. They can be dropped wherever they stop, and while they drop something that
+/// can stop itself.
+#[test]
+fn coroutines_are_those_of_rustc() {
+    for (folder, with) in [("coroutines", &[][..]), ("coroutines-first", &[("FRC_IGOR_BUILT_FIRST", "1")])] {
+        let run = run("coroutines", folder, with);
+        assert!(!run.messages.contains("error"), "{}", run.messages);
+        assert!(run.others.is_empty(), "{folder}: {:#?}", run.others);
+        assert_eq!((run.bodies, run.same, run.again, run.promoted), (50, 50, 50, 1), "{folder}");
+    }
+    let run = run("coroutines", "coroutines-drop", &[("FRC_IGOR_WRONG_BODIES", "drop")]);
+    assert_eq!((run.different(), run.same), (32, 18), "{:#?}", run.others);
+}
+
+/// In edition 2021, `rustc` notes where the order of drops will change. Custody does not, and that is no difference.
+#[test]
+fn bodies_of_an_older_edition_are_those_of_rustc() {
+    let run = run("older", "older", &[]);
+    assert!(!run.messages.contains("error"), "{}", run.messages);
+    assert!(run.messages.contains("relative drop order changing in Rust 2024"), "{}", run.messages);
+    assert!(run.others.is_empty(), "{:#?}", run.others);
+    assert_eq!((run.bodies, run.same, run.again), (12, 12, 12));
+}
+
 /// Cortex does not hear what the clauses of a body say. Values of a type `T: Copy` are moved and dropped then.
 #[test]
 fn a_body_without_its_clauses_is_noticed() {
@@ -177,7 +202,7 @@ fn promoted_constants_are_those_of_rustc() {
         let expected = [
             // The constant behind `thread_local!`, and the simple value of a variant.
             (2, "not promoted: rustc reads the value of the constant from its body"),
-            (2, "left out: rustc has consumed the body to compute a constant"),
+            (2, "left out: rustc has already consumed the body"),
             (17, "left out: a constant inside of a type"),
         ];
         assert_eq!(others, expected, "{folder}");

@@ -186,6 +186,8 @@ fn show(table: &Table<'_>, built: &Built, block: usize, n: usize) -> String {
                 format!("{} = call {callee}({arguments}) returns {returns}", path(destination))
             }
             Action::Assert(all) => format!("assert {note}({})", operands(all)),
+            Action::Yield { value, given } => format!("{} = yield {}", path(given), operand(&value)),
+            Action::Dropped => "dropped".into(),
         }
     };
     let before: String = (first..last).map(|n| action(n) + "; ").collect();
@@ -352,7 +354,12 @@ impl Walk<'_> {
             }
             (Action::Nothing, Action::Nothing)
             | (Action::Return, Action::Return)
-            | (Action::Resume, Action::Resume) => {}
+            | (Action::Resume, Action::Resume)
+            | (Action::Dropped, Action::Dropped) => {}
+            (Action::Yield { value: our, given: to }, Action::Yield { value: their, given: at }) => {
+                self.operand(our, their)?;
+                self.place(to, at)?;
+            }
             (Action::Drop { place: our, is_replaced: one }, Action::Drop { place: their, is_replaced: other }) => {
                 same(one, other, "whether something new follows a drop")?;
                 self.place(our, their)?;

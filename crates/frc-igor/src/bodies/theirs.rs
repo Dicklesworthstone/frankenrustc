@@ -3,7 +3,7 @@
 use frc_custody::body::{self, Action, Ascription, Block, Body, Borrow, Local, Operand, Place, Step, Value, Variable};
 use frc_custody::build::graph::{Built, Fault, Reason};
 use frc_custody::build::tree::Operator;
-use rustc_index::IndexSlice;
+use rustc_index::{IndexSlice, IndexVec};
 use rustc_middle::mir::{self, PlaceTy, Rvalue, StatementKind, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{self, TyCtxt};
 
@@ -16,13 +16,15 @@ struct Reader<'a, 'tcx> {
     /// The types that the program wrote. A constant that has moved out of a body still refers to those of the body.
     written: &'a ty::CanonicalUserTypeAnnotations<'tcx>,
     table: &'a mut Table<'tcx>,
+    /// The numbers of rustc's blocks here, see [`Reader::behind_notes`].
+    numbers: IndexVec<mir::BasicBlock, u32>,
     out: &'a mut Built,
 }
 
 /// What it says is laid out as in [`Built`], notes and all.
 pub fn read<'tcx>(tcx: TyCtxt<'tcx>, mir: &mir::Body<'tcx>, table: &mut Table<'tcx>, out: &mut Built) -> Result<()> {
     *out = Built::default();
-    Reader { tcx, mir, written: &mir.user_type_annotations, table, out }.body()
+    Reader { tcx, mir, written: &mir.user_type_annotations, table, numbers: IndexVec::new(), out }.body()
 }
 
 /// The same after constants have been moved out of the body. The second part are their own bodies.
@@ -36,7 +38,7 @@ pub fn read_promoted<'tcx>(
     let written = &mir.user_type_annotations;
     for mir in promoted {
         let mut one = Built::default();
-        Reader { tcx, mir, written, table, out: &mut one }.body()?;
+        Reader { tcx, mir, written, table, numbers: IndexVec::new(), out: &mut one }.body()?;
         out.promoted.push(one);
     }
     Ok(())
@@ -72,7 +74,15 @@ impl<'tcx> Reader<'_, 'tcx> {
             }
         }
         self.out.body.declared = self.out.body.ascriptions.len() as u32;
-        for data in mir.basic_blocks.iter() {
+        let mut count = 0;
+        for block in mir.basic_blocks.indices() {
+            self.numbers.push(count);
+            count += u32::from(self.behind_notes(block).is_none());
+        }
+        for (block, data) in mir.basic_blocks.iter_enumerated() {
+            if self.behind_notes(block).is_some() {
+                continue;
+            }
             let first = self.out.body.actions.len() as u32;
             let first_successor = self.out.body.successors.len() as u32;
             for statement in &data.statements {
@@ -290,10 +300,12 @@ impl<'tcx> Reader<'_, 'tcx> {
                             self.table.written(&annotation.user_ty, annotation.inferred_ty)
                         }),
                     },
-                    mir::AggregateKind::Closure(def, _) => {
+                    mir::AggregateKind::Closure(def, _)
+                    | mir::AggregateKind::Coroutine(def, _)
+                    | mir::AggregateKind::CoroutineClosure(def, _) => {
                         Value::Closure { body: def.expect_local().local_def_index.as_u32(), operands }
                     }
-                    _ => return left_out("a coroutine"),
+                    mir::AggregateKind::RawPtr(..) => return left_out("a value of later forms"),
                 };
                 (value, 0)
             }
@@ -303,14 +315,36 @@ impl<'tcx> Reader<'_, 'tcx> {
         })
     }
 
+    /// What rustc notes for its lint about the order of drops has a block of its own when a coroutine unwinds. Custody does
+    /// not make these notes, so such a block does not count here, and what follows it takes its place.
+    fn behind_notes(&self, block: mir::BasicBlock) -> Option<mir::BasicBlock> {
+        let data = &self.mir.basic_blocks[block];
+        let is_note = |of: &mir::Statement<'_>| matches!(of.kind, StatementKind::BackwardIncompatibleDropHint { .. });
+        match data.terminator.kind {
+            TerminatorKind::Goto { target, .. }
+                if data.is_cleanup && !data.statements.is_empty() && data.statements.iter().all(is_note) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    fn next(&mut self, mut to: mir::BasicBlock) {
+        while let Some(behind) = self.behind_notes(to) {
+            to = behind;
+        }
+        self.out.body.successors.push(self.numbers[to]);
+    }
+
     fn unwind(&mut self, unwind: UnwindAction) {
         if let UnwindAction::Cleanup(to) = unwind {
-            self.out.body.successors.push(to.as_u32());
+            self.next(to);
         }
     }
 
     fn terminator(&mut self, terminator: &TerminatorKind<'tcx>) -> Result<(Action, u32)> {
-        let next = |this: &mut Self, to: mir::BasicBlock| this.out.body.successors.push(to.as_u32());
+        let next = Self::next;
         Ok(match terminator {
             TerminatorKind::Goto { target, .. } => {
                 next(self, *target);
@@ -338,11 +372,22 @@ impl<'tcx> Reader<'_, 'tcx> {
                 next(self, targets.otherwise());
                 (Action::Switch(self.operand(discr)?), start)
             }
-            TerminatorKind::Drop { place, target, unwind, replace, drop: None } => {
+            TerminatorKind::Drop { place, target, unwind, replace, drop } => {
                 next(self, *target);
                 self.unwind(*unwind);
-                (Action::Drop { place: self.place(*place)?, is_replaced: *replace }, 0)
+                if let Some(dropped) = drop {
+                    next(self, *dropped);
+                }
+                (Action::Drop { place: self.place(*place)?, is_replaced: *replace }, u32::from(drop.is_some()))
             }
+            TerminatorKind::Yield { value, resume, resume_arg, drop } => {
+                next(self, *resume);
+                if let Some(dropped) = drop {
+                    next(self, *dropped);
+                }
+                (Action::Yield { value: self.operand(value)?, given: self.place(*resume_arg)? }, 0)
+            }
+            TerminatorKind::CoroutineDrop => (Action::Dropped, 0),
             TerminatorKind::Call { func, args, destination, target, unwind, .. } => {
                 let callee = self.operand(func)?;
                 let arguments = self.operands(args.iter().map(|argument| &argument.node))?;
@@ -386,9 +431,6 @@ impl<'tcx> Reader<'_, 'tcx> {
             TerminatorKind::UnwindTerminate(_) => return left_out("a terminator of later forms"),
             TerminatorKind::InlineAsm { .. } => return left_out("inline assembly"),
             TerminatorKind::TailCall { .. } => return left_out("a tail call"),
-            TerminatorKind::Drop { .. } | TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => {
-                return left_out("a coroutine");
-            }
         })
     }
 }

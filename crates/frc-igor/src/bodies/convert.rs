@@ -140,9 +140,7 @@ impl<'tcx> Converter<'_, 'tcx> {
         let (tcx, thir) = (self.tcx, self.thir);
         let owner = tcx.local_def_id_to_hir_id(self.def);
         let kind = tcx.hir_body_owner_kind(self.def);
-        if tcx.is_coroutine(self.def.to_def_id()) {
-            return left_out("a coroutine");
-        }
+        self.tree.is_coroutine = tcx.is_coroutine(self.def.to_def_id());
         if find_attr!(tcx, owner, CustomMir(..)) {
             return left_out("MIR that the program wrote itself");
         }
@@ -160,11 +158,13 @@ impl<'tcx> Converter<'_, 'tcx> {
         self.tree.captured = List::default();
         self.tree.is_captured_by_reference = false;
         if tcx.is_closure_like(self.def.to_def_id()) {
-            let ty::Closure(_, args) = self.results.node_type(owner).kind() else {
-                return left_out("a coroutine");
+            let captured = match self.results.node_type(owner).kind() {
+                ty::Closure(_, args) => args.as_closure().upvar_tys(),
+                ty::Coroutine(_, args) => args.as_coroutine().upvar_tys(),
+                ty::CoroutineClosure(_, args) => args.as_coroutine_closure().upvar_tys(),
+                _ => return left_out("a closure with another type"),
             };
-            let args = args.as_closure();
-            self.tree.captured = self.captures(self.def, args.upvar_tys())?;
+            self.tree.captured = self.captures(self.def, captured)?;
             let environment = thir.params.iter().next().expect("a closure gets itself");
             self.tree.is_captured_by_reference = environment.ty.is_ref();
         }
@@ -412,8 +412,7 @@ impl<'tcx> Converter<'_, 'tcx> {
             ExprKind::Continue { label } => Kind::Continue(self.targets[&label.local_id]),
             ExprKind::Return { value } => Kind::Return(value.map(|value| self.expr(value)).transpose()?),
             ExprKind::Closure(ref closure) => {
-                let ty::UpvarArgs::Closure(args) = closure.args else { return left_out("a coroutine") };
-                let captures = self.captures(closure.closure_id, args.as_closure().upvar_tys())?;
+                let captures = self.captures(closure.closure_id, closure.args.upvar_tys())?;
                 let looks = self.looks(closure.closure_id)?;
                 Kind::Closure { body: closure.closure_id.local_def_index.as_u32(), captures, looks }
             }
@@ -433,7 +432,7 @@ impl<'tcx> Converter<'_, 'tcx> {
             | ExprKind::ValueUnwrapUnsafeBinder { .. }
             | ExprKind::WrapUnsafeBinder { .. } => return left_out("an unsafe binder"),
             ExprKind::InlineAsm(_) => return left_out("inline assembly"),
-            ExprKind::Yield { .. } => return left_out("a coroutine"),
+            ExprKind::Yield { value } => Kind::Yield(self.expr(value)?),
             ExprKind::Reborrow { .. } => return left_out("a reborrow through a trait"),
             ExprKind::ViewProjection { .. } => return left_out("a view"),
         })
