@@ -1,14 +1,21 @@
-//! Types and constants by number, and what Custody's builder asks about them. rustc's queries know the answers, and each
-//! is asked for once: per crate if it is the same everywhere, otherwise per body.
+//! Types and constants by number, and what Custody asks about them. Cortex says whether something happens when a value goes
+//! away, whether it is copied and whether there can be one. For the few types that it cannot tell this about, and for the
+//! questions that only patterns have, rustc's queries answer. Each question is asked once: per crate if the answer is the
+//! same everywhere, otherwise per body.
 
 use std::time::Instant;
 
+use frc_base::{Term, Terms};
+use frc_cortex::facts::{Clause, World};
+use frc_cortex::infer::{Checks, Stop};
+use frc_cortex::nature::Nature;
+use frc_cortex::types::Def;
 use frc_custody::body::{self, Constant, Pointer};
 use frc_custody::build::{Common, Length, Limits, Number, Shift, Type, Types};
 use frc_custody::patterns::{Rest, Shape, Values};
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
+use rustc_data_structures::fx::{FxHashMap, FxIndexMap, FxIndexSet};
 use rustc_hir::def::CtorKind;
 use rustc_hir::def_id::{DefId, LocalDefId, LocalModId};
 use rustc_middle::mir::interpret::Scalar;
@@ -22,12 +29,14 @@ use rustc_middle::ty::{
 };
 use rustc_span::{DUMMY_SP, Symbol, sym};
 
+use crate::facts::{Aliases, Items, known};
+
 /// No type.
 const NONE: u32 = u32::MAX;
 /// The answer is the same in every body.
 const ALWAYS: u32 = u32::MAX;
 
-/// What rustc said, and in which body. No body has the number 0.
+/// What Cortex or rustc said, and in which body. No body has the number 0.
 #[derive(Clone, Copy, Default)]
 struct Answer {
     is_so: bool,
@@ -36,8 +45,12 @@ struct Answer {
 
 struct Entry<'tcx> {
     ty: Ty<'tcx>,
+    /// The same for Cortex, if somebody has asked, and if it has a form for every part.
+    term: Option<Option<Term>>,
     /// It mentions parameters or types that only some bodies can look into.
     depends_on_body: bool,
+    /// There is an `impl Trait` in it.
+    has_opaque: bool,
     /// It can implement `Copy`, or not, as a whole. For the others that follows from what they consist of.
     is_nominal: bool,
     itself: Option<Type>,
@@ -63,9 +76,48 @@ struct Entry<'tcx> {
     plain_variants: Option<Box<[u32]>>,
 }
 
+/// What Cortex knows about the items of a crate.
+#[derive(Clone, Copy)]
+pub struct Facts<'tcx> {
+    world: &'tcx World<Items<'tcx, 'tcx>>,
+    terms: &'tcx Terms,
+}
+
+impl<'tcx> Facts<'tcx> {
+    /// None of them is loaded yet. They stay until the process ends, as what rustc knows does.
+    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        let terms = Box::leak(Box::new(Terms::new(None)));
+        // Like rustc, which tries again with twice the limit and then only warns.
+        let depth = 2 * tcx.recursion_limit().0;
+        let known = |items: &Items<'tcx, 'tcx>, one| known(tcx, one).map(|item| items.def(item));
+        Facts { world: Box::leak(Box::new(World::new(Items::new(tcx, terms), depth, known))), terms }
+    }
+}
+
+/// What Cortex knows about a body as soon as it has checked it.
+#[derive(Clone, Copy)]
+struct Surroundings<'tcx> {
+    environment: &'tcx [Clause],
+    /// The module of the body and those around it.
+    modules: &'tcx [Def],
+    /// The item that the body belongs to, together with the closures in it.
+    root: DefId,
+}
+
 /// One for a crate.
 pub struct Table<'tcx> {
     tcx: TyCtxt<'tcx>,
+    items: &'tcx Items<'tcx, 'tcx>,
+    nature: Nature<'tcx, 'tcx, Items<'tcx, 'tcx>>,
+    surroundings: Option<Surroundings<'tcx>>,
+    environments: FxHashMap<ty::ParamEnv<'tcx>, &'tcx [Clause]>,
+    modules: FxHashMap<LocalModId, &'tcx [Def]>,
+    /// What the closures of an item hold.
+    captures: FxHashMap<DefId, Vec<(Def, Vec<Term>)>>,
+    /// How many types [`Table::prepare`] has seen.
+    prepared: usize,
+    /// For a control: Cortex does not hear of the clauses of a body.
+    is_deaf: bool,
     /// Types as rustc has them. Several can be the same without their regions.
     numbers: FxHashMap<Ty<'tcx>, u32>,
     types: Vec<Entry<'tcx>>,
@@ -95,11 +147,13 @@ pub struct Table<'tcx> {
     asked: Asked,
 }
 
-/// How often rustc's trait solver and its queries about types had to answer, and how long that took.
-#[derive(Clone, Copy, Default)]
+/// Who answered questions about types.
+#[derive(Default)]
 pub struct Asked {
-    pub questions: u64,
-    pub nanoseconds: u64,
+    /// How many Cortex answered.
+    pub cortex: u64,
+    /// Why rustc's trait solver and its queries about types had to answer, how often, and how many nanoseconds that took.
+    pub rustc: FxIndexMap<&'static str, [u64; 2]>,
 }
 
 /// The kind of a cast for Custody. Whether the program wrote `as` is not part of it.
@@ -132,9 +186,17 @@ pub fn pointer(coercion: PointerCoercion) -> u8 {
 }
 
 impl<'tcx> Table<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>, facts: Facts<'tcx>, is_deaf: bool) -> Self {
         Table {
             tcx,
+            items: &facts.world.loader,
+            nature: Nature::new(facts.world, facts.terms),
+            surroundings: None,
+            environments: FxHashMap::default(),
+            modules: FxHashMap::default(),
+            captures: FxHashMap::default(),
+            prepared: 0,
+            is_deaf,
             numbers: FxHashMap::default(),
             types: Vec::new(),
             constants: FxIndexSet::default(),
@@ -161,14 +223,90 @@ impl<'tcx> Table<'tcx> {
         std::mem::take(&mut self.asked)
     }
 
-    /// The thread is not interrupted often enough to need the exact clock here, which would take longer than an answer.
-    fn answered(&mut self, since: Instant) {
-        self.asked.questions += 1;
-        self.asked.nanoseconds += since.elapsed().as_nanos() as u64;
+    /// Asks rustc, because Cortex cannot answer or is not asked yet. The thread is not interrupted often enough to need
+    /// the exact clock here, which would take longer than an answer.
+    fn ask_rustc<T>(&mut self, why: &'static str, question: impl FnOnce(&Self) -> T) -> T {
+        let start = Instant::now();
+        let answer = question(self);
+        let [questions, nanoseconds] = self.asked.rustc.entry(why).or_default();
+        *questions += 1;
+        *nanoseconds += start.elapsed().as_nanos() as u64;
+        answer
     }
 
-    /// The next questions are about another body.
+    /// Asks Cortex. An error is the reason why rustc has to answer.
+    fn ask(
+        &mut self,
+        ty: body::Ty,
+        question: impl FnOnce(&mut Nature<'tcx, 'tcx, Items<'tcx, 'tcx>>, Term) -> Checks<bool>,
+    ) -> Result<bool, &'static str> {
+        if self.has_own_facts {
+            return Err("a clause about types without parameters");
+        }
+        let term = self.term(ty).ok_or("a type that Cortex does not take apart")?;
+        let answer = question(&mut self.nature, term);
+        let answer = answer.map_err(|(Stop::Unsupported(why) | Stop::Unknown(why) | Stop::Mismatch(why))| why)?;
+        self.asked.cortex += 1;
+        Ok(answer)
+    }
+
+    fn term(&mut self, ty: body::Ty) -> Option<Term> {
+        if let Some(term) = self.entry(ty).term {
+            return term;
+        }
+        let of = self.type_of(ty);
+        // Cortex has one kind for all of these, and says that nothing happens when such a value goes away.
+        let is_whole = |ty: Ty<'tcx>| match ty.kind() {
+            ty::Coroutine(def, _) => !self.tcx.coroutine_is_async(def),
+            ty::Alias(_, alias) => matches!(alias.kind, ty::Inherent { .. }),
+            ty::CoroutineClosure(..) | ty::CoroutineWitness(..) | ty::UnsafeBinder(..) | ty::Error(_) => true,
+            _ => false,
+        };
+        let term =
+            if of.walk().filter_map(|part| part.as_type()).any(is_whole) { None } else { Some(self.items.ty(of, Aliases::Rigid)) };
+        self.entry_mut(ty).term = Some(term);
+        term
+    }
+
+    /// Brings what Cortex knows after it has checked a body into its form. All types that the tree of the body mentions
+    /// have to be here already. This is on no clock, because Cortex works with nothing else.
+    pub fn prepare(&mut self, def: LocalDefId) {
+        for n in self.prepared..self.types.len() {
+            let ty = body::Ty(n as u32);
+            if self.term(ty).is_none() {
+                continue;
+            }
+            for part in self.type_of(ty).walk().filter_map(|part| part.as_type()) {
+                if let ty::Closure(closure, args) = part.kind() {
+                    let types = args.as_closure().upvar_tys().iter().map(|ty| self.items.ty(ty, Aliases::Rigid));
+                    let captures = (self.items.def(closure), types.collect());
+                    self.captures.entry(self.tcx.typeck_root_def_id(closure)).or_default().push(captures);
+                }
+            }
+        }
+        self.prepared = self.types.len();
+        let (tcx, items) = (self.tcx, self.items);
+        let environment = self.environments.entry(tcx.param_env(def)).or_insert_with(|| {
+            let environment = items.environment(def.to_def_id());
+            Box::leak(environment.into_boxed_slice())
+        });
+        let module = tcx.parent_module_from_def_id(def);
+        let modules = self.modules.entry(module).or_insert_with(|| {
+            let modules = std::iter::successors(Some(module.to_def_id()), |&of| tcx.opt_parent(of));
+            Box::leak(modules.map(|of| items.def(of)).collect())
+        });
+        let environment = if self.is_deaf { &[][..] } else { *environment };
+        let root = tcx.typeck_root_def_id(def.to_def_id());
+        self.surroundings = Some(Surroundings { environment, modules, root });
+    }
+
+    /// The next questions are about another body, for which everything is prepared.
     pub fn enter(&mut self, def: LocalDefId) {
+        let Surroundings { environment, modules, root } = self.surroundings.expect("the body is prepared");
+        self.nature.enter(environment, modules);
+        for (closure, types) in self.captures.get(&root).into_iter().flatten() {
+            self.nature.capture(*closure, types.clone());
+        }
         self.body += 1;
         let clauses_before = self.env.param_env;
         self.env = ty::TypingEnv::post_typeck_through_borrowck_for_mir_build(self.tcx, def);
@@ -200,7 +338,9 @@ impl<'tcx> Table<'tcx> {
                 let number = self.types.len() as u32;
                 self.types.push(Entry {
                     ty: erased,
+                    term: None,
                     depends_on_body: erased.has_param() || erased.has_aliases(),
+                    has_opaque: erased.has_opaque_types(),
                     is_nominal: matches!(erased.kind(), ty::Adt(..) | ty::Closure(..) | ty::Param(_) | ty::Alias(..)),
                     itself: None,
                     needs_drop: Answer::default(),
@@ -295,14 +435,10 @@ impl<'tcx> Table<'tcx> {
     #[cold]
     fn find_whether_it_needs_drop(&mut self, ty: body::Ty) -> bool {
         let entry = self.entry(ty);
-        let needs_drop = if self.saves(entry, entry.is_copy) {
-            false
-        } else {
-            let start = Instant::now();
-            let needs_drop = entry.ty.needs_drop(self.tcx, self.outer_env);
-            self.answered(start);
-            needs_drop
-        };
+        let needs_drop = !self.saves(entry, entry.is_copy)
+            && self.ask(ty, Nature::needs_drop).unwrap_or_else(|why| {
+                self.ask_rustc(why, |table| table.type_of(ty).needs_drop(table.tcx, table.outer_env))
+            });
         self.entry_mut(ty).needs_drop = Answer { is_so: needs_drop, given_in: self.given_in(ty) };
         needs_drop
     }
@@ -310,14 +446,10 @@ impl<'tcx> Table<'tcx> {
     #[cold]
     fn find_whether_it_is_copy(&mut self, ty: body::Ty) -> bool {
         let entry = self.entry(ty);
-        let is_copy = if self.saves(entry, entry.needs_drop) {
-            false
-        } else {
-            let start = Instant::now();
-            let is_copy = self.tcx.type_is_copy_modulo_regions(self.env, entry.ty);
-            self.answered(start);
-            is_copy
-        };
+        let is_copy = !self.saves(entry, entry.needs_drop)
+            && self.look_into(ty).and_then(|()| self.ask(ty, Nature::is_copy)).unwrap_or_else(|why| {
+                self.ask_rustc(why, |table| table.tcx.type_is_copy_modulo_regions(table.env, table.type_of(ty)))
+            });
         self.entry_mut(ty).is_copy = Answer { is_so: is_copy, given_in: self.given_in(ty) };
         is_copy
     }
@@ -348,19 +480,29 @@ impl<'tcx> Table<'tcx> {
         itself
     }
 
+    /// Cortex does not look into an `impl Trait`. If this body can, that is an error with the reason.
+    fn look_into(&self, ty: body::Ty) -> Result<(), &'static str> {
+        let is_known = self.entry(ty).has_opaque && self.env != self.outer_env;
+        if is_known { Err("an `impl Trait` in a body that knows what it is") } else { Ok(()) }
+    }
+
     #[cold]
     fn find_whether_it_can_exist(&mut self, ty: body::Ty) -> bool {
-        let start = Instant::now();
-        let (tcx, body) = (self.tcx, self.body);
-        let (can_exist, given_in) = match self.type_of(ty).inhabited_predicate(tcx) {
-            InhabitedPredicate::True => (true, ALWAYS),
-            InhabitedPredicate::False => (false, ALWAYS),
-            // It depends on parameters, or on whether this module can see a private field.
-            other => (other.apply(tcx, self.env, self.within().1), body),
+        let answer = match self.look_into(ty).and_then(|()| self.ask(ty, Nature::can_exist)) {
+            // For types that consist of others it can depend on what this module can see.
+            Ok(is_so) => {
+                let is_same = !matches!(self.type_of(ty).kind(), ty::Adt(..) | ty::Tuple(_) | ty::Array(..));
+                Answer { is_so, given_in: if is_same { ALWAYS } else { self.body } }
+            }
+            Err(why) => self.ask_rustc(why, |table| match table.type_of(ty).inhabited_predicate(table.tcx) {
+                InhabitedPredicate::True => Answer { is_so: true, given_in: ALWAYS },
+                InhabitedPredicate::False => Answer { is_so: false, given_in: ALWAYS },
+                // It depends on parameters, or on whether this module can see a private field.
+                other => Answer { is_so: other.apply(table.tcx, table.env, table.within().1), given_in: table.body },
+            }),
         };
-        self.entry_mut(ty).can_exist = Answer { is_so: can_exist, given_in };
-        self.answered(start);
-        can_exist
+        self.entry_mut(ty).can_exist = answer;
+        answer.is_so
     }
 
     // What only patterns need.
@@ -386,10 +528,14 @@ impl<'tcx> Table<'tcx> {
 
     #[cold]
     fn find_whether_it_has_values(&mut self, ty: body::Ty) -> bool {
-        let start = Instant::now();
-        let answer = self.apply(self.type_of(ty).inhabited_predicate(self.tcx));
+        let answer = if self.entry(ty).has_opaque {
+            let why = "whether an `impl Trait` has values";
+            self.ask_rustc(why, |table| table.apply(table.type_of(ty).inhabited_predicate(table.tcx)))
+        } else {
+            self.can_exist(ty);
+            self.entry(ty).can_exist
+        };
         self.entry_mut(ty).has_values = answer;
-        self.answered(start);
         answer.is_so
     }
 
@@ -398,12 +544,11 @@ impl<'tcx> Table<'tcx> {
         if let Some(is_so) = self.variants.get(&key).and_then(|&answer| self.known(answer)) {
             return is_so;
         }
-        let start = Instant::now();
         let ty::Adt(adt, args) = self.type_of(ty).kind() else { unreachable!("only enums have variants") };
-        let predicate = adt.variant(variant).inhabited_predicate(self.tcx).instantiate(self.tcx, args);
-        let answer = self.apply(predicate);
+        let answer = self.ask_rustc("whether a variant has values", |table| {
+            table.apply(adt.variant(variant).inhabited_predicate(table.tcx).instantiate(table.tcx, args))
+        });
         self.variants.insert(key, answer);
-        self.answered(start);
         answer.is_so
     }
 
@@ -422,11 +567,8 @@ impl<'tcx> Table<'tcx> {
         let found = match self.type_of(ty).kind() {
             ty::Tuple(types) => types[field as usize],
             ty::Adt(adt, args) => {
-                let start = Instant::now();
                 let field = &adt.variant(VariantIdx::from_u32(variant)).fields[FieldIdx::from_u32(field)];
-                let found = self.normal(field.ty(self.tcx, args));
-                self.answered(start);
-                found
+                self.ask_rustc("the type of a field in a pattern", |table| table.normal(field.ty(table.tcx, args)))
             }
             _ => unreachable!("it has fields"),
         };
@@ -502,10 +644,7 @@ impl<'tcx> Types for Table<'tcx> {
 
     /// Only bodies with `#![feature(unsized_fn_params)]` ask this.
     fn is_sized(&mut self, ty: body::Ty) -> bool {
-        let start = Instant::now();
-        let is_sized = self.type_of(ty).is_sized(self.tcx, self.outer_env);
-        self.answered(start);
-        is_sized
+        self.ask_rustc("whether a type has a size", |table| table.type_of(ty).is_sized(table.tcx, table.outer_env))
     }
 
     fn common(&mut self) -> Common {

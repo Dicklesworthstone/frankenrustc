@@ -7,8 +7,10 @@ use std::time::Instant;
 
 use frc_base::{Interner, Term, Terms};
 use frc_cortex::collect::{
-    Abroad, Clauses, Collector, Fact, ObjectDefault, Outline, Param, Part, Region, Sizes, Supers, Whole,
+    Abroad, Clauses, Collector, Fact, Fields, Function, ObjectDefault, Outline, Param, Part, Region, Sizes, Supers,
+    Whole,
 };
+use frc_cortex::exact::Exact;
 use frc_cortex::facts::{
     Adt, Clause, DynShape, Fast, Generics, Impl, Impls, Known, Loader, Lookup, Member, ParamKind, Signature, Trait,
     TypeHead, World,
@@ -16,6 +18,7 @@ use frc_cortex::facts::{
 use frc_cortex::home::Home;
 use frc_cortex::infer::Stop;
 use frc_cortex::types::{Def, Name, Types};
+use frc_cortex::variance::Use;
 use frc_cortex::wellformed::{Checker, Rooms};
 use frc_cortex::written::{Item, ItemId, ItemKind};
 use rustc_attr_ir::find_attr;
@@ -61,6 +64,62 @@ impl Abroad for Elsewhere<'_, '_, '_> {
 
     fn dynamic(&self, shape: DynShape) -> u32 {
         self.items.shape_number(shape)
+    }
+
+    fn rules(&self, item: Def) -> Clauses {
+        self.clocked(|| {
+            let (tcx, mut pool) = (self.items.tcx, Pool::new(self.items));
+            let all = tcx.clauses_of(self.items.def_id(item)).instantiate_identity(tcx);
+            let list = all.into_iter().filter_map(|(clause, _)| pool.fact(clause.skip_norm_wip())).collect();
+            Clauses::new(list, pool.regions)
+        })
+    }
+
+    fn declared(&self, item: Def) -> Clauses {
+        self.clocked(|| declared(self.items, self.items.def_id(item)))
+    }
+
+    fn function(&self, function: Def) -> Function {
+        self.clocked(|| signature(self.items, self.items.def_id(function)))
+    }
+
+    fn fields(&self, adt: Def) -> Fields {
+        self.clocked(|| {
+            let (tcx, mut pool) = (self.items.tcx, Pool::new(self.items));
+            let all = tcx.adt_def(self.items.def_id(adt)).all_fields();
+            let list = all.map(|field| {
+                let ty = tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
+                pool.part(self.items.ty(ty, Aliases::Open), |pool| pool.ty(ty))
+            });
+            let list = list.collect();
+            Fields::new(list, pool.regions)
+        })
+    }
+
+    fn uses(&self, adt: Def) -> Vec<Use> {
+        self.clocked(|| {
+            let all = self.items.tcx.variances_of(self.items.def_id(adt)).iter().map(|one| match one {
+                ty::Bivariant => Use::NONE,
+                ty::Covariant => Use::SAME,
+                ty::Contravariant => Use::REVERSED,
+                ty::Invariant => Use::EQUAL,
+            });
+            all.collect()
+        })
+    }
+
+    fn header(&self, of: Def) -> Option<Whole> {
+        self.clocked(|| header(self.items, self.items.def_id(of)))
+    }
+
+    fn values(&self, of: Def) -> Vec<(Def, Whole)> {
+        self.clocked(|| {
+            let all = self.items.tcx.associated_items(self.items.def_id(of)).in_definition_order();
+            let types = all.filter(|item| item.is_type());
+            types
+                .filter_map(|item| Some((self.items.def(item.trait_item_def_id()?), type_of(self.items, item.def_id))))
+                .collect()
+        })
     }
 }
 
@@ -178,6 +237,31 @@ fn whole<'tcx>(items: &Items<'tcx, '_>, ty: Ty<'tcx>) -> Whole {
     let mut pool = Pool::new(items);
     pool.ty(ty);
     Whole { term: items.ty(ty, Aliases::Open), regions: pool.regions }
+}
+
+fn signature(items: &Items<'_, '_>, function: DefId) -> Function {
+    let signature = items.tcx.fn_sig(function).instantiate_identity().skip_norm_wip();
+    let late = signature.bound_vars().iter().map(|one| match one {
+        ty::BoundVariableKind::Region(ty::BoundRegionKind::Named(def)) => items.def(def),
+        other => unreachable!("{other:?} is a parameter of a function"),
+    });
+    Function { late: late.collect(), pointer: whole(items, Ty::new_fn_ptr(items.tcx, signature)) }
+}
+
+/// The trait that an `impl` is for.
+fn header(items: &Items<'_, '_>, of: DefId) -> Option<Whole> {
+    let of = items.tcx.impl_opt_trait_ref(of)?.instantiate_identity().skip_norm_wip();
+    let mut pool = Pool::new(items);
+    pool.args(of.args);
+    Some(Whole { term: items.trait_ref(of, Aliases::Open), regions: pool.regions })
+}
+
+/// The bounds of an associated type.
+fn declared(items: &Items<'_, '_>, item: DefId) -> Clauses {
+    let mut pool = Pool::new(items);
+    let all = items.tcx.explicit_item_bounds(item).skip_binder();
+    let list = all.iter().filter_map(|&(clause, _)| pool.fact(clause)).collect();
+    Clauses::new(list, pool.regions)
 }
 
 /// Lifetimes in the order that [`Whole`] describes.
@@ -371,17 +455,11 @@ impl Comparison<'_, '_, '_> {
         }
         match kind {
             DefKind::Fn | DefKind::AssocFn => {
-                let signature = tcx.fn_sig(item).instantiate_identity().skip_norm_wip();
                 let ours = outline.function(def).ok_or("signature: nothing")?;
-                let expected = whole(items, Ty::new_fn_ptr(tcx, signature));
-                self.whole("signature", Some(&ours.pointer), &expected)?;
-                let late = signature.bound_vars().iter().map(|one| match one {
-                    ty::BoundVariableKind::Region(ty::BoundRegionKind::Named(def)) => items.def(def),
-                    other => unreachable!("{other:?} is a parameter of a function"),
-                });
-                let late: Vec<_> = late.collect();
-                if ours.late != late {
-                    return Err(format!("late lifetimes: {:?} instead of {late:?}", ours.late));
+                let expected = signature(items, item.to_def_id());
+                self.whole("signature", Some(&ours.pointer), &expected.pointer)?;
+                if ours.late != expected.late {
+                    return Err(format!("late lifetimes: {:?} instead of {:?}", ours.late, expected.late));
                 }
             }
             DefKind::Struct | DefKind::Enum | DefKind::Union => {
@@ -408,24 +486,15 @@ impl Comparison<'_, '_, '_> {
             DefKind::Impl { .. } => {
                 self.whole("self type", outline.whole(def), &type_of(items, item.to_def_id()))?;
                 let ours = outline.header(def).ok_or("header: nothing")?;
-                match (ours, tcx.impl_opt_trait_ref(item)) {
+                match (ours, header(items, item.to_def_id())) {
                     (None, None) => {}
-                    (ours, Some(expected)) => {
-                        let expected = expected.instantiate_identity().skip_norm_wip();
-                        let mut pool = Pool::new(items);
-                        pool.args(expected.args);
-                        let term = items.trait_ref(expected, Aliases::Open);
-                        self.whole("header", ours.as_ref(), &Whole { term, regions: pool.regions })?;
-                    }
+                    (ours, Some(expected)) => self.whole("header", ours.as_ref(), &expected)?,
                     (Some(_), None) => return Err("a trait that nobody wrote".to_owned()),
                 }
             }
             DefKind::AssocTy if outline.bounds(def).is_some() => {
                 let ours = outline.bounds(def).expect("it was just there");
-                let mut pool = Pool::new(items);
-                let expected = tcx.explicit_item_bounds(item).skip_binder();
-                let facts: Vec<_> = expected.iter().filter_map(|&(clause, _)| pool.fact(clause)).collect();
-                let expected = Clauses::new(facts, pool.regions);
+                let expected = declared(items, item.to_def_id());
                 self.clauses("bounds", &self.said(ours, &ours.list), &self.said(&expected, &expected.list))?;
             }
             _ => self.whole("type", outline.whole(def), &type_of(items, item.to_def_id()))?,
@@ -583,7 +652,7 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
     // As for bodies.
     let depth = 2 * tcx.recursion_limit().0;
     let rooms = Rooms::default();
-    let world = OnceCell::new();
+    let (world, exact) = (OnceCell::new(), OnceCell::new());
     let mut checker = None;
     let mut results = Vec::with_capacity(ids.len());
     for time in &mut found.checks.times {
@@ -594,7 +663,11 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
                 let home = Home::new(&written, &outline, Interner::new(&terms));
                 World::new(home, depth, |_, one| all_known[one as usize])
             });
-            let checker = checker.get_or_insert_with(|| Checker::new(&written, &outline, world, &rooms, &terms));
+            let exact = exact.get_or_init(|| {
+                let exact = Exact::new(world, &written, &outline, Interner::new(&terms));
+                World::new(exact, depth, |_, one| all_known[one as usize])
+            });
+            let checker = checker.get_or_insert_with(|| Checker::new(&written, &outline, world, exact, &rooms, &terms));
             results.extend(ids.iter().map(|&id| checker.check(id).map_err(|stop| (stop, checker.refused()))));
         });
         *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;

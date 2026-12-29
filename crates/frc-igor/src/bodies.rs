@@ -7,6 +7,10 @@
 //! may do and gives constants inside of functions bodies of their own. Custody does not do that yet, so its time only
 //! shows how much is missing.
 //!
+//! Custody asks Cortex what types are like, and Custody's clock covers the answers. Before a body is on the clock, a second
+//! Custody goes ahead with tables of its own, so that everything Cortex has to know about items is loaded, as it is for
+//! rustc after type checking. Whatever rustc has to answer in Cortex's place is reported with the reason.
+//!
 //! Two bodies count as the same if every block, action, variable, constant and written type is, except for the numbers of
 //! blocks and variables. Not compared: places in the source, names for the debugger, the operands of messages other than
 //! those of index checks, whether the program or the compiler asked for a coercion or a call, and `Nop`. What both sides
@@ -32,11 +36,13 @@ use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir;
+use rustc_middle::thir::{ExprId, Thir};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
 
 use crate::clock::with_share;
-use table::{Asked, Table};
+use convert::Origins;
+use table::{Asked, Facts, Table};
 
 /// How often each side builds a body again, now that rustc knows the answers to all questions about types.
 const ROUNDS: usize = 3;
@@ -113,7 +119,7 @@ struct Sum {
     fastest: Times,
     /// Nanoseconds in `mir_promoted`. It consumes the body, so there is only one round.
     promoted: u64,
-    /// The parts of Custody's first round in which rustc answered questions about types.
+    /// Who answered questions about types in Custody's first round, for patterns and for the body.
     asked: [Asked; 2],
 }
 
@@ -123,16 +129,31 @@ enum Outcome {
     Different(String, String),
 }
 
-/// Memory that every body uses.
-struct Desk<'tcx> {
+/// Custody, with memory that every body uses.
+struct Custody<'tcx> {
     table: Table<'tcx>,
     patterns: Patterns,
     rules: Rules,
     room: Room,
     tree: Tree,
-    ours: Built,
-    theirs: Built,
+    built: Built,
     wrong: Option<Wrong>,
+}
+
+/// What Custody made of a body. The nanoseconds and the questions are those for its patterns, then those for its blocks.
+struct Done {
+    found: Vec<Finding>,
+    /// Whether the body was built, or which bug prevented that.
+    result: Result<(), String>,
+    times: [u64; 2],
+    asked: [Asked; 2],
+}
+
+struct Desk<'tcx> {
+    /// Loads what Cortex has to know, on no clock.
+    scout: Custody<'tcx>,
+    custody: Custody<'tcx>,
+    theirs: Built,
 }
 
 /// What `FRC_IGOR_WRONG_BODIES` makes wrong in every body that has such a thing.
@@ -150,6 +171,8 @@ enum Wrong {
     Arm,
     /// Custody does not see guards as it checks patterns.
     Guard,
+    /// Cortex does not hear of the clauses of a body.
+    Clauses,
 }
 
 fn wrong(tcx: TyCtxt<'_>) -> Option<Wrong> {
@@ -161,6 +184,7 @@ fn wrong(tcx: TyCtxt<'_>) -> Option<Wrong> {
         ("mut", Wrong::Mut),
         ("arm", Wrong::Arm),
         ("guard", Wrong::Guard),
+        ("clauses", Wrong::Clauses),
     ];
     let Some(&(_, wrong)) = all.iter().find(|(known, _)| *known == name) else {
         let names = all.map(|(known, _)| known).join(", ");
@@ -170,20 +194,17 @@ fn wrong(tcx: TyCtxt<'_>) -> Option<Wrong> {
 }
 
 /// One line for the crate, then up to twenty examples for each reason why bodies were left out or differ. The first one
-/// of a reason has their number. After them comes what Custody found wrong with patterns, each with its name in rustc and
-/// its place. Columns are separated by tabs.
+/// of a reason has their number. After them comes why rustc had to answer questions about types, how often, and how many
+/// nanoseconds that took, and then what Custody found wrong with patterns, each with its name in rustc and its place.
+/// Columns are separated by tabs.
 pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     watch_panics();
     COST.set((0..1000).map(|_| cpu(|| ()).1).min().unwrap_or(0));
+    let facts = Facts::new(tcx);
     let mut desk = Desk {
-        patterns: Patterns::default(),
-        rules: Rules { ignores_empty: tcx.features().exhaustive_patterns(), limit: tcx.pattern_complexity_limit().0 },
-        table: Table::new(tcx),
-        room: Room::default(),
-        tree: Tree::default(),
-        ours: Built::default(),
+        scout: Custody::new(tcx, facts, None),
+        custody: Custody::new(tcx, facts, wrong(tcx)),
         theirs: Built::default(),
-        wrong: wrong(tcx),
     };
     let mut reasons: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
     let mut total = Sum::default();
@@ -209,13 +230,18 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let Sum { checked, rejected, bodies: same, actions, blocks, variables, timed, first, fastest, promoted, asked } =
         total;
     let mut out = format!("{crate_name}\t{bodies} bodies\t{same} the same\t{actions} actions\t{blocks} blocks");
-    let _ = write!(out, "\t{variables} variables\t{timed} timed\t{} types", desk.table.len());
+    let _ = write!(out, "\t{variables} variables\t{timed} timed\t{} types", desk.custody.table.len());
     let _ = write!(out, "\t{checked} checked\t{rejected} rejected");
     for time in first.into_iter().chain(fastest).chain([promoted]) {
         let _ = write!(out, "\t{time}");
     }
-    for Asked { questions, nanoseconds } in asked {
-        let _ = write!(out, "\t{questions} questions\t{nanoseconds}");
+    let mut to_rustc = String::new();
+    for (what, Asked { cortex, rustc }) in ["patterns", "bodies"].into_iter().zip(asked) {
+        let sum = |n: usize| rustc.values().map(|numbers| numbers[n]).sum::<u64>();
+        let _ = write!(out, "\t{cortex} by Cortex\t{} by rustc\t{}", sum(0), sum(1));
+        for (why, [questions, nanoseconds]) in rustc {
+            let _ = writeln!(to_rustc, "0\tasked rustc for {what}: {why}\t{questions}\t{nanoseconds}");
+        }
     }
     out.push('\n');
     for (why, examples) in reasons {
@@ -224,29 +250,73 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
             let _ = writeln!(out, "{count}\t{why}\t{}", example.replace(['\t', '\n'], " "));
         }
     }
-    out + &findings
+    out + &to_rustc + &findings
 }
 
-/// What Custody finds wrong with the patterns of a body.
-fn check(
-    (patterns, rules): (&mut Patterns, Rules),
-    tree: &Tree,
-    table: &mut Table<'_>,
-    wrong: Option<Wrong>,
-) -> Vec<Finding> {
-    let mut spoiled = None;
-    if let Some(wrong @ (Wrong::Arm | Wrong::Guard)) = wrong {
-        let tree = spoiled.insert(tree.clone());
-        if matches!(wrong, Wrong::Guard) {
-            tree.arms.iter_mut().for_each(|arm| arm.guard = None);
-        }
-        for expr in tree.exprs.iter_mut().filter(|_| matches!(wrong, Wrong::Arm)) {
-            if let Kind::Match { arms, .. } = &mut expr.kind {
-                arms.len = arms.len.saturating_sub(1);
-            }
+impl<'tcx> Custody<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, facts: Facts<'tcx>, wrong: Option<Wrong>) -> Self {
+        Custody {
+            table: Table::new(tcx, facts, matches!(wrong, Some(Wrong::Clauses))),
+            patterns: Patterns::default(),
+            rules: Rules { ignores_empty: tcx.features().exhaustive_patterns(), limit: tcx.pattern_complexity_limit().0 },
+            room: Room::default(),
+            tree: Tree::default(),
+            built: Built::default(),
+            wrong,
         }
     }
-    patterns.check(spoiled.as_ref().unwrap_or(tree), table, rules).to_vec()
+
+    /// Gets a body from rustc's type checker. That is on no clock.
+    fn receive(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        def: LocalDefId,
+        thir: (&Thir<'tcx>, ExprId),
+    ) -> Result<Origins<'tcx>, String> {
+        self.tree.clear();
+        let origins = convert::convert(tcx, def, thir, &mut self.table, &mut self.tree)?;
+        self.table.prepare(def);
+        Ok(origins)
+    }
+
+    /// Checks the patterns of the body that was received, and builds it. An error is a bug in the check of patterns.
+    fn work(&mut self, def: LocalDefId) -> Result<Done, String> {
+        let mut found = Vec::new();
+        let (result, checking) = cpu(|| {
+            catch(|| {
+                self.table.enter(def);
+                found = self.check();
+            })
+        });
+        if result.is_err() {
+            self.patterns = Patterns::default();
+        }
+        result?;
+        let asked = self.table.take_asked();
+        let (result, building) =
+            cpu(|| catch(|| self.room.build(&self.tree, &mut self.table, &mut self.built)));
+        if result.is_err() {
+            self.room = Room::default();
+        }
+        Ok(Done { found, result, times: [checking, building], asked: [asked, self.table.take_asked()] })
+    }
+
+    /// What is wrong with the patterns.
+    fn check(&mut self) -> Vec<Finding> {
+        let mut spoiled = None;
+        if let Some(wrong @ (Wrong::Arm | Wrong::Guard)) = self.wrong {
+            let tree = spoiled.insert(self.tree.clone());
+            if matches!(wrong, Wrong::Guard) {
+                tree.arms.iter_mut().for_each(|arm| arm.guard = None);
+            }
+            for expr in tree.exprs.iter_mut().filter(|_| matches!(wrong, Wrong::Arm)) {
+                if let Kind::Match { arms, .. } = &mut expr.kind {
+                    arms.len = arms.len.saturating_sub(1);
+                }
+            }
+        }
+        self.patterns.check(spoiled.as_ref().unwrap_or(&self.tree), &mut self.table, self.rules).to_vec()
+    }
 }
 
 fn body<'tcx>(
@@ -270,51 +340,34 @@ fn body<'tcx>(
         return left_out("rustc has consumed the body to compute a constant");
     }
 
-    let &mut Desk { ref mut table, ref mut room, ref mut tree, ref mut ours, ref mut theirs, wrong, .. } = desk;
-    let (patterns, rules) = (&mut desk.patterns, desk.rules);
-    tree.clear();
-    let origins = match convert::convert(tcx, def, (&thir.borrow(), value), table, tree) {
+    let Desk { scout, custody, theirs } = desk;
+    if let Err(why) = scout.receive(tcx, def, (&thir.borrow(), value)) {
+        return Outcome::LeftOut(why);
+    }
+    // If there is a bug, the other one finds it too, and it is reported then.
+    let _ = scout.work(def);
+    let origins = match custody.receive(tcx, def, (&thir.borrow(), value)) {
         Ok(origins) => origins,
         Err(why) => return Outcome::LeftOut(why),
     };
-    let tree = &*tree;
     let rustc = || {
         let (verdict, check) = cpu(|| tcx.ensure_result().check_match(def));
         let (mir, build) = cpu(|| tcx.mir_built(def));
         (verdict.is_err(), mir, check, build)
     };
-    // Whoever goes first fills the caches of rustc's queries about types for the other one.
+    // If rustc has to answer a question about a type, whoever goes first fills a cache for the other one.
     static IS_FIRST: OnceLock<bool> = OnceLock::new();
     let is_first = *IS_FIRST.get_or_init(|| std::env::var_os("FRC_IGOR_BUILT_FIRST").is_some());
     let before = (!is_first).then(rustc);
-    // The findings, and for the patterns and the body the time and what was asked.
-    let mut custody = || {
-        let mut found = Vec::new();
-        let (result, checking) = cpu(|| {
-            catch(|| {
-                table.enter(def);
-                found = self::check((&mut *patterns, rules), tree, table, wrong);
-            })
-        });
-        if result.is_err() {
-            *patterns = Patterns::default();
-        }
-        result?;
-        let asked = table.take_asked();
-        let (result, building) = cpu(|| catch(|| room.build(tree, table, ours)));
-        if result.is_err() {
-            *room = Room::default();
-        }
-        Ok((found, result, [checking, building], [asked, table.take_asked()]))
-    };
-    let done: Result<_, String> = custody();
+    let done = custody.work(def);
     let (is_rejected, mir, check, build) = before.unwrap_or_else(rustc);
-    let (found, built, [checking, building], asked) = match done {
+    let Done { found, result: built, times: [checking, building], asked } = match done {
         Ok(done) => done,
         Err(why) => return Outcome::Different(why, tcx.def_path_str(def)),
     };
     let mut fastest = [lower, check, build, checking, building];
     let first = fastest;
+    let tree = &custody.tree;
 
     for &finding in &found {
         let _ = writeln!(findings, "0\tfound: {}", patterns::describe(tcx, finding, &origins, tree));
@@ -352,18 +405,19 @@ fn body<'tcx>(
         let lower = cpu(|| (original.thir_body)(tcx, def)).1;
         let check = cpu(|| (original.check_match)(tcx, def)).1;
         let build = cpu(|| (original.mir_built)(tcx, def)).1;
-        let (.., [checking, building], _) = custody().expect("it worked before");
+        let [checking, building] = custody.work(def).expect("it worked before").times;
         let again = [lower, check, build, checking, building];
         fastest = std::array::from_fn(|n| fastest[n].min(again[n]));
     }
 
-    if let Err(why) = theirs::read(tcx, &mir, table, theirs) {
+    if let Err(why) = theirs::read(tcx, &mir, &mut custody.table, theirs) {
         return Outcome::LeftOut(why);
     }
-    if let Some(wrong) = wrong {
-        spoil(ours, wrong);
+    if let Some(wrong) = custody.wrong {
+        spoil(&mut custody.built, wrong);
     }
-    if let Err(walk::Difference { what, at, sides: [our, their] }) = walk::compare(table, ours, theirs) {
+    let compared = walk::compare(&custody.table, &custody.built, theirs);
+    if let Err(walk::Difference { what, at, sides: [our, their] }) = compared {
         let place = at.map_or(mir.span, |(block, n)| {
             let data = &mir.basic_blocks[mir::BasicBlock::from_usize(block)];
             data.statements.get(n).map_or(data.terminator.source_info.span, |statement| statement.source_info.span)
@@ -380,9 +434,13 @@ fn body<'tcx>(
         total.timed += 1;
         total.first = std::array::from_fn(|n| total.first[n] + first[n]);
         total.fastest = std::array::from_fn(|n| total.fastest[n] + fastest[n]);
-        for (total, asked) in total.asked.iter_mut().zip(asked) {
-            total.questions += asked.questions;
-            total.nanoseconds += asked.nanoseconds;
+        for (total, Asked { cortex, rustc }) in total.asked.iter_mut().zip(asked) {
+            total.cortex += cortex;
+            for (why, [questions, nanoseconds]) in rustc {
+                let total = total.rustc.entry(why).or_default();
+                total[0] += questions;
+                total[1] += nanoseconds;
+            }
         }
         drop(mir);
         total.promoted += cpu(|| tcx.mir_promoted(def)).1;
@@ -427,7 +485,7 @@ fn spoil(built: &mut Built, wrong: Wrong) {
             let variable = body.locals.last_mut().expect("there is one for the result");
             variable.is_mutable = !variable.is_mutable;
         }
-        // The patterns were wrong, and not the body.
-        Wrong::Arm | Wrong::Guard => {}
+        // These have been wrong before the body was built.
+        Wrong::Arm | Wrong::Guard | Wrong::Clauses => {}
     }
 }

@@ -29,7 +29,7 @@
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
 //! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
 //!   before the comparison, which has to notice it. With `arm` or `guard`, Custody does not see the last arm of a `match`
-//!   or its guards as it checks patterns.
+//!   or its guards as it checks patterns. With `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
 
 #![feature(rustc_private)]
 
