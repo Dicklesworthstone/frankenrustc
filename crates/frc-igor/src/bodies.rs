@@ -5,8 +5,9 @@
 //! checker found, `check_match` checks that patterns are exhaustive, and `mir_built` builds the body, removes what cannot
 //! be reached and runs seven lints that Custody does not have. `mir_promoted` comes after that and gives constants that a
 //! body borrows a body of their own, as Custody does. rustc first checks what constants may do, and which calls may
-//! unwind out of foreign functions. Custody does not have these two checks, and their time is reported separately.
-//! `mir_promoted` consumes the body, so there is only one round of it.
+//! unwind out of foreign functions. Custody only does a small part of that: it finds out what the value of a constant has
+//! in it, on its clock. The time of rustc's checks is reported separately. `mir_promoted` consumes the body, so there is
+//! only one round of it.
 //!
 //! Custody asks Cortex what types are like, and Custody's clock covers the answers. The facts about items behind them are
 //! loaded before that, by questions about all types in the crate, because a compiler has them after type checking, as rustc
@@ -35,8 +36,9 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use frc_custody::body::{Action, Operand, Value};
 use frc_custody::build::Room;
+use frc_custody::build::flaws::{self, Flaw};
 use frc_custody::build::graph::Built;
-use frc_custody::build::promote::{self, Purpose};
+use frc_custody::build::promote;
 use frc_custody::build::tree::{Kind, Tree};
 use frc_custody::patterns::{Finding, Patterns, Rules};
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
@@ -49,7 +51,7 @@ use rustc_middle::util::Providers;
 
 use crate::clock::{Class, Spent, calibrate, measure, with_share};
 use convert::Origins;
-use table::constants::purpose;
+use table::constants::{constants_in_order, is_constant, is_in_a_type, purpose};
 use table::{Asked, Facts, Table};
 use walk::Unused;
 
@@ -188,6 +190,7 @@ struct Custody<'tcx> {
     patterns: Patterns,
     rules: Rules,
     room: Room,
+    judge: flaws::Room,
     promoter: promote::Room,
     tree: Tree,
     built: Built,
@@ -258,12 +261,11 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     let mut total = Sum::default();
     let mut findings = String::new();
     let mut bodies = 0_u64;
-    for def in tcx.hir_body_owners() {
-        // rustc lowers and computes a constant inside of a type together with the type, before it checks any body.
-        if tcx.def_kind(def) == DefKind::AnonConst {
-            continue;
-        }
-        // It crashes if it is asked for the body of an intrinsic that has none that means anything.
+    // Functions ask what the values of constants have in them.
+    let constants = constants_in_order(tcx);
+    let others = tcx.hir_body_owners().filter(|def| !constants.contains(def));
+    for def in constants.iter().copied().chain(others) {
+        // rustc crashes if it is asked for the body of an intrinsic that has none that means anything.
         if tcx.is_intrinsic_that_must_be_overridden(def) {
             continue;
         }
@@ -311,7 +313,7 @@ fn load<'tcx>(tcx: TyCtxt<'tcx>, facts: Facts<'tcx>) -> u64 {
     for def in tcx.hir_body_owners() {
         // Closures belong to the item around them.
         let is_root = tcx.typeck_root_def_id(def.to_def_id()) == def.to_def_id();
-        if !is_root || tcx.def_kind(def) == DefKind::AnonConst || tcx.typeck(def).tainted_by_errors.is_some() {
+        if !is_root || is_in_a_type(tcx, def) || tcx.typeck(def).tainted_by_errors.is_some() {
             continue;
         }
         let types = table.receive(def);
@@ -332,6 +334,7 @@ impl<'tcx> Custody<'tcx> {
                 limit: tcx.pattern_complexity_limit().0,
             },
             room: Room::default(),
+            judge: flaws::Room::default(),
             promoter: promote::Room::default(),
             tree: Tree::default(),
             built: Built::default(),
@@ -373,13 +376,26 @@ impl<'tcx> Custody<'tcx> {
         Ok(Done { found, result, times: [checking, building], asked: [asked, self.table.take_asked()] })
     }
 
-    /// Moves constants out of the body that [`Custody::work`] has built.
-    fn promote(&mut self, purpose: Purpose) -> (Result<(), String>, u64, Asked) {
-        let (result, time) = cpu(|| catch(|| self.promoter.promote(&mut self.built, purpose, &mut self.table)));
+    /// Moves constants out of the body that [`Custody::work`] has built. For a constant, the first part of the result says
+    /// whether its value may need a drop, and whether it may have a cell in it.
+    fn promote(&mut self, tcx: TyCtxt<'tcx>, def: LocalDefId) -> (Result<Option<[bool; 2]>, String>, u64, Asked) {
+        let (is_constant, purpose) = (is_constant(tcx, def), purpose(tcx, def));
+        let mut flaws = None;
+        let (result, time) = cpu(|| {
+            catch(|| {
+                if is_constant {
+                    let mut has = |flaw| self.judge.result_has(&self.built, flaw, &mut self.table);
+                    let found = [has(Flaw::Drop), has(Flaw::Cell)];
+                    self.table.learn(def, found);
+                    flaws = Some(found);
+                }
+                self.promoter.promote(&mut self.built, purpose, &mut self.table);
+            })
+        });
         if result.is_err() {
-            self.promoter = promote::Room::default();
+            (self.judge, self.promoter) = Default::default();
         }
-        (result, time, self.table.take_asked())
+        (result.map(|()| flaws), time, self.table.take_asked())
     }
 
     /// What is wrong with the patterns.
@@ -409,6 +425,9 @@ fn body<'tcx>(
     findings: &mut String,
 ) -> Outcome {
     let left_out = |why: &str| Outcome::LeftOut(why.to_owned());
+    if is_in_a_type(tcx, def) {
+        return left_out("a constant inside of a type");
+    }
     if matches!(tcx.def_kind(def), DefKind::Const | DefKind::AssocConst) && tcx.const_of_item(def).is_some() {
         return left_out("a constant that rustc keeps as a part of the type system");
     }
@@ -535,8 +554,24 @@ fn constants<'tcx>(
     total: &mut Sum,
     is_timed: bool,
 ) -> Outcome {
+    // Custody says what the value of a constant has in it, and rustc does too.
+    let compare = |found: Option<[bool; 2]>| {
+        let found = found?;
+        let theirs = tcx.mir_const_qualif(def);
+        let expected = [theirs.needs_drop, theirs.has_mut_interior];
+        (theirs.tainted_by_errors.is_none() && found != expected).then(|| {
+            let show = |[drop, cell]: [bool; 2]| format!("may need a drop: {drop}, may have a cell: {cell}");
+            let example = format!("{}: ours {} | rustc's {}", tcx.def_path_str(def), show(found), show(expected));
+            Outcome::Different("what the value of a constant has in it".into(), example)
+        })
+    };
     if tcx.is_trivial_const(def) {
-        return Outcome::NotPromoted("rustc reads the value of the constant from its body");
+        return match custody.promote(tcx, def).0 {
+            Ok(found) => {
+                compare(found).unwrap_or(Outcome::NotPromoted("rustc reads the value of the constant from its body"))
+            }
+            Err(why) => Outcome::Different(why, tcx.def_path_str(def)),
+        };
     }
     let rustc = || {
         let ((), checks, for_checks) = cpu_of_rustc(|| {
@@ -548,19 +583,23 @@ fn constants<'tcx>(
         let (bodies, moving, for_moving) = cpu_of_rustc(|| tcx.mir_promoted(def));
         (bodies, [checks, moving, for_checks[0] + for_moving[0], for_checks[1] + for_moving[1]])
     };
-    let purpose = purpose(tcx, def);
     let before = (!is_first()).then(rustc);
-    let (result, first, asked) = custody.promote(purpose);
+    let (result, first, asked) = custody.promote(tcx, def);
     let ((mir, promoted), [checks, moving, values, facts]) = before.unwrap_or_else(rustc);
-    if let Err(why) = result {
-        return Outcome::Different(why, tcx.def_path_str(def));
+    match result {
+        Ok(found) => {
+            if let Some(difference) = compare(found) {
+                return difference;
+            }
+        }
+        Err(why) => return Outcome::Different(why, tcx.def_path_str(def)),
     }
     let mut fastest = first;
     for _ in 0..ROUNDS {
         if let Err(why) = custody.work(def) {
             return Outcome::Different(why, tcx.def_path_str(def));
         }
-        fastest = fastest.min(custody.promote(purpose).1);
+        fastest = fastest.min(custody.promote(tcx, def).1);
     }
     if mir.is_stolen() || promoted.is_stolen() {
         return Outcome::NotPromoted("rustc has consumed the body to compute a constant");

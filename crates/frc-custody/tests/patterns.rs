@@ -102,7 +102,7 @@ impl World {
         for &field in fields {
             let longer = |start: &Vec<Value>| {
                 let start = start.clone();
-                self.values[field as usize].iter().map(move |value| [&start[..], &[value.clone()]].concat())
+                self.values[field as usize].iter().map(move |value| [&start[..], std::slice::from_ref(value)].concat())
             };
             all = all.iter().flat_map(longer).collect();
         }

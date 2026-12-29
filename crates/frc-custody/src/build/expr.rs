@@ -70,6 +70,7 @@ fn category(view: &View) -> Category {
             | Kind::Closure { .. }
             | Kind::Unary(..)
             | Kind::Binary(..)
+            | Kind::AddOffsets(..)
             | Kind::Repeat { .. }
             | Kind::Assign(..)
             | Kind::AssignOperator(..)
@@ -290,6 +291,7 @@ impl<T: Types> Builder<'_, T> {
             | Kind::Closure { .. }
             | Kind::Unary(..)
             | Kind::Binary(..)
+            | Kind::AddOffsets(..)
             | Kind::Repeat { .. }
             | Kind::Cast(..) => self.simple_into(at, to, node, &View::Is(kind)),
         }
@@ -716,6 +718,12 @@ impl<T: Types> Builder<'_, T> {
                 }
                 let operands = self.graph.operands(&[on]);
                 return (Value::Compute(operands), operator as u32 + 1);
+            }
+            View::Is(Kind::AddOffsets(left, right)) => {
+                let right_ty = self.tree.type_of(right);
+                let left = self.operand(at, ends, Node::bare(left), Needs::Maybe);
+                let right = self.operand(at, ends, Node::bare(right), Needs::Nothing);
+                return self.binary(at, Operator::Add, ty, right_ty, left, right);
             }
             View::Is(Kind::Binary(operator, left, right)) => {
                 let left = self.operand(at, ends, Node::of(left), Needs::Maybe);

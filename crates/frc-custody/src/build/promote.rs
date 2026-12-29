@@ -2,26 +2,17 @@
 //! (plan §11.5).
 //!
 //! Which values may leave a body, and in which order they do, is a decision of `rustc`: this module is a port of
-//! `compiler/rustc_mir_transform/src/promote_consts.rs` and, for what a value has in it, of
-//! `compiler/rustc_const_eval/src/check_consts/qualifs.rs` of Rust commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf (MIT
-//! or Apache-2.0). Spike K10 compares the results.
+//! `compiler/rustc_mir_transform/src/promote_consts.rs` of Rust commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf (MIT or
+//! Apache-2.0). Spike K10 compares the results.
 
-use crate::body::{Action, Block, Body, Borrow, Constant, Local, Operand, Operands, Place, Point, Pointer, Step, Ty};
-use crate::body::{Value, Variable};
+use crate::body::Variable;
+use crate::body::{Action, Block, Body, Borrow, Constant, Local, Operand, Operands, Place, Point, Step, Ty, Value};
 
 use super::expr::whole;
+use super::flaws::{Flaw, Insight, before_last};
 use super::graph::{Built, NONE};
 use super::tree::Operator;
 use super::{Number, Types};
-
-/// What keeps a value from living as long as the program.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Flaw {
-    /// Something happens when it goes away.
-    Drop,
-    /// It can change behind a shared reference.
-    Cell,
-}
 
 /// What a body is for. The value of a constant is computed only once, so more of it can be moved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,6 +48,8 @@ pub trait Constants: Types {
     fn unique_reference(&mut self, ty: Ty) -> Ty;
     /// Whether some value of the type has the flaw.
     fn can_have(&mut self, ty: Ty, flaw: Flaw) -> bool;
+    /// Whether there is an `impl Trait` in the type. The body itself may say what is behind it.
+    fn is_hidden(&mut self, ty: Ty) -> bool;
     /// Whether the fields of a value do not tell if it has the flaw. That is so for unions, and if the type has the flaw
     /// itself.
     fn hides(&mut self, ty: Ty, flaw: Flaw) -> bool;
@@ -301,10 +294,8 @@ impl Room {
 
         numbers.clear();
         numbers.resize(body.blocks.len(), NONE);
-        let mut count = 0;
-        for &block in order.iter().filter(|&&block| !is_joined(block)) {
-            numbers[block as usize] = count;
-            count += 1;
+        for (number, &block) in (0..).zip(order.iter().filter(|&&block| !is_joined(block))) {
+            numbers[block as usize] = number;
         }
         let Layout { actions: new, notes: new_notes, blocks, successors } = &mut self.spare;
         new.clear();
@@ -446,50 +437,16 @@ struct Judge<'a, T> {
     is_certain: Option<Vec<bool>>,
 }
 
-fn before_last(place: Place) -> Place {
-    Place { len: place.len - 1, ..place }
-}
+impl<'a, T: Constants> Insight<'a> for Judge<'a, T> {
+    type Types = T;
 
-impl<T: Constants> Judge<'_, T> {
-    fn accepts(&mut self, at: Point) -> bool {
-        let Action::Assign(_, Value::Ref(how, place)) = self.body.actions[at as usize] else {
-            unreachable!("only borrows are candidates");
-        };
-        self.local(place.local) && self.borrow(how, place) && !self.body.path(place).contains(&Step::Deref)
+    fn body(&self) -> &'a Body {
+        self.body
     }
 
-    fn type_of(&mut self, place: Place) -> Ty {
-        let mut ty = self.body.locals[place.local.0 as usize].ty;
-        for step in self.body.path(place) {
-            ty = match *step {
-                Step::Deref => self.types.behind(ty),
-                Step::Field(_, ty) | Step::Elements { ty, .. } => ty,
-                Step::Variant(_) => ty,
-                Step::Index(_) | Step::Element { .. } => self.types.element(ty),
-            };
-        }
-        ty
+    fn types(&mut self) -> &mut T {
+        self.types
     }
-
-    fn type_of_operand(&mut self, operand: Operand) -> Ty {
-        match operand {
-            Operand::Copy(place) | Operand::Move(place) => self.type_of(place),
-            Operand::Constant(constant, _) => self.types.constant_type(constant),
-            Operand::Promoted(_) => unreachable!("nothing is promoted yet"),
-        }
-    }
-
-    /// The place of a reference, if this is all that is behind it. Borrowing that is like a copy of the reference.
-    fn reborrowed(&mut self, place: Place) -> Option<Place> {
-        if self.body.path(place).last() != Some(&Step::Deref) {
-            return None;
-        }
-        let reference = before_last(place);
-        let ty = self.type_of(reference);
-        matches!(self.types.of(ty).pointer, Some(Pointer::Shared | Pointer::Unique)).then_some(reference)
-    }
-
-    // What a value has in it.
 
     fn local_has(&mut self, local: Local, flaw: Flaw) -> bool {
         let State::Set { at, .. } = self.states[local.0 as usize] else { return false };
@@ -499,54 +456,24 @@ impl<T: Constants> Judge<'_, T> {
             _ => self.types.can_have(ty, flaw),
         }
     }
+}
 
-    fn value_has(&mut self, value: Value, ty: Ty, flaw: Flaw) -> bool {
-        match value {
-            Value::ThreadLocal => self.types.can_have(ty, flaw),
-            Value::Discriminant(place) => self.place_has(place, flaw),
-            Value::Use(operand) | Value::Repeat(operand) | Value::Cast(_, operand, _) => {
-                self.operand_has(operand, flaw)
-            }
-            Value::Ref(_, place) | Value::Raw(_, place) | Value::Length(place) => {
-                let place = self.reborrowed(place).unwrap_or(place);
-                self.place_has(place, flaw)
-            }
-            Value::Aggregate { .. } if self.types.hides(ty, flaw) => self.types.can_have(ty, flaw),
-            Value::Compute(operands) | Value::Aggregate { operands, .. } | Value::Closure { operands, .. } => {
-                let body = self.body;
-                body.operands(operands).iter().any(|&operand| self.operand_has(operand, flaw))
-            }
-        }
+/// Whether something can be computed ahead of time, without a new error.
+impl<T: Constants> Judge<'_, T> {
+    fn accepts(&mut self, at: Point) -> bool {
+        let Action::Assign(_, Value::Ref(how, place)) = self.body.actions[at as usize] else {
+            unreachable!("only borrows are candidates");
+        };
+        self.local(place.local) && self.borrow(how, place) && !self.body.path(place).contains(&Step::Deref)
     }
 
-    fn place_has(&mut self, mut place: Place, flaw: Flaw) -> bool {
-        while let Some(&step) = self.body.path(place).last() {
-            if let Step::Index(local) = step
-                && self.local_has(local, flaw)
-            {
-                return true;
-            }
-            let ty = self.type_of(place);
-            if !self.types.can_have(ty, flaw) {
-                return false;
-            }
-            if step == Step::Deref {
-                return true;
-            }
-            place = before_last(place);
-        }
-        self.local_has(place.local, flaw)
-    }
-
-    fn operand_has(&mut self, operand: Operand, flaw: Flaw) -> bool {
+    fn type_of_operand(&mut self, operand: Operand) -> Ty {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => self.place_has(place, flaw),
-            Operand::Constant(constant, _) => self.types.constant_has(constant, flaw),
+            Operand::Copy(place) | Operand::Move(place) => self.type_of(place),
+            Operand::Constant(constant, _) => self.types.constant_type(constant),
             Operand::Promoted(_) => unreachable!("nothing is promoted yet"),
         }
     }
-
-    // Whether something can be computed ahead of time, without a new error.
 
     fn local(&mut self, local: Local) -> bool {
         let State::Set { at, uses, is_fine } = self.states[local.0 as usize] else { return false };

@@ -114,16 +114,15 @@ fn said(messages: &str) -> BTreeSet<(String, String)> {
 fn bodies_are_those_of_rustc() {
     let run = run("rules", "rules", &[]);
     assert!(!run.messages.contains("error"), "{}", run.messages);
-    let mut others: Vec<_> = run.others.iter().map(|(count, why, name)| (*count, &why[..], &name[..])).collect();
-    others.sort();
+    let others: Vec<_> = run.others.iter().map(|(count, why, name)| (*count, &why[..], &name[..])).collect();
     let expected = [
-        // rustc needs this constant for a pattern, and has consumed its body by then.
-        (1, "left out: rustc has consumed the body to compute a constant", "whole_numbers::MIDDLE"),
-        (1, "not promoted: rustc reads the value of the constant from its body", "SIZE"),
+        // Two of these are values of variants.
+        (3, "not promoted: rustc reads the value of the constant from its body", "Level::Low::{constant#0}"),
+        (9, "left out: a constant inside of a type", "TABLE::{constant#0}"),
     ];
     assert_eq!(others, expected);
     // All bodies in the program: a new one has to be counted here.
-    assert_eq!((run.bodies, run.same, run.again), (76, 75, 74));
+    assert_eq!((run.bodies, run.same, run.again), (88, 79, 76));
     // Cortex says what types are like. rustc is only asked in the function that returns an `impl Trait`.
     let by_rustc: Vec<_> = run.by_rustc.iter().map(|why| &why[..]).collect();
     assert_eq!(by_rustc, ["an `impl Trait` in a body that knows what it is"]);
@@ -136,7 +135,7 @@ fn a_body_without_its_clauses_is_noticed() {
     let run = run("rules", "clauses", &[("FRC_IGOR_WRONG_BODIES", "clauses")]);
     let different = run.others.iter().filter(|(_, why, _)| why.starts_with("different: "));
     let messages: Vec<_> = different.map(|(count, why, example)| format!("{count} {why}: {example}")).collect();
-    assert_eq!((run.different(), run.same), (5, 70), "{messages:#?}");
+    assert_eq!((run.different(), run.same), (5, 74), "{messages:#?}");
 }
 
 /// The borrow checker rejects many of these. Their bodies are the same all the same.
@@ -165,7 +164,7 @@ fn unusual_bodies_are_those_of_rustc_with_both_solvers() {
         assert!(run.by_rustc.contains("a clause about types without parameters"), "{options:?}: {:?}", run.by_rustc);
     }
     let run = run_with("rules", "rules-old", &[], &old);
-    assert_eq!((run.different(), run.same), (0, 75), "{:#?}", run.others);
+    assert_eq!((run.different(), run.same), (0, 79), "{:#?}", run.others);
 }
 
 /// Constants that a body borrows get a body of their own. The program needs that for many of them to be valid at all.
@@ -174,20 +173,27 @@ fn promoted_constants_are_those_of_rustc() {
     for (folder, with) in [("promoted", &[][..]), ("promoted-first", &[("FRC_IGOR_BUILT_FIRST", "1")])] {
         let run = run("promoted", folder, with);
         assert!(!run.messages.contains("error"), "{}", run.messages);
-        // The constant behind `thread_local!`.
-        let [(1, why, _)] = &run.others[..] else { panic!("{:#?}", run.others) };
-        assert_eq!(why, "not promoted: rustc reads the value of the constant from its body");
-        assert_eq!((run.bodies, run.same, run.again, run.promoted), (57, 57, 56, 47), "{folder}");
+        let others: Vec<_> = run.others.iter().map(|(count, why, _)| (*count, &why[..])).collect();
+        let expected = [
+            // The constant behind `thread_local!`, and the simple value of a variant.
+            (2, "not promoted: rustc reads the value of the constant from its body"),
+            (2, "left out: rustc has consumed the body to compute a constant"),
+            (17, "left out: a constant inside of a type"),
+        ];
+        assert_eq!(others, expected, "{folder}");
+        assert_eq!((run.bodies, run.same, run.again, run.promoted), (108, 89, 87, 53), "{folder}");
     }
 }
 
-/// Custody does not see `UnsafeCell` as it moves constants out of a body, so `&Cell::new(1)` becomes a constant.
+/// Custody does not see `UnsafeCell` as it moves constants out of a body, so `&Cell::new(1)` becomes a constant. It does not
+/// see it in the values of constants either.
 #[test]
 fn a_wrong_promoted_constant_is_noticed() {
     let run = run("promoted", "promoted-wrong", &[("FRC_IGOR_WRONG_BODIES", "cell")]);
-    let [(3, why, _), (1, ..)] = &run.others[..] else { panic!("{:#?}", run.others) };
-    assert_eq!(why, "different: after constants have moved out: another action");
-    assert_eq!((run.bodies, run.same, run.again), (57, 57, 53));
+    let count = |reason: &str| run.others.iter().find(|(_, why, _)| why == reason).map(|(count, ..)| *count);
+    assert_eq!(count("different: what the value of a constant has in it"), Some(11), "{:#?}", run.others);
+    assert_eq!(count("different: after constants have moved out: another action"), Some(4), "{:#?}", run.others);
+    assert_eq!((run.bodies, run.same, run.again), (108, 89, 72));
 }
 
 /// rustc still builds the bodies after it has rejected a type, or how one implements `Drop`.
@@ -229,22 +235,29 @@ fn patterns_that_take_too_long_are_those_of_rustc() {
 #[test]
 fn the_order_does_not_matter() {
     let run = run("rules", "custody-first", &[("FRC_IGOR_BUILT_FIRST", "1")]);
-    assert_eq!((run.different(), run.same), (0, 75), "{:#?}", run.others);
+    assert_eq!((run.different(), run.same), (0, 79), "{:#?}", run.others);
 }
 
 /// One wrong thing in a body is enough: a missing drop, two ways out in the wrong order, a copy where rustc moves, and a
 /// variable that is `mut` and should not be, or the other way round.
 #[test]
 fn a_wrong_body_is_noticed() {
-    let wrong = [("drop", "another action"), ("edge", "another"), ("move", "whether it moves"), ("mut", "variable")];
+    // Behind the wrong edge there may be another variable with another type.
+    let wrong = [
+        ("drop", &["another action"][..]),
+        ("edge", &["another", "the type of a variable"]),
+        ("move", &["whether it moves"]),
+        ("mut", &["variable"]),
+    ];
     std::thread::scope(|scope| {
         for (what, expected) in wrong {
             scope.spawn(move || {
                 let run = run("rules", what, &[("FRC_IGOR_WRONG_BODIES", what)]);
                 assert!(run.different() >= 25, "{what}: only {} differ", run.different());
-                assert_eq!(run.bodies, run.same + run.different() + 1, "{what}");
+                // The others are constants in types.
+                assert_eq!(run.bodies, run.same + run.different() + 9, "{what}");
                 for (_, why, example) in run.others.iter().filter(|(_, why, _)| why.starts_with("different: ")) {
-                    assert!(why.contains(expected), "{what}: {why}: {example}");
+                    assert!(expected.iter().any(|part| why.contains(part)), "{what}: {why}: {example}");
                 }
             });
         }

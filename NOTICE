@@ -157,6 +157,14 @@ crates/frc-custody/src/build/expr.rs
     In which order an expression is evaluated, and what gets a temporary. The same decisions over a
     tree and actions of our own, without source scopes, lints and coroutines.
 
+crates/frc-custody/src/build/flaws.rs
+    from compiler/rustc_const_eval/src/check_consts/check.rs
+    from compiler/rustc_const_eval/src/check_consts/qualifs.rs
+    from compiler/rustc_const_eval/src/check_consts/resolver.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What the value of a constant has in it: a cell, or something to drop. The same rules over our
+    own actions, for the result of a constant only, without the check of what a constant may do.
+
 crates/frc-custody/src/build/graph.rs
     from compiler/rustc_mir_transform/src/lint_and_remove_uninhabited.rs
     from compiler/rustc_mir_transform/src/simplify.rs
@@ -176,7 +184,6 @@ crates/frc-custody/src/build/matches.rs
     decisions with lists that are used again, and without the search for missing patterns.
 
 crates/frc-custody/src/build/promote.rs
-    from compiler/rustc_const_eval/src/check_consts/qualifs.rs
     from compiler/rustc_mir_transform/src/promote_consts.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     Which borrowed values leave a body and live as long as the program, and in which order. The same

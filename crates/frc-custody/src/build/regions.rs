@@ -125,7 +125,10 @@ impl Walk<'_> {
                 self.expr(left, context, !self.continues(left), false);
                 self.expr(right, context, !matches!(tree.expr(right).kind, Kind::Let(..)), false);
             }
-            Kind::AssignOperator(_, left, right) | Kind::Assign(left, right) | Kind::Binary(_, left, right) => {
+            Kind::AssignOperator(_, left, right)
+            | Kind::Assign(left, right)
+            | Kind::Binary(_, left, right)
+            | Kind::AddOffsets(left, right) => {
                 self.expr(left, context, false, false);
                 self.expr(right, context, false, false);
             }

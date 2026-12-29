@@ -319,6 +319,9 @@ pub enum Kind {
     },
     Unary(Operator, ExprId),
     Binary(Operator, ExprId, ExprId),
+    /// `offset_of!(T, a.b)`: the offset of `a`, and that of `b` in it. The program did not write them as expressions, so
+    /// they are no scopes.
+    AddOffsets(ExprId, ExprId),
     /// `*a` without a trait.
     Deref(ExprId),
     /// `&&` or `||`.

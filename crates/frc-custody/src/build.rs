@@ -6,6 +6,7 @@
 //! Types are numbers here. Whoever knows them answers through [`Types`].
 
 mod expr;
+pub mod flaws;
 pub mod graph;
 mod matches;
 pub mod promote;

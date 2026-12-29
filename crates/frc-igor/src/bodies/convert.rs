@@ -318,6 +318,9 @@ impl<'tcx> Converter<'_, 'tcx> {
                 };
                 Kind::Unary(operator, self.expr(arg)?)
             }
+            ExprKind::Binary { op: BinOp::Add, lhs, rhs } if !self.is_scope(lhs) => {
+                Kind::AddOffsets(self.expr(lhs)?, self.expr(rhs)?)
+            }
             ExprKind::Binary { op, lhs, rhs } => Kind::Binary(operator(op)?, self.expr(lhs)?, self.expr(rhs)?),
             ExprKind::LogicalOp { op, lhs, rhs } => {
                 let is_and = matches!(op, LogicalOp::And);

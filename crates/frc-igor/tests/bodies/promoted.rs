@@ -244,3 +244,142 @@ pub fn from_trait<T: HasNumber>() -> u32 {
     let cell = &T::CELL;
     *number + cell.is_some() as u32
 }
+
+// What the value of a constant has in it. The types of all of these allow a cell, or something to drop.
+
+type MayCell = Option<Cell<u32>>;
+type MayDrop = Option<Loud>;
+
+const fn no_cell() -> MayCell {
+    None
+}
+
+/// Only the type of what a function returns is known.
+pub const CELL_FROM_CALL: MayCell = no_cell();
+pub const CELL_IN_A_BRANCH: MayCell = if double(1) > 3 { SOME } else { None };
+pub const NO_CELL_IN_BRANCHES: MayCell = if double(1) > 3 { NONE } else { None };
+
+/// A variable that had a cell in it once keeps it.
+pub const CELL_BEFORE: MayCell = {
+    let mut value = SOME;
+    value = None;
+    value
+};
+
+/// The second round sees what the first has left.
+pub const CELL_IN_A_LOOP: MayCell = {
+    let (mut n, mut last, mut result) = (0, None, None);
+    while n < 3 {
+        result = last;
+        last = SOME;
+        n += 1;
+    }
+    result
+};
+
+/// In each round it is a new variable.
+pub const NO_CELL_AFTER_A_LOOP: MayCell = {
+    let (mut n, mut result) = (0, None);
+    while n < 3 {
+        let inner: MayCell;
+        if n == 2 {
+            inner = None;
+            result = inner;
+        } else {
+            let other = SOME;
+        }
+        n += 1;
+    }
+    result
+};
+
+/// Behind `&mut`, a variable can get any value. So it can behind `&`, if its type has a cell in it.
+pub const CELL_BEHIND_UNIQUE: MayCell = {
+    let mut value = None;
+    let behind = &mut value;
+    value
+};
+pub const CELL_BEHIND_SHARED: MayCell = {
+    let value = None;
+    let behind = &value;
+    value
+};
+
+pub const CELL_IN_ANOTHER_FIELD: MayCell = {
+    let both = (SOME, None);
+    both.1
+};
+pub const NO_CELL_IN_RESULT: (MayCell, bool) = {
+    let other = SOME;
+    (None, other.is_some())
+};
+pub const CELL_IN_UNION: Bits = {
+    let mut bits = Bits { whole: double(1) };
+    bits.whole = 3;
+    bits
+};
+pub const NO_CELL_REPEATED: [MayCell; 2] = [const { if double(1) > 3 { None } else { NONE } }; 2];
+
+pub const DROP_IN_A_BRANCH: MayDrop = if double(1) > 3 { Some(Loud(1)) } else { None };
+pub const NO_DROP_IN_BRANCHES: MayDrop = if double(1) > 3 { QUIET } else { None };
+
+/// A variable has nothing to drop after its value has moved away.
+pub const NO_DROP_AFTER_MOVE: MayDrop = {
+    let mut value = Some(Loud(1));
+    std::mem::forget(value);
+    value = None;
+    value
+};
+
+pub struct Holder<T>(T);
+
+impl<T> Holder<T> {
+    pub const NOTHING: Option<T> = if double(1) > 3 { None } else { None };
+    /// Nobody computes it, and without a result its type decides.
+    pub const NO_RESULT: Option<Cell<T>> = loop {};
+}
+
+pub fn quiet_constants<T: 'static>() -> (&'static Option<T>, [&'static MayCell; 3], [&'static MayDrop; 2]) {
+    (
+        &Holder::<T>::NOTHING,
+        [&NO_CELL_IN_BRANCHES, &NO_CELL_AFTER_A_LOOP, &NO_CELL_IN_RESULT.0],
+        [&NO_DROP_IN_BRANCHES, &NO_DROP_AFTER_MOVE],
+    )
+}
+
+pub fn other_constants<T>() -> bool {
+    let cells = [&CELL_FROM_CALL, &CELL_IN_A_BRANCH, &CELL_BEFORE, &CELL_IN_A_LOOP, &CELL_BEHIND_UNIQUE];
+    let more = [&CELL_BEHIND_SHARED, &CELL_IN_ANOTHER_FIELD];
+    let drops = &DROP_IN_A_BRANCH;
+    let never = || Holder::<T>::NO_RESULT.is_some();
+    cells[0].is_some() || more[0].is_some() || drops.is_some() || never()
+}
+
+// Constants without a name. rustc computes the value of a variant early, and that of a constant in a type even earlier. So
+// it has consumed the bodies by the time we compare them.
+
+const fn early(n: u32) -> u32 {
+    n + 1
+}
+
+#[repr(u32)]
+pub enum Valued {
+    One = 1,
+    Computed = *&early(2),
+}
+
+pub struct Numbered<const N: u32>;
+
+impl HasNumber for Numbered<{ early(3) }> {
+    const NUMBER: u32 = double(3);
+}
+
+impl HasNumber for Numbered<{ const { early(4) } }> {
+    const NUMBER: u32 = double(4);
+}
+
+/// Each of these is a `const { … }`. rustc makes a sum for a field in a field, and its parts are no expressions.
+pub fn offsets() -> [usize; 3] {
+    type Nested = (u8, (u16, Pair));
+    [std::mem::offset_of!(Pair, two), std::mem::offset_of!(Nested, 1.1), std::mem::offset_of!(Nested, 1.1.two)]
+}
