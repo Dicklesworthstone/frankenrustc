@@ -321,6 +321,16 @@ crates/frc-scalpel/src/text.rs
     What happens to a byte-order mark and to line ends, from `normalize_src`. Adds zero bytes after
     the text.
 
+crates/frc-sinew/src/interpret/memory.rs
+    from compiler/rustc_const_eval/src/const_eval/machine.rs
+    from compiler/rustc_const_eval/src/interpret/intrinsics.rs
+    from compiler/rustc_const_eval/src/interpret/memory.rs
+    from compiler/rustc_middle/src/mir/interpret/allocation.rs
+    from compiler/rustc_middle/src/mir/interpret/allocation/provenance_map.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which accesses, copies and comparisons of addresses are errors. An address always has a number,
+    which constants may not see. There is no trace of whether it comes from a shared reference.
+
 Copyright (c) The Rust Project Contributors
 
 Permission is hereby granted, free of charge, to any

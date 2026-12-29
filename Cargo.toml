@@ -8,6 +8,7 @@ members = [
     "crates/frc-isa",
     "crates/frc-reflex",
     "crates/frc-scalpel",
+    "crates/frc-sinew",
     "crates/frc-spark",
     "crates/frc-suture",
     "crates/frc-unsafe-arena",

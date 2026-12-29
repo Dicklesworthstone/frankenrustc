@@ -389,6 +389,13 @@ paths = ["compiler/rustc_span/src/lib.rs"]
 changes = "What happens to a byte-order mark and to line ends, from `normalize_src`. Adds zero bytes after the text."
 
 [[port]]
+file = "crates/frc-sinew/src/interpret/memory.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_const_eval/src/const_eval/machine.rs", "compiler/rustc_const_eval/src/interpret/intrinsics.rs", "compiler/rustc_const_eval/src/interpret/memory.rs", "compiler/rustc_middle/src/mir/interpret/allocation.rs", "compiler/rustc_middle/src/mir/interpret/allocation/provenance_map.rs"]
+changes = "Which accesses, copies and comparisons of addresses are errors. An address always has a number, which constants may not see. There is no trace of whether it comes from a shared reference."
+
+[[port]]
 file = "scripts/baseline/attribute_work.py"
 from = "measureme"
 commit = "d3d4cac8b18d53b55e6d5425371a4422c9d83c86"
