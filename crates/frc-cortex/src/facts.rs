@@ -3,15 +3,15 @@
 //! Each fact is computed when it is first asked for (plan §5.3) and never changes afterwards. Reading one takes three loads
 //! and no lock. If two workers ask at the same time, one of them computes the fact and the other one waits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use frc_base::Term;
+use frc_base::{Flags, Term};
 
 use crate::collect::is_identity;
-use crate::types::{Def, Kind, Name, Types};
+use crate::types::{ALIAS, Def, Kind, LOOSE, Name, Types};
 
 /// Where facts come from. The terms in them mention the generic parameters of the item by number.
 pub trait Loader {
@@ -216,7 +216,7 @@ pub struct Impl {
 
 #[derive(Debug, Default)]
 pub struct Impls {
-    pub by_head: HashMap<TypeHead, Vec<Def>, Fast>,
+    pub by_head: HashMap<TypeHead, Alike, Fast>,
     /// For a type parameter or an associated type.
     pub blanket: Vec<Def>,
 }
@@ -225,10 +225,112 @@ impl Impls {
     /// `head` is that of the type which the implementation is for.
     pub fn add(&mut self, head: Option<TypeHead>, of: Def) {
         match head {
-            Some(head) => self.by_head.entry(head).or_default().push(of),
+            Some(head) => self.by_head.entry(head).or_default().all.push(of),
             None => self.blanket.push(of),
         }
     }
+
+    /// The same implementations for another world, which has other terms.
+    pub fn again(&self) -> Self {
+        let by_head = self.by_head.iter().map(|(&head, alike)| {
+            let all = alike.all.clone();
+            (head, Alike { all, index: OnceLock::new() })
+        });
+        Impls { by_head: by_head.collect(), blanket: self.blanket.clone() }
+    }
+}
+
+/// The implementations of a trait for types with the same head. If they are many, one more argument tells them apart, as in
+/// `impl<T> Size for [T; 1]`, `impl<T> Size for [T; 2]` and so on.
+#[derive(Debug, Default)]
+pub struct Alike {
+    pub all: Vec<Def>,
+    /// Made when it is first needed.
+    index: OnceLock<Index>,
+}
+
+impl Alike {
+    /// Fewer than this are looked at one by one.
+    const MANY: usize = 8;
+
+    /// All that may be for the types of a goal, and perhaps others. `me` is its `Self`. What the goal has in some place rules
+    /// out those that have something else there only if it `is_known`.
+    pub fn near<L: Loader>(
+        &self,
+        goal: Term,
+        me: Term,
+        types: &Types<'_>,
+        world: &World<L>,
+        is_known: impl Fn(Term) -> bool,
+    ) -> [&[Def]; 2] {
+        if self.all.len() < Self::MANY {
+            return [&self.all, &[]];
+        }
+        let index = self.index.get_or_init(|| Index::new(&self.all, types, world));
+        match index.slot.argument(types, goal, me) {
+            Some(arg) if !is_known(arg) => [&self.all, &[]],
+            Some(arg) => [index.fixed.get(&arg).map_or(&[], Vec::as_slice), &index.open],
+            None => [&[], &index.open],
+        }
+    }
+}
+
+/// An argument of a trait, or of the type that it is for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+enum Slot {
+    OfSelf(usize),
+    OfTrait(usize),
+}
+
+impl Slot {
+    fn argument(self, types: &Types<'_>, header: Term, me: Term) -> Option<Term> {
+        match self {
+            Slot::OfSelf(n) => types.view(me).arg(n),
+            Slot::OfTrait(n) => types.view(header).arg(n),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Index {
+    slot: Slot,
+    /// By what the header has there, if that is fixed.
+    fixed: HashMap<Term, Vec<Def>, Fast>,
+    open: Vec<Def>,
+}
+
+impl Index {
+    fn new<L: Loader>(all: &[Def], types: &Types<'_>, world: &World<L>) -> Self {
+        let argument = |one: Def, slot: Slot| {
+            let header = world.implementation(one).trait_ref.expect("an impl of a trait has a header");
+            slot.argument(types, header, types.arg(header, 0)).filter(|&arg| is_fixed(types, arg))
+        };
+        let first = world.implementation(all[0]).trait_ref.expect("an impl of a trait has a header");
+        let own = (0..types.view(types.arg(first, 0)).len()).map(Slot::OfSelf);
+        let slots = own.chain((1..types.view(first).len()).map(Slot::OfTrait));
+        // The slot with the most different values.
+        let values = |slot| all.iter().filter_map(|&one| argument(one, slot)).collect::<HashSet<_, Fast>>().len();
+        let slot = slots.max_by_key(|&slot| values(slot)).unwrap_or(Slot::OfSelf(0));
+        let mut index = Index { slot, fixed: HashMap::default(), open: Vec::new() };
+        for &one in all {
+            match argument(one, slot) {
+                Some(arg) => index.fixed.entry(arg).or_default().push(one),
+                None => index.open.push(one),
+            }
+        }
+        index
+    }
+}
+
+/// Whether a term stays as it is, and differs from all others, whatever becomes of parameters, variables, associated types,
+/// opaque types and lifetimes.
+pub(crate) fn is_fixed(types: &Types<'_>, term: Term) -> bool {
+    let view = types.view(term);
+    let kind = Kind::of(&view);
+    !view.flags().has_any(Flags::PARAM.with(Flags::INFER).with(ALIAS).with(LOOSE))
+        && !matches!(kind, Kind::Rigid | Kind::Opaque)
+        && !kind.is_lifetime()
+        && view.args().all(|arg| is_fixed(types, arg))
 }
 
 /// The outermost part of a type, as far as impls can differ in it.

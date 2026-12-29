@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use frc_base::{Flags, Term};
 
 use crate::exact::rename;
-use crate::facts::{Clause, Fast, Known, Loader, ParamKind};
+use crate::facts::{Clause, Fast, Known, Loader, ParamKind, is_fixed};
 use crate::infer::{Checks, Goal, Infer, Stop};
 use crate::types::{ALIAS, Def, Kind, Types};
 
@@ -656,15 +656,23 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
         };
         match self.types.head(me) {
             Some(head) => {
-                if let Some(all) = impls.by_head.get(&head) {
-                    look_at(self, all);
+                if let Some(alike) = impls.by_head.get(&head) {
+                    // Nothing in the goal is an associated type that could still become something else. For coherence, an
+                    // opaque type could.
+                    let is_known = |arg| match self.in_coherence {
+                        true => is_fixed(&self.types, arg),
+                        false => !self.types.has(arg, Flags::INFER),
+                    };
+                    for some in alike.near(goal, me, &self.types, world, is_known) {
+                        look_at(self, some);
+                    }
                 }
             }
             None if matches!(kind, Kind::IntVar | Kind::FloatVar) => {
-                for (head, all) in &impls.by_head {
+                for (head, alike) in &impls.by_head {
                     if kind == Kind::IntVar && head.kind.is_integral() || kind == Kind::FloatVar && head.kind.is_float()
                     {
-                        look_at(self, all);
+                        look_at(self, &alike.all);
                     }
                 }
             }
@@ -1124,7 +1132,7 @@ mod tests {
         fn impls(&self, of: Def) -> Impls {
             let mut found = Impls::default();
             for (number, one) in (IMPLS..).zip(&self.impls).filter(|(_, one)| one.of == of) {
-                found.by_head.entry(one.on).or_default().push(Def(number));
+                found.add(Some(one.on), Def(number));
             }
             found
         }

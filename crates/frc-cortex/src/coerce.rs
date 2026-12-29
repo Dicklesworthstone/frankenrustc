@@ -232,7 +232,7 @@ impl<L: Loader> Infer<'_, '_, L> {
                     return Err(MISMATCH);
                 };
                 let head = self.types.head(from).expect("an ADT has a head");
-                let Some(&[found]) = world.impls(coerce).by_head.get(&head).map(|all| &all[..]) else {
+                let Some(&[found]) = world.impls(coerce).by_head.get(&head).map(|alike| &alike.all[..]) else {
                     return Err(MISMATCH);
                 };
                 let args = self.fresh_args(found, |_| None);

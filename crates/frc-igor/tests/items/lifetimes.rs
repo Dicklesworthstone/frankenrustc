@@ -133,3 +133,15 @@ impl<'a> Marked<'a> {
     // E0478: this is not `Self`.
     pub fn other(self: Marked<'static>) {}
 }
+
+// E0204: a field that is `Copy` for one lifetime only.
+#[derive(Clone)]
+pub struct OnlyStatic<'a>(pub &'a u8);
+impl Copy for OnlyStatic<'static> {}
+#[derive(Clone)]
+pub struct AroundStatic<'a>(pub OnlyStatic<'a>);
+impl<'a> Copy for AroundStatic<'a> {}
+// Here it is that one.
+#[derive(Clone)]
+pub struct NextToStatic<'a>(pub OnlyStatic<'static>, pub &'a u8);
+impl<'a> Copy for NextToStatic<'a> {}

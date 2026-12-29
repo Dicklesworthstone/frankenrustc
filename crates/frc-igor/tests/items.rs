@@ -49,7 +49,7 @@ fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
         assert!(step.others.is_empty(), "{:#?}", step.others);
         assert_eq!(step.equal, step.items);
         // All that the program declares.
-        assert_eq!(step.items, 44);
+        assert_eq!(step.items, 69);
     }
     assert!(!run.messages.contains("error"), "{}", run.messages);
 }
@@ -76,7 +76,7 @@ fn what_rustc_rejects_is_not_accepted() {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
     // One for each comment in the program.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 37 + 1, "{}", run.messages);
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 41 + 1, "{}", run.messages);
     // E0221: the signature of this one is not even made.
     let [other] = &run.checks.others[..] else { panic!("{:#?}", run.checks.others) };
     assert!(other.contains("both at ") && other.contains("left out: an associated type that several bounds have"));
@@ -87,11 +87,11 @@ fn what_rustc_rejects_is_not_accepted() {
 #[test]
 fn what_does_not_live_long_enough_is_not_accepted() {
     let run = run("lifetimes", "lifetimes", &[]);
-    for code in ["E0195", "E0207", "E0310", "E0392", "E0477", "E0478", "E0803", "missing required bound"] {
+    for code in ["E0195", "E0204", "E0207", "E0310", "E0392", "E0477", "E0478", "E0803", "missing required bound"] {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
     // One for each comment that says so.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 15 + 1, "{}", run.messages);
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 16 + 1, "{}", run.messages);
     assert!(run.checks.others.is_empty(), "{:#?}", run.checks.others);
     assert_eq!(run.checks.equal, run.checks.items);
 }

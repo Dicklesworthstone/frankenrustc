@@ -148,3 +148,28 @@ unsafe extern "C" {
     pub fn printf(format: *const u8, ...) -> i32;
     pub static environ: usize;
 }
+
+/// Many implementations for types with the same head, and one for any length.
+pub trait Half {
+    type Half: Copy;
+}
+macro_rules! halves {
+    ($($length:literal $half:literal,)*) => {
+        $(impl Half for [u8; $length] {
+            type Half = [u8; $half];
+        })*
+    };
+}
+halves!(0 0, 2 1, 4 2, 6 3, 8 4, 10 5, 12 6, 14 7, 16 8,);
+impl<const N: usize> Half for [u16; N] {
+    type Half = [u8; N];
+}
+impl<T: Half> Half for [Option<T>; 4] {
+    type Half = T::Half;
+}
+pub struct Halves<T: Half> {
+    pub quarter: <<[u8; 8] as Half>::Half as Half>::Half,
+    pub bytes: <[u16; 5] as Half>::Half,
+    pub inner: <[Option<[u8; 6]>; 4] as Half>::Half,
+    pub open: <[Option<T>; 4] as Half>::Half,
+}

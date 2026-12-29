@@ -694,7 +694,18 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             let mut own = Vec::new();
             infer.needed_by(of, &args, &mut own, |_, _, clause| clause != Clause::Trait(header))?;
             infer.limits.append(&mut own);
-            infer.register_limits(world.promises(of), &args)
+            infer.register_limits(world.promises(of), &args)?;
+            if world.is(of, Known::Copy) {
+                // Every field has to be `Copy` for these lifetimes, not only for some.
+                let adt = args[0];
+                let (def, args) = (infer.types.def(adt), infer.types.args(adt));
+                for &field in world.loader.fields(def) {
+                    let field = infer.instance(field, &args)?;
+                    let goal = infer.types.make(Kind::Trait, of.0, &[field]);
+                    infer.register(Goal::Clause(Clause::Trait(goal)));
+                }
+            }
+            Ok(())
         })
     }
 

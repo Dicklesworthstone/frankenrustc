@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use frc_base::{Flags, Interner, Term, Terms};
 
 use crate::collect::{Abroad, Outline};
-use crate::facts::{Clause, Fast, Loader, TypeHead, World};
+use crate::facts::{Alike, Clause, Fast, Loader, TypeHead, World, is_fixed};
 use crate::home::{Home, clause};
 use crate::infer::{Checks, Infer, Stop};
 use crate::solve::Answer;
@@ -132,9 +132,11 @@ impl<'w, 's, A: Abroad + Loader> Coherence<'w, 's, A> {
             return Ok(());
         }
         let impls = world.impls(of);
-        let same_head = match types.head(types.arg(header, 0)) {
-            Some(head) => impls.by_head.get(&head).into_iter().collect::<Vec<_>>(),
-            None => impls.by_head.values().collect(),
+        let me = types.arg(header, 0);
+        let near = |alike: &'w Alike| alike.near(header, me, types, world, |arg| is_fixed(types, arg));
+        let same_head = match types.head(me) {
+            Some(head) => impls.by_head.get(&head).into_iter().flat_map(near).collect(),
+            None => impls.by_head.values().map(|alike| &alike.all[..]).collect::<Vec<_>>(),
         };
         for &other in same_head.into_iter().flatten().chain(&impls.blanket) {
             // Two of this crate meet once.

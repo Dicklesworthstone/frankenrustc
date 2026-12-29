@@ -41,6 +41,8 @@ pub struct Checker<'w, 's, A> {
     dyns: HashMap<Def, Option<Vec<Def>>, Fast>,
     /// The item that is checked.
     current: Option<ItemId>,
+    /// Where the types of the constants come from that its types mention.
+    constants: Option<ItemId>,
     /// For messages: what does not hold.
     refused: Option<Term>,
 }
@@ -66,6 +68,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             fine: Default::default(),
             dyns: HashMap::default(),
             current: None,
+            constants: None,
             refused: None,
         }
     }
@@ -97,13 +100,32 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
     fn enter(&mut self, id: ItemId) -> Checks<()> {
         let environment = self.environment(id)?;
         let is_new = !std::ptr::eq(environment, self.infer.environment);
-        if is_new {
+        let constants = self.around_constants(id)?;
+        if is_new || constants != self.constants {
             self.fine[1].clear();
+            self.constants = constants;
+        }
+        if is_new {
             self.infer.next_body(environment);
         }
         self.lifetimes.enter(id, is_new, self.infer.is_special);
         self.infer.steps = 0;
         Ok(())
+    }
+
+    /// The item itself or the one around it, whichever declares the last parameters that are constants. Their types are not
+    /// among the clauses.
+    fn around_constants(&self, id: ItemId) -> Checks<Option<ItemId>> {
+        let mut around = Some(id);
+        while let Some(id) = around {
+            let item = self.written.item(id);
+            let own = self.outline.clauses(item.def).ok_or(NO_OUTLINE)?;
+            if own.list.iter().any(|fact| matches!(fact, Fact::ConstType(..))) {
+                break;
+            }
+            around = item.parent;
+        }
+        Ok(around)
     }
 
     fn environment(&mut self, id: ItemId) -> Checks<&'w [Clause]> {
@@ -584,17 +606,24 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
         }
     }
 
-    /// Whether each `dyn` type in this one says what all associated types are.
-    fn says_all(&self, ty: Term) -> Checks<()> {
+    /// What counts even where nobody uses the type: each `dyn` type in it says what all associated types are, and constants
+    /// have the right types.
+    fn says_all(&mut self, ty: Term) -> Checks<()> {
         let types = &self.infer.types;
-        if types.kind(ty) == Kind::Dyn {
-            let shape = self.infer.world.shape(types.data(ty));
-            let needed = shape.principal.map_or_else(Vec::new, |principal| self.dyn_types(principal));
-            if !needed.iter().all(|one| shape.types.contains(one)) {
-                return Err(Stop::Mismatch("a `dyn` type without all associated types"));
+        let (kind, def, args) = (types.kind(ty), types.def(ty), types.args(ty));
+        match kind {
+            Kind::Dyn => {
+                let shape = self.infer.world.shape(def.0);
+                let needed = shape.principal.map_or_else(Vec::new, |principal| self.dyn_types(principal));
+                if !needed.iter().all(|one| shape.types.contains(one)) {
+                    return Err(Stop::Mismatch("a `dyn` type without all associated types"));
+                }
             }
+            Kind::Adt | Kind::Alias | Kind::Rigid => self.constants(def, &args)?,
+            Kind::Array => self.constant(args[1], self.infer.types.common.usize)?,
+            _ => {}
         }
-        types.view(ty).args().try_for_each(|arg| self.says_all(arg))
+        args.into_iter().try_for_each(|arg| self.says_all(arg))
     }
 
     /// Whether nothing has to happen when a value of this type goes away, whatever is in it. Fields of a union are like

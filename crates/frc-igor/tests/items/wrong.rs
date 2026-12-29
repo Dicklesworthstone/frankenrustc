@@ -218,3 +218,22 @@ pub trait Partial2: Copy {}
 pub trait Whole2: Partial2 {}
 impl<T> Partial2 for T where T: Whole2 {}
 impl<T> Whole2 for T {}
+
+// The same type is fine in the first function, but in the second one the constant has another type.
+pub fn row<const N: usize>(_: [u8; N]) {}
+pub fn short_row<const N: u8>(_: [u8; N]) {}
+
+// The same in an alias, which nobody has to use for that.
+pub type Row<const N: bool> = [u8; N];
+
+// E0119: one of many arrays has it already.
+pub trait Size {}
+macro_rules! sizes {
+    ($($length:literal)*) => { $(impl<T> Size for [T; $length] {})* };
+}
+sizes!(0 1 2 3 4 5 6 7 8 9);
+impl Size for [u8; 3] {}
+
+// E0277: and the others do not.
+pub struct Sized2<T: Size>(pub T);
+pub fn ten(_: Sized2<[u8; 10]>) {}

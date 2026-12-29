@@ -642,7 +642,7 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
     }
 
     /// The types of all fields.
-    fn fields(&self, adt: Def) -> &[Term] {
+    pub(crate) fn fields(&self, adt: Def) -> &[Term] {
         self.fields.get(adt.0, || {
             let abroad;
             let fields = match self.outline.fields(adt) {
@@ -858,8 +858,7 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
     }
 
     fn impls(&self, of: Def) -> Impls {
-        let known = self.plain.impls(of);
-        Impls { by_head: known.by_head.clone(), blanket: known.blanket.clone() }
+        self.plain.impls(of).again()
     }
 
     fn inherent(&self, head: TypeHead) -> HashMap<Name, Vec<Member>, Fast> {
