@@ -129,11 +129,39 @@ paths = ["compiler/rustc_hir_analysis/src/collect.rs", "compiler/rustc_hir_analy
 changes = "What a written type, clause or lifetime means, and which clauses nobody has to write. Works on our own input and types, keeps lifetimes in a list next to each type, and has no messages."
 
 [[port]]
+file = "crates/frc-cortex/src/exact.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/outlives/implicit_infer.rs", "compiler/rustc_hir_analysis/src/outlives/utils.rs", "compiler/rustc_type_ir/src/outlives.rs"]
+changes = "Which parts of a type have to outlive a lifetime, and the `T: 'a` that nobody has to write for a field. Works on our own types with lifetimes. The rest of the file, how lifetimes are kept, follows nothing."
+
+[[port]]
 file = "crates/frc-cortex/src/infer.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_hir_typeck/src/fallback.rs"]
 changes = "What a variable becomes that nothing decides. Only `fall_back` follows that file."
+
+[[port]]
+file = "crates/frc-cortex/src/lifetimes.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/check/wfcheck.rs", "compiler/rustc_hir_analysis/src/impl_wf_check.rs", "compiler/rustc_infer/src/infer/lexical_region_resolve/mod.rs", "compiler/rustc_infer/src/infer/outlives/verify.rs", "compiler/rustc_trait_selection/src/traits/query/type_op/implied_outlives_bounds.rs", "compiler/rustc_trait_selection/src/traits/wf.rs", "compiler/rustc_ty_utils/src/implied_bounds.rs"]
+changes = "What has to outlive what in an item, and what is known about that. The same rules, but what a type needs is found once for all lifetimes that it may have, and there are no messages."
+
+[[port]]
+file = "crates/frc-cortex/src/lifetimes/against.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/check/compare_impl_item.rs"]
+changes = "What an item of an `impl` may differ in from the trait's, as far as lifetimes go. Works on our own types and solver, and compares nothing if both are the same but for names."
+
+[[port]]
+file = "crates/frc-cortex/src/lifetimes/required.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/check/wfcheck.rs"]
+changes = "Which bounds a generic associated type has to have. The same rule on our own types and solver, without messages."
 
 [[port]]
 file = "crates/frc-cortex/src/method.rs"
@@ -162,6 +190,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs", "compiler/rustc_type_ir/src/search_graph/mod.rs"]
 changes = "When a cycle of goals holds, and the cache for goals inside open cycles. The cache keeps only the answer yes, and goals are interned terms without regions."
+
+[[port]]
+file = "crates/frc-cortex/src/variance.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_analysis/src/variance/constraints.rs"]
+changes = "How a type depends on its parameters. The same rules, found by going over the types of a crate until nothing changes, without a list of constraints."
 
 [[port]]
 file = "crates/frc-cortex/src/wellformed.rs"
