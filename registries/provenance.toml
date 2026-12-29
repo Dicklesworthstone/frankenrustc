@@ -335,7 +335,7 @@ changes = "Which function stands behind an intrinsic, from `visit_instance_use`,
 file = "crates/frc-igor/src/plans.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_borrowck/src/type_check/mod.rs"]
+paths = ["compiler/rustc_borrowck/src/type_check/constraint_conversion.rs", "compiler/rustc_borrowck/src/type_check/mod.rs"]
 changes = "What each operation demands from the types in it. Asked once per type with a variable for each region, and not for every operation of every body."
 
 [[port]]

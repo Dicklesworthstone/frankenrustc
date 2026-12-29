@@ -1,8 +1,8 @@
 //! One small body for each rule. The comparison with rustc on real programs is in `crates/frc-igor/tests/borrows.rs`.
 
 use frc_custody::body::{
-    Action, Block, Body, Borrow, Constant, ConstantFacts, Facts, Local, Operand, Part, Place, Plan, Pointer, Slot,
-    Step, Ty, TypeFacts, Value, Variable, Variance,
+    Action, Block, Body, Borrow, Constant, ConstantFacts, Coroutine, Facts, Local, Operand, Part, Place, Plan, Pointer,
+    STATIC, Slot, Step, Ty, TypeFacts, Value, Variable, Variance,
 };
 use frc_custody::{Accepted, Checker, Fault, Tiers};
 
@@ -204,6 +204,109 @@ fn regions_of_a_signature_need_a_reason() {
     body.outer = Some(2);
     assert_eq!(check(false, &body).map(|accepted| accepted.needs.outlives), Ok(vec![(1, 2)]));
     body.outer = None;
+    body.universals[0].push(Slot::universal(1));
+    assert!(tiers(&body).is_ok());
+}
+
+/// Like [`body`], for a coroutine that hands out and is given numbers.
+fn coroutine(is_movable: bool, blocks: &[(&[Action], &[u32])]) -> Body {
+    let number = || Part { ty: NUMBER, slots: Vec::new() };
+    let coroutine = Coroutine { yields: number(), resumes_with: number(), is_movable };
+    Body { coroutine: Some(coroutine), ..body(blocks) }
+}
+
+const STOP: Action = Action::Yield { value: Operand::Constant(Constant(0), None), given: Y };
+
+/// What is borrowed would move together with a coroutine that waits, if that is allowed.
+#[test]
+fn a_coroutine_that_may_move_borrows_nothing_of_its_own() {
+    let with = |is_movable, borrow: Action, later: Action| {
+        let mut body = coroutine(
+            is_movable,
+            &[
+                (&[Action::Assign(X, ONE), borrow, STOP], &[1, 2]),
+                (&[later, Action::Assign(RESULT, ONE), Action::Return], &[]),
+                (&[Action::Dropped], &[]),
+            ],
+        );
+        // So `r` points to something outside.
+        body.arguments = 6;
+        body.locals[2].is_mutable = true;
+        tiers(&body).map(|_| ())
+    };
+    let conflict = Err(Fault::Conflict { loan: 1, at: 2 });
+    let (own, outside) = (Action::Assign(A, shared(X)), Action::Assign(A, shared(BEHIND_R)));
+    assert_eq!(with(true, own, Action::Look(A)), conflict);
+    assert_eq!(with(false, own, Action::Look(A)), Ok(()));
+    assert_eq!(with(true, own, Action::Look(X)), Ok(()), "the reference is not used any more");
+    assert_eq!(with(true, outside, Action::Look(A)), Ok(()));
+    // It does not matter that the reference was not used yet.
+    let two_phase = Action::Assign(R, Value::Ref(Borrow::TwoPhase, X));
+    assert_eq!(with(true, two_phase, Action::Assign(BEHIND_R, ONE)), conflict);
+    assert_eq!(with(false, two_phase, Action::Assign(BEHIND_R, ONE)), Ok(()));
+}
+
+/// The variables of a coroutine end with it, also if it is dropped while it waits.
+#[test]
+fn a_loan_ends_before_a_waiting_coroutine_does() {
+    let mut body = coroutine(
+        false,
+        &[
+            (&[Action::Assign(X, ONE), Action::Assign(A, shared(X)), STOP], &[1, 2]),
+            (&[Action::Assign(RESULT, ONE), Action::Return], &[]),
+            (&[Action::Dropped], &[]),
+        ],
+    );
+    assert!(tiers(&body).is_ok());
+    // Now the caller chooses how long the reference is alive.
+    body.universals = vec![Vec::new()];
+    body.signature = vec![(A.local, vec![Slot::universal(0)])];
+    assert!(matches!(tiers(&body), Err(Fault::Conflict { loan: 1, .. })));
+    body.blocks[0].successors = 1..2;
+    assert_eq!(tiers(&body), Err(Fault::Conflict { loan: 1, at: 5 }));
+    // The same if being dropped is the only end that it has, and if nothing but that touches what is borrowed.
+    body.arguments = 1;
+    body.actions[0] = Action::Nothing;
+    body.actions[4] = Action::Nothing;
+    assert_eq!(tiers(&body), Err(Fault::Conflict { loan: 1, at: 5 }));
+}
+
+#[test]
+fn a_coroutine_is_given_a_value_for_the_one_it_yields() {
+    let with_later = |later| {
+        let stop = Action::Yield { value: Operand::Move(R), given: C };
+        let mut body = coroutine(
+            false,
+            &[
+                (&[Action::Assign(X, ONE), Action::Assign(R, Value::Ref(Borrow::Unique, X)), stop], &[1, 2]),
+                (&[Action::Look(later), Action::Assign(RESULT, ONE), Action::Return], &[]),
+                (&[Action::Dropped], &[]),
+            ],
+        );
+        let coroutine = body.coroutine.as_mut().expect("it is one");
+        coroutine.yields = Part { ty: UNIQUE, slots: vec![STATIC] };
+        coroutine.resumes_with = Part { ty: SHARED, slots: vec![STATIC] };
+        // Nothing has to end, so that only the values matter here.
+        body.ends_locals = false;
+        tiers(&body).map(|_| ())
+    };
+    assert_eq!(with_later(C), Ok(()));
+    assert_eq!(with_later(R), Err(Fault::Moved(3)));
+}
+
+/// Hands out what it was given. The caller has to know that the region of the one outlives that of the other.
+#[test]
+fn a_coroutine_hands_out_no_more_than_its_signature_says() {
+    let stop = Action::Yield { value: Operand::Copy(C), given: C };
+    let mut body = coroutine(
+        true,
+        &[(&[stop], &[1, 2]), (&[Action::Assign(RESULT, ONE), Action::Return], &[]), (&[Action::Dropped], &[])],
+    );
+    let shared = |n| Part { ty: SHARED, slots: vec![Slot::universal(n)] };
+    body.arguments = 6;
+    body.universals = vec![Vec::new(), Vec::new()];
+    body.coroutine = Some(Coroutine { yields: shared(1), resumes_with: shared(0), is_movable: true });
+    assert_eq!(tiers(&body), Err(Fault::Outlives(1, 2)));
     body.universals[0].push(Slot::universal(1));
     assert!(tiers(&body).is_ok());
 }

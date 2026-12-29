@@ -29,6 +29,8 @@ pub(crate) enum What {
     Assign,
     /// A call writes its result. The flag says whether it can return.
     Return(bool),
+    /// A coroutine that goes on writes what it was given.
+    Given,
     StorageDead,
     Drop,
     /// A drop right before a new value is written.
@@ -710,7 +712,7 @@ impl Collector<'_> {
 
     fn action(&mut self, frame: &Frame<'_>, point: Point, action: &Action) -> Result<(), Fault> {
         match *action {
-            Action::Nothing | Action::Resume => {}
+            Action::Nothing | Action::Resume | Action::Dropped => {}
             Action::Assign(to, ref value) => self.assign(frame, point, to, value)?,
             Action::Look(place) => self.read(frame, point, place, What::Look),
             Action::Mention(place) => self.uses(frame, point, place.local.0, UseKind::Use),
@@ -745,8 +747,23 @@ impl Collector<'_> {
                     self.operand(frame, point, operand)?;
                 }
             }
-            Action::Yield { .. } | Action::Dropped => return Err(Fault::Coroutine(point)),
+            Action::Yield { value, given } => self.stop(frame, point, value, given)?,
         }
+        Ok(())
+    }
+
+    /// The types of what a coroutine yields and is given have regions of its signature.
+    fn stop(&mut self, frame: &Frame<'_>, point: Point, value: Operand, given: Place) -> Result<(), Fault> {
+        let coroutine = frame.body.coroutine.as_ref().expect("only a coroutine yields");
+        let [yields, resumes_with] = [&coroutine.yields, &coroutine.resumes_with];
+        let signature = View { ty: Ty(0), from: 0, len: 0 };
+        let value = self.operand(frame, point, value)?;
+        let yielded = self.part(signature, yields.ty, &yields.slots);
+        self.relate(value, yielded)?;
+        let resumed = self.part(signature, resumes_with.ty, &resumes_with.slots);
+        let to = self.place(frame, given);
+        self.relate(resumed, to)?;
+        self.write(frame, point, given, What::Given);
         Ok(())
     }
 }

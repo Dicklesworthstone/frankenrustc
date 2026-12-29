@@ -42,12 +42,15 @@ use rustc_trait_selection::traits::ObligationCtxt;
 use rustc_trait_selection::traits::outlives_for_liveness::FreeRegionsVisitor;
 use rustc_trait_selection::traits::query::type_op::TypeOp;
 use rustc_trait_selection::traits::query::type_op::ascribe_user_type::type_op_ascribe_user_type_with_span;
+use rustc_type_ir::elaborate::elaborate_outlives_assumptions;
 
 use crate::borrows::wrong;
 use crate::structure::{Bounds, Given, Normal, Web};
 
 /// Why something cannot be told to Custody. Bodies that need it are left out.
 pub type Result<T> = std::result::Result<T, String>;
+
+pub const DEFINES_HIDDEN: &str = "the body defines a type that its signature hides";
 
 type Number = frc_custody::body::Ty;
 
@@ -286,7 +289,7 @@ pub fn shape(ty: Ty<'_>) -> Shape {
         ty::Adt(adt, _) if adt.is_union() => Shape::Union,
         ty::Adt(..) => Shape::Struct,
         ty::Tuple(_) => Shape::Tuple,
-        ty::Closure(..) => Shape::Closure,
+        ty::Closure(..) | ty::Coroutine(..) => Shape::Closure,
         ty::Array(..) => Shape::Array,
         ty::Slice(_) => Shape::Slice,
         _ => Shape::Other,
@@ -438,7 +441,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         if self.infcx().take_opaque_types().is_empty() {
             return Ok(());
         }
-        Err("the body defines a type that its signature hides".into())
+        Err(DEFINES_HIDDEN.into())
     }
 
     /// Works on something else for a while. Returns how long that took, without what it had to spend on yet other work.
@@ -515,14 +518,17 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
 
     pub fn demands(&self, all: &QueryRegionConstraints<'tcx>, bounds: &RegionBoundPairs<'tcx>) -> Demands<'tcx> {
         let mut demands = Demands::default();
-        for ty::OutlivesClause(longer, shorter) in all.constraints.iter().flat_map(|one| one.constraint.iter_outlives())
-        {
+        // What follows from the fact that a coroutine exists, as in `rustc_borrowck/src/type_check/constraint_conversion.rs`.
+        let is_wanted = self.tcx.sess.opts.unstable_opts.higher_ranked_assumptions;
+        let resolved = |clause| self.infcx().deeply_resolve_ignoring_regions(clause);
+        let assumed = all.assumptions.iter().copied().filter(|_| is_wanted).map(resolved);
+        let assumed = elaborate_outlives_assumptions(self.tcx, assumed);
+        let clauses = all.constraints.iter().flat_map(|one| one.constraint.iter_outlives()).map(resolved);
+        for clause in clauses.filter(|clause| !assumed.contains(clause)) {
+            let ty::OutlivesClause(longer, shorter) = clause;
             match longer.kind() {
                 ty::GenericArgKind::Lifetime(longer) => demands.outlives.push((longer, shorter)),
-                ty::GenericArgKind::Type(ty) => {
-                    let ty = self.infcx().deeply_resolve_ignoring_regions(ty);
-                    self.type_outlives(&mut demands, ty, shorter, bounds);
-                }
+                ty::GenericArgKind::Type(ty) => self.type_outlives(&mut demands, ty, shorter, bounds),
                 ty::GenericArgKind::Const(_) => {}
             }
         }
@@ -750,7 +756,8 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
     /// Makes the fact about copying a value of this type.
     pub fn copied(&mut self, ty: Ty<'tcx>) -> Result<()> {
         let ty = self.erased(ty);
-        let is_compound = matches!(ty.kind(), ty::Adt(..) | ty::Tuple(_) | ty::Array(..) | ty::Closure(..));
+        let is_compound =
+            matches!(ty.kind(), ty::Adt(..) | ty::Tuple(_) | ty::Array(..) | ty::Closure(..) | ty::Coroutine(..));
         if !is_compound || !ty.has_erased_regions() {
             return Ok(());
         }
@@ -1048,6 +1055,8 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         let (written, _) = self.infcx().instantiate_canonical(DUMMY_SP, &self.tcx.closure_user_provided_sig(closure));
         let time = BoundRegionConversionTime::FnCall;
         let written = self.infcx().instantiate_binder_with_fresh_vars(DUMMY_SP, time, written);
+        // The program need not write what a coroutine is resumed with, which would come first.
+        let types = &types[types.len() - written.inputs_and_output.len()..];
         let ((), demands) = self.solve(|ocx, cause| {
             for (&ty, written) in types.iter().zip(written.inputs_and_output) {
                 let written = ocx.normalize(cause, self.env, Unnormalized::new_wip(written));

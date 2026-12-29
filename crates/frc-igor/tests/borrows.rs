@@ -55,10 +55,19 @@ fn loans_end_where_those_of_rustc_do() {
     assert!(result.asked.iter().all(is_known), "{:#?}", result.asked);
 }
 
+#[test]
+fn loans_of_coroutines_end_where_those_of_rustc_do() {
+    let result = compare("coroutines", "coroutines", &[]);
+    assert!(result.accepted_by_rustc);
+    assert!(result.others.is_empty(), "{:#?}", result.others);
+    assert_eq!(result.compared, result.functions);
+    assert!(result.compared >= 12, "only {} functions", result.compared);
+}
+
 /// Every fact that is read off the structure of types is also asked from rustc's solver, and has to be the same.
 #[test]
 fn the_solver_says_what_the_structure_says() {
-    for program in ["accept", "reject"] {
+    for program in ["accept", "reject", "coroutines", "coroutines_rejected"] {
         let result = compare(program, &format!("both-{program}"), &[("FRC_IGOR_PLANS", "both")]);
         let is_same = |line: &String| line.contains("rejected by both");
         assert!(result.others.iter().all(is_same), "{:#?}", result.others);
@@ -68,16 +77,19 @@ fn the_solver_says_what_the_structure_says() {
 
 #[test]
 fn what_rustc_rejects_is_rejected() {
-    let result = compare("reject", "reject", &[]);
-    assert!(!result.accepted_by_rustc);
-    let (rejected, others): (Vec<_>, Vec<_>) = result.others.iter().partition(|line| line.contains("rejected by both"));
-    assert!(others.is_empty(), "{others:#?}");
-    assert_eq!(rejected.len() + result.compared, result.functions);
-    // Everything else is there only for others to use.
-    let source =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/borrows/reject.rs")).unwrap();
-    let faults = source.lines().filter(|line| line.starts_with("pub fn ")).count();
-    assert_eq!(rejected.len(), faults, "{rejected:#?}");
+    for program in ["reject", "coroutines_rejected"] {
+        let result = compare(program, program, &[]);
+        assert!(!result.accepted_by_rustc);
+        let (rejected, others): (Vec<_>, Vec<_>) =
+            result.others.iter().partition(|line| line.contains("rejected by both"));
+        assert!(others.is_empty(), "{others:#?}");
+        assert_eq!(rejected.len() + result.compared, result.functions);
+        // Everything else is there only for others to use.
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/borrows/{program}.rs"));
+        let source = std::fs::read_to_string(file).unwrap();
+        let faults = source.lines().filter(|line| line.starts_with("pub fn ")).count();
+        assert_eq!(rejected.len(), faults, "{rejected:#?}");
+    }
 }
 
 /// If the plan of every call lacks one demand, some loans end elsewhere, and the solver says something else.

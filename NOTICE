@@ -272,6 +272,7 @@ crates/frc-igor/src/collect.rs
     looks like, from `span_as_caller_location`. Writes records in place of items and constants.
 
 crates/frc-igor/src/plans.rs
+    from compiler/rustc_borrowck/src/type_check/constraint_conversion.rs
     from compiler/rustc_borrowck/src/type_check/mod.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What each operation demands from the types in it. Asked once per type with a variable for each

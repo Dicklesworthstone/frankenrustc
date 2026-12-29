@@ -42,6 +42,8 @@ struct Candidate {
     hits: (u32, u32),
     is_two_phase: bool,
     ends_with_body: bool,
+    /// The body itself holds what was borrowed, and not something that it only points to.
+    is_held: bool,
     /// The start of the points of its class in [`Loans::sets`], or [`NONE`] for all points.
     set: u32,
 }
@@ -69,6 +71,8 @@ pub(crate) struct Loans {
     candidates: Vec<Candidate>,
     /// Points where the function ends.
     exits: Vec<Point>,
+    /// Points where a coroutine stops, if it may move before it goes on.
+    stops: Vec<Point>,
     /// By class: where its points are in `sets`.
     set_of: Vec<u32>,
     sets: Vec<u64>,
@@ -184,11 +188,15 @@ impl Loans {
             }
         }
         self.exits.clear();
-        self.exits.extend(
-            (0..body.blocks.len())
-                .map(|block| body.terminator(block))
-                .filter(|&point| matches!(body.actions[point as usize], Action::Return | Action::Resume)),
-        );
+        self.stops.clear();
+        let is_movable = body.coroutine.as_ref().is_some_and(|coroutine| coroutine.is_movable);
+        for point in (0..body.blocks.len()).map(|block| body.terminator(block)) {
+            match body.actions[point as usize] {
+                Action::Return | Action::Resume | Action::Dropped => self.exits.push(point),
+                Action::Yield { .. } if is_movable => self.stops.push(point),
+                _ => {}
+            }
+        }
 
         let is_two_phase = |loan: &Loan| loan.borrow == Borrow::TwoPhase;
         for (n, loan) in (0..).zip(&collected.loans) {
@@ -235,9 +243,10 @@ impl Loans {
                     is_sorted = false;
                 }
             }
-            let steps = body.path(loan.place);
+            let is_held = !body.path(loan.place).contains(&Step::Deref);
             let is_thread_local = body.locals[loan.place.local.0 as usize].is_thread_local;
-            let ends_with_body = body.ends_locals && (is_thread_local || !steps.contains(&Step::Deref));
+            // This is so for everything that a coroutine holds.
+            let ends_with_body = body.ends_locals && (is_thread_local || is_held);
             if !is_touched && !ends_with_body {
                 self.hits.truncate(first);
                 tiers.untouched += 1;
@@ -251,6 +260,7 @@ impl Loans {
                 hits: (first as u32, self.hits.len() as u32),
                 is_two_phase: is_two_phase(loan),
                 ends_with_body,
+                is_held,
                 set: NONE,
             });
         }
@@ -320,7 +330,9 @@ impl Loans {
 
         let may_clash =
             hits.iter().any(|hit| matches!(hit.kind, HitKind::Read | HitKind::Write) && is_alive(hit.point));
-        let may_outlast = candidate.ends_with_body && self.exits.iter().any(|&point| is_alive(point));
+        let is_alive_at = |points: &[Point]| points.iter().any(|&point| is_alive(point));
+        let may_outlast =
+            candidate.ends_with_body && is_alive_at(&self.exits) || candidate.is_held && is_alive_at(&self.stops);
         let is_killed_at_once = hits.iter().any(|hit| hit.kind == HitKind::Kill && hit.point == loan.point);
         if !may_clash && !may_outlast || is_killed_at_once {
             return None;
@@ -353,9 +365,12 @@ impl Loans {
             }
             if is_alive {
                 let terminator = points.end - 1;
-                if candidate.ends_with_body
-                    && matches!(body.actions[terminator as usize], Action::Return | Action::Resume)
-                {
+                let has_to_end = match body.actions[terminator as usize] {
+                    Action::Return | Action::Resume | Action::Dropped => candidate.ends_with_body,
+                    Action::Yield { .. } => candidate.is_held && !self.stops.is_empty(),
+                    _ => false,
+                };
+                if has_to_end {
                     return Some(terminator);
                 }
                 for &next in body.successors(block as usize) {

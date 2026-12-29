@@ -421,7 +421,16 @@ pub struct Ascription {
     pub len: u32,
 }
 
-/// As in `rustc`, the body of a closure is checked before the one around it.
+/// What passes between a coroutine and whoever lets it go on. The slots are regions of its signature.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Coroutine {
+    pub yields: Part,
+    pub resumes_with: Part,
+    /// It may move to another place while it waits. Then nothing may be borrowed that it holds itself.
+    pub is_movable: bool,
+}
+
+/// As in `rustc`, the body of a closure or a coroutine is checked before the one around it.
 #[derive(Clone, Default, Debug)]
 pub struct Body {
     pub locals: Vec<Variable>,
@@ -454,6 +463,8 @@ pub struct Body {
     pub declared: u32,
     pub promoted: Vec<Body>,
     pub captures: Vec<Capture>,
+    /// Only a coroutine has one, and only a coroutine yields.
+    pub coroutine: Option<Coroutine>,
     /// A function or a closure. The variables of others, such as those of a `static`, live on.
     pub ends_locals: bool,
 }

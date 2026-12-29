@@ -14,8 +14,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use frc_custody::body::{
-    self, Action, Ascription, Block, Body, Borrow, Capture, Operand, Outlives, Place, Point, STATIC, SUBTYPE, Slot,
-    SlotKind, Step, Value, Variable, Variance, Written,
+    self, Action, Ascription, Block, Body, Borrow, Capture, Coroutine, Operand, Outlives, Part, Place, Point, STATIC,
+    SUBTYPE, Slot, SlotKind, Step, Value, Variable, Variance, Written,
 };
 use frc_custody::{Accepted, Checker, Fault, Needs, Tiers};
 use rustc_borrowck::consumers::{
@@ -23,6 +23,7 @@ use rustc_borrowck::consumers::{
 };
 use rustc_data_structures::fx::{FxHashMap, FxIndexMap};
 use rustc_errors::ErrorGuaranteed;
+use rustc_hir::Movability;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
 use rustc_index::IndexVec;
@@ -38,8 +39,8 @@ use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::type_op::TypeOp;
 
 use crate::clock::{self, Class, Spent};
-use crate::plans::{Demands, Named, Planner, Result, Root, Work, regions, says_same};
-use crate::structure::{Spelled, Web, count};
+use crate::plans::{DEFINES_HIDDEN, Demands, Named, Planner, Result, Root, Work, regions, says_same};
+use crate::structure::{CoroutineParts, Spelled, Web, coroutine_parts, count};
 
 /// rustc's borrow check of a function and of the closures in it.
 pub type Provider = for<'tcx> fn(
@@ -52,6 +53,9 @@ pub type Provider = for<'tcx> fn(
 
 /// How often each side checks a function. The shortest time counts.
 const TRIES: usize = 5;
+
+/// Why a function is left out.
+const ASYNC_CLOSURE: &str = "an async closure";
 
 /// Set for the control that has to be noticed: the plan of every call then lacks one of its pairs.
 pub fn wrong() -> bool {
@@ -281,7 +285,6 @@ fn kind(fault: Fault) -> &'static str {
         Fault::NotMutable(_) => "not mutable",
         Fault::Outlives(..) => "a region of the signature is too short",
         Fault::Generic(..) => "a generic type may not live long enough",
-        Fault::Coroutine(_) => "a coroutine",
         Fault::Conflict { .. } => "a conflict with a loan",
     }
 }
@@ -454,6 +457,7 @@ impl<'tcx> Signature<'tcx> {
         relations(&self.body) == relations(&other.body)
             && counts(&self.body) == counts(&other.body)
             && self.body.signature == other.body.signature
+            && self.body.coroutine == other.body.coroutine
             && says_same(&self.body.required, &other.body.required)
             && self.sorted_bounds(tcx) == other.sorted_bounds(tcx)
     }
@@ -499,8 +503,6 @@ fn signature_from_structure<'tcx>(
         }
         DefKind::Closure => {
             let closure = closure_type(tcx, def);
-            let ty::Closure(_, args) = closure.kind() else { return Err("a coroutine".into()) };
-            let args = args.as_closure();
             let len = count(closure);
             root.universals = (0..len).map(|_| root.variable()).collect();
             out.late = len as u32;
@@ -513,27 +515,45 @@ fn signature_from_structure<'tcx>(
             root.universals.extend(outer.into_iter().rev().flatten());
             let first = root.universals.len();
             out.outer = Some(first as u32);
-            let late = universal(first, own.len());
-            root.universals.extend(own);
-            let env = Slot::universal(root.universals.len());
-            root.universals.push(ty::Region::new_late_param(tcx, def.to_def_id(), ty::LateParamRegionKind::ClosureEnv));
             let captured = universal(0, len);
-            let mut slots = if args.kind() == ty::ClosureKind::FnOnce { Vec::new() } else { vec![env] };
-            slots.extend_from_slice(&captured);
-            let ty = tcx.closure_env_ty(closure, args.kind(), tcx.lifetimes.re_erased);
-            root.formed(&mut web, ty, &slots)?;
-            let mut types = vec![Spelled { ty, slots }];
-            let signature = args.sig().skip_binder();
-            let inputs = signature.inputs()[0].tuple_fields();
-            // The arguments of the function around it and the kind of the closure come first in its type.
-            let first = args.parent_args().iter().map(|&arg| count(arg)).sum::<usize>() + count(args.kind_ty());
-            types.extend(root.own_types(
-                &mut web,
-                inputs.iter().chain([signature.output()]),
-                &late,
-                &captured[first..],
-            )?);
-            types
+            match closure.kind() {
+                ty::Closure(_, args) => {
+                    let args = args.as_closure();
+                    let late = universal(first, own.len());
+                    root.universals.extend(own);
+                    let env = Slot::universal(root.universals.len());
+                    let kind = ty::LateParamRegionKind::ClosureEnv;
+                    root.universals.push(ty::Region::new_late_param(tcx, def.to_def_id(), kind));
+                    let mut slots = if args.kind() == ty::ClosureKind::FnOnce { Vec::new() } else { vec![env] };
+                    slots.extend_from_slice(&captured);
+                    let ty = tcx.closure_env_ty(closure, args.kind(), tcx.lifetimes.re_erased);
+                    root.formed(&mut web, ty, &slots)?;
+                    let mut types = vec![Spelled { ty, slots }];
+                    let signature = args.sig().skip_binder();
+                    let inputs = signature.inputs()[0].tuple_fields();
+                    // The arguments of the function around it and the kind of the closure come first in its type.
+                    let first = args.parent_args().iter().map(|&arg| count(arg)).sum::<usize>() + count(args.kind_ty());
+                    types.extend(root.own_types(
+                        &mut web,
+                        inputs.iter().chain([signature.output()]),
+                        &late,
+                        &captured[first..],
+                    )?);
+                    types
+                }
+                ty::Coroutine(..) => {
+                    root.formed(&mut web, closure, &captured)?;
+                    let CoroutineParts { resumes_with, yields, returns, .. } = coroutine_parts(closure, &captured);
+                    let mut own = |of: Spelled<'tcx>| root.own_types(&mut web, [of.ty], &[], &of.slots);
+                    let mut types = vec![Spelled { ty: closure, slots: captured }];
+                    types.extend(own(resumes_with)?);
+                    types.extend(own(returns)?);
+                    let yields = own(yields)?;
+                    out.coroutine = Some(coroutine(root, def, mir, &yields[0], &types[1])?);
+                    types
+                }
+                _ => return Err(ASYNC_CLOSURE.into()),
+            }
         }
         _ if tcx.is_typeck_child(def.to_def_id()) => return Err("an inline constant".into()),
         _ => {
@@ -588,6 +608,27 @@ fn signature_from_structure<'tcx>(
     Ok(Signature { body: out, universals: root.universals.clone(), bounds })
 }
 
+/// What a coroutine hands out and is given when it stops, and whether it may move then.
+fn coroutine<'tcx>(
+    root: &mut Root<'_, 'tcx>,
+    def: LocalDefId,
+    mir: &mir::Body<'tcx>,
+    yields: &Spelled<'tcx>,
+    resumes_with: &Spelled<'tcx>,
+) -> Result<Coroutine> {
+    if mir.yield_ty().map(|ty| root.erased(ty)) != Some(yields.ty) {
+        return Err("a signature with other types than the body".into());
+    }
+    let is_movable = root.tcx.coroutine_movability(def.to_def_id()) == Movability::Movable;
+    let mut part = |of: &Spelled<'tcx>| {
+        if of.slots.iter().any(|slot| matches!(slot.kind(), SlotKind::Local(_))) {
+            return Err("a type with regions of its own".to_owned());
+        }
+        Ok(Part { ty: root.ty(of.ty)?, slots: of.slots.clone() })
+    };
+    Ok(Coroutine { yields: part(yields)?, resumes_with: part(resumes_with)?, is_movable })
+}
+
 fn signature_by_solver<'tcx>(
     root: &mut Root<'_, 'tcx>,
     def: LocalDefId,
@@ -598,6 +639,7 @@ fn signature_by_solver<'tcx>(
     let kind = tcx.def_kind(def);
     let ty = |ty: ty::EarlyBinder<'tcx, Ty<'tcx>>| ty.instantiate_identity().skip_norm_wip();
     let mut own = late_bound(tcx, def);
+    let mut yields = None;
     let types: Vec<Ty<'tcx>> = match kind {
         DefKind::Fn | DefKind::AssocFn => {
             root.universals.clone_from(&root.early);
@@ -610,7 +652,6 @@ fn signature_by_solver<'tcx>(
         }
         DefKind::Closure => {
             let closure = root.marked(closure_type(tcx, def));
-            let ty::Closure(_, args) = closure.kind() else { return Err("a coroutine".into()) };
             root.universals = regions(tcx, closure);
             out.late = root.universals.len() as u32;
             let mut around = def;
@@ -621,14 +662,24 @@ fn signature_by_solver<'tcx>(
             }
             root.universals.extend(outer.into_iter().rev().flatten());
             out.outer = Some(root.universals.len() as u32);
-            let env = ty::Region::new_late_param(tcx, def.to_def_id(), ty::LateParamRegionKind::ClosureEnv);
-            own.push(env);
-            let args = args.as_closure();
-            let types = tcx.liberate_late_bound_regions(def.to_def_id(), args.sig().inputs_and_output());
-            let (&output, inputs) = types.split_last().expect("there is a result");
-            let inputs = inputs[0].tuple_fields();
-            let env = tcx.closure_env_ty(closure, args.kind(), env);
-            [env].into_iter().chain(inputs).chain([output]).collect()
+            match closure.kind() {
+                ty::Closure(_, args) => {
+                    let env = ty::Region::new_late_param(tcx, def.to_def_id(), ty::LateParamRegionKind::ClosureEnv);
+                    own.push(env);
+                    let args = args.as_closure();
+                    let types = tcx.liberate_late_bound_regions(def.to_def_id(), args.sig().inputs_and_output());
+                    let (&output, inputs) = types.split_last().expect("there is a result");
+                    let inputs = inputs[0].tuple_fields();
+                    let env = tcx.closure_env_ty(closure, args.kind(), env);
+                    [env].into_iter().chain(inputs).chain([output]).collect()
+                }
+                ty::Coroutine(_, args) => {
+                    let ty::GenSig { resume_ty, yield_ty, return_ty } = args.as_coroutine().sig();
+                    yields = Some(yield_ty);
+                    vec![closure, resume_ty, return_ty]
+                }
+                _ => return Err(ASYNC_CLOSURE.into()),
+            }
         }
         _ if tcx.is_typeck_child(def.to_def_id()) => return Err("an inline constant".into()),
         _ => {
@@ -659,6 +710,7 @@ fn signature_by_solver<'tcx>(
             known.implied(ty)?;
         }
     }
+    let yields = yields.map(|ty| known.normalized(ty)).transpose()?;
     let Known { demands, required, bounds, .. } = known;
 
     let known: Vec<_> = demands
@@ -673,6 +725,11 @@ fn signature_by_solver<'tcx>(
         out.required.outlives.extend(plan.outlives);
         out.required.generics.extend(plan.generics);
         out.required.is_impossible |= plan.is_impossible;
+    }
+    if let Some(yields) = yields {
+        let named = |ty| Ok::<_, String>(Spelled { ty: root.erased(ty), slots: root.names(&[], ty, &demands)? });
+        let (yields, resumes_with) = (named(yields)?, named(normalized[1])?);
+        out.coroutine = Some(coroutine(root, def, mir, &yields, &resumes_with)?);
     }
     let output = normalized.pop().expect("there is a result");
     for (n, ty) in [output].into_iter().chain(normalized).enumerate() {
@@ -1060,10 +1117,13 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
                 (ty, adt.is_enum().then_some(variant), field, written)
             }
             mir::AggregateKind::Closure(def, args) => (Ty::new_closure(tcx, def, args), None, None, None),
-            _ => return Err("a coroutine".into()),
+            mir::AggregateKind::Coroutine(def, args) => (Ty::new_coroutine(tcx, def, args), None, None, None),
+            mir::AggregateKind::CoroutineClosure(..) => return Err(ASYNC_CLOSURE.into()),
+            mir::AggregateKind::RawPtr(..) => return Err("a pointer made of its parts".into()),
         };
         if self.root.ty(ty)? != self.root.ty(to)? {
-            return Err("a value with another type than its place".into());
+            let why = if to.has_opaque_types() { DEFINES_HIDDEN } else { "a value with another type than its place" };
+            return Err(why.into());
         }
         if !matches!(kind, mir::AggregateKind::Array(_)) {
             for n in operands.indices() {
@@ -1072,7 +1132,9 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
         }
         let operands = self.operands(mir, out, operands)?;
         Ok(match kind {
-            mir::AggregateKind::Closure(def, _) => Value::Closure { body: self.numbers[&def.expect_local()], operands },
+            mir::AggregateKind::Closure(def, _) | mir::AggregateKind::Coroutine(def, _) => {
+                Value::Closure { body: self.numbers[&def.expect_local()], operands }
+            }
             _ => Value::Aggregate {
                 variant: variant.map_or(0, |variant| variant.as_u32()),
                 field: field.map(|field| field.as_u32()),
@@ -1127,7 +1189,11 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
             }
             TerminatorKind::InlineAsm { .. } => return Err("inline assembly".into()),
             TerminatorKind::TailCall { .. } => return Err("a tail call".into()),
-            TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => return Err("a coroutine".into()),
+            TerminatorKind::Yield { value, resume_arg, .. } => {
+                let value = self.operand(mir, out, value)?;
+                Action::Yield { value, given: self.place(mir, out, *resume_arg)? }
+            }
+            TerminatorKind::CoroutineDrop => Action::Dropped,
         };
         out.successors.extend(terminator.successors().map(|block| block.as_u32()));
         Ok(action)

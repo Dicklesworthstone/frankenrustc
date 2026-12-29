@@ -45,9 +45,8 @@ pub enum Fault {
     Outlives(u32, u32),
     /// A generic parameter has to outlive a region of the signature.
     Generic(Generic, u32),
-    /// This is no mistake in the program: nothing here knows yet how to check a coroutine.
-    Coroutine(Point),
-    /// The loan made at the first point is alive at the second one, which touches what is borrowed.
+    /// The loan made at the first point is alive at the second one, which touches what is borrowed, or where a coroutine
+    /// stops that may move with what is borrowed in it.
     Conflict { loan: Point, at: Point },
 }
 
@@ -120,14 +119,14 @@ impl Checker {
                 What::Move if place.len != 0 && !places::is_movable(facts, body, place) => {
                     return Err(Fault::NotMovable(event.point));
                 }
-                What::Assign | What::Return(_) | What::Raw(true) => true,
+                What::Assign | What::Return(_) | What::Given | What::Raw(true) => true,
                 What::Borrow(borrow) if borrow.is_unique() => true,
                 _ => continue,
             };
             let is_captured = event.what == What::Borrow(Borrow::Captured);
             if needs_mut && !places::is_mutable(facts, body, place, is_captured) {
                 let is_first_value = place.len == 0
-                    && matches!(event.what, What::Assign | What::Return(_))
+                    && matches!(event.what, What::Assign | What::Return(_) | What::Given)
                     && !places::is_assigned_before(body, &self.live, place.local.0, event.point);
                 if !is_first_value {
                     return Err(Fault::NotMutable(event.point));

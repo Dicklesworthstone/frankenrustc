@@ -165,7 +165,7 @@ impl Moves {
     fn effect(&self, body: &Body, event: &Event, found: Found, state: &mut [u64]) {
         let has_value = match event.what {
             What::Move | What::StorageDead | What::Drop | What::Replace => false,
-            What::Assign => true,
+            What::Assign | What::Given => true,
             _ => return,
         };
         if found.is_exact {
@@ -188,11 +188,9 @@ impl Moves {
         self.nodes.clear();
         self.nodes.resize(body.locals.len(), Node { first_child: NONE, next_sibling: NONE });
         self.children.clear();
-        for event in events {
-            if event.place.len != 0 && matches!(event.what, What::Move | What::Assign | What::Look | What::Return(true))
-            {
-                self.create(facts, body, event.place);
-            }
+        let has_path = |what| matches!(what, What::Move | What::Assign | What::Look | What::Return(true) | What::Given);
+        for event in events.iter().filter(|event| event.place.len != 0 && has_path(event.what)) {
+            self.create(facts, body, event.place);
         }
         self.found.clear();
         for event in events {
@@ -201,7 +199,7 @@ impl Moves {
             // A field of a union stands for the whole union.
             if let Some((&Step::Field(..), base)) = steps.split_last()
                 && !found.is_exact
-                && matches!(event.what, What::Move | What::Assign | What::Return(_))
+                && matches!(event.what, What::Move | What::Assign | What::Return(_) | What::Given)
                 && facts.ty(path_type(facts, body, event.place.local.0, base)).shape == Shape::Union
             {
                 found = self.find(event.place.local.0, base);
@@ -334,7 +332,7 @@ impl Moves {
     ) -> bool {
         match event.what {
             What::StorageDead | What::Drop | What::Replace => true,
-            What::Assign | What::Return(_) => {
+            What::Assign | What::Return(_) | What::Given => {
                 event.place.len == 0 || self.is_assignable(facts, body, events, event, absent)
             }
             _ if found.is_exact => !self.any_around(absent, body, event.place) && !self.any(absent, found.path),

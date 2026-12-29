@@ -214,6 +214,26 @@ impl<'a, 'tcx> Args<'a, 'tcx> {
     }
 }
 
+/// The types in the type of a coroutine that are its own.
+pub struct CoroutineParts<'tcx> {
+    pub resumes_with: Spelled<'tcx>,
+    pub yields: Spelled<'tcx>,
+    pub returns: Spelled<'tcx>,
+    /// A tuple.
+    pub captured: Spelled<'tcx>,
+}
+
+/// Takes the type of a coroutine apart, whose slots are given. They come last in its arguments.
+pub fn coroutine_parts<'tcx>(coroutine: Ty<'tcx>, slots: &[Slot]) -> CoroutineParts<'tcx> {
+    let ty::Coroutine(_, args) = coroutine.kind() else { unreachable!("not a coroutine") };
+    let args = Args::new(args, slots);
+    let mut last =
+        (0..args.args.len()).rev().map(|n| Spelled { ty: args.args.type_at(n), slots: args.slots(n).to_vec() });
+    let mut next = || last.next().expect("a coroutine has all of these");
+    let (captured, returns, yields, resumes_with) = (next(), next(), next(), next());
+    CoroutineParts { resumes_with, yields, returns, captured }
+}
+
 /// What the regions and parameters in a declaration stand for.
 #[derive(Clone, Copy, Default)]
 struct Names<'a, 'tcx> {
@@ -750,6 +770,11 @@ impl<'tcx> Root<'_, 'tcx> {
                 let (captured, slots) = args.types().last().expect("a closure has captured something");
                 self.formed(web, captured, slots)?;
             }
+            ty::Coroutine(item, args) => {
+                let args = Args::new(args, slots);
+                self.nominal(web, item, &args)?;
+                self.all_formed(web, &args)?;
+            }
             ty::FnPtr(types, _) => {
                 for ty in types.skip_binder().inputs_and_output {
                     self.formed(web, ty, take(&mut rest, ty))?;
@@ -823,6 +848,12 @@ impl<'tcx> Root<'_, 'tcx> {
                 let args = Args::new(args, slots);
                 let (captured, slots) = args.types().last().expect("a closure has captured something");
                 self.outlive(web, captured, slots, region)?;
+            }
+            ty::Coroutine(..) => {
+                // It may keep what it was resumed with.
+                let CoroutineParts { resumes_with, captured, .. } = coroutine_parts(ty, slots);
+                self.outlive(web, captured.ty, &captured.slots, region)?;
+                self.outlive(web, resumes_with.ty, &resumes_with.slots, region)?;
             }
             ty::Ref(own, to, _) => {
                 if !own.is_bound() {
@@ -971,6 +1002,10 @@ impl<'tcx> Root<'_, 'tcx> {
                 let args = Args::new(args, &own);
                 let (captured, slots) = args.types().last().expect("a closure has captured something");
                 among(captured.tuple_fields(), slots)
+            }
+            ty::Coroutine(..) => {
+                let CoroutineParts { captured, .. } = coroutine_parts(of, &own);
+                among(captured.ty.tuple_fields(), &captured.slots)
             }
             _ => return Err("a field of a rare type".into()),
         };
@@ -1168,7 +1203,7 @@ impl<'tcx> Root<'_, 'tcx> {
                 let args = args.skip_binder().iter();
                 args.zip(variances).try_for_each(|(arg, &own)| self.vary_arg(arg, around.xform(own), out))
             }
-            ty::Closure(_, args) => {
+            ty::Closure(_, args) | ty::Coroutine(_, args) => {
                 args.iter().try_for_each(|arg| self.vary_arg(arg, around.xform(ty::Invariant), out))
             }
             ty::FnPtr(types, _) => {

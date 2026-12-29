@@ -53,7 +53,8 @@ impl What {
             What::Borrow(Borrow::Fake { shallow: true }) | What::Length => Depth::Mark,
             What::Discriminant | What::Assign | What::StorageDead => Depth::Shallow,
             What::Drop | What::Replace => Depth::Drop,
-            What::Copy | What::Move | What::Borrow(_) | What::Raw(_) | What::Look | What::Return(_) => Depth::Deep,
+            What::Copy | What::Move | What::Borrow(_) | What::Raw(_) | What::Look => Depth::Deep,
+            What::Return(_) | What::Given => Depth::Deep,
         }
     }
 
@@ -78,6 +79,7 @@ impl What {
             | What::Move
             | What::Assign
             | What::Return(_)
+            | What::Given
             | What::StorageDead
             | What::Drop
             | What::Replace => Clash::Always,
@@ -245,10 +247,14 @@ pub(crate) fn is_assigned_before(body: &Body, live: &Live, local: u32, at: Point
             None => {
                 for &before in live.before(block) {
                     let terminator = body.terminator(before as usize);
-                    if let Action::Call { destination, returns: true, .. } = body.actions[terminator as usize]
-                        && is_whole(destination)
-                        && body.successors(before as usize)[0] == block
-                    {
+                    let is_assigned = match body.actions[terminator as usize] {
+                        Action::Call { destination, returns: true, .. } => {
+                            is_whole(destination) && body.successors(before as usize)[0] == block
+                        }
+                        Action::Yield { given, .. } => is_whole(given),
+                        _ => false,
+                    };
+                    if is_assigned {
                         return true;
                     }
                     if !std::mem::replace(&mut seen[before as usize], true) {
