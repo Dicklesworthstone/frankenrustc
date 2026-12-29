@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use frc_base::{Interner, Term, Terms};
 use frc_cortex::collect::{
-    Abroad, Clauses, Collector, Fact, Fields, Function, ObjectDefault, Outline, Param, Part, Region, Sizes, Supers,
-    Whole,
+    Abroad, Clauses, Collector, Fact, Fields, Function, OUTSIDE, ObjectDefault, Outline, Param, Part, Region, Sizes,
+    Supers, Whole,
 };
 use frc_cortex::exact::Exact;
 use frc_cortex::facts::{
@@ -32,6 +32,7 @@ use rustc_span::Symbol;
 
 use crate::clock;
 use crate::facts::{Aliases, Items, known};
+use crate::lower::binder_depth;
 use crate::written::{self, Read};
 
 /// Tells Cortex about other crates, and how long that took. rustc's time for the same is not counted either.
@@ -245,7 +246,11 @@ fn signature(items: &Items<'_, '_>, function: DefId) -> Function {
         ty::BoundVariableKind::Region(ty::BoundRegionKind::Named(def)) => items.def(def),
         other => unreachable!("{other:?} is a parameter of a function"),
     });
-    Function { late: late.collect(), pointer: whole(items, Ty::new_fn_ptr(items.tcx, signature)) }
+    // The lifetimes that the function declares are not those of a type.
+    let mut pool = Pool::new(items);
+    signature.skip_binder().inputs_and_output.iter().for_each(|ty| pool.ty(ty));
+    let term = items.ty(Ty::new_fn_ptr(items.tcx, signature), Aliases::Open);
+    Function { late: late.collect(), pointer: Whole { term, regions: pool.regions } }
 }
 
 /// The trait that an `impl` is for.
@@ -268,19 +273,22 @@ fn declared(items: &Items<'_, '_>, item: DefId) -> Clauses {
 struct Pool<'a, 'tcx, 's> {
     items: &'a Items<'tcx, 's>,
     regions: Vec<Region>,
+    /// How many function pointers and `dyn` types are around the current place.
+    depth: u16,
 }
 
 impl<'a, 'tcx, 's> Pool<'a, 'tcx, 's> {
     fn new(items: &'a Items<'tcx, 's>) -> Self {
-        Pool { items, regions: Vec::new() }
+        Pool { items, regions: Vec::new(), depth: 0 }
     }
 
     fn region(&self, region: ty::Region<'tcx>) -> Region {
         match region.kind() {
             ty::ReStatic => Region::Static,
             ty::ReEarlyParam(param) => Region::Param(param.index),
-            ty::ReBound(_, ty::BoundRegion { kind: ty::BoundRegionKind::Named(def), .. }) => {
-                Region::Bound(self.items.def(def))
+            ty::ReBound(up, ty::BoundRegion { kind: ty::BoundRegionKind::Named(def), .. }) => {
+                let up = u16::try_from(binder_depth(up)).ok().filter(|&up| up < self.depth);
+                Region::Bound(self.items.def(def), up.unwrap_or(OUTSIDE))
             }
             // Its item is rejected, so it does not matter that this is equal to another one.
             ty::ReError(_) => Region::Static,
@@ -307,8 +315,18 @@ impl<'a, 'tcx, 's> Pool<'a, 'tcx, 's> {
             ty::Adt(_, args) => self.args(args),
             ty::RawPtr(of, _) | ty::Slice(of) | ty::Array(of, _) | ty::Pat(of, _) => self.ty(of),
             ty::Tuple(parts) => parts.iter().for_each(|part| self.ty(part)),
-            ty::FnPtr(tys, _) => tys.skip_binder().inputs_and_output.iter().for_each(|ty| self.ty(ty)),
+            ty::FnPtr(tys, _) => {
+                self.depth += 1;
+                tys.skip_binder().inputs_and_output.iter().for_each(|ty| self.ty(ty));
+                self.depth -= 1;
+            }
             ty::Dynamic(bounds, region) => {
+                // For rustc, the lifetime of the type itself is not inside of it.
+                let own = match self.region(region) {
+                    Region::Bound(def, up) if up != OUTSIDE => Region::Bound(def, up + 1),
+                    other => other,
+                };
+                self.depth += 1;
                 let mut types = Vec::new();
                 for bound in bounds {
                     match bound.skip_binder() {
@@ -319,7 +337,8 @@ impl<'a, 'tcx, 's> Pool<'a, 'tcx, 's> {
                 }
                 types.sort_by_key(|one| one.0);
                 types.into_iter().filter_map(|one| one.1.as_type()).for_each(|ty| self.ty(ty));
-                self.regions.push(self.region(region));
+                self.depth -= 1;
+                self.regions.push(own);
             }
             ty::Alias(_, alias) => match alias.kind {
                 ty::AliasTyKind::Projection { .. } | ty::AliasTyKind::Opaque { .. } => self.args(alias.args),

@@ -330,22 +330,23 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
     }
 
     /// The lifetimes of `for<'a>`.
-    fn binder(&mut self, params: &[hir::GenericParam<'_>]) {
+    fn binder(&mut self, params: &[hir::GenericParam<'_>]) -> Many<Param> {
         let all: Vec<_> = params.iter().map(|param| self.declared(param)).collect();
-        let places = self.written.params.add(all).places();
-        self.params.extend(params.iter().map(|param| param.def_id).zip(places.map(ParamId)));
+        let all = self.written.params.add(all);
+        self.params.extend(params.iter().map(|param| param.def_id).zip(all.places().map(ParamId)));
+        all
     }
 
     fn one_where(&mut self, one: &'tcx hir::WherePredicate<'tcx>) -> Where {
         match one.kind {
             hir::WherePredicateKind::BoundPredicate(one) => {
-                self.binder(one.bound_generic_params);
+                let binds = self.binder(one.bound_generic_params);
                 let of = Bounded::Type(self.ty(one.bounded_ty));
-                Where { of, bounds: self.bounds(one.bounds), binds: !one.bound_generic_params.is_empty() }
+                Where { of, bounds: self.bounds(one.bounds), binds }
             }
             hir::WherePredicateKind::RegionPredicate(one) => {
                 let of = Bounded::Lifetime(self.lifetime(one.lifetime).unwrap_or(Lifetime::Default));
-                Where { of, bounds: self.bounds(one.bounds), binds: false }
+                Where { of, bounds: self.bounds(one.bounds), binds: Many::NONE }
             }
         }
     }
@@ -407,9 +408,9 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                 Ty::Ref(lifetime, self.ty(to), mutability.is_mut())
             }
             hir::TyKind::FnPtr(of) => {
-                self.binder(of.generic_params);
+                let binds = self.binder(of.generic_params);
                 let all = self.signature(of.decl);
-                Ty::FnPtr(self.written.lists.add(all), sort(of.abi, of.decl.c_variadic(), of.safety))
+                Ty::FnPtr(self.written.lists.add(all), sort(of.abi, of.decl.c_variadic(), of.safety), binds)
             }
             hir::TyKind::Never => Ty::Leaf(self.items.with_types(|types| types.common.never)),
             hir::TyKind::Tup(parts) => {
@@ -545,7 +546,7 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
     }
 
     fn poly(&mut self, bound: &hir::PolyTraitRef<'tcx>) -> Bound {
-        self.binder(bound.bound_generic_params);
+        let binds = self.binder(bound.bound_generic_params);
         let path = bound.trait_ref.path;
         let Res::Def(DefKind::Trait, of) = path.res else { return Bound::Other("an alias of traits") };
         if let hir::BoundConstness::Always(_) = bound.modifiers.constness {
@@ -556,7 +557,7 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             hir::BoundPolarity::Maybe(_) => Bound::Maybe(def),
             hir::BoundPolarity::Negative(_) => Bound::Other("a negative bound"),
             hir::BoundPolarity::Positive => {
-                self.last_args(path, of).map_or_else(Bound::Other, |args| Bound::Trait(def, args))
+                self.last_args(path, of).map_or_else(Bound::Other, |args| Bound::Trait(def, args, binds))
             }
         }
     }

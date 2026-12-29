@@ -237,3 +237,37 @@ impl Size for [u8; 3] {}
 // E0277: and the others do not.
 pub struct Sized2<T: Size>(pub T);
 pub fn ten(_: Sized2<[u8; 10]>) {}
+
+// E0212: there is one for each `'x`.
+pub trait Lends<T> {
+    type Lent;
+}
+pub fn lent<T: for<'x> Lends<&'x u8>>(_: T::Lent) {}
+
+// E0212: a trait above says it.
+pub trait LendsAll: for<'x> Lends<&'x u8> {}
+pub struct Lent<T: LendsAll>(pub T::Lent);
+
+// E0228: `dyn Below + 'r`, or `dyn Below + 'static`?
+pub trait Within {
+    type In<'a, T: ?Sized + 'a>;
+}
+pub fn within<'r, T: Within>(_: T::In<'r, dyn Below>) {}
+
+// E0582: an iterator with an item for each `'x`.
+pub fn for_each<T: for<'x> Iterator<Item = &'x u8>>(_: T) {}
+
+// E0582: the same for a trait object.
+pub fn for_each_dyn(_: &dyn for<'x> Iterator<Item = &'x u8>) {}
+
+// E0581: a function for each `'x`, without a use for it.
+pub struct NoInput(pub for<'x> fn() -> &'x u8);
+
+// E0277: `T` hears functions for one lifetime each, and not a function for all of them.
+pub trait Hears<T> {}
+pub struct HearsAll<T: Hears<for<'x> fn(&'x u8)>>(pub T);
+pub struct HearsEach<T: for<'x> Hears<fn(&'x u8)>>(pub HearsAll<T>);
+
+// E0277: a function for one kind of functions, or one for each lifetime.
+pub struct NestedAll<T: Hears<fn(for<'x> fn(&'x u8))>>(pub T);
+pub struct NestedEach<T: Hears<for<'x> fn(fn(&'x u8))>>(pub NestedAll<T>);

@@ -49,7 +49,7 @@ fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
         assert!(step.others.is_empty(), "{:#?}", step.others);
         assert_eq!(step.equal, step.items);
         // All that the program declares.
-        assert_eq!(step.items, 69);
+        assert_eq!(step.items, 78);
     }
     assert!(!run.messages.contains("error"), "{}", run.messages);
 }
@@ -69,18 +69,30 @@ fn a_wrong_type_and_a_wrong_lifetime_are_noticed() {
 #[test]
 fn what_rustc_rejects_is_not_accepted() {
     let run = run("wrong", "wrong", &[]);
-    let of_types = ["E0038", "E0091", "E0191", "E0207", "E0221", "E0277", "E0307", "E0740"];
+    let of_types = ["E0038", "E0091", "E0191", "E0207", "E0277", "E0307", "E0740"];
+    let of_signatures = ["E0212", "E0221", "E0228", "E0581", "E0582"];
     let of_members = ["E0046", "E0049", "E0053", "E0186", "E0276", "E0326"];
     let of_impls = ["E0116", "E0117", "E0119", "E0184", "E0199", "E0200", "E0204", "E0210", "E0366", "E0367", "E0371"];
-    for code in of_types.iter().chain(&of_members).chain(&of_impls).chain(&["E0592"]) {
+    for code in of_types.iter().chain(&of_signatures).chain(&of_members).chain(&of_impls).chain(&["E0592"]) {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
     // One for each comment in the program.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 41 + 1, "{}", run.messages);
-    // E0221: the signature of this one is not even made.
-    let [other] = &run.checks.others[..] else { panic!("{:#?}", run.checks.others) };
-    assert!(other.contains("both at ") && other.contains("left out: an associated type that several bounds have"));
-    assert_eq!(run.checks.equal, run.checks.items - 1);
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 49 + 1, "{}", run.messages);
+    // The signatures of these are not even made.
+    let unmade = [
+        ("both", "an associated type that several bounds have"),
+        ("lent", "an associated type of a bound with `for<..>`"),
+        ("Lent", "an associated type of a bound with `for<..>`"),
+        ("within", "a trait object without a lifetime"),
+        ("for_each", "a lifetime of `for<..>` that no input decides"),
+        ("for_each_dyn", "a lifetime of `for<..>` that no input decides"),
+        ("NoInput", "a lifetime of `for<..>` that no input decides"),
+    ];
+    assert_eq!(run.checks.others.len(), unmade.len(), "{:#?}", run.checks.others);
+    for (other, (name, why)) in run.checks.others.iter().zip(unmade) {
+        assert!(other.contains(&format!("\t{name} at ")) && other.contains(&format!("left out: {why}")), "{other}");
+    }
+    assert_eq!(run.checks.equal, run.checks.items - unmade.len());
 }
 
 /// The same for lifetimes: without them, all of these hold.

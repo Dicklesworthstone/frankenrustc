@@ -17,8 +17,10 @@ use std::rc::Rc;
 
 use frc_base::{Flags, Interner, Term, Terms};
 
-use crate::collect::{Abroad, Clauses, Fact, Function, Outline, Part, Region, Whole};
-use crate::exact::{Exact, arguments, components, escapes, exact, identity, lifetime, open, open_all, places, rename};
+use crate::collect::{Abroad, Clauses, Fact, Function, OUTSIDE, Outline, Part, Region, Whole};
+use crate::exact::{
+    Exact, Outside, arguments, components, escapes, exact, identity, lifetime, open, open_all, places, rename,
+};
 use crate::facts::{Clause, Fast, Known, Limit, Loader, ParamKind, World};
 use crate::home::each;
 use crate::infer::{Checks, Goal, Infer, Stop};
@@ -58,8 +60,7 @@ enum Role {
 struct Spot<'w> {
     term: Term,
     regions: &'w [Region],
-    /// Lifetimes that no type in it binds.
-    free: &'w [Def],
+    outside: Outside,
     role: Role,
 }
 
@@ -250,7 +251,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             Glance::Unknown => {}
             found => return found,
         }
-        let term = exact(&mut self.infer.types, spot.term, spot.regions, spot.free);
+        let term = exact(&mut self.infer.types, spot.term, spot.regions, spot.outside);
         let item = written.item(self.current);
         let around = item.parent.map(|parent| written.item(parent));
         let around = around.filter(|around| matches!(around.kind, ItemKind::Impl { .. }));
@@ -359,18 +360,18 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         let item = written.item(self.current);
         let whole = |def: Def| outline.whole(def).ok_or(NO_OUTLINE);
         let mut add = |whole: &'w Whole, role| {
-            spots.push(Spot { term: whole.term, regions: &whole.regions, free: &[], role });
+            spots.push(Spot { term: whole.term, regions: &whole.regions, outside: Outside::Named, role });
         };
         match item.kind {
             ItemKind::Function { .. } => {
                 let known = outline.function(item.def).ok_or(NO_OUTLINE)?;
-                self.split(&known.pointer, &known.late, Role::Assumed, spots);
+                self.split(&known.pointer, Role::Assumed, spots);
             }
             ItemKind::Adt { .. } => {
                 let fields = outline.fields(item.def).ok_or(NO_OUTLINE)?;
                 for &part in &fields.list {
                     let regions = fields.regions(part);
-                    spots.push(Spot { term: part.term, regions, free: &[], role: Role::Field });
+                    spots.push(Spot { term: part.term, regions, outside: Outside::Named, role: Role::Field });
                 }
             }
             ItemKind::Trait { .. } => {}
@@ -393,7 +394,12 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
 
     fn clauses(&self, clauses: &'w Clauses, spots: &mut Vec<Spot<'w>>) {
         let mut add = |part: Part| {
-            spots.push(Spot { term: part.term, regions: clauses.regions(part), free: &[], role: Role::Required });
+            spots.push(Spot {
+                term: part.term,
+                regions: clauses.regions(part),
+                outside: Outside::Bound,
+                role: Role::Required,
+            });
         };
         for fact in clauses.list.iter().filter(|fact| !self.asks_nothing(fact)) {
             match *fact {
@@ -424,29 +430,30 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
         let item = self.written.item(id);
         let ItemKind::Impl { .. } = item.kind else { return Ok(()) };
         match self.outline.header(item.def).ok_or(NO_OUTLINE)? {
-            Some(header) => self.split(header, &[], role, spots),
+            Some(header) => self.split(header, role, spots),
             None => {
                 let whole = self.outline.whole(item.def).ok_or(NO_OUTLINE)?;
-                spots.push(Spot { term: whole.term, regions: &whole.regions, free: &[], role });
+                spots.push(Spot { term: whole.term, regions: &whole.regions, outside: Outside::Named, role });
             }
         }
         Ok(())
     }
 
     /// Adds each argument of a term on its own.
-    fn split(&self, whole: &'w Whole, free: &'w [Def], role: Role, spots: &mut Vec<Spot<'w>>) {
+    fn split(&self, whole: &'w Whole, role: Role, spots: &mut Vec<Spot<'w>>) {
         let types = &self.infer.types;
         let mut at = 0;
         for term in types.view(whole.term).args() {
             let end = at + if at == whole.regions.len() { 0 } else { places(types, term) };
-            spots.push(Spot { term, regions: &whole.regions[at..end], free, role });
+            spots.push(Spot { term, regions: &whole.regions[at..end], outside: Outside::Named, role });
             at = end;
         }
     }
 
     /// Whether a type in the term binds some of its lifetimes. Then these are a part of what it is.
     fn binds(spot: Spot<'_>) -> bool {
-        spot.regions.iter().any(|one| matches!(one, Region::Bound(def) if !spot.free.contains(def)))
+        let is_named = |up: u16| up == OUTSIDE && spot.outside == Outside::Named;
+        spot.regions.iter().any(|one| matches!(*one, Region::Bound(_, up) if !is_named(up)))
     }
 
     fn needs_of(&mut self, spot: Spot<'w>) -> Checks<Rc<Needs>> {
@@ -455,7 +462,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             return Ok(Rc::clone(&self.nothing));
         }
         if Self::binds(spot) {
-            let term = exact(types, spot.term, spot.regions, spot.free);
+            let term = exact(types, spot.term, spot.regions, spot.outside);
             return Ok(self.needs_of_exact(term)?.0);
         }
         self.needs_by(spot.term, |types, key| (open_all(types, key), places(types, key)))
@@ -490,7 +497,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             return spot.regions.iter().map(|&region| lifetime(types, region)).collect();
         }
         let mut found = Vec::new();
-        let term = exact(types, spot.term, spot.regions, spot.free);
+        let term = exact(types, spot.term, spot.regions, spot.outside);
         open(types, term, &mut found);
         found
     }
@@ -687,7 +694,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             return Ok(Vec::new());
         }
         self.ready()?;
-        let header = exact(&mut self.infer.types, header.term, &header.regions, &[]);
+        let header = exact(&mut self.infer.types, header.term, &header.regions, Outside::Named);
         let args = self.infer.types.args(header);
         self.infer.opened = 0;
         self.demanded(|infer| {
@@ -723,7 +730,7 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
             return Ok(Vec::new());
         }
         self.ready()?;
-        let ty = exact(&mut self.infer.types, whole.term, &whole.regions, &[]);
+        let ty = exact(&mut self.infer.types, whole.term, &whole.regions, Outside::Named);
         let (args, own) = self.arguments_of(item)?;
         let itself = self.infer.types.make(Kind::Rigid, declared.0, &args);
         self.infer.opened = 0;

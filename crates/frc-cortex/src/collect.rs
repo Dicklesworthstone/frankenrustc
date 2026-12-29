@@ -19,8 +19,8 @@ use crate::facts::{DynShape, Facts, Generics, ParamKind};
 use crate::types::{Def, Kind, Name, Types};
 use crate::variance::Use;
 use crate::written::{
-    Arg, Args, Bound, Bounded, Const, Constraint, ItemId, ItemKind, Lifetime, Many, Member, MemberKind, ParamId, Place,
-    Says, Ty, TyId, Written,
+    Arg, Args, Bound, Bounded, Const, Constraint, ItemId, ItemKind, Lifetime, Many, Member, MemberKind,
+    Param as Declared, ParamId, Place, Says, Ty, TyId, Written,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -28,8 +28,22 @@ pub enum Region {
     Static,
     /// A generic parameter, by its number.
     Param(u32),
-    /// Of the function itself, or of a `for<'a>` in the type: its declaration.
-    Bound(Def),
+    /// One of a `for<'a>`, by its declaration. The number says how many function pointers and `dyn` types are between it and
+    /// the one that declares it, or it is [`OUTSIDE`]. The lifetime of a `dyn` type itself counts as inside of that type.
+    Bound(Def, u16),
+}
+
+/// No type declares the lifetime, but the function or the clause.
+pub const OUTSIDE: u16 = u16::MAX;
+
+impl Region {
+    /// The same lifetime with `more` function pointers and `dyn` types around it, if there were `within` of them before.
+    fn moved(self, within: u16, more: u16) -> Region {
+        match self {
+            Region::Bound(def, up) if up != OUTSIDE && up >= within => Region::Bound(def, up + more),
+            other => other,
+        }
+    }
 }
 
 /// A term with its lifetimes. A reference has one in front of those inside of it, each [`Kind::Erased`] stands for one, and
@@ -379,6 +393,12 @@ pub struct Collector<'w, 's, A> {
     spare: Vec<Scratch>,
     /// Who is waiting for an answer.
     open: Vec<(Asked, Def)>,
+    /// The lifetimes of each `for<'a>` around the current bound.
+    binders: Vec<Many<Declared>>,
+    /// How many function pointers and `dyn` types are around the current type.
+    depth: u16,
+    /// The same with the one that declares a lifetime, or [`OUTSIDE`].
+    depths: Vec<u16>,
     /// The item whose names are in scope.
     item: ItemId,
     /// Stands for the `Self` of a `dyn` type.
@@ -390,21 +410,41 @@ enum Step {
     Region,
 }
 
-/// Visits parameters and the places of lifetimes in order. The flag says whether they are inside of an associated type.
-fn walk(types: &Types<'_>, term: Term, hidden: bool, visit: &mut impl FnMut(Step, bool)) {
+/// The lifetime of a `dyn` type without one among the arguments of something.
+#[derive(Clone, Copy)]
+enum Objects {
+    /// The bounds of each parameter say it.
+    OfParams,
+    /// The same one for all, or nobody can say it.
+    All(Option<Region>),
+}
+
+/// Where a step is.
+#[derive(Clone, Copy, Default)]
+struct Inside {
+    /// Of an associated type.
+    alias: bool,
+    /// Of how many function pointers and `dyn` types.
+    binders: u16,
+}
+
+/// Visits parameters and the places of lifetimes in order.
+fn walk(types: &Types<'_>, term: Term, inside: Inside, visit: &mut impl FnMut(Step, Inside)) {
     let view = types.view(term);
     match Kind::of(&view) {
-        Kind::Param => visit(Step::Param(view.data()), hidden),
-        Kind::Erased => visit(Step::Region, hidden),
+        Kind::Param => visit(Step::Param(view.data()), inside),
+        Kind::Erased => visit(Step::Region, inside),
         kind => {
             if kind == Kind::Ref {
-                visit(Step::Region, hidden);
+                visit(Step::Region, inside);
             }
+            let binders = inside.binders + u16::from(matches!(kind, Kind::FnPtr | Kind::Dyn));
+            let deeper = Inside { alias: inside.alias || kind == Kind::Alias, binders };
             for arg in view.args() {
-                walk(types, arg, hidden || kind == Kind::Alias, visit);
+                walk(types, arg, deeper, visit);
             }
             if kind == Kind::Dyn {
-                visit(Step::Region, hidden);
+                visit(Step::Region, Inside { binders, ..inside });
             }
         }
     }
@@ -424,6 +464,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             now: Scratch::default(),
             spare: Vec::new(),
             open: Vec::new(),
+            binders: Vec::new(),
+            depth: 0,
+            depths: vec![OUTSIDE; written.params.len()],
             item: ItemId(0),
             dummy,
         }
@@ -470,6 +513,8 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         }
         self.open.push((asked, def));
         let outer_item = std::mem::replace(&mut self.item, item);
+        let binders = self.binders.len();
+        let depth = std::mem::take(&mut self.depth);
         let inner = self.spare.pop().unwrap_or_default();
         let outer = std::mem::replace(&mut self.now, inner);
         let result = act(self);
@@ -477,6 +522,8 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         inner.clear();
         self.spare.push(inner);
         self.item = outer_item;
+        self.binders.truncate(binders);
+        self.depth = depth;
         self.open.pop();
         result
     }
@@ -568,7 +615,8 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 ItemKind::Trait { supers, .. } if written.params[param].def == item.def => supers,
                 _ => Many::NONE,
             };
-            let wheres = written.wheres[item.wheres].iter().filter(|one| !one.binds && self.is_about(one.of, param));
+            let wheres =
+                written.wheres[item.wheres].iter().filter(|one| one.binds.is_empty() && self.is_about(one.of, param));
             for bounds in [supers].into_iter().chain(wheres.map(|one| one.bounds)) {
                 for bound in &written.bounds[bounds] {
                     match (bound, found) {
@@ -690,7 +738,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 self.see(to, place)?;
             }
             Ty::Ptr(of, _) | Ty::Slice(of) | Ty::Array(of, _) => self.see(of, place)?,
-            Ty::Tuple(all) | Ty::FnPtr(all, _) => {
+            Ty::Tuple(all) | Ty::FnPtr(all, ..) => {
                 for &one in &written.lists[all] {
                     self.see(one, place)?;
                 }
@@ -732,7 +780,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let written = self.written;
         for &bound in &written.bounds[bounds] {
             match bound {
-                Bound::Trait(_, args) => self.see_args(args, place)?,
+                Bound::Trait(_, args, _) => self.see_args(args, place)?,
                 Bound::Outlives(one) => self.see_lifetime(one, place),
                 Bound::Maybe(_) | Bound::Other(_) => {}
             }
@@ -745,7 +793,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let whole = self.whole(alias)?;
         let mut decided = vec![false; self.params(alias)?.len()];
         let mut regions = whole.regions.iter();
-        walk(&self.types, whole.term, false, &mut |step, hidden| {
+        walk(&self.types, whole.term, Inside::default(), &mut |step, inside| {
             let number = match step {
                 Step::Param(number) => Some(number),
                 Step::Region => match regions.next() {
@@ -753,7 +801,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                     _ => None,
                 },
             };
-            if let Some(number) = number.filter(|_| !hidden) {
+            if let Some(number) = number.filter(|_| !inside.alias) {
                 decided[number as usize] = true;
             }
         });
@@ -810,10 +858,27 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         match lifetime {
             Lifetime::Static => Ok(Region::Static),
             Lifetime::Param(param) => Ok(match self.numbers[param.0 as usize] {
-                LATE => Region::Bound(self.written.params[param.0].def),
+                LATE => {
+                    let depth = self.depths[param.0 as usize];
+                    let up = if depth == OUTSIDE { OUTSIDE } else { self.depth - depth };
+                    Region::Bound(self.written.params[param.0].def, up)
+                }
                 number => Region::Param(number),
             }),
             Lifetime::Default => default.ok_or("a trait object without a lifetime"),
+        }
+    }
+
+    /// Goes into a function pointer or a `dyn` type.
+    fn deeper(&mut self) -> Collects<()> {
+        self.depth += 1;
+        if self.depth < OUTSIDE / 2 { Ok(()) } else { Err("a type that is too deep") }
+    }
+
+    /// The type that was just entered declares these lifetimes.
+    fn declare(&mut self, binds: Many<Declared>) {
+        for place in binds.places() {
+            self.depths[place as usize] = self.depth;
         }
     }
 
@@ -860,8 +925,14 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 self.all(&written.lists[all], object)?;
                 self.types.make(Kind::Tuple, 0, &self.now.args[base..])
             }
-            Ty::FnPtr(all, sort) => {
-                self.all(&written.lists[all], object)?;
+            Ty::FnPtr(all, sort, binds) => {
+                self.deeper()?;
+                self.declare(binds);
+                self.all(&written.lists[all], object.map(|one| one.moved(0, 1)))?;
+                self.depth -= 1;
+                let output = self.now.args.len() - 1;
+                let (start, end) = self.now.ranges[output];
+                self.decided_by(base..output, start..end, &[binds])?;
                 self.types.make(Kind::FnPtr, sort, &self.now.args[base..])
             }
             Ty::Adt(def, args) => {
@@ -889,7 +960,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             }
             Ty::Shorthand { of, item, args } => {
                 let item = self.named(of, item)?;
-                self.own_args(item, args, base)?;
+                self.args_with(item, args, base, Objects::All(None))?;
                 self.types.make(Kind::Alias, item.0, &self.now.args[base..])
             }
             Ty::Dyn(bounds, lifetime) => self.dynamic(bounds, lifetime, object)?,
@@ -922,6 +993,10 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     /// Adds the arguments for the parameters that `of` itself declares. Those of the item around it are there from `base` on,
     /// and so is the `Self` of a trait.
     fn own_args(&mut self, of: Def, args: Args, base: usize) -> Collects<()> {
+        self.args_with(of, args, base, Objects::OfParams)
+    }
+
+    fn args_with(&mut self, of: Def, args: Args, base: usize, objects: Objects) -> Collects<()> {
         let written = self.written;
         let params = self.params(of)?;
         let mut list = written.args[args.list].iter();
@@ -935,7 +1010,10 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 }
                 (ParamKind::Region, _) => return Err("a lifetime is missing"),
                 (ParamKind::Type, Some(&Arg::Type(ty))) => {
-                    let object = self.object(param.object, args)?;
+                    let object = match objects {
+                        Objects::OfParams => self.object(param.object, args)?,
+                        Objects::All(object) => object,
+                    };
                     self.ty(ty, object)?
                 }
                 (ParamKind::Const, Some(&Arg::Const(value))) => self.constant(value)?,
@@ -951,31 +1029,70 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         if list.next().is_some() { Err("too many arguments") } else { Ok(()) }
     }
 
+    /// Checks what `output` says with lifetimes of `for<'a>`: the arguments `inputs` have to say each of them outside of
+    /// associated types.
+    fn decided_by(&self, inputs: Range<usize>, output: Range<u32>, binders: &[Many<Declared>]) -> Collects<()> {
+        let output = &self.now.regions[output.start as usize..output.end as usize];
+        for param in binders.iter().flat_map(|&binder| &self.written.params[binder]) {
+            let is_it = |one: &Region| matches!(one, Region::Bound(def, _) if *def == param.def);
+            if output.iter().any(is_it) && !inputs.clone().any(|input| self.decides(input, is_it)) {
+                return Err("a lifetime of `for<..>` that no input decides");
+            }
+        }
+        Ok(())
+    }
+
+    fn decides(&self, input: usize, is_it: impl Fn(&Region) -> bool) -> bool {
+        let (start, end) = self.now.ranges[input];
+        let mut regions = self.now.regions[start as usize..end as usize].iter();
+        let mut decides = false;
+        walk(&self.types, self.now.args[input], Inside::default(), &mut |step, inside| {
+            if let Step::Region = step {
+                decides |= regions.next().is_some_and(&is_it) && !inside.alias;
+            }
+        });
+        decides
+    }
+
     /// Puts the arguments from `base` on in the place of the parameters, and adds the lifetimes of the result.
     fn put(&mut self, term: Term, source: &[Region], base: usize) -> Term {
         let Scratch { regions, args, ranges } = &mut self.now;
-        let ranges = &ranges[base..];
+        let (args, ranges) = (&args[base..], &ranges[base..]);
+        let types = &self.types;
         if !source.is_empty() || ranges.iter().any(|&(start, end)| start != end) {
             let mut source = source.iter();
-            walk(&self.types, term, false, &mut |step, _| match step {
+            walk(types, term, Inside::default(), &mut |step, Inside { binders, .. }| match step {
                 Step::Param(number) => {
                     let (start, end) = ranges[number as usize];
+                    let new = regions.len();
                     regions.extend_from_within(start as usize..end as usize);
+                    if binders > 0 && start != end {
+                        let mut new = regions[new..].iter_mut();
+                        walk(types, args[number as usize], Inside::default(), &mut |step, within| {
+                            if let Step::Region = step {
+                                let region = new.next().expect("a lifetime for each place");
+                                *region = region.moved(within.binders, binders);
+                            }
+                        });
+                    }
                 }
                 Step::Region => {
-                    let region = *source.next().expect("a lifetime for each place");
-                    regions.push(exchange(region, regions, ranges));
+                    let region = match *source.next().expect("a lifetime for each place") {
+                        own @ Region::Param(_) => exchange(own, regions, ranges).moved(0, binders),
+                        other => other,
+                    };
+                    regions.push(region);
                 }
             });
         }
-        self.types.instantiate(term, &args[base..])
+        self.types.instantiate(term, args)
     }
 
     /// Adds the arguments of a term, whose lifetimes are there from `at` on.
     fn spread(&mut self, term: Term, mut at: u32) {
         for arg in self.types.args(term) {
             let mut end = at;
-            walk(&self.types, arg, false, &mut |step, _| end += u32::from(matches!(step, Step::Region)));
+            walk(&self.types, arg, Inside::default(), &mut |step, _| end += u32::from(matches!(step, Step::Region)));
             self.now.args.push(arg);
             self.now.ranges.push((at, end));
             at = end;
@@ -1008,7 +1125,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             if item.params.places().next().is_some_and(|itself| self.is_about(one.of, itself)) {
                 let itself = self.itself();
                 let front = direct.len();
+                self.binders.push(one.binds);
                 self.bounds(itself, one.bounds, &mut direct, front)?;
+                self.binders.pop();
             }
         }
         let mut list: Vec<Fact> = Vec::new();
@@ -1104,9 +1223,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         self.written.bounds[bounds].iter().fold(0, |found, bound| {
             found
                 | match *bound {
-                    Bound::Trait(def, _) if def == sized => size::SIZED,
+                    Bound::Trait(def, ..) if def == sized => size::SIZED,
                     Bound::Maybe(def) if def == sized => size::MAYBE,
-                    Bound::Trait(def, _) | Bound::Maybe(def) if def == meta_sized || def == pointee_sized => {
+                    Bound::Trait(def, ..) | Bound::Maybe(def) if def == meta_sized || def == pointee_sized => {
                         size::OTHER
                     }
                     _ => 0,
@@ -1129,13 +1248,13 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     fn bounds(&mut self, of: Part, bounds: Many<Bound>, out: &mut Vec<Fact>, front: usize) -> Collects<()> {
         let written = self.written;
         for &bound in &written.bounds[bounds] {
-            let (def, args) = match bound {
+            let (def, args, binds) = match bound {
                 Bound::Maybe(_) => continue,
                 Bound::Outlives(one) => {
                     out.push(Fact::Outlives(of, self.region(one, None)?));
                     continue;
                 }
-                Bound::Trait(def, args) => (def, args),
+                Bound::Trait(def, args, binds) => (def, args, binds),
                 Bound::Other(why) => return Err(why),
             };
             if def == self.outline.sizes.pointee_sized {
@@ -1153,9 +1272,11 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             } else {
                 out.push(fact);
             }
+            self.binders.push(binds);
             for constraint in &written.constraints[args.constraints] {
                 self.constraint(constraint, def, args, base, out, front)?;
             }
+            self.binders.pop();
             self.now.truncate(base);
         }
         Ok(())
@@ -1174,13 +1295,15 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let top = self.now.args.len();
         let start = self.now.at();
         let item = self.climb(of, base, constraint.item)?;
-        self.own_args(item, constraint.args, top)?;
+        let object = self.default_in(constraint, trait_args);
+        self.args_with(item, constraint.args, top, Objects::All(object))?;
         let alias = self.types.make(Kind::Alias, item.0, &self.now.args[top..]);
         let alias = self.now.part(alias, start);
         match constraint.says {
             Says::Is(ty) => {
                 let start = self.now.at();
-                let ty = self.ty(ty, self.default_in(constraint, trait_args))?;
+                let ty = self.ty(ty, object)?;
+                self.decided_by(top..self.now.args.len(), start..self.now.at(), &self.binders)?;
                 out.push(Fact::Projection(alias, self.now.part(ty, start)));
             }
             Says::Has(bounds) => self.bounds(alias, bounds, out, front)?,
@@ -1307,10 +1430,11 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 }
                 supers = bounds;
             }
-            let wheres = written.wheres[item.wheres].iter().filter(|one| !one.binds && self.is_about(one.of, param.0));
+            let wheres =
+                written.wheres[item.wheres].iter().filter(|one| one.binds.is_empty() && self.is_about(one.of, param.0));
             let all: Vec<_> = [supers].into_iter().chain(wheres.map(|one| one.bounds)).collect();
             for &bound in all.into_iter().flat_map(|bounds| &written.bounds[bounds]) {
-                let Bound::Trait(def, args) = bound else { continue };
+                let Bound::Trait(def, args, _) = bound else { continue };
                 if !self.defines(def, name)? {
                     continue;
                 }
@@ -1331,7 +1455,10 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 known = Some(item);
             }
         }
-        known.ok_or("no bound has this associated type")
+        let item = known.ok_or("no bound has this associated type")?;
+        // Nobody says for which lifetime.
+        let is_open = self.now.regions[start as usize..].iter().any(|one| matches!(one, Region::Bound(_, OUTSIDE)));
+        if is_open { Err("an associated type of a bound with `for<..>`") } else { Ok(item) }
     }
 
     fn dynamic(&mut self, bounds: Many<Bound>, lifetime: Lifetime, object: Option<Region>) -> Collects<Term> {
@@ -1339,10 +1466,10 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let mut principal = None;
         let mut autos = Vec::new();
         for &bound in &written.bounds[bounds] {
-            let Bound::Trait(def, args) = bound else { return Err("another part of a trait object") };
+            let Bound::Trait(def, args, binds) = bound else { return Err("another part of a trait object") };
             if self.supers(def)?.is_auto {
                 autos.push(def);
-            } else if principal.replace((def, args)).is_some() {
+            } else if principal.replace((def, args, binds)).is_some() {
                 return Err("a trait object with two traits");
             }
         }
@@ -1351,20 +1478,30 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let mut shape = DynShape { principal: None, args: 0, types: Vec::new(), autos };
         let base = self.now.args.len();
         let mut region = None;
-        if let Some((def, args)) = principal {
-            region = self.with_principal(def, args, base, &mut shape)?;
+        self.deeper()?;
+        if let Some((def, args, binds)) = principal {
+            self.declare(binds);
+            region = self.with_principal(def, args, binds, base, &mut shape)?;
         }
         let region = match (lifetime, region) {
             (Lifetime::Default, Some(region)) => region,
-            _ => self.region(lifetime, object)?,
+            _ => self.region(lifetime, object.map(|one| one.moved(0, 1)))?,
         };
+        self.depth -= 1;
         self.now.regions.push(region);
         let number = self.outline.abroad.dynamic(shape);
         Ok(self.types.make(Kind::Dyn, number, &self.now.args[base..]))
     }
 
     /// Adds the arguments of the trait without `Self`, and its associated types. Returns the lifetime that the trait demands.
-    fn with_principal(&mut self, def: Def, args: Args, base: usize, shape: &mut DynShape) -> Collects<Option<Region>> {
+    fn with_principal(
+        &mut self,
+        def: Def,
+        args: Args,
+        binds: Many<Declared>,
+        base: usize,
+        shape: &mut DynShape,
+    ) -> Collects<Option<Region>> {
         let written = self.written;
         let start = self.now.at();
         self.now.push(self.dummy, start);
@@ -1385,17 +1522,30 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 return Err("a generic associated type of a trait object");
             }
             let ty = self.ty(ty, self.default_in(constraint, args))?;
+            self.decided_by(base..top, from..self.now.at(), &[binds])?;
             given.push((item, ty, (from, self.now.at())));
         }
         for &fact in &facts.clauses.list {
             let Fact::Projection(alias, to) = fact else { continue };
             let item = self.types.def(alias.term);
             let mut mentions_self = false;
-            walk(&self.types, to.term, false, &mut |step, _| mentions_self |= matches!(step, Step::Param(0)));
+            let mut regions = facts.clauses.regions(to).to_vec();
+            let mut places = regions.iter_mut();
+            walk(&self.types, to.term, Inside::default(), &mut |step, inside| match step {
+                Step::Param(number) => mentions_self |= number == 0,
+                Step::Region => {
+                    // What `for<'a>` in front of the supertrait declares, the `dyn` type declares now.
+                    if let Some(Region::Bound(_, up)) = places.next()
+                        && *up == OUTSIDE
+                    {
+                        *up = inside.binders;
+                    }
+                }
+            });
             let itself = self.itself().term;
             if self.types.arg(alias.term, 0) == itself && !mentions_self && given.iter().all(|one| one.0 != item) {
                 let from = self.now.at();
-                let to = self.put(to.term, facts.clauses.regions(to), base);
+                let to = self.put(to.term, &regions, base);
                 given.push((item, to, (from, self.now.at())));
             }
         }
@@ -1474,7 +1624,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                         out.push(Fact::WellFormed(of));
                     }
                     let front = out.len();
+                    self.binders.push(one.binds);
                     self.bounds(of, one.bounds, &mut out, front)?;
+                    self.binders.pop();
                 }
                 Bounded::Lifetime(of) => {
                     let of = self.region(of, None)?;

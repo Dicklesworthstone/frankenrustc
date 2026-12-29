@@ -8,7 +8,7 @@ use std::rc::Rc;
 use frc_base::{Flags, Term};
 
 use super::{Case, Lifetimes, Role};
-use crate::collect::{Abroad, Fact, Outline, Region, Whole, is_identity};
+use crate::collect::{Abroad, Fact, OUTSIDE, Outline, Region, Whole, is_identity};
 use crate::exact::{BOUND, open, places};
 use crate::facts::{Clause, Known, Limit, Loader};
 use crate::home::each;
@@ -133,7 +133,6 @@ impl<A: Abroad + Loader> Lifetimes<'_, '_, A> {
             outer: self.infer.world.generics(item.def).outer as u32,
             ours: &ours.pointer.regions,
             theirs: &theirs.pointer.regions,
-            late: [&ours.late, &theirs.late],
             names: Vec::new(),
         };
         Ok(reading.is_same(ours.pointer.term, theirs.pointer.term))
@@ -303,8 +302,7 @@ struct Reading<'a, 't, A> {
     /// The lifetimes that were not read yet.
     ours: &'a [Region],
     theirs: &'a [Region],
-    /// Those that the two functions declare for their callers, and which of them stand for each other.
-    late: [&'a [Def]; 2],
+    /// Which of those that the two functions declare for their callers stand for each other.
     names: Vec<(Def, Def)>,
 }
 
@@ -353,11 +351,8 @@ impl<A: Abroad> Reading<'_, '_, A> {
                 Some(&(_, given)) => given == [one],
                 None => one == Region::Param(self.own(number)),
             },
-            (Region::Bound(one), Region::Bound(other)) => {
-                // Which type binds a lifetime is not written next to it, so those are left to the solver.
-                if !self.late[0].contains(&one) || !self.late[1].contains(&other) {
-                    return false;
-                }
+            // Those that a type declares are left to the solver.
+            (Region::Bound(one, OUTSIDE), Region::Bound(other, OUTSIDE)) => {
                 let known = self.names.iter().find(|name| name.0 == one || name.1 == other).copied();
                 if known.is_none() {
                     self.names.push((one, other));

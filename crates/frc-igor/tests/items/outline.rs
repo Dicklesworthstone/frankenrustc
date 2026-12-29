@@ -173,3 +173,28 @@ pub struct Halves<T: Half> {
     pub inner: <[Option<[u8; 6]>; 4] as Half>::Half,
     pub open: <[Option<T>; 4] as Half>::Half,
 }
+
+/// Lifetimes that a type declares, with other types between them and their use.
+pub trait Looks<'a> {
+    fn look(&self) -> &'a u8;
+}
+pub type Listens<T> = fn(T) -> usize;
+pub struct Between {
+    pub alias: for<'a> fn(Listens<&'a u8>),
+    pub outer: for<'a> fn(Listens<for<'b> fn(&'a u8, &'b u8)>, &'a u8),
+    pub outside: for<'a> fn(fn(&'a u8)),
+    pub inside: fn(for<'a> fn(&'a u8)),
+    pub object: for<'a> fn(&'a mut (dyn Looks<'a> + 'a), &'a dyn Looks<'a>) -> &'a u8,
+    pub usual: Box<dyn for<'a> Fn(&'a dyn Looks<'a>, Box<dyn Looks<'a> + 'a>) -> Listens<&'a u8>>,
+    pub left_out: fn(&u8, &dyn Fn(&u8) -> &u8) -> usize,
+}
+pub fn calls<'a, F>(_: F, _: Listens<&'a u8>, _: &dyn Looks<'a>)
+where
+    F: for<'b> Fn(Listens<&'b u8>, &'b dyn Looks<'a>) -> Listens<fn(&'b u8)>,
+{
+}
+pub trait Shows<'a> {
+    type Shown;
+}
+pub trait ShowsAll: for<'a> Shows<'a, Shown = fn(&'a u8)> {}
+pub struct ShownBy<'a>(pub &'a dyn ShowsAll);

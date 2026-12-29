@@ -371,7 +371,7 @@ impl Tables {
     }
 }
 
-fn binder_depth(depth: ty::BoundVarIndexKind) -> u32 {
+pub fn binder_depth(depth: ty::BoundVarIndexKind) -> u32 {
     match depth {
         ty::BoundVarIndexKind::Bound(depth) => depth.as_u32(),
         ty::BoundVarIndexKind::Canonical => u32::MAX,

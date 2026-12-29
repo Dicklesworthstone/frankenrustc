@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use frc_base::{Flags, Interner, Term};
 
-use crate::collect::{Abroad, Clauses, Fact, Outline, Part, Region, Whole};
+use crate::collect::{Abroad, Clauses, Fact, OUTSIDE, Outline, Part, Region, Whole};
 use crate::facts::{
     Adt, Bounds, Clause, DynShape, Facts, Fast, Field, Generics, Impl, Impls, Limit, Loader, Lookup, Member, ParamKind,
     Signature, Trait, TypeHead, Variant, World,
@@ -46,14 +46,20 @@ pub(crate) fn places(types: &Types<'_>, term: Term) -> usize {
 struct Reader<'a> {
     /// Those next to the term, or nothing to leave all of them open.
     regions: Option<&'a [Region]>,
-    /// Lifetimes that no type in the term binds.
-    free: &'a [Def],
+    outside: Outside,
     at: usize,
     /// For the function pointers and `dyn` types around the current place: which lifetimes are inside.
     around: Vec<Range<usize>>,
     has_bound: bool,
-    /// Whether the clause around the term is taken as well, so that its lifetimes keep their names.
-    is_clause: bool,
+}
+
+/// What becomes of a lifetime that no type in the term declares, but the function or clause around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outside {
+    /// It keeps its name.
+    Named,
+    /// It is one of a type around the term that nobody looks at.
+    Bound,
 }
 
 impl Reader<'_> {
@@ -90,56 +96,39 @@ impl Reader<'_> {
         self.at += 1;
         match self.regions.map(|all| all[at]) {
             None => types.leaf(Kind::Open, at as u32),
-            Some(Region::Static) => types.common.forever,
-            Some(Region::Param(number)) => types.leaf(Kind::Life, number),
-            Some(Region::Bound(def)) => types.leaf(Kind::Late, self.late(def)),
+            Some(Region::Bound(def, up)) if self.is_bound(up) => types.leaf(Kind::Late, self.late(def, up)),
+            Some(region) => lifetime(types, region),
         }
     }
 
-    /// The outline of an item does not say which type binds a lifetime. It is the innermost one that has all places of the
-    /// lifetime. If there is none, the clause or function around it does.
-    fn late(&self, def: Def) -> u32 {
+    fn late(&self, def: Def, up: u16) -> u32 {
         let regions = self.regions.unwrap_or_default();
-        let is_it = |one: &Region| *one == Region::Bound(def);
-        let (first, last) = (regions.iter().position(is_it), regions.iter().rposition(is_it));
-        let (Some(first), Some(last)) = (first, last) else { return def.0 };
-        if self.free.contains(&def) {
-            return def.0;
-        }
-        let binder = self.around.iter().rev().position(|inside| inside.start <= first && last < inside.end);
-        if binder.is_none() && self.is_clause {
-            return def.0;
-        }
-        let distance = binder.unwrap_or(self.around.len());
-        let start = binder.map_or(0, |at| self.around[self.around.len() - 1 - at].start);
-        let mut before: Vec<_> = regions[start..first].iter().filter(|one| self.is_bound(one)).collect();
+        // Something around the term declares it if there are not that many types in it.
+        let binder = self.around.len().checked_sub(1 + usize::from(up));
+        let start = binder.map_or(0, |binder| self.around[binder].start);
+        let distance = if up == OUTSIDE { self.around.len() } else { up.into() };
+        let bound = regions[start..].iter().filter_map(|one| match *one {
+            Region::Bound(def, up) if self.is_bound(up) => Some(def),
+            _ => None,
+        });
+        let mut before: Vec<_> = bound.take_while(|&one| one != def).collect();
         before.sort_unstable();
         before.dedup();
         BOUND | (distance as u32) << 16 | before.len() as u32
     }
 
-    fn is_bound(&self, region: &Region) -> bool {
-        matches!(region, Region::Bound(def) if !self.free.contains(def))
+    fn is_bound(&self, up: u16) -> bool {
+        up != OUTSIDE || self.outside == Outside::Bound
     }
 }
 
-/// The term with the lifetimes that belong to it. `free` are those that a function declares. Others are bound by a type in
-/// the term, or by whatever the term is a part of.
-pub(crate) fn exact(types: &mut Types<'_>, term: Term, regions: &[Region], free: &[Def]) -> Term {
-    read(types, term, regions, free, false)
-}
-
-/// The same for the whole of a clause, or for one of its two parts. Then `free` are those in the other part.
-fn exact_clause(types: &mut Types<'_>, term: Term, regions: &[Region], free: &[Def]) -> Term {
-    read(types, term, regions, free, true)
-}
-
-fn read(types: &mut Types<'_>, term: Term, regions: &[Region], free: &[Def], is_clause: bool) -> Term {
+/// The term with the lifetimes that belong to it.
+pub(crate) fn exact(types: &mut Types<'_>, term: Term, regions: &[Region], outside: Outside) -> Term {
     if regions.is_empty() {
         return term;
     }
-    let mut reader = Reader { regions: Some(regions), free, at: 0, around: Vec::new(), has_bound: false, is_clause };
-    reader.has_bound = regions.iter().any(|one| reader.is_bound(one));
+    let mut reader = Reader { regions: Some(regions), outside, at: 0, around: Vec::new(), has_bound: false };
+    reader.has_bound = regions.iter().any(|one| matches!(*one, Region::Bound(_, up) if reader.is_bound(up)));
     reader.term(types, term)
 }
 
@@ -148,14 +137,14 @@ pub(crate) fn lifetime(types: &mut Types<'_>, region: Region) -> Term {
     match region {
         Region::Static => types.common.forever,
         Region::Param(number) => types.leaf(Kind::Life, number),
-        Region::Bound(def) => types.leaf(Kind::Late, def.0),
+        Region::Bound(def, _) => types.leaf(Kind::Late, def.0),
     }
 }
 
 /// The term with a lifetime to be found out in each place of one, numbered in the order of [`Whole::regions`].
 pub(crate) fn open_all(types: &mut Types<'_>, term: Term) -> Term {
     let around = Vec::new();
-    Reader { regions: None, free: &[], at: 0, around, has_bound: false, is_clause: false }.term(types, term)
+    Reader { regions: None, outside: Outside::Named, at: 0, around, has_bound: false }.term(types, term)
 }
 
 /// Takes all lifetimes out of a term, except for those that a type in it binds, and leaves a numbered place for each.
@@ -653,7 +642,7 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
                 }
             };
             let types = &mut self.types.borrow_mut();
-            fields.list.iter().map(|&part| exact(types, part.term, fields.regions(part), &[])).collect()
+            fields.list.iter().map(|&part| exact(types, part.term, fields.regions(part), Outside::Named)).collect()
         })
     }
 
@@ -671,7 +660,7 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
     }
 
     fn whole(&self, whole: &Whole) -> Term {
-        exact(&mut self.types.borrow_mut(), whole.term, &whole.regions, &[])
+        exact(&mut self.types.borrow_mut(), whole.term, &whole.regions, Outside::Named)
     }
 
     fn say(&self, clauses: &Clauses, said: &mut Said) {
@@ -726,23 +715,14 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
 
 /// Adds a fact in the form for the solver.
 fn add(types: &mut Types<'_>, clauses: &Clauses, fact: &Fact, said: &mut Said) {
-    let regions = |part: Part| clauses.regions(part);
+    let mut exact = |part: Part| exact(types, part.term, clauses.regions(part), Outside::Named);
     match *fact {
-        Fact::Trait(of) => said.clauses.push(Clause::Trait(exact_clause(types, of.term, regions(of), &[]))),
-        Fact::Projection(of, to) => {
-            // Whatever is in both parts is bound by the clause.
-            let bound = |part: Part| {
-                let all = regions(part).iter();
-                all.filter_map(|&one| if let Region::Bound(def) = one { Some(def) } else { None }).collect::<Vec<_>>()
-            };
-            let (left, right) = (bound(of), bound(to));
-            let of = exact_clause(types, of.term, regions(of), &right);
-            said.clauses.push(Clause::Projection(of, exact_clause(types, to.term, regions(to), &left)));
-        }
+        Fact::Trait(of) => said.clauses.push(Clause::Trait(exact(of))),
+        Fact::Projection(of, to) => said.clauses.push(Clause::Projection(exact(of), exact(to))),
         Fact::Outlives(of, than) => {
-            let of = exact_clause(types, of.term, regions(of), &[]);
+            let of = exact(of);
             // `for<'a> T: 'a` says that nothing in `T` ever ends.
-            let is_any = matches!(than, Region::Bound(_)) && !types.has(of, LOOSE);
+            let is_any = matches!(than, Region::Bound(..)) && !types.has(of, LOOSE);
             let than = if is_any { types.common.forever } else { lifetime(types, than) };
             said.limits.push(Limit::Type(of, than));
         }
@@ -790,7 +770,7 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
             }
         };
         let types = &mut self.types.borrow_mut();
-        let pointer = exact(types, known.pointer.term, &known.pointer.regions, &known.late);
+        let pointer = exact(types, known.pointer.term, &known.pointer.regions, Outside::Named);
         let mut inputs = types.args(pointer);
         let output = inputs.pop().expect("a signature has an output");
         Signature { inputs, output, pointer, is_variadic: types.data(pointer) & 2 != 0 }

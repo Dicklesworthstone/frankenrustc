@@ -143,7 +143,8 @@ pub enum Ty {
     Array(TyId, Const),
     Tuple(Many<TyId>),
     /// The inputs, then the output. The number is the data of [`crate::types::Kind::FnPtr`].
-    FnPtr(Many<TyId>, u32),
+    /// The last ones are the lifetimes of its `for<'a>`, with those that are left out.
+    FnPtr(Many<TyId>, u32, Many<Param>),
     Dyn(Many<Bound>, Lifetime),
     /// Nobody handles it yet, for this reason.
     Other(&'static str),
@@ -191,7 +192,8 @@ pub enum Says {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Bound {
-    Trait(Def, Args),
+    /// The last ones are the lifetimes of its own `for<'a>`, with those that `Fn(&u8)` leaves out.
+    Trait(Def, Args, Many<Param>),
     /// `?Sized`.
     Maybe(Def),
     Outlives(Lifetime),
@@ -213,8 +215,8 @@ pub struct Param {
 pub struct Where {
     pub of: Bounded,
     pub bounds: Many<Bound>,
-    /// It says `for<'a>` in front of the type.
-    pub binds: bool,
+    /// The lifetimes of `for<'a>` in front of the type.
+    pub binds: Many<Param>,
 }
 
 #[derive(Clone, Copy, Debug)]
