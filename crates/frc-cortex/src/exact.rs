@@ -630,6 +630,14 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
         said.limits
     }
 
+    /// Whether somebody implements just this, and nothing in it is a parameter or has a lifetime. Then it holds everywhere.
+    pub(crate) fn is_said(&self, types: &Types<'_>, goal: Term) -> bool {
+        fn has_lifetime(types: &Types<'_>, term: Term) -> bool {
+            types.kind(term).is_lifetime() || types.view(term).args().any(|arg| has_lifetime(types, arg))
+        }
+        !types.has(goal, Flags::PARAM.with(LOOSE)) && !has_lifetime(types, goal) && self.plain.is_said(types, goal)
+    }
+
     /// The types of all fields.
     pub(crate) fn fields(&self, adt: Def) -> &[Term] {
         self.fields.get(adt.0, || {

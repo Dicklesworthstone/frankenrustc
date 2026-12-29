@@ -145,3 +145,44 @@ impl<'a> Copy for AroundStatic<'a> {}
 #[derive(Clone)]
 pub struct NextToStatic<'a>(pub OnlyStatic<'static>, pub &'a u8);
 impl<'a> Copy for NextToStatic<'a> {}
+
+// Types without any lifetime of their own can still need something for each one.
+pub trait Reads {}
+impl Reads for &'static str {}
+impl<'a> Reads for &'a [u8] {}
+pub trait ReadsAll
+where
+    for<'x> &'x Self: Reads,
+{
+}
+impl ReadsAll for [u8] {}
+// E0277: only `&'static str` reads.
+impl ReadsAll for str {}
+
+pub struct Reader<T: ?Sized>(pub Box<T>)
+where
+    for<'x> &'x T: Reads;
+pub fn reads_bytes(_: Reader<[u8]>) {}
+// E0277: the same for a type.
+pub fn reads_text(_: Reader<str>) {}
+
+// Nothing that one sees at the type tells that there is a `for<'x>` behind it.
+pub trait Through {}
+impl<T: ?Sized> Through for T where for<'x> &'x T: Reads {}
+pub struct Behind<T: Through + ?Sized>(pub Box<T>);
+pub fn behind_bytes(_: Behind<[u8]>) {}
+// E0277.
+pub fn behind_text(_: Behind<str>) {}
+// E0277.
+pub static BEHIND: Option<Behind<str>> = None;
+
+pub trait Owns {
+    type Owned: Through + ?Sized;
+}
+impl Owns for u8 {
+    type Owned = [u8];
+}
+impl Owns for u16 {
+    // E0277.
+    type Owned = str;
+}

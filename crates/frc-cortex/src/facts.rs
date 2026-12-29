@@ -587,6 +587,11 @@ impl<L: Loader> World<L> {
         self.known(one) == Some(item)
     }
 
+    /// Whether a trait says only what is known about the size of a type. No lifetime ever changes that.
+    pub(crate) fn is_about_size(&self, of: Def) -> bool {
+        [Known::Sized, Known::MetaSized, Known::PointeeSized].into_iter().any(|one| self.is(of, one))
+    }
+
     pub fn generics(&self, item: Def) -> &Generics {
         self.generics.get(item.0, || self.loader.generics(item))
     }
@@ -616,6 +621,15 @@ impl<L: Loader> World<L> {
     pub(crate) fn implies(&self, types: &Types<'_>, of: Def, clause: Clause) -> bool {
         let is_itself = |one: Term| types.def(one) == of && is_identity(types, one, types.view(one).len());
         matches!(clause, Clause::Trait(one) if is_itself(one)) || self.a_trait(of).supers.contains(&clause)
+    }
+
+    /// Whether somebody implements exactly what this goal says, without parameters and clauses.
+    pub(crate) fn is_said(&self, types: &Types<'_>, goal: Term) -> bool {
+        let alike = types.head(types.arg(goal, 0)).and_then(|head| self.impls(types.def(goal)).by_head.get(&head));
+        alike.into_iter().flat_map(|alike| &alike.all).any(|&one| {
+            let facts = self.implementation(one);
+            facts.trait_ref == Some(goal) && !facts.is_negative && self.clauses(one).is_empty()
+        })
     }
 
     pub fn implementation(&self, of: Def) -> &Impl {

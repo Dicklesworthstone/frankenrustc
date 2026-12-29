@@ -48,6 +48,8 @@ struct Reader<'a, 'tcx, 's> {
     ids: HashMap<LocalDefId, ItemId>,
     defs: Vec<LocalDefId>,
     wrong: Cell<Option<Wrong>>,
+    /// Whether the bounds of an `impl Trait` in the inputs of a function are being read.
+    is_impl_trait: bool,
 }
 
 pub fn read(items: &Items<'_, '_>) -> Read {
@@ -64,6 +66,7 @@ pub fn read(items: &Items<'_, '_>) -> Read {
         ids: HashMap::new(),
         defs: Vec::new(),
         wrong: Cell::new(wrong),
+        is_impl_trait: false,
     };
     let tcx = items.tcx;
     let all = tcx.hir_crate_items(());
@@ -342,7 +345,10 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             hir::WherePredicateKind::BoundPredicate(one) => {
                 let binds = self.binder(one.bound_generic_params);
                 let of = Bounded::Type(self.ty(one.bounded_ty));
-                Where { of, bounds: self.bounds(one.bounds), binds }
+                self.is_impl_trait = one.origin == hir::PredicateOrigin::ImplTrait;
+                let bounds = self.bounds(one.bounds);
+                self.is_impl_trait = false;
+                Where { of, bounds, binds }
             }
             hir::WherePredicateKind::RegionPredicate(one) => {
                 let of = Bounded::Lifetime(self.lifetime(one.lifetime).unwrap_or(Lifetime::Default));
@@ -479,10 +485,24 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
     fn lifetime(&self, lifetime: &hir::Lifetime) -> Reads<Lifetime> {
         match lifetime.kind {
             hir::LifetimeKind::Static => Ok(Lifetime::Static),
+            hir::LifetimeKind::Param(def) if self.is_impl_trait && self.is_unstable(lifetime, def) => {
+                Err("a lifetime without a name in `impl Trait`")
+            }
             hir::LifetimeKind::Param(def) => self.param(def.to_def_id()).map(Lifetime::Param),
             hir::LifetimeKind::ImplicitObjectLifetimeDefault => Ok(Lifetime::Default),
             hir::LifetimeKind::Infer | hir::LifetimeKind::Error(_) => Err("a lifetime that is left out"),
         }
+    }
+
+    /// Whether a lifetime in `impl Trait` is one that the function has because somebody left out a name. For the rule,
+    /// see `rustc_hir_analysis/src/collect/resolve_bound_vars.rs`.
+    fn is_unstable(&self, lifetime: &hir::Lifetime, param: LocalDefId) -> bool {
+        let tcx = self.tcx;
+        let is_elided =
+            |all: &hir::Generics<'_>| all.params.iter().any(|one| one.def_id == param && one.is_elided_lifetime());
+        tcx.hir_get_generics(tcx.local_parent(param)).is_some_and(is_elided)
+            && !tcx.asyncness(lifetime.hir_id.owner.def_id).is_async()
+            && !tcx.features().anonymous_lifetime_in_impl_trait()
     }
 
     fn last_args(&mut self, path: &'tcx hir::Path<'tcx>, of: DefId) -> Reads<Args> {

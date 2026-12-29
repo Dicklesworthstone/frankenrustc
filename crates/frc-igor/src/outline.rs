@@ -703,6 +703,8 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
         _ => None,
     };
     let traits: FxHashSet<_> = refused().filter_map(of_trait).collect();
+    // Otherwise a program with an error in it would get through.
+    let is_caught = (0..ids.len()).any(|place| is_refused(place) && rejected.contains(&defs[place]));
     for (place, (&item, result)) in defs.iter().zip(&results).enumerate() {
         let is_right = !rejected.contains(&item);
         // What is inside an `impl` of a trait is rejected with it, and so is what is inside the trait.
@@ -721,7 +723,8 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
             (Ok(()), None) if find_attr!(tcx, item, TargetFeature { .. }) => {
                 Err("left out: names of features of the target".to_owned())
             }
-            (Ok(()), None) => Err("accepted, and not by rustc".to_owned()),
+            (Ok(()), None) if is_caught => Err("accepted, and not by rustc".to_owned()),
+            (Ok(()), None) => Err("accepted, and not by rustc, as everything in the crate".to_owned()),
             // rustc decides about it, and so it is rejected for the right reason.
             (Err(_), None) if !is_right => Ok(()),
             (Err((stop, refused)), None) => {

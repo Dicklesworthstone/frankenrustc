@@ -103,8 +103,8 @@ fn what_does_not_live_long_enough_is_not_accepted() {
     for code in ["E0195", "E0204", "E0207", "E0310", "E0392", "E0477", "E0478", "E0803", "missing required bound"] {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
-    // One for each comment that says so.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 16 + 1, "{}", run.messages);
+    // One for each comment that says so, and one more for the value of `BEHIND`.
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 22 + 1, "{}", run.messages);
     assert!(run.checks.others.is_empty(), "{:#?}", run.checks.others);
     assert_eq!(run.checks.equal, run.checks.items);
 }
