@@ -918,6 +918,9 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
             Kind::Dyn if !is_given => {
                 let shape = world.shape(self.types.data(me));
                 if let Some(at) = shape.types.iter().position(|&given| given == of) {
+                    if shape.types.get(at + 1) == Some(&of) {
+                        return Err(Stop::Unsupported("a trait object with the types of a supertrait twice"));
+                    }
                     let inside = self.unbind(me);
                     if shape.principal == Some(parent) {
                         let principal = self.principal_args(inside, shape.args);

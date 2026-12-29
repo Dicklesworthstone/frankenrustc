@@ -198,3 +198,26 @@ pub trait Shows<'a> {
 }
 pub trait ShowsAll: for<'a> Shows<'a, Shown = fn(&'a u8)> {}
 pub struct ShownBy<'a>(pub &'a dyn ShowsAll);
+
+/// The first clause is one of the trait, the second one is a bound of the associated type.
+pub trait Holds<'a>
+where
+    for<'x> <Self as Holds<'x>>::Held: Clone,
+    <Self as Holds<'a>>::Held: Send,
+{
+    type Held;
+}
+
+/// What a trait implies does not have to be said again, and what it only asks for does.
+pub trait Copies: Iterator
+where
+    Self::Item: Copy,
+{
+}
+pub fn copies<T: Copies>(_: T)
+where
+    T::Item: Copy,
+{
+}
+pub trait Implies: Iterator<Item: Copy> {}
+pub fn implies<T: Implies>(_: T) {}

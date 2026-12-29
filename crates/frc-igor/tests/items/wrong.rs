@@ -271,3 +271,24 @@ pub struct HearsEach<T: for<'x> Hears<fn(&'x u8)>>(pub HearsAll<T>);
 // E0277: a function for one kind of functions, or one for each lifetime.
 pub struct NestedAll<T: Hears<fn(for<'x> fn(&'x u8))>>(pub T);
 pub struct NestedEach<T: Hears<for<'x> fn(fn(&'x u8))>>(pub NestedAll<T>);
+
+// E0277: the trait says it for each `'x`, so whoever uses the trait has to prove it.
+pub trait Stores<'a>
+where
+    for<'x> <Self as Stores<'x>>::Stored: Clone,
+{
+    type Stored;
+}
+pub fn stores<'a, T: Stores<'a>>(_: T) {}
+
+// E0191: one of two is there.
+pub trait Twice: Lends<u8, Lent = u8> + Lends<u16> {}
+pub fn twice(_: &dyn Twice) {}
+
+// E0277: a trait implies its supertraits, and nothing else about their associated types.
+pub trait Copies: Iterator
+where
+    Self::Item: Copy,
+{
+}
+pub fn copies<T: Copies>(_: T) {}

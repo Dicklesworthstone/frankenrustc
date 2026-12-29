@@ -1045,14 +1045,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 let args = self.infer.types.args(of.term);
                 self.constants(def, &args)?;
                 for &clause in world.clauses(def) {
-                    let types = &self.infer.types;
-                    let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
-                    let mut about = types.arg(about, 0);
-                    while types.kind(about) == Kind::Alias {
-                        about = types.arg(about, 0);
-                    }
-                    // What the trait says about `Self` holds with the clause.
-                    if !is_self(types, about) {
+                    if !world.implies(&self.infer.types, def, clause) {
                         self.fits(&[clause], &args)?;
                     }
                 }

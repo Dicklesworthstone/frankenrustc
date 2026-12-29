@@ -611,6 +611,13 @@ impl<L: Loader> World<L> {
         self.traits.get(of.0, || self.loader.a_trait(of))
     }
 
+    /// Whether one of a trait's clauses holds wherever a clause says that a type has the trait: it is that clause itself, or
+    /// about a supertrait. All others have to be proven there, also those about associated types of a supertrait.
+    pub(crate) fn implies(&self, types: &Types<'_>, of: Def, clause: Clause) -> bool {
+        let is_itself = |one: Term| types.def(one) == of && is_identity(types, one, types.view(one).len());
+        matches!(clause, Clause::Trait(one) if is_itself(one)) || self.a_trait(of).supers.contains(&clause)
+    }
+
     pub fn implementation(&self, of: Def) -> &Impl {
         self.implementations.get(of.0, || self.loader.implementation(of))
     }

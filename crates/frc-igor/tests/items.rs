@@ -49,7 +49,7 @@ fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
         assert!(step.others.is_empty(), "{:#?}", step.others);
         assert_eq!(step.equal, step.items);
         // All that the program declares.
-        assert_eq!(step.items, 78);
+        assert_eq!(step.items, 84);
     }
     assert!(!run.messages.contains("error"), "{}", run.messages);
 }
@@ -77,7 +77,7 @@ fn what_rustc_rejects_is_not_accepted() {
         assert!(run.messages.contains(code), "no {code} in {}", run.messages);
     }
     // One for each comment in the program.
-    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 49 + 1, "{}", run.messages);
+    assert_eq!(run.messages.lines().filter(|line| line.starts_with("error")).count(), 52 + 1, "{}", run.messages);
     // The signatures of these are not even made.
     let unmade = [
         ("both", "an associated type that several bounds have"),
@@ -87,6 +87,7 @@ fn what_rustc_rejects_is_not_accepted() {
         ("for_each", "a lifetime of `for<..>` that no input decides"),
         ("for_each_dyn", "a lifetime of `for<..>` that no input decides"),
         ("NoInput", "a lifetime of `for<..>` that no input decides"),
+        ("twice", "a trait object with the types of a supertrait twice"),
     ];
     assert_eq!(run.checks.others.len(), unmade.len(), "{:#?}", run.checks.others);
     for (other, (name, why)) in run.checks.others.iter().zip(unmade) {

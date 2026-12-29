@@ -366,7 +366,10 @@ impl<L: Loader> Infer<'_, '_, L> {
                     if let Clause::Trait(of) = clause
                         && self.types.def(of) == principal
                     {
-                        above = Some(self.instance(of, &args)?);
+                        let of = self.instance(of, &args)?;
+                        if above.replace(of).is_some_and(|other| other != of) {
+                            return Err(Stop::Unsupported("a trait object with a supertrait twice"));
+                        }
                     }
                 }
                 self.unify(above.ok_or(MISMATCH)?, goal)?;

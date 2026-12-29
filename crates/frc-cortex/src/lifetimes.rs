@@ -272,8 +272,8 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
                 let types = &mut self.infer.types;
                 for &clause in world.clauses(def) {
                     let (Clause::Trait(one) | Clause::Projection(one, _)) = clause;
-                    let is_left =
-                        world.is(types.def(one), Known::Sized) || kind == Kind::Trait && is_about_self(types, one);
+                    let is_left = world.is(types.def(one), Known::Sized)
+                        || kind == Kind::Trait && world.implies(types, def, clause);
                     if is_left {
                         continue;
                     }
@@ -972,11 +972,10 @@ impl<L: Loader> Infer<'_, '_, L> {
         let args = self.types.args(ty);
         match kind {
             Kind::Adt | Kind::Alias | Kind::Rigid | Kind::Opaque => self.needed_by(def, &args, own, |_, _, _| true)?,
-            // What the trait says about `Self` holds with the clause.
-            Kind::Trait => self.needed_by(def, &args, own, |types, clause, _| {
-                let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
-                !is_about_self(types, about)
-            })?,
+            Kind::Trait => {
+                let world = self.world;
+                self.needed_by(def, &args, own, |types, clause, _| !world.implies(types, def, clause))?;
+            }
             Kind::Ref if !escapes(&self.types, ty, 0) => {
                 let to = self.normalize(args[0])?;
                 own.push(Limit::Type(to, args[1]));
@@ -1003,7 +1002,10 @@ impl<L: Loader> Infer<'_, '_, L> {
             _ => {}
         }
         for arg in args {
-            self.needed(arg, own)?;
+            // Nothing is asked of what these say about a lifetime of a `for<'a>` around them.
+            if !matches!(kind, Kind::Trait | Kind::Alias | Kind::Rigid) || !escapes(&self.types, arg, 0) {
+                self.needed(arg, own)?;
+            }
         }
         Ok(())
     }
@@ -1047,15 +1049,6 @@ impl<L: Loader> Infer<'_, '_, L> {
             Limit::Equal(one, other) => one == other,
         }
     }
-}
-
-/// Whether a clause of a trait, given by its trait or associated type, is about `Self` or one of its associated types.
-fn is_about_self(types: &Types<'_>, about: Term) -> bool {
-    let mut about = types.arg(about, 0);
-    while types.kind(about) == Kind::Alias {
-        about = types.arg(about, 0);
-    }
-    types.kind(about) == Kind::Param && types.data(about) == 0
 }
 
 /// The numbers of the parameters that a term mentions, each once. An associated type does not tell for what it is one, so

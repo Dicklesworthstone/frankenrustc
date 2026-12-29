@@ -1509,6 +1509,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         shape.principal = Some(def);
         shape.args = self.now.args.len() - base - 1;
         let facts = self.supers(def)?;
+        if self.has_types_twice(&facts.clauses)? {
+            return Err("a trait object with the types of a supertrait twice");
+        }
 
         let (top, middle) = (self.now.args.len(), self.now.at());
         let mut given: Vec<(Def, Term, (u32, u32))> = Vec::new();
@@ -1574,6 +1577,31 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             self.now.ranges.push(range);
         }
         Ok(region)
+    }
+
+    /// Whether a trait has a supertrait with associated types more than once, for other arguments. A `dyn` type then has
+    /// each of these types more than once, and its shape does not say which is which.
+    fn has_types_twice(&mut self, supers: &Clauses) -> Collects<bool> {
+        let itself = self.itself().term;
+        for (n, fact) in supers.list.iter().enumerate() {
+            let Fact::Trait(one) = *fact else { continue };
+            if self.types.arg(one.term, 0) != itself {
+                continue;
+            }
+            let def = self.types.def(one.term);
+            let is_other = |fact: &Fact| match *fact {
+                Fact::Trait(other) => {
+                    self.types.def(other.term) == def
+                        && self.types.arg(other.term, 0) == itself
+                        && (other.term != one.term || supers.regions(other) != supers.regions(one))
+                }
+                _ => false,
+            };
+            if supers.list[..n].iter().any(is_other) && types_of(&self.supers(def)?.members).next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What has to hold where the item is used, without the clauses of the item around it.
@@ -1642,15 +1670,15 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             let own = &written.members[members];
             if types_of(own).next().is_some() {
                 let count = self.number(id)? as usize;
-                let is_own = |types: &Types<'_>, fact: &Fact| {
+                let is_own = |types: &Types<'_>, regions: &[Region], fact: &Fact| {
                     let Some(of) = subject(types, fact) else { return false };
-                    let view = types.view(of);
+                    let view = types.view(of.term);
                     Kind::of(&view) == Kind::Alias
                         && types_of(own).any(|one| one.def.0 == view.data())
                         && view.len() == count
-                        && is_identity(types, of, count)
+                        && is_exact_identity(types, of.term, &regions[of.range()], count)
                 };
-                moved = out.extract_if(.., |fact| is_own(&self.types, fact)).collect();
+                moved = out.extract_if(.., |fact| is_own(&self.types, &self.now.regions, fact)).collect();
             }
             // What the trait itself is.
             let start = self.now.at();
@@ -1725,9 +1753,12 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             let count = this.number(of_trait)? as usize;
             let of_trait = this.clauses(of_trait)?;
             for &fact in of_trait.list.iter().chain(&of_trait.moved) {
-                let mut subject = subject(&this.types, &fact);
+                let Some(about) = subject(&this.types, &fact) else { continue };
+                // The lifetimes of the first argument come first.
+                let regions = of_trait.regions(about);
+                let mut subject = Some(about.term);
                 while let Some(ty) = subject.filter(|&ty| this.types.kind(ty) == Kind::Alias) {
-                    if this.types.def(ty) == item.def && is_identity(&this.types, ty, count) {
+                    if this.types.def(ty) == item.def && is_exact_identity(&this.types, ty, regions, count) {
                         if this.types.view(ty).len() > count {
                             return Err("a clause of a trait about its generic associated type");
                         }
@@ -1772,13 +1803,25 @@ fn types_of(members: &[Member]) -> impl Iterator<Item = &Member> {
     members.iter().filter(|one| one.kind == MemberKind::Type)
 }
 
-/// The type that a fact is about.
-fn subject(types: &Types<'_>, fact: &Fact) -> Option<Term> {
+/// The type that a fact is about. Its lifetimes come first, and more may follow.
+fn subject(types: &Types<'_>, fact: &Fact) -> Option<Part> {
     match *fact {
-        Fact::Trait(of) | Fact::Projection(of, _) => types.view(of.term).arg(0),
-        Fact::Outlives(of, _) => Some(of.term),
+        Fact::Trait(of) | Fact::Projection(of, _) => Some(Part { term: types.view(of.term).arg(0)?, ..of }),
+        Fact::Outlives(of, _) => Some(of),
         Fact::Longer(..) | Fact::WellFormed(_) | Fact::ConstType(..) => None,
     }
+}
+
+/// The same as [`is_identity`] with the lifetimes among the arguments. `regions` starts with those of the term.
+fn is_exact_identity(types: &Types<'_>, term: Term, regions: &[Region], count: usize) -> bool {
+    let mut regions = regions.iter();
+    is_identity(types, term, count)
+        && types
+            .view(term)
+            .args()
+            .zip(0..)
+            .take(count)
+            .all(|(arg, number)| types.kind(arg) != Kind::Erased || regions.next() == Some(&Region::Param(number)))
 }
 
 /// Whether the first arguments are the parameters with the same numbers.
