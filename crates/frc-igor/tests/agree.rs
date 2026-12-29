@@ -1857,6 +1857,7 @@ fn llvm_makes_the_code_for_options_that_reflex_does_not_know() {
         ("-Zinstrument-mcount", "calls of mcount"),
         ("-Zinstrument-xray", "XRay"),
         ("-Zpatchable-function-entry=8", "patchable functions"),
+        ("-Zdefault-visibility=hidden", "another visibility of symbols"),
         ("-Zmin-function-alignment=32", "an alignment of functions"),
         ("-Zemit-stack-sizes", "a list of stack sizes"),
         ("-Ccode-model=large", "another code model"),

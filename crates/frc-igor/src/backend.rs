@@ -33,7 +33,7 @@ use rustc_session::{CodegenBackendInit, EarlyDiagCtxt, EarlySession, Session};
 use rustc_span::Symbol;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_structures::CrateType;
-use rustc_target::spec::{CodeModel, Env, Os, SplitDebuginfo, StackProtector};
+use rustc_target::spec::{CodeModel, Env, Os, SplitDebuginfo, StackProtector, SymbolVisibility};
 
 use crate::Phases;
 
@@ -134,6 +134,8 @@ fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
         (unstable.emit_stack_sizes, "a list of stack sizes"),
         (unstable.codegen_emit_retag.is_some(), "retags"),
         (!is_near, "another code model"),
+        // Reflex does not say anything about symbols that it only refers to.
+        (session.default_visibility() != SymbolVisibility::Interposable, "another visibility of symbols"),
         (stable.profile_generate.enabled(), "a profile to write"),
         (stable.profile_use.is_some() || stable.profile_sample_use.is_some(), "a profile to use"),
         (stable.linker_plugin_lto.enabled(), "optimization in the linker"),
