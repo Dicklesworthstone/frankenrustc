@@ -140,6 +140,14 @@ impl Here<'_> {
         self.filled.types.get(slot.index()).copied().ok_or_else(|| format!("no {slot:?}"))
     }
 
+    /// The type of the elements of an array or a slice, and how many there are.
+    fn elements(&self, ty: TyId) -> Result<(TyId, u64), String> {
+        match &self.types.layout(ty)?.shape {
+            Shape::Array { of, count, .. } => Ok((*of, *count)),
+            other => Err(format!("{ty:?} has no elements but is {other:?}")),
+        }
+    }
+
     /// The type of a place, if every step on the way to it has a layout.
     fn place(&self, place: &Place) -> Result<TyId, String> {
         let local = self.body.locals.get(place.local.index()).ok_or("no such local")?;
@@ -160,13 +168,17 @@ impl Here<'_> {
                     }
                     declared
                 }
-                Projection::Index { .. } | Projection::ConstantIndex { .. } | Projection::Subslice { .. } => {
-                    match (&self.types.layout(ty)?.shape, step) {
-                        // A part of an array is shorter, but its elements are the same.
-                        (Shape::Array { .. }, Projection::Subslice { .. }) => ty,
-                        (Shape::Array { of, .. }, _) => *of,
-                        (other, _) => return Err(format!("{ty:?} has no elements but is {other:?}")),
+                Projection::Index { .. } | Projection::ConstantIndex { .. } => self.elements(ty)?.0,
+                Projection::Subslice { from, to, from_end, ty: declared } => {
+                    let declared = self.slot(*declared)?;
+                    let ((of, count), (part_of, part)) = (self.elements(ty)?, self.elements(declared)?);
+                    // The length of a slice is not known here, and its part is a slice as well.
+                    let fits =
+                        if *from_end { ty == declared } else { count >= *to && to.checked_sub(*from) == Some(part) };
+                    if of != part_of || !fits {
+                        return Err(format!("elements {from} to {to} of {ty:?} are not {declared:?}"));
                     }
+                    declared
                 }
                 Projection::Downcast { variant: to } => {
                     variant = Some(*to);

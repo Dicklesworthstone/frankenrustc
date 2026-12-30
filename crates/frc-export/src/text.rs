@@ -112,10 +112,10 @@ impl<'a> Printer<'a> {
                 Projection::ConstantIndex { offset, min_length, from_end } => {
                     format!("{out}[{}{offset} of {min_length}]", if *from_end { "-" } else { "" })
                 }
-                Projection::Subslice { from, to, from_end: false } => format!("{out}[{from}..{to}]"),
-                Projection::Subslice { from, to: 0, from_end: true } => format!("{out}[{from}:]"),
-                Projection::Subslice { from: 0, to, from_end: true } => format!("{out}[:-{to}]"),
-                Projection::Subslice { from, to, from_end: true } => format!("{out}[{from}:-{to}]"),
+                Projection::Subslice { from, to, from_end: false, .. } => format!("{out}[{from}..{to}]"),
+                Projection::Subslice { from, to: 0, from_end: true, .. } => format!("{out}[{from}:]"),
+                Projection::Subslice { from: 0, to, from_end: true, .. } => format!("{out}[:-{to}]"),
+                Projection::Subslice { from, to, from_end: true, .. } => format!("{out}[{from}:-{to}]"),
                 Projection::Downcast { variant } => format!("({out} as variant#{variant})"),
                 Projection::OpaqueCast { ty } => format!("({out} as {})", self.ty(*ty)?),
                 Projection::UnwrapBinder { ty } => format!("unwrap_binder!({out}; {})", self.ty(*ty)?),

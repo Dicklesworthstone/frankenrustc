@@ -509,7 +509,8 @@ crate::wire! {
         1 Field { index: u32, ty: TySlot },
         2 Index { local: Local },
         3 ConstantIndex { offset: u64, min_length: u64, from_end: bool },
-        4 Subslice { from: u64, to: u64, from_end: bool },
+        /// `ty` is the type of the part. For an array it is a shorter one, for a slice the same.
+        4 Subslice { from: u64, to: u64, from_end: bool, ty: TySlot },
         5 Downcast { variant: u32 },
         6 OpaqueCast { ty: TySlot },
         7 UnwrapBinder { ty: TySlot },
