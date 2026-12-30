@@ -571,15 +571,10 @@ impl<'f> Function<'_, 'f, '_> {
 
     /// The address of constant memory, a function or a static.
     pub fn object(&mut self, to: AllocId, offset: u64) -> Value {
-        let target = match *self.p.alloc(to) {
-            x::Alloc::Memory { .. } => Target::Memory(to),
-            x::Alloc::Vtable { memory, .. } => Target::Memory(memory),
-            x::Alloc::Function { inst } => Target::Instance(inst),
-            x::Alloc::Static { def } => Target::Static(def),
-            // Nobody reads these. Only their number counts.
-            x::Alloc::TypeId { .. } => return self.b.number(Type::ADDRESS, offset.into()),
-        };
-        self.link(target, offset)
+        match self.p.target(to) {
+            Ok(target) => self.link(target, offset),
+            Err(number) => self.b.number(Type::ADDRESS, number.wrapping_add(offset).into()),
+        }
     }
 
     pub fn link(&mut self, target: Target, offset: u64) -> Value {
@@ -656,7 +651,7 @@ impl<'f> Function<'_, 'f, '_> {
                         }
                     };
                 }
-                Projection::Subslice { from, to, from_end } => {
+                Projection::Subslice { from, to, from_end, ty } => {
                     let (_, stride, _) = self.p.elements(spot.ty)?;
                     let meta = match spot.meta {
                         Some(len) if *from_end => {
@@ -666,7 +661,7 @@ impl<'f> Function<'_, 'f, '_> {
                         Some(_) => return Err(missing("a piece of a slice that is counted from its start")),
                         None => None,
                     };
-                    spot = Spot { meta, ..spot.plus(from * stride, spot.ty) };
+                    spot = Spot { meta, ..spot.plus(from * stride, self.s.slot_ty(*ty)) };
                 }
                 Projection::Downcast { variant: to } => variant = Some(*to),
                 Projection::OpaqueCast { ty } | Projection::UnwrapBinder { ty } => spot.ty = self.s.slot_ty(*ty),

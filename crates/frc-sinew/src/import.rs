@@ -269,16 +269,16 @@ impl<'f> Source<'f, '_> {
         place.projection.is_empty().then_some(place.local)
     }
 
-    /// The type of a part of a place. A piece of an array has the type of the whole array: nobody but its user knows
-    /// the right one.
+    /// The type of a part of a place.
     fn step(&self, ty: TyId, step: &x::Projection) -> Result<TyId> {
         Ok(match step {
             x::Projection::Deref => self.p.pointee(ty)?,
-            x::Projection::Field { ty, .. } | x::Projection::OpaqueCast { ty } | x::Projection::UnwrapBinder { ty } => {
-                self.slot_ty(*ty)
-            }
+            x::Projection::Field { ty, .. }
+            | x::Projection::Subslice { ty, .. }
+            | x::Projection::OpaqueCast { ty }
+            | x::Projection::UnwrapBinder { ty } => self.slot_ty(*ty),
             x::Projection::Index { .. } | x::Projection::ConstantIndex { .. } => self.p.elements(ty)?.0,
-            x::Projection::Subslice { .. } | x::Projection::Downcast { .. } => ty,
+            x::Projection::Downcast { .. } => ty,
             x::Projection::PhantomDeref | x::Projection::MaybeDangling | x::Projection::View { .. } => {
                 return Err(missing("a projection that no final body has"));
             }

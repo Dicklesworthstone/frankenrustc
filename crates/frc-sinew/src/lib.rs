@@ -11,7 +11,7 @@
 //! - [`ops`] is the closed list of operations.
 //! - [`Builder`] writes a body, and [`verify()`] says whether it means something.
 //! - [`import`] makes bodies from what `rustc` exports.
-//! - [`interpret`] carries it out.
+//! - [`interpret`] carries it out, and [`run`] does so with a whole program.
 //! - [`print`] and [`parse`] turn it into text and back.
 //!
 //! A body knows functions, statics and types with parameters only by numbers of whoever made it.
@@ -20,6 +20,7 @@ mod body;
 pub mod import;
 pub mod interpret;
 pub mod ops;
+pub mod run;
 mod text;
 mod types;
 mod verify;

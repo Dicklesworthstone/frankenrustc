@@ -333,6 +333,11 @@ impl Memory {
         Address { number: self.data(object).base, object: Some(object) }
     }
 
+    /// How many bytes an object has.
+    pub fn size(&self, object: Object) -> u64 {
+        self.data(object).size
+    }
+
     /// Takes the room of an object away, and all that is in it. Its address stays the same, and [`Memory::wake`] gives it
     /// room again.
     pub fn sleep(&mut self, object: Object) {

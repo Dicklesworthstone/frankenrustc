@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use frc_export as x;
 use frc_export::{AbiId, AllocId, BodyId, ConstId, DefId, Export, Fault, InstId, Record, TyId};
 
-use super::{Result, missing};
+use super::{Result, Target, missing};
 use crate::types::{Scalar, Type};
 
 /// One piece of a value that travels in a register.
@@ -101,6 +101,19 @@ impl<'a> Program<'a> {
 
     pub fn alloc(&self, id: AllocId) -> &x::Alloc {
         &self.allocs[id.index()]
+    }
+
+    /// What a pointer to this leads to. Only the number of some addresses counts: that of a type's identity, and that of
+    /// memory without a single byte. There `rustc` takes the alignment, and programs can see that.
+    pub fn target(&self, id: AllocId) -> std::result::Result<Target, u64> {
+        match *self.alloc(id) {
+            x::Alloc::Memory { data: x::Bytes { len: 0, .. }, align, .. } => Err(align),
+            x::Alloc::Memory { .. } => Ok(Target::Memory(id)),
+            x::Alloc::Vtable { memory, .. } => Ok(Target::Memory(memory)),
+            x::Alloc::Function { inst } => Ok(Target::Instance(inst)),
+            x::Alloc::Static { def } => Ok(Target::Static(def)),
+            x::Alloc::TypeId { .. } => Err(0),
+        }
     }
 
     pub(super) fn body(&self, id: BodyId) -> Result<&x::Body> {
