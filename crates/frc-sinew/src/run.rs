@@ -183,6 +183,8 @@ struct Linked<'p, 'a> {
     places: HashMap<u32, Address>,
     /// What the links of each crate stand for, as far as somebody asked.
     known: HashMap<(u32, Target), Address>,
+    /// Which constants of each crate are the same.
+    equal: Vec<x::Equal<'p>>,
     /// Memory of a crate that has an address, but nothing in it yet.
     empty: Vec<(u32, AllocId, Address)>,
     /// The thread-local variables of each thread that has used them.
@@ -207,6 +209,7 @@ impl<'p, 'a> Linked<'p, 'a> {
             names: HashMap::new(),
             places: HashMap::new(),
             known: HashMap::new(),
+            equal: programs.iter().map(|program| x::Equal::new(program.export(), program.allocs())).collect(),
             empty: Vec::new(),
             locals: HashMap::new(),
             aborts: HashMap::new(),
@@ -319,8 +322,18 @@ impl<'p, 'a> Linked<'p, 'a> {
 
     // -------------------------------------------------------------------------------- memory
 
-    /// The address of something that a crate refers to. New memory still waits in [`Linked::empty`].
+    /// The address of something that a crate refers to. New memory still waits in [`Linked::empty`]. Equal constants of a
+    /// crate have the same one, as in the code that `rustc` makes.
     fn find(&mut self, program: u32, target: Target, memory: &mut Memory) -> Result<Address> {
+        let target = match target {
+            Target::Memory(id) => Target::Memory(self.equal[program as usize].find(id)),
+            other => other,
+        };
+        self.find_exactly(program, target, memory)
+    }
+
+    /// The same for memory that nothing else stands for, which is what a static has.
+    fn find_exactly(&mut self, program: u32, target: Target, memory: &mut Memory) -> Result<Address> {
         if let Some(known) = self.known.get(&(program, target)) {
             return Ok(*known);
         }
@@ -357,7 +370,7 @@ impl<'p, 'a> Linked<'p, 'a> {
             return Err(Stop::Unknown("a static that nobody describes".into()));
         };
         if let Some(id) = one.memory {
-            return self.find(program, Target::Memory(id), memory);
+            return self.find_exactly(program, Target::Memory(id), memory);
         }
         let name = self.str(program, one.symbol);
         if one.linkage.is_some() {
@@ -365,7 +378,7 @@ impl<'p, 'a> Linked<'p, 'a> {
             let to = if self.code.contains_key(name) || system::find(name).is_some() {
                 self.named(name).and_then(|to| self.place_of(to, memory))?
             } else if let Some((program, id)) = self.memory.get(name) {
-                self.find(*program, Target::Memory(*id), memory)?
+                self.find_exactly(*program, Target::Memory(*id), memory)?
             } else if name == "__dso_handle" {
                 // Only its address counts: it says which library a destructor belongs to.
                 memory.allocate(8, 8, Kind::Static)?
@@ -377,7 +390,7 @@ impl<'p, 'a> Linked<'p, 'a> {
             return Ok(at);
         }
         match self.memory.get(name) {
-            Some((program, id)) => self.find(*program, Target::Memory(*id), memory),
+            Some((program, id)) => self.find_exactly(*program, Target::Memory(*id), memory),
             None => Err(Stop::Unknown(format!("the static {name}").into())),
         }
     }

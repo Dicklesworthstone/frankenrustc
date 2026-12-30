@@ -740,6 +740,7 @@ impl Walk64<'_, '_> {
             Op::AddLimited => self.limited(result[0], a, b, Two::Add, signed),
             Op::SubLimited => self.limited(result[0], a, b, Two::Sub, signed),
             Op::MulWide => self.multiply_wide(result, inst.words, signed),
+            Op::MulCarryless => self.multiply_carryless(result, a, b),
             Op::Min => self.choose(result[0], a, b, if signed { Cond::G } else { Cond::A }),
             Op::Max => self.choose(result[0], a, b, if signed { Cond::L } else { Cond::B }),
             Op::RotateLeft | Op::RotateRight => self.rotate(result[0], a, b, inst.op == Op::RotateLeft),

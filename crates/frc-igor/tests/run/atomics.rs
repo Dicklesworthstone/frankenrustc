@@ -3,8 +3,11 @@
 //! Nothing that this prints depends on who is faster: it is what all threads saw together, or how often something was seen
 //! that must not happen. The argument is how often each thread does everything, an even number, or 0 for as often as it
 //! takes to notice a mistake.
+#![feature(atomic_volatile, core_intrinsics)]
+#![allow(internal_features)]
 
 use std::hint::spin_loop;
+use std::intrinsics::{AtomicOrdering, atomic_and, atomic_or, atomic_xadd, atomic_xor, atomic_xsub};
 use std::sync::Barrier;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 use std::sync::atomic::{
@@ -13,6 +16,8 @@ use std::sync::atomic::{
 use std::thread;
 
 const THREADS: usize = 4;
+const PLAIN: AtomicOrdering = AtomicOrdering::Relaxed;
+const STRONG: AtomicOrdering = AtomicOrdering::SeqCst;
 
 /// Does this on all threads at the same time, and adds up what they return.
 fn together(work: impl Fn(usize) -> usize + Sync) -> usize {
@@ -49,10 +54,18 @@ macro_rules! numbers {
             });
             print!("{} {added} {}", stringify!($int), at.load(Relaxed));
             let taken = together(|_| (0..half).map(|_| low(at.fetch_sub(1, AcqRel))).sum());
-            together(|_| {
+            // Processors have shorter instructions for those who do not want the old number. The library's functions always
+            // hand it on, so this calls what is below them.
+            together(|n| {
+                let by = n as $int;
                 for _ in 0..half {
-                    at.fetch_sub(5, Relaxed);
-                    at.fetch_add(2, Relaxed);
+                    // SAFETY: the number outlives the threads, and none of them changes it in any other way.
+                    unsafe {
+                        atomic_xsub::<_, _, PLAIN>(at.as_ptr(), 5 as $int);
+                        atomic_xadd::<_, _, PLAIN>(at.as_ptr(), 2 as $int);
+                        atomic_xadd::<_, _, STRONG>(at.as_ptr(), by + by);
+                        atomic_xsub::<_, _, STRONG>(at.as_ptr(), by);
+                    }
                 }
                 0
             });
@@ -68,14 +81,24 @@ macro_rules! numbers {
                         at.fetch_xor(bit, Release),
                         at.fetch_xor(bit, SeqCst),
                     ];
-                    at.fetch_or(bit, Relaxed);
-                    let first = at.load(Relaxed);
-                    at.fetch_and(!bit, Relaxed);
-                    let second = at.load(Relaxed);
-                    at.fetch_xor(bit, Relaxed);
-                    let third = at.load(Relaxed);
-                    at.fetch_xor(bit, Relaxed);
-                    was.map(|was| was & bit) != [0, bit, 0, bit] || [first, second, third].map(|n| n & bit) != [bit, 0, bit]
+                    // Again without the old number. All threads change two more bits, which the compiler knows, and whoever
+                    // does that badly takes back what another one did to its own.
+                    // SAFETY: as above.
+                    let now = unsafe {
+                        let to = at.as_ptr();
+                        atomic_or::<_, _, PLAIN>(to, bit);
+                        atomic_or::<_, _, PLAIN>(to, 0x10 as $int);
+                        let first = at.load(Relaxed);
+                        atomic_and::<_, _, PLAIN>(to, !bit);
+                        atomic_and::<_, _, STRONG>(to, const { !(0x10 as $int) });
+                        let second = at.load(Relaxed);
+                        atomic_xor::<_, _, PLAIN>(to, bit);
+                        atomic_xor::<_, _, STRONG>(to, 0x20 as $int);
+                        let third = at.load(Relaxed);
+                        atomic_xor::<_, _, STRONG>(to, bit);
+                        [first, second, third]
+                    };
+                    was.map(|was| was & bit) != [0, bit, 0, bit] || now.map(|n| n & bit) != [bit, 0, bit]
                 };
                 (0..rounds).filter(is_wrong).count()
             });
@@ -197,6 +220,34 @@ fn pointers(rounds: usize) {
     println!("pointers {sent} {got} {}", top.load(SeqCst).is_null());
 }
 
+/// Memory that may belong to a device, so that every access has to happen: one thread writes numbers in a row, and another
+/// one waits for each of them.
+fn devices(rounds: usize) {
+    let (sent, seen) = (AtomicU16::new(0), AtomicI64::new(0));
+    let backwards = thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 1..=rounds {
+                // SAFETY: both live as long as the threads.
+                unsafe { (&raw const sent).store_volatile(round as u16, Release) };
+                while unsafe { (&raw const seen).load_volatile(Acquire) } < round as i64 {
+                    thread::yield_now();
+                }
+            }
+        });
+        let mut backwards = 0;
+        let mut last = 0;
+        while last < rounds {
+            // SAFETY: as above.
+            let now = unsafe { (&raw const sent).load_volatile(Relaxed) };
+            backwards += usize::from(now < last as u16);
+            last = last.max(now.into());
+            unsafe { (&raw const seen).store_volatile(last as i64, SeqCst) };
+        }
+        backwards
+    });
+    println!("devices {} {} {backwards}", sent.into_inner(), seen.into_inner());
+}
+
 /// Alone in what a processor hands to another one.
 #[repr(align(128))]
 struct Alone(AtomicUsize);
@@ -230,6 +281,7 @@ fn main() {
     for size in [u8s, u16s, u32s, u64s, i8s, i16s, i32s, i64s, pointers] {
         size(rounds);
     }
+    devices(rounds.min(1000));
     let by_store = |own: &AtomicUsize, other: &AtomicUsize, round| {
         own.store(round, SeqCst);
         other.load(SeqCst)

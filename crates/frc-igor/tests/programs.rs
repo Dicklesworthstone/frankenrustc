@@ -298,7 +298,7 @@ fn panics_drop_the_same() {
 
 #[test]
 fn panics_that_nobody_catches() {
-    for which in ["1", "2", "3", "5", "6", "7"] {
+    for which in ["1", "2", "3", "5", "6", "7", "8", "9"] {
         same("panics", &[which]);
     }
 }
@@ -349,18 +349,16 @@ fn what_is_missing_is_refused() {
 // ------------------------------------------------------------------------------------------- the programs of rustc
 
 /// Programs that depend on something that Rust leaves open. Two correct runs of them can differ.
-const OPEN: [(&str, &str); 11] = [
+const OPEN: [(&str, &str); 9] = [
     ("allocator/xcrate-use2.rs", "it counts allocations, and an optimizer may leave out those that nobody needs"),
     ("binop/binops.rs", "it prints an address"),
     ("cast/cast-region-to-uint.rs", "it prints an address"),
     ("codegen/equal-pointers-unequal/", "it asks whether two variables that are gone have had the same address"),
     ("collections/hashmap/hashmap-debug-format.rs", "it prints a map, whose order is random"),
     ("lto/thin-lto-inlines.rs", "it reads the machine code of functions"),
-    ("mir/mir_raw_fat_ptr.rs", "it asks whether two equal constants have the same address"),
     // The backtrace of a panic that ends the program always has them.
     ("runtime/running-with-no-runtime.rs", "it prints an address"),
     ("simd/target-feature-mixup.rs", "it asks whether code for another processor crashes, and that may do without"),
-    ("statics/const_generics.rs", "it asks whether two equal constants have the same address"),
     // `std` calls it as a function of C, so this is undefined behaviour, and the interpreter says so.
     ("std/linux-getrandom-fallback.rs", "it defines `getrandom` as a function of Rust"),
 ];

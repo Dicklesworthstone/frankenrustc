@@ -222,6 +222,75 @@ fn layouts_must_explain_the_places() {
     assert!(refused(|s| s.layouts[2].shape = swapped).ends_with("field 0 is TyId(1), not TyId(0)"));
 }
 
+/// Two constants are the same if nothing tells them apart, also through what they point to.
+#[test]
+fn equal_constants_are_one() {
+    let mut out = Builder::default();
+    let [seven, eight, address] = [&[7, 0, 0, 0], &[8, 0, 0, 0], &[0; 8][..]].map(|bytes| out.push_bytes(bytes));
+    let seven_again = out.push_bytes(&[7, 0, 0, 0]);
+    let memory = |data, to: &[u32]| {
+        let pointers = to.iter().map(|&to| Pointer { at: 0, to: AllocId(to) }).collect();
+        Alloc::Memory { data, align: 4, mutable: false, pointers, holes: Vec::new() }
+    };
+    let change = |mut alloc: Alloc, change: fn(&mut u64, &mut bool, &mut Vec<Hole>)| {
+        if let Alloc::Memory { align, mutable, holes, .. } = &mut alloc {
+            change(align, mutable, holes);
+        }
+        alloc
+    };
+    let allocs = [
+        memory(seven, &[]),
+        memory(seven_again, &[]),
+        memory(eight, &[]),
+        change(memory(seven, &[]), |align, _, _| *align = 8),
+        change(memory(seven, &[]), |_, _, holes| holes.push(Hole { start: 1, end: 4 })),
+        change(memory(seven, &[]), |_, mutable, _| *mutable = true),
+        change(memory(seven, &[]), |_, mutable, _| *mutable = true),
+        // Pointers: to equal ones, to another one, and to those that can change.
+        memory(address, &[0]),
+        memory(address, &[1]),
+        memory(address, &[2]),
+        memory(address, &[5]),
+        memory(address, &[6]),
+        // To functions and statics.
+        Alloc::Function { inst: InstId(3) },
+        Alloc::Function { inst: InstId(3) },
+        Alloc::Static { def: DefId(3) },
+        memory(address, &[12]),
+        memory(address, &[13]),
+        memory(address, &[14]),
+        // A list of functions counts as its memory, and the number of a type is no address.
+        Alloc::Vtable { ty: U8, of: Vec::new(), memory: AllocId(1) },
+        memory(address, &[18]),
+        Alloc::TypeId { ty: U8 },
+        memory(address, &[20]),
+        memory(address, &[]),
+        // Pointers to equal ones again, two steps away, and one to itself, which only a damaged file has.
+        memory(address, &[7]),
+        memory(address, &[8]),
+        memory(address, &[25]),
+    ];
+    let file = out.finish(0);
+    let export = Export::open(&file).unwrap();
+    let expected =
+        [0, 0, 2, 3, 4, 5, 6, 7, 7, 9, 10, 11, 12, 13, 14, 15, 15, 17, 18, 7, 20, 21, 21, 23, 23, 25].map(AllocId);
+    let ask = |order: &mut dyn Iterator<Item = u32>| {
+        let mut equal = Equal::new(&export, &allocs);
+        let mut found = vec![AllocId(u32::MAX); allocs.len()];
+        order.for_each(|id| found[id as usize] = equal.find(AllocId(id)));
+        // Asking again changes nothing.
+        (0..allocs.len()).for_each(|id| assert_eq!(equal.find(AllocId(id as u32)), found[id]));
+        found
+    };
+    let count = allocs.len() as u32;
+    assert_eq!(ask(&mut (0..count)), expected);
+    // In the other order others stand for the rest, but the same ones are equal.
+    let found = ask(&mut (0..count).rev());
+    for (one, other) in (0..allocs.len()).flat_map(|one| (0..one).map(move |other| (one, other))) {
+        assert_eq!(found[one] == found[other], expected[one] == expected[other], "{one} and {other}");
+    }
+}
+
 #[test]
 fn headers_are_checked() {
     let file = write(sample());

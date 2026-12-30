@@ -752,9 +752,15 @@ impl Writer<'_> {
                 self.parts(both, &[int, Type::BOOL]);
             }
             5 => {
-                let [b, c, d] = [(); 3].map(|()| self.some(int));
-                let both = self.push(Op::MulWide, signed, Type::tuple(&[of, of]), [a.0, b.0, c.0, d.0]);
-                self.parts(both, &[int, int]);
+                let int = self.random.one(&ALL_INTS);
+                let of = int.as_scalar().expect("a scalar");
+                let [a, b, c, d] = [(); 4].map(|()| self.some(int));
+                if self.random.below(3) == 0 {
+                    self.push(Op::MulCarryless, Flags::NONE, int, [a.0, b.0, 0, 0]);
+                } else {
+                    let both = self.push(Op::MulWide, signed, Type::tuple(&[of, of]), [a.0, b.0, c.0, d.0]);
+                    self.parts(both, &[int, int]);
+                }
             }
             6 => {
                 let ty = self.random.one(&[int, Type::BOOL]);

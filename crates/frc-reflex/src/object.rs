@@ -154,9 +154,26 @@ struct Writer<'p> {
     symbols: HashMap<Symbol, u32>,
     /// Memory that something points to and that has no place yet.
     waiting: Vec<(Symbol, u32)>,
+    equal: Equal<'p>,
+    /// The names of source files that have a place, each with a zero at its end.
+    files: HashMap<StrId, u32>,
 }
 
 impl<'p> Writer<'p> {
+    fn new(p: &'p Program<'p>, target: Target) -> Self {
+        Writer {
+            p,
+            target,
+            sections: Vec::new(),
+            by_name: HashMap::new(),
+            names: Vec::new(),
+            symbols: HashMap::new(),
+            waiting: Vec::new(),
+            equal: Equal::new(&p.export, &p.allocs),
+            files: HashMap::new(),
+        }
+    }
+
     fn section(&mut self, name: &str, flags: u64) -> u16 {
         match self.by_name.entry((name.to_string(), flags)) {
             Entry::Occupied(found) => *found.get(),
@@ -169,6 +186,10 @@ impl<'p> Writer<'p> {
     }
 
     fn symbol(&mut self, symbol: Symbol) -> u32 {
+        let symbol = match symbol {
+            Symbol::Memory(alloc) => Symbol::Memory(self.equal.find(alloc)),
+            other => other,
+        };
         if let Some(found) = self.symbols.get(&symbol) {
             return *found;
         }
@@ -257,12 +278,19 @@ impl<'p> Writer<'p> {
         let Some(Layout { size, shape: Shape::Struct { fields }, .. }) = self.p.layout(ty) else { return };
         let [file, line, column, ..] = fields[..] else { return };
         let name = self.p.str(at.file);
-        let texts = self.section(".rodata", ALLOC);
-        let start = self.sections[usize::from(texts)].data.len() as u64;
-        // `Location::file_as_c_str` counts on the zero.
-        self.sections[usize::from(texts)].data.extend(name.bytes().chain([0]));
-        let text = self.names.len() as u32;
-        self.names.push(Name { at: Some((texts, start)), size: name.len() as u64, ..Name::default() });
+        let text = match self.files.get(&at.file) {
+            Some(found) => *found,
+            None => {
+                let texts = self.section(".rodata", ALLOC);
+                let start = self.sections[usize::from(texts)].data.len() as u64;
+                // `Location::file_as_c_str` counts on the zero.
+                self.sections[usize::from(texts)].data.extend(name.bytes().chain([0]));
+                let text = self.names.len() as u32;
+                self.names.push(Name { at: Some((texts, start)), size: name.len() as u64, ..Name::default() });
+                self.files.insert(at.file, text);
+                text
+            }
+        };
         let section = self.section(".data.rel.ro", ALLOC | WRITE);
         let kind = self.target.absolute();
         let target = &mut self.sections[usize::from(section)];
@@ -427,8 +455,7 @@ pub fn write<'p>(
     extra: &[Extra],
     shared: bool,
 ) -> Result<Vec<u8>, Fault> {
-    let (sections, by_name, names) = (Vec::new(), HashMap::new(), Vec::new());
-    let mut w = Writer { p, target, sections, by_name, names, symbols: HashMap::new(), waiting: Vec::new() };
+    let mut w = Writer::new(p, target);
     let code = w.section(".text", ALLOC | EXECUTE);
     w.sections[usize::from(code)].data = text.code.clone();
     w.sections[usize::from(code)].align = text.align.max(16);

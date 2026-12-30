@@ -543,9 +543,7 @@ impl Function<'_, '_, '_> {
         let order = self.order(inst, 0)?;
         let (op, sign) = match name {
             "load" | "store" => {
-                if self.const_arg(inst, 1)? != 0 {
-                    return Err(missing("a volatile atomic access"));
-                }
+                let order = if self.const_arg(inst, 1)? == 0 { order } else { order | Flags::EACH };
                 if name == "load" {
                     let value = self.b.push(Op::AtomicLoad, order, ty, [address.0, 0, 0, 0]);
                     return Ok(Done::Value(Held::One(value)));

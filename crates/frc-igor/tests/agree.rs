@@ -1816,7 +1816,7 @@ fn run_the_same(runner: Runner) {
             ("maps", 0, [0, 0]),
             ("packed", 0, [0, 0]),
             ("ends", 21, [0, 0]),
-            ("panics", 7, [0, 0]),
+            ("panics", 9, [0, 0]),
             ("shared", 1, [3, 3]),
         ];
         for (program, endings, left) in programs {
@@ -1901,7 +1901,7 @@ fn a_shared_library_finds_what_lies_elsewhere() {
     let printed = |library: PathBuf| outcome(HERE, &loads, &[library.display().to_string()]);
 
     let theirs = printed(library(plain_rustc(), "rustc-unwind").0);
-    assert_eq!((theirs.0, theirs.1.lines().count()), ([Some(0), None], 7), "{theirs:?}");
+    assert_eq!((theirs.0, theirs.1.lines().count()), ([Some(0), None], 8), "{theirs:?}");
     // With its own function `who`, the library would get less than this.
     assert!(theirs.1.lines().all(|line| line.parse::<i32>().unwrap() > 100_000), "{theirs:?}");
     for by in generators(HERE) {

@@ -879,6 +879,7 @@ impl Verifier<'_> {
             allowed.contains(&inst.flags.only(Flags::ORDER))
                 && (exchange || !has(Flags::WEAK) && inst.flags.only(Flags::FAILED_ORDER) == Flags::NONE)
                 && (inst.op == Op::Fence || !has(Flags::ONE_THREAD))
+                && (matches!(inst.op, Op::AtomicLoad | Op::AtomicStore) || !has(Flags::EACH))
                 && (matches!(inst.op, Op::AtomicMin | Op::AtomicMax) || !has(Flags::SIGNED)),
             Fault::Flags,
         )

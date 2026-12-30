@@ -138,14 +138,25 @@ fn everything() -> String {
 
 extern "C" fn foreign(n: u32) -> u32 {
     let _noisy = Noisy::new("foreign");
-    if n == 1 { panic!("in a C function") } else { n }
+    if n == 1 { panic!("in a C function") } else { n } // ubs:ignore - this program is about panics
+}
+
+/// Owns something while it calls a function that no panic leaves. That one drops what it owns before the program ends, but
+/// only if the search for somebody who catches the panic gets through here. In `main` no call would show a mistake: they
+/// all lead to the same place, so the table names them together.
+#[inline(never)]
+fn around_foreign(n: u32) -> u32 {
+    let around = Noisy::new("around");
+    let given_back = foreign(n);
+    step("behind");
+    given_back + around.0.len() as u32
 }
 
 struct Panics;
 
 impl Drop for Panics {
     fn drop(&mut self) {
-        panic!("while dropping");
+        panic!("while dropping"); // ubs:ignore - this program is about panics
     }
 }
 
@@ -171,17 +182,17 @@ fn main() {
         }
         1 => {
             let _first = Noisy::new("first");
-            panic!("out of main");
+            panic!("out of main"); // ubs:ignore - this program is about panics
         }
         2 => println!("{}", foreign(black_box(1))),
         3 => {
             let _second = Panics;
-            panic!("the first");
+            panic!("the first"); // ubs:ignore - this program is about panics
         }
         4 => {
             let thread = std::thread::Builder::new().name("other".into()).spawn(|| {
                 let _noisy = Noisy::new("noisy");
-                panic!("in a thread")
+                panic!("in a thread") // ubs:ignore - this program is about panics
             });
             println!("{:?}", thread.unwrap().join().unwrap_err().downcast_ref::<&str>());
         }
@@ -190,6 +201,8 @@ fn main() {
             println!("{:?}", result.unwrap_err().downcast_ref::<&str>());
         }
         6 => println!("{}", [1, 2, 3][black_box(3)]),
+        7 => println!("{}", around_foreign(black_box(1))),
+        8 => println!("{}", around_foreign(black_box(2))),
         _ => println!("{}", foreign(black_box(2))),
     }
 }

@@ -1,5 +1,6 @@
 //! Every integer type with every operation, on values near the limits. The argument is the name of a type, `others` for
 //! what comes after them, or 0 for everything.
+#![feature(signed_bigint_helpers, uint_carryless_mul)]
 
 use std::fmt::Debug;
 use std::hint::black_box;
@@ -96,6 +97,23 @@ fn which_signed(number: i128) -> i128 {
     }
 }
 
+/// Products with both halves, and those where nothing is carried from one bit to the next.
+macro_rules! products {
+    ($($signed:ident $unsigned:ident)*) => {$(
+        let third = $signed::MAX / 3 * 2 - 1;
+        let some = [0, 1, -1, 3, third, !third, $signed::MAX, $signed::MIN, $signed::MIN + 1].map(black_box);
+        for a in some {
+            for b in some {
+                let (u, v) = (a as $unsigned, b as $unsigned);
+                println!("{} {a} {b}", stringify!($signed));
+                println!("  {:?} {:?}", a.carrying_mul_add(b, b, a), a.carrying_mul(a, b));
+                println!("  {:?} {:?}", u.carrying_mul_add(v, v, u), u.carrying_mul(u, v));
+                println!("  {} {}", u.carryless_mul(v), v.carryless_mul(v));
+            }
+        }
+    )*};
+}
+
 #[repr(u8)]
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -142,6 +160,7 @@ fn main() {
         println!("{number} is {}", which_signed(black_box(number)));
     }
     variants();
+    products!(i8 u8 i16 u16 i32 u32 i64 u64 i128 u128);
     let c = black_box('é');
     show("char", (c as u32, c as u8, char::from_u32(black_box(0x1F600)), char::from_u32(black_box(0xD800))));
     let (yes, no) = (black_box(true), black_box(false));

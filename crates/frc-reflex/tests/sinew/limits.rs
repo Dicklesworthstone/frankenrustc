@@ -206,6 +206,8 @@ enum After {
     AnyNan,
     /// Of two zeros, either one may be the smaller one.
     AnyZero,
+    /// Only this part of it counts. Four registers are too many for a result.
+    Part(u32),
 }
 
 /// Which operands are arguments of their own.
@@ -224,7 +226,8 @@ fn single(op: Op, flags: Flags, operands: &[Type], result: Type, given: Given, a
     let own = arguments(operands.len(), given);
     let params = own.iter().map(|n| (operands[*n], Pass::Plain)).collect();
     let pass = if result == Type::BOOL { Pass::Zeros } else { Pass::Plain };
-    let signature = SignatureData { convention: Convention::Rust, variadic: None, result: (result, pass), params };
+    let given_back = if let After::Part(_) = after { operands[0] } else { result };
+    let signature = SignatureData { convention: Convention::Rust, variadic: None, result: (given_back, pass), params };
     b.called_as(&signature, false);
     let start = b.block(false);
     b.enter(start);
@@ -238,7 +241,9 @@ fn single(op: Op, flags: Flags, operands: &[Type], result: Type, given: Given, a
         let zero = b.number(result, 0);
         value = b.two(Op::FloatAdd, Flags::NONE, result, value, zero);
     }
-    if after != After::Nothing {
+    if let After::Part(n) = after {
+        value = b.push(Op::Part, Flags::NONE, given_back, [value.0, n, 0, 0]);
+    } else if after != After::Nothing {
         let nan = b.number(result, NAN[usize::from(result == Type::F64)]);
         let is_number = b.two(Op::FloatEq, Flags::NONE, Type::BOOL, value, value);
         value = b.push(Op::Select, Flags::NONE, result, [is_number.0, value.0, nan.0, 0]);
@@ -337,15 +342,19 @@ pub fn other_ints() -> Vec<One> {
                 list.add(op, Flags::NONE, &[(ty, &values), (ty, &by)], ty, After::Nothing);
             }
             list.add(Op::Shr, Flags::SIGNED, &[(ty, &values), (ty, &by)], ty, After::Nothing);
-            continue;
         }
         let half = 1 << (bits(ty) - 1);
-        let limits = [0, 1, half - 1, half, all(ty)];
+        // The third to last one has something in both halves of 128 bits, and a sign in the lower one.
+        let limits = [0, 1, half - 1, all(ty) / 3 * 2 - 1, half, all(ty)];
         let of = ty.as_scalar().expect("a scalar");
         let operands = [(ty, &limits[..]); 4];
+        let whole: &[_] = if ty == Type::I128 { &[After::Part(0), After::Part(1)] } else { &[After::Nothing] };
         for sign in SIGNS {
-            list.add(Op::MulWide, sign, &operands, Type::tuple(&[of, of]), After::Nothing);
+            for after in whole {
+                list.add(Op::MulWide, sign, &operands, Type::tuple(&[of, of]), *after);
+            }
         }
+        list.add(Op::MulCarryless, Flags::NONE, &[(ty, &values), (ty, &values)], ty, After::Nothing);
     }
     list.all
 }

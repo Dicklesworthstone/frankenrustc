@@ -459,6 +459,7 @@ fn other_flaws_are_found() {
         ("branch.likely.unlikely v3 b1() b1() b1: return -", Fault::Flags),
         ("v6: i32 = atomic_load v0 a0 return -", Fault::Flags),
         ("v6: i32 = atomic_load.release v0 a0 return -", Fault::Flags),
+        ("v6: i32 = atomic_swap.relaxed.volatile v0 v2 a0 return -", Fault::Flags),
         ("fence.relaxed return -", Fault::Flags),
         ("v6: i32+bool = atomic_compare_swap.sequential v0 v2 v2 a0 return -", Fault::Flags),
         ("prefetch v0 3 0 return -", Fault::NoSuch(Word::Number)),

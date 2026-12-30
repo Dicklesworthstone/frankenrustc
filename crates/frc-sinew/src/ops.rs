@@ -131,6 +131,8 @@ impl Flags {
     pub const WEAK: Flags = Flags(0x40);
     /// Only for signal handlers of the same thread.
     pub const ONE_THREAD: Flags = Flags(0x80);
+    /// For a load or a store that is atomic and volatile: it happens exactly as often as it is written.
+    pub const EACH: Flags = Flags(0x100);
 
     /// For calls and checks: the bits that say what happens if it unwinds. None of them set is a mistake.
     pub const UNWIND: Flags = Flags(7);
@@ -230,6 +232,7 @@ impl FlagSet {
             failed(Flags::SEQUENTIAL, "or_sequential"),
             bit(Flags::WEAK, "weak"),
             bit(Flags::ONE_THREAD, "one_thread"),
+            bit(Flags::EACH, "volatile"),
         ];
         const CALL: &[Named] = &[
             part(Flags::UNWIND, Flags::LEAVES, "leaves"),

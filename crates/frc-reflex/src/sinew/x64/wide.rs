@@ -13,6 +13,7 @@ pub(super) fn computes(body: &Body, inst: &Inst) -> bool {
         Op::FloatToInt => inst.ty,
         Op::Neg
         | Op::Mul
+        | Op::MulWide
         | Op::MulOver
         | Op::CheckMul
         | Op::Div
@@ -73,6 +74,7 @@ impl Walk64<'_, '_> {
         match inst.op {
             Op::Neg => self.negate_pair(result, a),
             Op::Mul => self.multiply_pair(result, a, b),
+            Op::MulWide => self.multiply_pair_wide(result, inst.words, signed),
             Op::MulOver => {
                 let over = self.multiply_pair_over(&result[..2], a, b, signed)?;
                 self.flags = Some((result[2], over));
@@ -196,6 +198,124 @@ impl Walk64<'_, '_> {
         }
         self.put(result[0], RAX);
         self.put(result[1], RDX);
+        Ok(())
+    }
+
+    /// Places in the frame for a number that grows during this instruction.
+    fn places_for_now<const N: usize>(&mut self) -> Result<[Mem; N]> {
+        let mut places = [Mem::base(Gpr::RBP, 0); N];
+        for place in &mut places {
+            *place = Mem::base(Gpr::RBP, self.place_for_now()?);
+        }
+        Ok(places)
+    }
+
+    /// Both halves of `a * b + c + d`, which are two registers each. The sum grows in the frame, so this takes no more
+    /// registers than any other product.
+    fn multiply_pair_wide(&mut self, result: &[u32], words: [u32; 4], signed: bool) -> Result {
+        let [a, b, c, d] = words.map(|value| self.pair(value));
+        let sum = self.places_for_now::<4>()?;
+        self.claim(RAX)?;
+        self.claim(RDX)?;
+        for (number, is_first) in [(c, true), (d, false)] {
+            self.bring(number[0], RAX)?;
+            self.bring(number[1], RDX)?;
+            // Above a number is its sign.
+            if signed {
+                let c = self.target.code();
+                ok(isa::mov_r64_r64(c, SPARE, Gpr::RDX))?;
+                shift(c, Shift::RightSigned, 8, SPARE, Some(63))?;
+            } else {
+                self.target.number(Class::General, SPARE.number(), 0)?;
+            }
+            for (n, from) in [Gpr::RAX, Gpr::RDX, SPARE, SPARE].into_iter().enumerate() {
+                let write = match n {
+                    _ if is_first => isa::mov_m64_r64,
+                    0 => isa::add_m64_r64,
+                    _ => isa::adc_m64_r64,
+                };
+                ok(write(self.target.code(), sum[n], from))?;
+            }
+        }
+        for (n, m) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            self.bring(a[n], RAX)?;
+            self.bring(b[m], SPARE.number())?;
+            let c = self.target.code();
+            ok(isa::mul_r64(c, SPARE))?;
+            ok(isa::add_m64_r64(c, sum[n + m], Gpr::RAX))?;
+            ok(isa::adc_m64_r64(c, sum[n + m + 1], Gpr::RDX))?;
+            for &above in &sum[n + m + 2..] {
+                ok(isa::adc_m64_i8(c, above, 0))?;
+            }
+        }
+        if signed {
+            // Without its sign, a number below zero was too large by 2^128, so the product was by that times the other one.
+            for (one, other) in [(a, b), (b, a)] {
+                self.bring(one[1], SPARE.number())?;
+                shift(self.target.code(), Shift::RightSigned, 8, SPARE, Some(63))?;
+                self.bring(other[0], RAX)?;
+                self.bring(other[1], RDX)?;
+                let c = self.target.code();
+                two(c, Two::And, 8, Gpr::RAX, Operand::Register(SPARE))?;
+                two(c, Two::And, 8, Gpr::RDX, Operand::Register(SPARE))?;
+                ok(isa::sub_m64_r64(c, sum[2], Gpr::RAX))?;
+                ok(isa::sbb_m64_r64(c, sum[3], Gpr::RDX))?;
+            }
+        }
+        self.put(result[0], RAX);
+        self.put(result[1], RDX);
+        ok(isa::mov_r64_m64(self.target.code(), Gpr::RAX, sum[0]))?;
+        ok(isa::mov_r64_m64(self.target.code(), Gpr::RDX, sum[1]))?;
+        for n in [2, 3] {
+            self.unlock();
+            let to = gpr(self.define(result[n])?);
+            ok(isa::mov_r64_m64(self.target.code(), to, sum[n]))?;
+        }
+        Ok(())
+    }
+
+    /// The product as far as it fits, if nothing is carried from one bit to the next: for each bit of `b`, `a` moved up to
+    /// it. Not every processor has an instruction for that.
+    pub(super) fn multiply_carryless(&mut self, result: &[u32], a: u32, b: u32) -> Result {
+        let (a, b) = (self.plan.of(Value(a)), self.plan.of(Value(b)));
+        // The upper half of `b` only moves the lower one of `a` to where it counts.
+        let (low, by, high) = (a[0], b[0], a.get(1).zip(b.get(1)));
+        let steps = [Some((high.map(|(a, _)| *a), by, 0)), high.map(|(_, by)| (None, *by, 1))];
+        let sum = self.places_for_now::<2>()?;
+        self.claim(RAX)?;
+        self.claim(RDX)?;
+        self.target.number(Class::General, SPARE.number(), 0)?;
+        for place in sum {
+            ok(isa::mov_m64_r64(self.target.code(), place, SPARE))?;
+        }
+        for (high, by, at) in steps.into_iter().flatten() {
+            self.bring(low, RAX)?;
+            self.bring(by, SPARE.number())?;
+            if let Some(high) = high {
+                self.bring(high, RDX)?;
+            }
+            let (again, over) = (self.target.label(), self.target.label());
+            self.target.bind(again);
+            shift(self.target.code(), Shift::Right, 8, SPARE, Some(1))?;
+            self.target.jump_one(Cond::AE, over)?;
+            ok(isa::xor_m64_r64(self.target.code(), sum[at], Gpr::RAX))?;
+            if high.is_some() {
+                ok(isa::xor_m64_r64(self.target.code(), sum[at + 1], Gpr::RDX))?;
+            }
+            self.target.bind(over);
+            let c = self.target.code();
+            two(c, Two::Add, 8, Gpr::RAX, Operand::Register(Gpr::RAX))?;
+            if high.is_some() {
+                two(c, Two::AddCarry, 8, Gpr::RDX, Operand::Register(Gpr::RDX))?;
+            }
+            // Above a small number there may be anything. It only counts for what is above the result.
+            ok(isa::test_r64_r64(c, SPARE, SPARE))?;
+            self.target.jump_one(Cond::NE, again)?;
+        }
+        for (&piece, (to, from)) in result.iter().zip([RAX, RDX].into_iter().zip(sum)) {
+            self.put(piece, to);
+            ok(isa::mov_r64_m64(self.target.code(), gpr(to), from))?;
+        }
         Ok(())
     }
 

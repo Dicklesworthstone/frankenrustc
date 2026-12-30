@@ -84,7 +84,7 @@ fn check(result: &str, insts: &str, expected: &Expected, numbers: Numbers) -> Bo
             let expected = expected.iter().enumerate().map(|(n, it)| number(*it, of(n)));
             pieces.iter().cloned().eq(expected)
         }
-        (Ok(End::Unwound(exception)), Unwinds) => *exception == Piece::number(EXCEPTION),
+        (Ok(End::Unwound(exception)), Unwinds) => *exception == Piece::number(EXCEPTION), // ubs:ignore - no secret
         (Err(failure), Stops(is_right)) => is_right(&failure.stop),
         _ => false,
     };
@@ -260,6 +260,11 @@ const EXAMPLES: &[(&str, &str, Expected)] = &[
     // Atomic operations, first of all those that need no number to begin with.
     ("i32", "v7: i32 = atomic_load.acquire v6 a0 return v7", Returns(&[0x0403_0201])),
     ("i32", "atomic_store.release v0 v2 a0 v8: i32 = load v0 +0 a0 - return v8", Returns(&[-7])),
+    (
+        "i32",
+        "atomic_store.relaxed.volatile v0 v2 a0 v8: i32 = atomic_load.acquire.volatile v0 a0 return v8",
+        Returns(&[-7]),
+    ),
     (
         "i8",
         "v7: address = atomic_swap.relaxed v0 v6 a0 v8: address = atomic_load.relaxed v0 a0

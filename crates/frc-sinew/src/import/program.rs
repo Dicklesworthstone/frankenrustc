@@ -99,6 +99,10 @@ impl<'a> Program<'a> {
         &self.instances[id.index()]
     }
 
+    pub fn allocs(&self) -> &[x::Alloc] {
+        &self.allocs
+    }
+
     pub fn alloc(&self, id: AllocId) -> &x::Alloc {
         &self.allocs[id.index()]
     }

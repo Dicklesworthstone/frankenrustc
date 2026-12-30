@@ -7,6 +7,7 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Wake, Waker};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Shape {
@@ -78,7 +79,13 @@ fn enums() {
     println!("{} {:?} {}", black_box(Large::A) as u64, black_box(Large::B), black_box(Large::B) == Large::A);
 }
 
-fn options(a: Option<&u8>, b: Option<Option<bool>>, c: Option<Box<i32>>, d: Option<char>, e: Result<u32, ()>) -> String {
+fn options(
+    a: Option<&u8>,
+    b: Option<Option<bool>>,
+    c: Option<Box<i32>>,
+    d: Option<char>,
+    e: Result<u32, ()>,
+) -> String {
     format!("{a:?} {b:?} {c:?} {d:?} {e:?}")
 }
 
@@ -288,6 +295,48 @@ fn statics() {
     }
 }
 
+struct Table {
+    name: &'static str,
+    call: fn(i32) -> i32,
+    more: &'static [&'static [u16]],
+}
+
+static SEVEN: u64 = 7_000_000_007;
+static OTHER_SEVEN: u64 = 7_000_000_007;
+static NONE_YET: AtomicU32 = AtomicU32::new(0);
+static NONE_EITHER: AtomicU32 = AtomicU32::new(0);
+static mut FIRST: &mut [u32] = &mut [5, 6];
+static mut SECOND: &mut [u32] = &mut [5, 6];
+
+struct Quiet;
+
+impl Wake for Quiet {
+    fn wake(self: Arc<Self>) {}
+}
+
+/// Equal constants have one address if rustc makes the code, and equal statics never do.
+fn addresses() {
+    fn same<T: ?Sized>(a: &T, b: &T) -> bool {
+        std::ptr::eq(black_box(a), black_box(b))
+    }
+    let one: &'static Table = &Table { name: "equal", call: twice, more: &[&[1, 2], &[3]] };
+    let two: &'static Table = &Table { name: "equal", call: twice, more: &[&[1, 2], &[3]] };
+    let other: &'static Table = &Table { name: "equal", call: twice, more: &[&[1, 2], &[4]] };
+    println!("{} {} {}", same(one, two), same(one, other), same(one.more, two.more));
+    println!("{} {} {}", other.name, (other.call)(4), other.more[1][0] + one.more[1][0]);
+    println!("{} {}", same(&SEVEN, &OTHER_SEVEN), same(&SEVEN, &7_000_000_007));
+    println!("{} {}", same(&NONE_YET, &NONE_EITHER), same::<u64>(&7_000_000_007, &7_000_000_007));
+    // What can change is never shared, also where only a pointer leads to it.
+    let (first, second) = unsafe {
+        FIRST[black_box(0)] += 1;
+        (FIRST[black_box(0)], SECOND[black_box(0)])
+    };
+    println!("{first} {second}");
+    // It compares the addresses of two lists of functions, which are constants.
+    let waker = Waker::from(Arc::new(Quiet));
+    println!("{}", waker.will_wake(&waker.clone()));
+}
+
 fn collections() {
     let mut tree = BTreeMap::new();
     for w in "the quick brown fox jumps over the lazy dog the end".split(' ') {
@@ -370,6 +419,7 @@ fn main() {
     let m = Matrix { rows: std::array::from_fn(|i| std::array::from_fn(|j| (i * 4 + j) as f64 / 3.0)) };
     print!("{}", &(&m * &m) * &m);
     statics();
+    addresses();
     collections();
     threads();
     println!("{} {:?} {:?}", fib(20), result(1), result(5));

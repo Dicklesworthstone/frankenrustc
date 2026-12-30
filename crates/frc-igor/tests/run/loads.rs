@@ -31,4 +31,6 @@ fn main() {
     for number in -3..4 {
         println!("{}", total(number));
     }
+    // It counts the calls of each thread.
+    println!("{}", std::thread::spawn(move || total(4)).join().unwrap());
 }
