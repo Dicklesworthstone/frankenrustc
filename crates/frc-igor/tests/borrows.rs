@@ -16,6 +16,9 @@ struct Compared {
 fn compare(program: &str, run: &str, with: &[(&str, &str)]) -> Compared {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("borrows-{run}"));
     std::fs::create_dir_all(&out).unwrap();
+    // What an earlier run has left here must not count if Igor writes nothing now.
+    let file = out.join(program).with_extension("borrows");
+    std::fs::write(&file, "").unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "borrows");
     igor.envs(with.iter().copied());
@@ -24,9 +27,8 @@ fn compare(program: &str, run: &str, with: &[(&str, &str)]) -> Compared {
     let messages = String::from_utf8_lossy(&done.stderr);
     assert!(!messages.contains("internal compiler error"), "{messages}");
 
-    let mut files = std::fs::read_dir(&out).unwrap().map(|file| file.unwrap().path());
-    let file = files.find(|path| path.extension().is_some_and(|ending| ending == "borrows"));
-    let text = std::fs::read_to_string(file.unwrap_or_else(|| panic!("Igor wrote nothing: {messages}"))).unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(!text.is_empty(), "Igor wrote nothing about {program}: {messages}");
     let mut lines = text.lines();
     let first: Vec<_> = lines.next().unwrap().split('\t').collect();
     let number = |column: usize| first[column].split(' ').next().unwrap().parse().unwrap();
@@ -104,6 +106,17 @@ fn what_rustc_rejects_is_rejected() {
             let faults = text.lines().filter(|line| line.trim_start().starts_with("pub fn ")).count();
             assert_eq!(count, faults, "{source}: {rejected:#?}");
         }
+    }
+}
+
+/// Without the exception that rustc makes, programs with Bevy would be rejected.
+#[test]
+fn bevy_may_take_more_for_granted() {
+    for (source, with) in SOURCES {
+        let result = compare("bevy_ecs", &format!("bevy_ecs-{source}"), with);
+        assert_eq!((result.functions, result.compared), (3, 2));
+        let [other] = &result.others[..] else { panic!("{source}: {:#?}", result.others) };
+        assert!(other.contains("rejected by both") && other.contains("takes_another_set"), "{source}: {other}");
     }
 }
 

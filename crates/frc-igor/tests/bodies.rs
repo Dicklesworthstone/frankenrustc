@@ -37,6 +37,9 @@ fn run(program: &str, folder: &str, with: &[(&str, &str)]) -> Run {
 fn run_with(program: &str, folder: &str, with: &[(&str, &str)], options: &[&str]) -> Run {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("bodies-{folder}"));
     std::fs::create_dir_all(&out).unwrap();
+    // What an earlier run has left here must not count if Igor writes nothing now.
+    let file = out.join(program).with_extension("built");
+    std::fs::write(&file, "").unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "built");
     igor.envs(with.iter().copied());
@@ -48,9 +51,8 @@ fn run_with(program: &str, folder: &str, with: &[(&str, &str)], options: &[&str]
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
     let messages = String::from_utf8_lossy(&done.stderr).into_owned();
 
-    let mut files = std::fs::read_dir(&out).unwrap().map(|file| file.unwrap().path());
-    let file = files.find(|path| path.extension().is_some_and(|ending| ending == "built"));
-    let text = std::fs::read_to_string(file.unwrap_or_else(|| panic!("Igor wrote nothing: {messages}"))).unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(!text.is_empty(), "Igor wrote nothing about {program}: {messages}");
     println!("{program} with {with:?} {options:?} by {}:\n{text}", env!("CARGO_BIN_EXE_frc-igor"));
     let (head, others) = text.split_once('\n').unwrap();
     let number = |name: &str| {

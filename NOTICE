@@ -286,13 +286,15 @@ crates/frc-igor/src/plans.rs
     region, and not for every operation of every body.
 
 crates/frc-igor/src/structure.rs
+    from compiler/rustc_trait_selection/src/traits/implied_outlives_bounds.rs
     from compiler/rustc_trait_selection/src/traits/outlives_for_liveness.rs
     from compiler/rustc_trait_selection/src/traits/wf.rs
     from compiler/rustc_type_ir/src/outlives.rs
     from compiler/rustc_type_ir/src/relate.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    When a type is well formed, outlives a region, is alive, or fits another type. Read off erased
-    types with numbered regions, without the solver where the declarations are enough.
+    When a type is well formed, outlives a region, is alive, or fits another type, and what a
+    signature implies. Read off erased types with numbered regions, without the solver where the
+    declarations are enough.
 
 crates/frc-igor/src/structure/matching.rs
     from compiler/rustc_next_trait_solver/src/solve/assembly/mod.rs

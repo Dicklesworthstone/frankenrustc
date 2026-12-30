@@ -111,13 +111,15 @@ impl Names for Links<'_, '_> {
 fn export(program: &str, run: &str, flags: &[&str]) -> Vec<u8> {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("import-{run}"));
     std::fs::create_dir_all(&out).unwrap();
+    // What an earlier run has left here must not count if Igor writes nothing now.
+    let file = out.join(Path::new(program).file_name().unwrap()).with_extension("frcx");
+    std::fs::write(&file, "").unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "runtime");
     igor.arg(format!("tests/{program}.rs")).arg("--emit=obj").args(flags);
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
     assert!(done.status.success(), "{program}: {}", String::from_utf8_lossy(&done.stderr));
-    let name = Path::new(program).file_name().unwrap();
-    std::fs::read(out.join(name).with_extension("frcx")).unwrap()
+    std::fs::read(file).unwrap()
 }
 
 /// Programs that use every construct, compiled in the ways that change what rustc hands on.

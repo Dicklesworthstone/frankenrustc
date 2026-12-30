@@ -349,8 +349,8 @@ changes = "What each operation demands from the types in it. Asked once per type
 file = "crates/frc-igor/src/structure.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_trait_selection/src/traits/outlives_for_liveness.rs", "compiler/rustc_trait_selection/src/traits/wf.rs", "compiler/rustc_type_ir/src/outlives.rs", "compiler/rustc_type_ir/src/relate.rs"]
-changes = "When a type is well formed, outlives a region, is alive, or fits another type. Read off erased types with numbered regions, without the solver where the declarations are enough."
+paths = ["compiler/rustc_trait_selection/src/traits/implied_outlives_bounds.rs", "compiler/rustc_trait_selection/src/traits/outlives_for_liveness.rs", "compiler/rustc_trait_selection/src/traits/wf.rs", "compiler/rustc_type_ir/src/outlives.rs", "compiler/rustc_type_ir/src/relate.rs"]
+changes = "When a type is well formed, outlives a region, is alive, or fits another type, and what a signature implies. Read off erased types with numbered regions, without the solver where the declarations are enough."
 
 [[port]]
 file = "crates/frc-igor/src/structure/matching.rs"

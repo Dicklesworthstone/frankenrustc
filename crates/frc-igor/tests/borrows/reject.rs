@@ -412,6 +412,43 @@ pub fn repeats_without_a_bound<T>() -> [Loose<T>; 3] {
     [Loose(std::marker::PhantomData); 3]
 }
 
+pub trait Serves {
+    type Input;
+    type Output;
+    type Error;
+}
+
+pub struct Chain<P>(P);
+
+impl<P: Serves> Serves for Chain<P>
+where
+    P::Error: 'static,
+{
+    type Input = P::Input;
+    type Output = P::Output;
+    type Error = ();
+}
+
+pub struct Linked<P: Serves, N: Serves<Input = P::Output>>(P, N);
+
+/// Whether the result can exist depends on what `Chain<P>` puts out, and only the `impl` says that. Its bound is not given.
+pub fn returns_what_an_impl_has_to_allow<P: Serves, N: Serves<Input = P::Output>>() -> Linked<Chain<P>, N> {
+    loop {}
+}
+
+pub fn takes_what_an_impl_has_to_allow<P: Serves, N: Serves<Input = P::Output>>(one: &Linked<Chain<P>, N>) {}
+
+impl<'a> Serves for &'a u8 {
+    type Input = u8;
+    type Output = u8;
+    type Error = &'a u8;
+}
+
+/// The same with a lifetime in the place of the parameter.
+pub fn returns_what_a_lifetime_has_to_allow<'a, N: Serves<Input = u8>>(one: &'a u8) -> Linked<Chain<&'a u8>, N> {
+    loop {}
+}
+
 pub fn not_mut() {
     let v = Vec::<u8>::new();
     v.push(1);

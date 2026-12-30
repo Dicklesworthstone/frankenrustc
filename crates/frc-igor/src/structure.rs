@@ -4,8 +4,9 @@
 //! Types stay erased here, and next to a type stands what each of its slots means. Putting arguments into a signature
 //! writes down both at once. Most demands follow from declarations: variances, bounds, and what a type is made of. The
 //! solver is asked only for clauses about traits and for associated types, if they can have to do with regions, and once
-//! for each erased one. When a type exists is decided as in `rustc_trait_selection/src/traits/wf.rs`. All files of rustc
-//! that are named here are meant at 6f5af70d5 (MIT or Apache-2.0).
+//! for each erased one. When a type exists is decided as in `rustc_trait_selection/src/traits/wf.rs`, and what a signature
+//! implies as in `rustc_trait_selection/src/traits/implied_outlives_bounds.rs`. All files of rustc that are named here are
+//! meant at 6f5af70d5 (MIT or Apache-2.0).
 
 use std::rc::Rc;
 
@@ -22,7 +23,7 @@ use rustc_middle::ty::{
     self, CallerBoundsIterator, Ty, TyCtxt, TypeFlags, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeSuperVisitable,
     TypeVisitable, TypeVisitableExt, TypeVisitor, Unnormalized, Upcast, fold_regions,
 };
-use rustc_span::DUMMY_SP;
+use rustc_span::{DUMMY_SP, sym};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_type_ir::elaborate::elaborate;
 
@@ -68,7 +69,8 @@ pub struct Web<'tcx> {
     pub types: Vec<(Spelled<'tcx>, Slot)>,
     /// What clauses about traits demand, and associated types when they are replaced.
     pub proven: Plan,
-    /// Only what a signature may take for granted is wanted. Clauses about traits add nothing to that.
+    /// Only what a signature may take for granted is wanted. Clauses about traits add nothing to that, but the types in them
+    /// can only be looked up if what stands in `proven` holds.
     pub is_implied: bool,
     hidden: usize,
 }
@@ -429,7 +431,29 @@ impl<'tcx> Root<'_, 'tcx> {
         erased: &[Slot],
     ) -> Result<Vec<Spelled<'tcx>>> {
         let mut names = Names { args: None, late, erased };
-        types.into_iter().map(|ty| self.spell_formed(web, ty, &mut names)).collect()
+        let types = types.into_iter().map(|ty| self.spell_formed(web, ty, &mut names)).collect::<Result<Vec<_>>>()?;
+        self.has_no_exception(web, types.iter().map(|spelled| spelled.ty))?;
+        Ok(types)
+    }
+
+    /// rustc lets `ParamSet` of the crate `bevy_ecs` imply what looking up the types in its bounds demands. Everywhere else
+    /// that has to be proven. The solver knows this exception, so it is asked for such a signature.
+    fn has_no_exception(&self, web: &Web<'tcx>, types: impl IntoIterator<Item = Ty<'tcx>>) -> Result<()> {
+        if web.proven.is_empty() {
+            return Ok(());
+        }
+        for mut ty in types {
+            while let ty::Ref(_, to, _) = ty.kind() {
+                ty = to;
+            }
+            if let ty::Adt(adt, _) = ty.kind()
+                && self.tcx.item_name(adt.did()) == sym::ParamSet
+                && self.tcx.crate_name(adt.did().krate) == sym::bevy_ecs
+            {
+                return Err("a signature with the `ParamSet` of `bevy_ecs`".into());
+            }
+        }
+        Ok(())
     }
 
     /// Adds what the types of an `impl` or a trait let each of its items take for granted. Unlike in a signature, only what
@@ -442,6 +466,7 @@ impl<'tcx> Root<'_, 'tcx> {
                 let spelled = self.spell(&mut own, ty, &mut Names::default())?;
                 let (ty, slots, _) = spelled.ok_or("an `impl` with a region from behind a `for`")?;
                 self.formed(&mut own, ty, &slots)?;
+                self.has_no_exception(&own, [ty])?;
             }
             self.planner.around.insert(key, own);
         }
@@ -711,6 +736,11 @@ impl<'tcx> Root<'_, 'tcx> {
             self.outlives_clause(web, clause, args)?;
         }
         if web.is_implied {
+            // Whether these hold is not asked here. But the associated types in them are looked up, and what that takes has
+            // to be proven, such as the bounds of an `impl`.
+            for clause in bounds.others.iter().filter(|clause| clause.has_aliases()) {
+                self.spell(web, *clause, &mut Names { args: Some(args), ..Names::default() })?;
+            }
             return Ok(());
         }
         for &param in &bounds.sized {

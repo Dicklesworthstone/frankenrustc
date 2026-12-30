@@ -409,6 +409,46 @@ pub fn a_closure_that_has_a_choice<'b, 'c, 'd: 'b>() {
     });
 }
 
+pub trait Serves {
+    type Input;
+    type Output;
+    type Error;
+}
+
+pub struct Chain<P>(P);
+
+impl<P: Serves> Serves for Chain<P>
+where
+    P::Error: 'static,
+{
+    type Input = P::Input;
+    type Output = P::Output;
+    type Error = ();
+}
+
+impl<'a> Serves for &'a u8 {
+    type Input = u8;
+    type Output = u8;
+    type Error = &'a u8;
+}
+
+pub struct Linked<P: Serves, N: Serves<Input = P::Output>>(P, N);
+
+/// The result can exist because the bound of the `impl` is given.
+pub fn returns_what_an_impl_allows<P: Serves, N: Serves<Input = P::Output>>() -> Linked<Chain<P>, N>
+where
+    P::Error: 'static,
+{
+    loop {}
+}
+
+pub fn takes_what_a_lifetime_allows<N: Serves<Input = u8>>(one: &Linked<Chain<&'static u8>, N>) {}
+
+/// Without `Chain`, no `impl` with such a bound is needed.
+pub fn returns_what_needs_no_bound<'a, N: Serves<Input = u8>>(one: &'a u8, two: N) -> Linked<&'a u8, N> {
+    Linked(one, two)
+}
+
 pub struct Exact<'a>(&'a mut &'a u8);
 
 /// The `None` has the type of the other arm, so the loan is alive there as well.
