@@ -192,7 +192,7 @@ fn show(table: &Table<'_>, written: &[u32], built: &Built, block: usize, n: usiz
             Action::Assign(to, value) => {
                 let value = match value {
                     Value::Use(on) => operand(&on),
-                    Value::Repeat(on) => format!("[{}; _]", operand(&on)),
+                    Value::Repeat { operand: on, has_copies } => format!("[{}; copies {has_copies}]", operand(&on)),
                     Value::Ref(how, place) => format!("&{how:?} {}", path(place)),
                     Value::Raw(is_mutable, place) => format!("&raw {is_mutable} {}", path(place)),
                     Value::Length(place) => format!("length {}", path(place)),
@@ -344,7 +344,9 @@ impl Walk<'_, '_> {
 
     fn value(&mut self, our: Value, their: Value) -> Result<()> {
         match (our, their) {
-            (Value::Use(our), Value::Use(their)) | (Value::Repeat(our), Value::Repeat(their)) => {
+            (Value::Use(our), Value::Use(their)) => self.operand(our, their),
+            (Value::Repeat { operand: our, has_copies: one }, Value::Repeat { operand: their, has_copies: other }) => {
+                same(one, other, "whether an array has copies of its element")?;
                 self.operand(our, their)
             }
             (Value::Ref(one, our), Value::Ref(other, their)) => {

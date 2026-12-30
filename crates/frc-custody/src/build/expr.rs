@@ -712,12 +712,13 @@ impl<T: Types> Builder<'_, T> {
                 self.graph.assign(*at, whole(number), Value::Discriminant(whole(on)));
                 Value::Cast(kind, Operand::Move(whole(number)), ty)
             }
-            View::Is(Kind::Repeat { value, is_empty: true }) => {
+            View::Is(Kind::Repeat { value, len: Some(0) }) => {
                 self.evaluate_for_nothing(at, ends, value);
                 self.aggregate(self.pending.len())
             }
-            View::Is(Kind::Repeat { value, .. }) => {
-                Value::Repeat(self.operand(at, ends, Node::of(value), Needs::Nothing))
+            View::Is(Kind::Repeat { value, len }) => {
+                let operand = self.operand(at, ends, Node::of(value), Needs::Nothing);
+                Value::Repeat { operand, has_copies: len != Some(1) }
             }
             View::Is(Kind::Unary(operator, on)) => {
                 let on = self.operand(at, ends, Node::of(on), Needs::Nothing);

@@ -412,7 +412,9 @@ impl Looker<'_> {
 
     fn value(&mut self, value: Value, at: Point) {
         match value {
-            Value::Use(operand) | Value::Repeat(operand) | Value::Cast(_, operand, _) => self.operand(operand, at),
+            Value::Use(operand) | Value::Repeat { operand, .. } | Value::Cast(_, operand, _) => {
+                self.operand(operand, at)
+            }
             Value::Ref(how, place) => {
                 // `&mut []` can be promoted.
                 let is_read = !how.is_unique() || place.len == 0;
@@ -569,7 +571,7 @@ impl<T: Constants> Judge<'_, T> {
 
     fn value(&mut self, value: Value, note: u32) -> bool {
         match value {
-            Value::Use(operand) | Value::Repeat(operand) => self.operand(operand),
+            Value::Use(operand) | Value::Repeat { operand, .. } => self.operand(operand),
             Value::Cast(kind, operand, _) => !self.types.exposes(kind) && self.operand(operand),
             Value::Ref(how, place) => {
                 let simple = self.reborrowed(place).unwrap_or(place);
@@ -744,7 +746,9 @@ impl Mover<'_> {
     fn value(&mut self, value: Value, is_kept: bool) -> Value {
         match value {
             Value::Use(operand) => Value::Use(self.operand(operand, is_kept)),
-            Value::Repeat(operand) => Value::Repeat(self.operand(operand, is_kept)),
+            Value::Repeat { operand, has_copies } => {
+                Value::Repeat { operand: self.operand(operand, is_kept), has_copies }
+            }
             Value::Ref(how, place) => Value::Ref(how, self.place(place, is_kept)),
             Value::Raw(is_mutable, place) => Value::Raw(is_mutable, self.place(place, is_kept)),
             Value::Length(place) => Value::Length(self.place(place, is_kept)),

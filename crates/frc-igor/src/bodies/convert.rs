@@ -307,8 +307,7 @@ impl<'tcx> Converter<'_, 'tcx> {
             ExprKind::Tuple { ref fields } => Kind::Tuple(self.exprs(fields)?),
             ExprKind::Array { ref fields } => Kind::Array(self.exprs(fields)?),
             ExprKind::Repeat { value, count } => {
-                let is_empty = count.try_to_target_usize(tcx) == Some(0);
-                Kind::Repeat { value: self.expr(value)?, is_empty }
+                Kind::Repeat { value: self.expr(value)?, len: count.try_to_target_usize(tcx) }
             }
             ExprKind::Unary { op, arg } => {
                 let operator = match op {

@@ -432,17 +432,33 @@ impl<'tcx> Root<'_, 'tcx> {
         types.into_iter().map(|ty| self.spell_formed(web, ty, &mut names)).collect()
     }
 
-    /// Adds what the types of an `impl` or a trait let each of its items take for granted.
+    /// Adds what the types of an `impl` or a trait let each of its items take for granted. Unlike in a signature, only what
+    /// an associated type stands for counts here, and not how it is written.
     pub fn around(&mut self, web: &mut Web<'tcx>, item: LocalDefId) -> Result<()> {
         let key = (item, self.env);
         if !self.planner.around.contains_key(&key) {
             let mut own = Web::implied();
-            self.own_types(&mut own, self.tcx.assumed_wf_types(item).iter().map(|&(ty, _)| ty), &[], &[])?;
+            for &(ty, _) in self.tcx.assumed_wf_types(item) {
+                let spelled = self.spell(&mut own, ty, &mut Names::default())?;
+                let (ty, slots, _) = spelled.ok_or("an `impl` with a region from behind a `for`")?;
+                self.formed(&mut own, ty, &slots)?;
+            }
             self.planner.around.insert(key, own);
         }
         // The lifetime parameters of the `impl` come first in the signature of each function.
         web.add(&self.planner.around[&key], &[]);
         Ok(())
+    }
+
+    /// What the bounds of the function demand when a closure in it proves them again. They are given, but the types in them
+    /// are looked up there, and that may only be possible if two lifetimes are the same.
+    pub fn own_bounds(&mut self) -> Result<Plan> {
+        let item = self.def.to_def_id();
+        let args = self.tcx.erase_and_anonymize_regions(ty::GenericArgs::identity_for_item(self.tcx, item));
+        let slots: Vec<_> = (0..self.early.len()).map(Slot::universal).collect();
+        let mut web = Web::default();
+        self.nominal(&mut web, item, &Args::new(args, &slots))?;
+        self.finish(web)
     }
 
     /// The region of the signature that a slot stands for.
@@ -572,7 +588,12 @@ impl<'tcx> Root<'_, 'tcx> {
         let made = self.planner.given.entry(env).or_insert_with(|| {
             let mut given = Given::default();
             for clause in env.caller_bounds().all_clauses(tcx).iter() {
-                if !clause.has_free_regions() {
+                let has_own_bounds = match clause.skip_binder() {
+                    // An associated type with parameters may have bounds that must hold wherever it is used.
+                    ty::ClauseKind::Projection(bound) => !tcx.generics_of(bound.def_id()).is_own_empty(),
+                    _ => false,
+                };
+                if !clause.has_free_regions() && !has_own_bounds {
                     given.closed.insert(tcx.erase_and_anonymize_regions(clause));
                 }
                 match clause.skip_binder() {
@@ -604,8 +625,16 @@ impl<'tcx> Root<'_, 'tcx> {
         if slots.is_empty() && self.given().closed.contains(&clause.kind()) {
             return Ok(());
         }
-        if self.is_about_sizes(clause) && (slots.is_empty() || !clause.has_aliases()) {
-            return Ok(());
+        if self.is_about_sizes(clause) {
+            let has_demands = match clause.as_trait_clause().and_then(|bound| bound.no_bound_vars()) {
+                Some(bound) if self.tcx.is_lang_item(bound.def_id(), LangItem::Sized) => {
+                    self.size_has_demands(bound.self_ty())
+                }
+                _ => !slots.is_empty() && clause.has_aliases(),
+            };
+            if !has_demands {
+                return Ok(());
+            }
         }
         let plan = self.proven(clause)?;
         web.add_plan(&plan, &slots, 0);
@@ -685,15 +714,20 @@ impl<'tcx> Root<'_, 'tcx> {
             return Ok(());
         }
         for &param in &bounds.sized {
-            let (ty, slots) = (args.args[param as usize].expect_ty(), args.slots(param as usize));
-            if !slots.is_empty() && ty.has_aliases() && !ty.has_escaping_bound_vars() {
-                let item = self.tcx.require_lang_item(LangItem::Sized, DUMMY_SP);
-                let plan = self.proven(ty::TraitRef::new(self.tcx, item, [ty]).upcast(self.tcx))?;
-                web.add_plan(&plan, slots, 0);
-            }
+            self.has_size(web, args.args[param as usize].expect_ty(), args.slots(param as usize))?;
         }
         for &clause in &bounds.others {
             self.clause(web, clause, args)?;
+        }
+        Ok(())
+    }
+
+    /// Adds what it takes for a type to have a size.
+    fn has_size(&mut self, web: &mut Web<'tcx>, ty: Ty<'tcx>, slots: &[Slot]) -> Result<()> {
+        if !web.is_implied && !ty.has_escaping_bound_vars() && self.size_has_demands(ty) {
+            let item = self.tcx.require_lang_item(LangItem::Sized, DUMMY_SP);
+            let plan = self.proven(ty::TraitRef::new(self.tcx, item, [ty]).upcast(self.tcx))?;
+            web.add_plan(&plan, slots, 0);
         }
         Ok(())
     }
@@ -702,9 +736,10 @@ impl<'tcx> Root<'_, 'tcx> {
         args.types().try_for_each(|(ty, slots)| self.formed(web, ty, slots))
     }
 
-    /// Adds what has to hold for a type to exist.
+    /// Adds what has to hold for a type to exist. Even one without regions and parameters may be impossible, because of a
+    /// bound such as `for<'a> &'a T: 'static`.
     pub fn formed(&mut self, web: &mut Web<'tcx>, ty: Ty<'tcx>, slots: &[Slot]) -> Result<()> {
-        if slots.is_empty() && !ty.has_param() {
+        if web.is_implied && slots.is_empty() && !ty.has_param() {
             return Ok(());
         }
         let mut rest = slots;
@@ -718,12 +753,19 @@ impl<'tcx> Root<'_, 'tcx> {
                 }
                 self.formed(web, to, rest)?;
             }
-            ty::RawPtr(to, _) | ty::Slice(to) | ty::Array(to, _) | ty::Pat(to, _) => {
-                self.formed(web, to, take(&mut rest, to))?;
+            ty::RawPtr(to, _) | ty::Pat(to, _) => self.formed(web, to, take(&mut rest, to))?,
+            ty::Slice(to) | ty::Array(to, _) => {
+                let slots = take(&mut rest, to);
+                self.has_size(web, to, slots)?;
+                self.formed(web, to, slots)?;
             }
             ty::Tuple(parts) => {
-                for part in parts {
-                    self.formed(web, part, take(&mut rest, part))?;
+                for (n, part) in (1..).zip(parts) {
+                    let slots = take(&mut rest, part);
+                    if n < parts.len() {
+                        self.has_size(web, part, slots)?;
+                    }
+                    self.formed(web, part, slots)?;
                 }
             }
             ty::Adt(adt, args) if ty.has_escaping_bound_vars() => {
@@ -806,6 +848,7 @@ impl<'tcx> Root<'_, 'tcx> {
                     }
                 }
             }
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str | ty::Never => {}
             ty::Param(_) | ty::Foreign(_) => {}
             _ => return Err(format!("a rare type: {ty:?}")),
         }
@@ -1030,9 +1073,11 @@ impl<'tcx> Root<'_, 'tcx> {
     /// What building a value demands from the slots of its type.
     pub fn value_from_structure(&mut self, ty: Ty<'tcx>) -> Result<Plan> {
         let mut web = Web::default();
-        if let ty::Adt(adt, args) = ty.kind() {
-            let slots: Vec<_> = (0..count(ty)).map(Slot::local).collect();
-            self.nominal(&mut web, adt.did(), &Args::new(args, &slots))?;
+        let slots: Vec<_> = (0..count(ty)).map(Slot::local).collect();
+        match ty.kind() {
+            ty::Adt(adt, args) => self.nominal(&mut web, adt.did(), &Args::new(args, &slots))?,
+            ty::Array(..) => self.formed(&mut web, ty, &slots)?,
+            _ => {}
         }
         self.finish(web)
     }
@@ -1120,10 +1165,10 @@ impl<'tcx> Root<'_, 'tcx> {
             _ => {}
         }
         debug_assert_eq!(len, count(ty));
-        if ty.has_aliases() && len > 0 {
-            if self.can_be_idle(ty) {
-                return Err("an associated type that does not keep all its regions alive".into());
-            }
+        if ty.has_aliases() && len > 0 && self.can_be_idle(ty) {
+            return Err("an associated type that does not keep all its regions alive".into());
+        }
+        if self.size_has_demands(ty) {
             facts.sized = self.sized(ty)?;
         }
         Ok(facts)
@@ -1146,8 +1191,12 @@ impl<'tcx> Root<'_, 'tcx> {
 
     /// What it takes for a type to have a size. Only the last field of a structure may lack one.
     fn sized(&mut self, ty: Ty<'tcx>) -> Result<Plan> {
+        if self.has_size_bounds {
+            return Err("a size where bounds say what has one".into());
+        }
         let mut web = Web::default();
         let mut last = Spelled { ty, slots: (0..count(ty)).map(Slot::local).collect() };
+        let mut steps = 0;
         loop {
             let next = match last.ty.kind() {
                 ty::Adt(adt, args) => adt.sizedness_constraint(self.tcx, ty::SizedTraitKind::Sized).map(|field| {
@@ -1169,6 +1218,14 @@ impl<'tcx> Root<'_, 'tcx> {
             };
             let Some(next) = next else { return self.finish(web) };
             let (ty, slots, _) = next?.ok_or("a field with a region from behind a `for`")?;
+            // Through an associated type, a structure can come last in itself. That adds no demand, but it has no end.
+            if ty == last.ty && slots == last.slots {
+                return self.finish(web);
+            }
+            steps += 1;
+            if steps > 32 {
+                return Err("a size that depends on too many others".into());
+            }
             last = Spelled { ty, slots };
         }
     }

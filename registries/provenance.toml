@@ -269,6 +269,13 @@ paths = ["compiler/rustc_mir_build/src/thir/cx/expr.rs"]
 changes = "Which steps an adjusted or overloaded expression consists of. They are answers to a question, not expressions of their own."
 
 [[port]]
+file = "crates/frc-custody/src/lib.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_borrowck/src/region_infer/region_context.rs", "compiler/rustc_borrowck/src/type_check/free_region_relations.rs"]
+changes = "What a closure demands from the body around it, and which of several regions there it names. The same choices over numbered regions, found by a search when they are needed."
+
+[[port]]
 file = "crates/frc-custody/src/live.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"

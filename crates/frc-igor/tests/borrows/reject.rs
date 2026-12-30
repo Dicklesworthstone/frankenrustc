@@ -118,7 +118,7 @@ pub fn compare<'a, 'b>(one: *mut &'a u8, two: *mut &'b u8) -> bool {
 pub struct Outer<'a, 'b: 'a>(&'a &'b ());
 
 impl<'a, 'b> Outer<'a, 'b> {
-    pub fn longer(x: &'b u8) -> &'a u8 {
+    fn longer(x: &'b u8) -> &'a u8 {
         x
     }
 }
@@ -165,6 +165,251 @@ where
 {
     reads(one);
     reads(two);
+}
+
+/// The same for the rule that all references can be copied.
+pub fn a_clause_about_copies<'a>(one: &'a u8, two: &u8) -> u8
+where
+    &'a u8: Copy,
+{
+    let three = two;
+    *three
+}
+
+pub trait Family {
+    type Item<'a>;
+}
+
+pub fn a_clause_about_copies_of_an_associated_type<'a, T: Family>(one: T::Item<'a>, two: T::Item<'_>)
+where
+    T::Item<'a>: Copy,
+{
+    let three = two;
+    let four = two;
+}
+
+pub trait Stretches {
+    type Item<'a>: ?Sized;
+}
+
+/// Its last field has a size only because of a clause.
+pub struct Ends<'a, T: Stretches>(u8, T::Item<'a>);
+
+pub fn a_clause_about_sizes<'a, T: Stretches>(one: Ends<'a, T>, two: Box<Ends<'_, T>>)
+where
+    T::Item<'a>: Sized,
+{
+    let three = *two;
+}
+
+fn takes<S>(_: S) {}
+
+pub fn a_clause_about_the_size_of_an_argument<'a, 'b, T: Stretches>(one: &'a T::Item<'a>, two: Box<Ends<'b, T>>)
+where
+    T::Item<'a>: Sized,
+{
+    takes(*two);
+}
+
+pub struct Tail<'a, T: ?Sized>(&'a u8, T);
+
+pub fn a_clause_about_the_size_of_a_structure<'a, T: ?Sized>(one: &Tail<'a, T>, two: Box<Tail<'_, T>>)
+where
+    Tail<'a, T>: Sized,
+{
+    let three = *two;
+}
+
+pub struct Odd<T>(std::marker::PhantomData<T>)
+where
+    for<'a> &'a T: 'static;
+
+/// This type cannot exist, although there is neither a lifetime nor a parameter in it.
+pub fn names_what_cannot_exist() -> usize {
+    size_of::<Odd<u8>>()
+}
+
+pub trait Publishes<'a> {
+    type Output;
+    type Kept;
+}
+
+pub struct Paper<'a>(&'a u8);
+
+impl<'a> Publishes<'a> for Paper<'a> {
+    type Output = u64;
+    type Kept = &'a u8;
+}
+
+/// The type of the argument can only be looked up if both lifetimes are the same, and nobody says that.
+pub fn looks_up_an_argument<'a, 'b>(one: <Paper<'a> as Publishes<'b>>::Output) {}
+
+pub fn looks_up_its_result<'a, 'b>() -> <Paper<'a> as Publishes<'b>>::Output {
+    1
+}
+
+pub fn looks_up_a_reference<'a, 'b>(one: <Paper<'a> as Publishes<'b>>::Kept) {}
+
+pub fn looks_up_with_half_of_a_bound<'a: 'b, 'b>(one: <Paper<'a> as Publishes<'b>>::Output) {}
+
+pub fn uses_what_it_looked_up<'a, 'b>(one: <Paper<'a> as Publishes<'b>>::Output, two: &'a u8) -> &'b u8 {
+    two
+}
+
+pub struct Wrapped<T>(T);
+
+impl<'a, 'b> Wrapped<<Paper<'a> as Publishes<'b>>::Output> {
+    pub fn looks_up_the_type_around_it(&self) {}
+}
+
+pub trait Same {
+    type Byte;
+    type Itself;
+}
+
+impl<T> Same for T {
+    type Byte = u8;
+    type Itself = T;
+}
+
+/// What is written here exists only if `'b` outlives `'a`. But only what it stands for counts, and that is a `u8`.
+impl<'a, 'b> Wrapped<<&'a &'b () as Same>::Byte> {
+    pub fn wants_what_the_impl_does_not_say(one: &'b u8) -> &'a u8 {
+        one
+    }
+}
+
+pub trait Lists<'a> {
+    type Entry;
+}
+
+impl<'a> Lists<'a> for Near<'a> {
+    type Entry = &'a u8;
+}
+
+/// The bound is given, but the closure proves it again. That needs `'a: 'static`, and from a type that has to be looked up
+/// nobody concludes that.
+pub fn a_closure_below_a_bound<'a>(one: &'a u8)
+where
+    <Near<'a> as Lists<'a>>::Entry: 'static,
+{
+    let two = || one;
+}
+
+/// It does not matter how deep the closure is.
+pub fn a_closure_in_a_closure<'a>(one: &'a u8)
+where
+    <Near<'a> as Lists<'a>>::Entry: 'static,
+{
+    let two = || {
+        let three = || one;
+    };
+}
+
+#[derive(Clone, Copy)]
+pub struct Exactly<'a>(*mut &'a ());
+
+impl<'a> Exactly<'a> {
+    fn is_shorter_than<'b: 'a>(self, _: Exactly<'b>) {}
+}
+
+pub struct Longer<'a, 'b: 'a>(Exactly<'a>, Exactly<'b>);
+
+fn takes_a_closure<'b, 'c, 'd>(_: impl for<'a> FnOnce(Exactly<'a>, Longer<'a, 'b>, Longer<'a, 'c>, Exactly<'d>)) {}
+
+/// `'d` has to outlive `'a`, and both `'b` and `'c` could stand for that. Nothing in the closure says which one, so it
+/// demands both, and only one of them is given.
+pub fn a_closure_without_a_choice<'b, 'c, 'd: 'b>() {
+    takes_a_closure::<'b, 'c, 'd>(|one, two, three, four| {
+        one.is_shorter_than(four);
+    });
+}
+
+/// With this bound the solver does not look for an `impl`, so the type of the pointer is possible only if `'a` is
+/// `'static`. It does not say so in the signature, but `[x; n]` asks.
+pub fn repeats_what_has_to_be_possible<'a, 'b>(one: *const <Near<'static> as Lists<'b>>::Entry)
+where
+    Near<'a>: Lists<'b>,
+{
+    let two = [one; 2];
+}
+
+pub trait Gives {
+    type Given<'a>
+    where
+        Self: 'a;
+}
+
+fn needs_what_is_given<T>(_: T)
+where
+    for<'a> T: Gives<Given<'a> = ()>,
+{
+}
+
+/// The bound is there word for word. But the associated type may only be named where `T` outlives `'a`, for every `'a`.
+pub fn passes_on_what_is_given<T>(one: T)
+where
+    for<'a> T: Gives<Given<'a> = ()>,
+{
+    needs_what_is_given(one)
+}
+
+pub struct Holds<T>(T)
+where
+    for<'a> T: Gives<Given<'a> = ()>;
+
+pub fn holds_what_is_given<T>(one: T)
+where
+    for<'a> T: Gives<Given<'a> = ()>,
+{
+    let two = Holds(one);
+}
+
+pub struct Fixed<'a>(&'a u8);
+
+impl Clone for Fixed<'_> {
+    fn clone(&self) -> Self {
+        Fixed(self.0)
+    }
+}
+
+impl Copy for Fixed<'static> {}
+
+pub fn copies_what_is_not_static<'a>(one: Fixed<'a>) -> [Fixed<'a>; 2] {
+    [one, one]
+}
+
+/// The value is moved into the array, but the second element is a copy.
+pub fn repeats_what_is_not_static(x: &u8) -> [Fixed<'_>; 2] {
+    [Fixed(x); 2]
+}
+
+/// Nobody knows how many elements there are.
+pub fn repeats_perhaps<const N: usize>(x: &u8) -> [Fixed<'_>; N] {
+    [Fixed(x); N]
+}
+
+pub struct Loose<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T> Clone for Loose<T> {
+    fn clone(&self) -> Self {
+        Loose(std::marker::PhantomData)
+    }
+}
+
+impl<T: 'static> Copy for Loose<T> {}
+
+/// There is no lifetime in this type, but copying it needs one of the parameter.
+pub fn copies_without_a_bound<T>(one: Loose<T>) -> [Loose<T>; 2] {
+    [one, one]
+}
+
+pub fn copies_inside_of_a_tuple<T>(one: (Loose<T>, u8)) -> [(Loose<T>, u8); 2] {
+    [one, one]
+}
+
+pub fn repeats_without_a_bound<T>() -> [Loose<T>; 3] {
+    [Loose(std::marker::PhantomData); 3]
 }
 
 pub fn not_mut() {

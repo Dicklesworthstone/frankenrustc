@@ -223,7 +223,14 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
     fn value(&mut self, out: &mut Body, value: Value, to: Ty<'tcx>) -> Result<Value> {
         Ok(match value {
             Value::Use(operand) => Value::Use(self.operand(out, operand)?.0),
-            Value::Repeat(operand) => Value::Repeat(self.operand(out, operand)?.0),
+            Value::Repeat { operand, has_copies } => {
+                let (operand, ty) = self.operand(out, operand)?;
+                if has_copies && matches!(operand, Operand::Move(_)) {
+                    self.root.copied(ty)?;
+                }
+                self.root.built(to)?;
+                Value::Repeat { operand, has_copies }
+            }
             Value::Ref(borrow, place) => Value::Ref(borrow, self.place(out, place)?.0),
             Value::Raw(is_mutable, place) => Value::Raw(is_mutable, self.place(out, place)?.0),
             Value::Length(place) => Value::Length(self.place(out, place)?.0),

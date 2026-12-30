@@ -525,9 +525,14 @@ impl Collector<'_> {
                 let to = self.place(frame, to);
                 self.relate(value, to)?;
             }
-            Value::Repeat(operand) => {
+            Value::Repeat { operand, has_copies } => {
                 let value = self.operand(frame, point, operand)?;
+                if has_copies && matches!(operand, Operand::Move(_)) {
+                    self.apply(&facts.ty(value.ty).copy, value)?;
+                }
                 let to = self.place(frame, to);
+                // An array has the same slots as its elements.
+                self.apply(&facts.ty(to.ty).build, value)?;
                 let element = facts.ty(to.ty).element.as_ref().ok_or(Fault::NotRelated(SUBTYPE, value.ty, to.ty))?;
                 let element = self.part(to, element.ty, &element.slots);
                 self.relate(value, element)?;
@@ -585,9 +590,10 @@ impl Collector<'_> {
             Value::Aggregate { variant, field, operands, written } => {
                 let place = self.place(frame, to);
                 let shape = facts.ty(place.ty);
+                let has_bounds = shape.shape != Shape::Array && !shape.build.is_empty();
                 // What the program wrote and what the type demands is about the value, whose regions may become shorter on
                 // the way to its place.
-                let has_own_type = written.is_some() || !shape.build.is_empty();
+                let has_own_type = written.is_some() || has_bounds;
                 let whole = if has_own_type { self.fresh_view(place.ty, point) } else { place };
                 for (n, &operand) in (0..).zip(frame.body.operands(operands)) {
                     let start = self.out.views.len();
@@ -601,7 +607,9 @@ impl Collector<'_> {
                     }
                     self.out.views.truncate(start);
                 }
-                self.apply(&shape.build, whole)?;
+                if has_bounds {
+                    self.apply(&shape.build, whole)?;
+                }
                 self.keep_built(whole);
                 if let Some(n) = written {
                     let written = self.written(frame, n as usize);

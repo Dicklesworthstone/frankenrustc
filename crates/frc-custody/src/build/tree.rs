@@ -317,8 +317,8 @@ pub enum Kind {
     Array(List),
     Repeat {
         value: ExprId,
-        /// The array has no elements.
-        is_empty: bool,
+        /// How many elements the array has, unless that depends on parameters.
+        len: Option<u64>,
     },
     Unary(Operator, ExprId),
     Binary(Operator, ExprId, ExprId),

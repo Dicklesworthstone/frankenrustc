@@ -116,6 +116,136 @@ pub fn higher(f: for<'x> fn(&'x u8) -> &'x u8, x: &u8) -> u8 {
     *g(x)
 }
 
+/// What takes a function for any one lifetime also takes a function for all of them.
+pub fn nested_higher(f: for<'x> fn(fn(&'x u8))) -> fn(for<'x> fn(&'x u8)) {
+    f
+}
+
+pub struct Loose<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T> Clone for Loose<T> {
+    fn clone(&self) -> Self {
+        Loose(std::marker::PhantomData)
+    }
+}
+
+impl<T: 'static> Copy for Loose<T> {}
+
+pub fn copies_because_of_a_bound<T: 'static>(one: Loose<T>) -> [Loose<T>; 2] {
+    [one, one]
+}
+
+pub trait Stretches {
+    type Item<'a>: ?Sized;
+}
+
+pub struct Ends<'a, T: Stretches>(u8, T::Item<'a>);
+
+fn takes<S>(_: S) {}
+
+pub fn has_a_size_because_of_a_clause<'a, T: Stretches>(one: &T::Item<'a>, two: Box<Ends<'a, T>>)
+where
+    T::Item<'a>: Sized,
+{
+    let three = *two;
+    takes(three);
+}
+
+pub trait Contains {
+    type Part: ?Sized;
+}
+
+impl Contains for () {
+    type Part = Whole<()>;
+}
+
+pub struct Whole<T: Contains>(T::Part);
+
+/// No value of this type can exist, but only code generation finds that out.
+pub fn has_itself_as_its_last_field() {
+    let x: Whole<()>;
+}
+
+pub trait Publishes<'a> {
+    type Output;
+    type Kept;
+}
+
+pub struct Paper<'a>(&'a u8);
+
+impl<'a> Publishes<'a> for Paper<'a> {
+    type Output = u64;
+    type Kept = &'a u8;
+}
+
+pub fn looks_up_with_one_lifetime<'a>(one: <Paper<'a> as Publishes<'a>>::Kept) -> &'a u8 {
+    one
+}
+
+pub fn looks_up_with_both_bounds<'a: 'b, 'b: 'a>(one: <Paper<'a> as Publishes<'b>>::Kept) -> &'b u8 {
+    one
+}
+
+pub trait Same {
+    type Byte;
+    type Itself;
+}
+
+impl<T> Same for T {
+    type Byte = u8;
+    type Itself = T;
+}
+
+pub struct Wrapped<T>(T);
+
+/// `&'a &'b ()` exists only if `'b` outlives `'a`.
+impl<'a, 'b> Wrapped<<&'a &'b () as Same>::Itself> {
+    pub fn uses_what_the_impl_implies(one: &'b u8) -> &'a u8 {
+        one
+    }
+}
+
+/// In a signature, what is written counts as well as what it stands for.
+pub fn uses_what_is_written<'a, 'b>(one: <&'a &'b () as Same>::Byte, two: &'b u8) -> &'a u8 {
+    two
+}
+
+/// The other arguments say that both lifetimes are the same.
+pub fn looks_up_what_is_implied<'a, 'b>(
+    one: <Paper<'a> as Publishes<'b>>::Output,
+    two: &'a &'b u8,
+    three: &'b &'a u8,
+) -> &'b u8 {
+    three
+}
+
+/// All references have a size, whatever a clause says about one of them.
+pub fn a_clause_that_says_nothing<'a>(one: &'a u8, two: &u8) -> u8
+where
+    &'a u8: Sized,
+{
+    let three = two;
+    *three
+}
+
+/// One element is no copy.
+pub fn repeats_once<T>() -> [Loose<T>; 1] {
+    [Loose(std::marker::PhantomData); 1]
+}
+
+/// A constant can be repeated although nobody can copy a `String`.
+pub fn repeats_a_constant() -> [String; 3] {
+    const EMPTY: String = String::new();
+    [EMPTY; 3]
+}
+
+pub fn copies_because_of_a_clause<'a, T: Lender>(one: T::Item<'a>) -> [T::Item<'a>; 2]
+where
+    T::Item<'a>: Copy,
+{
+    [one, one]
+}
+
 pub fn written<'a>(x: &'a u8) -> &'a u8 {
     let y: &'a u8 = x;
     std::convert::identity::<&'a u8>(y)
@@ -209,6 +339,74 @@ where
 /// That does not count here, where every region fits.
 pub fn read_both<'a, 'b>(one: Near<'a>, two: Near<'b>) -> (&'a u8, &'b u8) {
     (one.read(), two.read())
+}
+
+/// Nobody proves this bound again. A closure would, see `reject.rs`.
+pub fn a_bound_without_a_closure<'a>(one: &'a u8) -> &'a u8
+where
+    <Near<'a> as Reads>::Read: 'static,
+{
+    one
+}
+
+/// Without a type that has to be looked up, the bound itself says that `'a` is `'static`.
+pub fn a_closure_below_a_bound<'a>(one: &'a u8)
+where
+    Near<'a>: 'static,
+{
+    let _two = || one;
+}
+
+/// Nothing but the closure asks about `T` here.
+pub fn a_closure_below_a_bound_about_a_parameter<'a, T: 'a>(one: &'a u8) -> u8 {
+    let two = || *one;
+    two()
+}
+
+pub trait Lends {
+    type Lent<'a>
+    where
+        Self: 'a;
+}
+
+impl<T> Lends for Loose<T> {
+    type Lent<'a>
+        = &'a T
+    where
+        T: 'a;
+}
+
+/// `T` outlives the lifetime of the argument, and what is written there says that this lifetime is `'static`.
+pub fn a_closure_that_writes_static<T>() {
+    let _one = |_two: <Loose<Loose<T>> as Lends>::Lent<'static>| ();
+}
+
+pub struct Between<'a, 'b, 'x>(std::cell::Cell<(&'a &'x u8, &'b &'x u8)>);
+
+/// Two lifetimes that the function knows are shorter than `'x`, and the closure has to name both of them.
+pub fn a_closure_that_knows_two_shorter_ones<'a, 'b>() {
+    let _one = |two: Between<'a, 'b, '_>| takes(two);
+}
+
+#[derive(Clone, Copy)]
+pub struct Exactly<'a>(*mut &'a ());
+
+impl<'a> Exactly<'a> {
+    fn is_shorter_than<'b: 'a>(self, _: Exactly<'b>) {}
+}
+
+pub struct Longer<'a, 'b: 'a>(Exactly<'a>, Exactly<'b>);
+
+fn takes_a_closure<'b, 'c, 'd>(_: impl for<'a> FnOnce(Exactly<'a>, Longer<'a, 'b>, Longer<'a, 'c>, Exactly<'d>)) {}
+
+/// `'d` has to outlive `'a`, and both `'b` and `'c` could stand for that. The closure needs `'d: 'b` anyway, so that is
+/// what it demands. Nobody knows whether `'d` outlives `'c`.
+pub fn a_closure_that_has_a_choice<'b, 'c, 'd: 'b>() {
+    takes_a_closure::<'b, 'c, 'd>(|one, two, three, four| {
+        one.is_shorter_than(two.1);
+        one.is_shorter_than(three.1);
+        two.1.is_shorter_than(four);
+    });
 }
 
 pub struct Exact<'a>(&'a mut &'a u8);

@@ -144,7 +144,8 @@ pub struct TypeFacts {
     pub idle: Vec<u32>,
     /// What copying a value demands. Almost always nothing.
     pub copy: Plan,
-    /// What building a value demands, from the bounds on the type.
+    /// What building a value demands, from the bounds on the type. For an array, what `[x; n]` demands. Only there does the
+    /// type itself have to be possible, and `[x, y]` demands nothing.
     pub build: Plan,
     /// What it takes for the type to have a size. Almost always nothing.
     pub sized: Plan,
@@ -305,7 +306,11 @@ pub type Operands = (u32, u32);
 #[derive(Clone, Copy, Debug)]
 pub enum Value {
     Use(Operand),
-    Repeat(Operand),
+    /// `[x; n]`. Its elements are copies, even of a value that is moved, unless `n` is known to be 0 or 1.
+    Repeat {
+        operand: Operand,
+        has_copies: bool,
+    },
     Ref(Borrow, Place),
     /// `&raw`. The flag is `mut`.
     Raw(bool, Place),

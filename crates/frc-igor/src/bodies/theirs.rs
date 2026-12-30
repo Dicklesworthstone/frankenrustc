@@ -254,7 +254,10 @@ impl<'tcx> Reader<'_, 'tcx> {
         let noted = |operator: Operator| operator as u32 + 1;
         Ok(match value {
             Rvalue::Use(operand, _) => (Value::Use(self.operand(operand)?), 0),
-            Rvalue::Repeat(operand, _) => (Value::Repeat(self.operand(operand)?), 0),
+            Rvalue::Repeat(operand, len) => {
+                let has_copies = len.try_to_target_usize(self.tcx).is_none_or(|len| len > 1);
+                (Value::Repeat { operand: self.operand(operand)?, has_copies }, 0)
+            }
             Rvalue::Ref(_, kind, place) => {
                 let borrow = match kind {
                     mir::BorrowKind::Shared => Borrow::Shared,

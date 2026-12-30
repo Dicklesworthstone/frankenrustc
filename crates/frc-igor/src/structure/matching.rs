@@ -560,7 +560,9 @@ impl<'tcx> Root<'_, 'tcx> {
         match clause.kind().no_bound_vars() {
             Some(ty::ClauseKind::Trait(bound)) if tcx.is_lang_item(bound.def_id(), LangItem::Sized) => {
                 return match bound.self_ty().kind() {
-                    ty::Alias(_, alias) if self.is_sized_by_declaration(alias) => Ok(Plan::default()),
+                    ty::Alias(_, alias) if !self.has_size_bounds && self.is_sized_by_declaration(alias) => {
+                        Ok(Plan::default())
+                    }
                     ty::Alias(..) => Err("the size of an associated type".into()),
                     _ => self.sized(bound.self_ty()),
                 };

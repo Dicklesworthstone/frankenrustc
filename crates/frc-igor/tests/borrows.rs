@@ -56,8 +56,9 @@ fn loans_end_where_those_of_rustc_do() {
         assert_eq!(result.compared, result.functions);
         assert!(result.compared >= 18, "only {} functions", result.compared);
         // Only an associated type with a region of its own that need not be alive is still a question, and where a clause
-        // is about a type without parameters.
-        let is_known = |line: &String| line.contains("::Lender::Item") || line.contains("Near<");
+        // is about a type without parameters or about what has a size.
+        let known = ["::Lender::Item", "::Stretches::Item", "Near<", "a size where bounds say what has one"];
+        let is_known = |line: &String| known.iter().any(|part| line.contains(part));
         assert!(result.asked.iter().all(is_known), "{source}: {:#?}", result.asked);
     }
 }
@@ -93,12 +94,29 @@ fn what_rustc_rejects_is_rejected() {
             let (rejected, others): (Vec<_>, Vec<_>) =
                 result.others.iter().partition(|line| line.contains("rejected by both"));
             assert!(others.is_empty(), "{source}: {others:#?}");
-            assert_eq!(rejected.len() + result.compared, result.functions);
+            // The first line about a reason has the number of functions, and there is not a line for each of them.
+            let number = |line: &&String| line.split('\t').next().unwrap().parse::<usize>().unwrap();
+            let count = rejected.iter().map(number).sum::<usize>();
+            assert_eq!(count + result.compared, result.functions);
             // Everything else is there only for others to use.
             let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/borrows/{program}.rs"));
             let text = std::fs::read_to_string(file).unwrap();
-            let faults = text.lines().filter(|line| line.starts_with("pub fn ")).count();
-            assert_eq!(rejected.len(), faults, "{source}: {rejected:#?}");
+            let faults = text.lines().filter(|line| line.trim_start().starts_with("pub fn ")).count();
+            assert_eq!(count, faults, "{source}: {rejected:#?}");
+        }
+    }
+}
+
+/// Where Custody cannot decide, it has to say that. rustc rejects two of these three functions.
+#[test]
+fn what_cannot_be_decided_is_left_out() {
+    for (source, with) in SOURCES {
+        let result = compare("left_out", &format!("left_out-{source}"), with);
+        assert!(!result.accepted_by_rustc);
+        assert_eq!((result.functions, result.compared), (3, 0));
+        assert!(result.others.iter().all(|line| line.contains("\tleft out: ")), "{source}: {:#?}", result.others);
+        for why in ["a closure below a type that has to outlive the region", "a constant parameter with regions"] {
+            assert!(result.others.iter().any(|line| line.contains(why)), "{source}, {why}: {:#?}", result.others);
         }
     }
 }

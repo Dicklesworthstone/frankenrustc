@@ -6,6 +6,9 @@
 //!
 //! [`patterns`] looks whether the patterns of a type-checked function fit every value, and [`build`] makes such a body out
 //! of it. Spike K10 compares both results with `rustc`'s.
+//!
+//! What a closure leaves to the body around it follows `rustc_borrowck/src/region_infer/region_context.rs` and
+//! `rustc_borrowck/src/type_check/free_region_relations.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 pub mod body;
 pub mod build;
@@ -155,16 +158,37 @@ impl Checker {
         let mut needs = Needs::default();
         let is_known =
             |longer: u32, shorter: u32| longer == 0 || longer == shorter || is_outlived(body, longer, shorter);
+        // Whether the first region outlives the second one if everything holds that this body demands.
+        let holds = |regions: &mut Regions, longer: u32, shorter: u32| {
+            let mut inside = regions.outlived(&collected.outlives, shorter).to_vec();
+            inside.retain(|&region| region <= universals);
+            let around = regions.outlived(&collected.outlives, longer);
+            inside.into_iter().all(|one| around.iter().any(|&two| two <= universals && is_known(two, one)))
+        };
         for region in (1..=universals).filter(|&region| crowded[region as usize]) {
-            for &shorter in regions.outlived(&collected.outlives, region) {
-                if shorter > universals || is_known(region, shorter) {
-                    continue;
+            let is_missing = |shorter: &u32| *shorter <= universals && !is_known(region, *shorter);
+            let missing: Vec<u32> =
+                regions.outlived(&collected.outlives, region).iter().copied().filter(is_missing).collect();
+            let Some(&first) = missing.first() else { continue };
+            let longer = outer(body, region, false);
+            if longer.is_empty() {
+                return Err(Fault::Outlives(region, first));
+            }
+            for shorter in missing {
+                let shorter = outer(body, shorter, true);
+                let pairs = longer.iter().flat_map(|&longer| shorter.iter().map(move |&shorter| (longer, shorter)));
+                let mut pairs: Vec<_> = pairs.collect();
+                // One of them is enough, but nothing says which. If some hold in this body anyway, these are the ones.
+                if pairs.len() > 1 {
+                    let chosen = pairs.iter().copied().filter(|&(longer, shorter)| holds(regions, longer, shorter));
+                    let chosen: Vec<_> = chosen.collect();
+                    if !chosen.is_empty() {
+                        pairs = chosen;
+                    }
                 }
-                let fault = Fault::Outlives(region, shorter);
-                let longer = outer(body, region, false).first().copied().ok_or(fault)?;
-                for shorter in outer(body, shorter, true) {
-                    if !is_known(longer, shorter) && !needs.outlives.contains(&(longer, shorter)) {
-                        needs.outlives.push((longer, shorter));
+                for pair in pairs {
+                    if !needs.outlives.contains(&pair) {
+                        needs.outlives.push(pair);
                     }
                 }
             }
@@ -176,16 +200,17 @@ impl Checker {
             let reached = regions.outlived(&collected.outlives, region);
             let reached: Vec<u32> = reached.iter().copied().filter(|&region| region <= universals).collect();
             let bounds = body.generics.iter().filter(|(other, _)| *other == generic).map(|&(_, slot)| number(slot));
-            if reached.is_empty() || bounds.clone().any(|bound| reached.iter().all(|&region| is_known(bound, region))) {
+            let is_enough = |bound: u32| reached.iter().all(|&region| is_known(bound, region));
+            if reached.is_empty()
+                || bounds.clone().any(is_enough)
+                || bounds.clone().any(|one| holds(regions, one, region))
+            {
                 continue;
             }
             if body.outer.is_none() {
                 return Err(Fault::Generic(generic, reached[0]));
             }
             for region in reached {
-                if bounds.clone().any(|bound| is_known(bound, region)) {
-                    continue;
-                }
                 for region in outer(body, region, true) {
                     if !needs.generics.contains(&(generic, region)) {
                         needs.generics.push((generic, region));

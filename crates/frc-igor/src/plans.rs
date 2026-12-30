@@ -237,6 +237,11 @@ pub struct Root<'p, 'tcx> {
     /// Whether the bounds say something about a type without parameters, such as `Foo<'a>: Trait`. The solver takes that and
     /// not the `impl`, so what it says about such types then holds only here.
     has_closed_bounds: bool,
+    /// Whether the bounds say that something other than a parameter can be copied, such as `&'a u8: Copy`. The solver takes
+    /// that as well, and not the rule for all references.
+    has_copy_bounds: bool,
+    /// The same for having a size.
+    pub has_size_bounds: bool,
     pub planner: &'p mut Planner<'tcx>,
 }
 
@@ -379,9 +384,57 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
                 && !matches!(kind, ty::ClauseKind::RegionOutlives(_) | ty::ClauseKind::TypeOutlives(_))
         };
         let has_closed_bounds = env.caller_bounds().all_clauses(tcx).iter().any(is_closed);
+        let has_bounds = |item| {
+            env.caller_bounds().all_clauses(tcx).iter().any(|clause| match clause.skip_binder() {
+                ty::ClauseKind::Trait(bound) => {
+                    tcx.is_lang_item(bound.def_id(), item) && !matches!(bound.self_ty().kind(), ty::Param(_))
+                }
+                _ => false,
+            })
+        };
+        let (has_copy_bounds, has_size_bounds) = (has_bounds(LangItem::Copy), has_bounds(LangItem::Sized));
         planner.clock.leave(before);
-        let universals = early.clone();
-        Root { tcx, def, env, infcx: OnceCell::new(), universals, early, known, has_closed_bounds, planner }
+        Root {
+            tcx,
+            def,
+            env,
+            infcx: OnceCell::new(),
+            universals: early.clone(),
+            early,
+            known,
+            has_closed_bounds,
+            has_copy_bounds,
+            has_size_bounds,
+            planner,
+        }
+    }
+
+    /// Whether a type may only have a size if something holds for regions. Only the last field of a structure can lack a
+    /// size, so this is about what comes last: an associated type may have a size because a bound says so. Bounds can also
+    /// say that of a structure.
+    pub fn size_has_demands(&self, ty: Ty<'tcx>) -> bool {
+        if matches!(ty.kind(), ty::Alias(..)) && !ty.has_free_regions() && !ty.has_erased_regions() {
+            return false;
+        }
+        let mut last = ty;
+        loop {
+            last = match last.kind() {
+                ty::Alias(..) => return true,
+                ty::Adt(adt, args) => match adt.sizedness_constraint(self.tcx, ty::SizedTraitKind::Sized) {
+                    Some(field) => field.instantiate(self.tcx, args).skip_norm_wip(),
+                    None => return false,
+                },
+                ty::Tuple(parts) => match parts.last() {
+                    Some(&part) => part,
+                    None => return false,
+                },
+                ty::Pat(of, _) => of,
+                ty::Param(_) | ty::Str | ty::Slice(_) | ty::Dynamic(..) | ty::Foreign(_) | ty::UnsafeBinder(_) => {
+                    return self.has_size_bounds;
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// For questions to the solver. Most functions need none.
@@ -726,20 +779,17 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
             ty::Adt(adt, _) => facts.has_destructor = adt.has_dtor(tcx),
             _ => {}
         }
-        if slots.is_empty() {
-            return Ok(facts);
-        }
-        if ty.has_aliases() {
+        if ty.has_aliases() && !slots.is_empty() {
             let alive = self.alive(marked);
             facts.idle = (0..).zip(&slots).filter(|(_, slot)| !alive.contains(*slot)).map(|(n, _)| n).collect();
-            if self.infcx().type_is_sized_modulo_regions(self.env, marked) {
-                let sized = ty::TraitRef::new(tcx, tcx.require_lang_item(LangItem::Sized, DUMMY_SP), [marked]);
-                let ((), demands) = self.solve(|ocx, cause| {
-                    ocx.register_obligation(Obligation::new(tcx, cause.clone(), self.env, sized));
-                    Ok(())
-                })?;
-                facts.sized = self.plan(&slots, &demands)?;
-            }
+        }
+        if self.size_has_demands(ty) && self.infcx().type_is_sized_modulo_regions(self.env, marked) {
+            let sized = ty::TraitRef::new(tcx, tcx.require_lang_item(LangItem::Sized, DUMMY_SP), [marked]);
+            let ((), demands) = self.solve(|ocx, cause| {
+                ocx.register_obligation(Obligation::new(tcx, cause.clone(), self.env, sized));
+                Ok(())
+            })?;
+            facts.sized = self.plan(&slots, &demands)?;
         }
         Ok(facts)
     }
@@ -763,12 +813,15 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         Ok(())
     }
 
-    /// Makes the fact about copying a value of this type.
+    /// Makes the fact about copying a value of this type. A type needs no region for that: in
+    /// `impl<T: 'static> Copy for Foo<T>`, the demand is about the parameter.
     pub fn copied(&mut self, ty: Ty<'tcx>) -> Result<()> {
         let ty = self.erased(ty);
-        let is_compound =
-            matches!(ty.kind(), ty::Adt(..) | ty::Tuple(_) | ty::Array(..) | ty::Closure(..) | ty::Coroutine(..));
-        if !is_compound || !ty.has_erased_regions() {
+        let is_simple = matches!(
+            ty.kind(),
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never | ty::Ref(..) | ty::RawPtr(..)
+        ) || matches!(ty.kind(), ty::FnDef(..) | ty::FnPtr(..) | ty::Param(_) | ty::Alias(..));
+        if is_simple && !self.has_copy_bounds {
             return Ok(());
         }
         let number = self.ty(ty)?;
@@ -911,7 +964,7 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         result
     }
 
-    /// Makes the fact about what building a value demands.
+    /// Makes the fact about what building a value demands. For arrays, it is about `[x; n]`.
     pub fn built(&mut self, ty: Ty<'tcx>) -> Result<()> {
         let ty = self.erased(ty);
         let number = self.ty(ty)?;
@@ -921,9 +974,12 @@ impl<'p, 'tcx> Root<'p, 'tcx> {
         }
         let ask = |this: &mut Self| {
             let marked = this.marked(ty);
-            let ty::Adt(adt, args) = marked.kind() else { return Ok(Plan::default()) };
             let ((), demands) = this.solve(|ocx, cause| {
-                this.bounds(ocx, cause, adt.did(), args);
+                match marked.kind() {
+                    ty::Adt(adt, args) => this.bounds(ocx, cause, adt.did(), args),
+                    ty::Array(..) => this.well_formed(ocx, cause, vec![marked.into()]),
+                    _ => {}
+                }
                 Ok(())
             })?;
             this.plan(&regions(this.tcx, marked), &demands)

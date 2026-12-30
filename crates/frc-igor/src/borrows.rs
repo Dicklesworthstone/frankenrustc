@@ -19,8 +19,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use frc_custody::body::{
-    self, Action, Ascription, Block, Body, Borrow, Capture, Coroutine, Operand, Outlives, Part, Place, Point, STATIC,
-    SUBTYPE, Slot, SlotKind, Step, Value, Variable, Variance, Written,
+    self, Action, Ascription, Block, Body, Borrow, Capture, Coroutine, Operand, Outlives, Part, Place, Plan, Point,
+    STATIC, SUBTYPE, Slot, SlotKind, Step, Value, Variable, Variance, Written,
 };
 use frc_custody::build::graph::Built;
 use frc_custody::{Accepted, Checker, Fault, Needs, Tiers};
@@ -40,7 +40,7 @@ use rustc_infer::infer::region_constraints::GenericKind;
 use rustc_middle::mir::{self, PlaceTy, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::traits::query::OutlivesBound;
 use rustc_middle::traits::query::type_op::{ImpliedOutlivesBounds, Normalize};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
+use rustc_middle::ty::{self, CallerBoundsIterator, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
 use rustc_span::DUMMY_SP;
 use rustc_trait_selection::traits::query::type_op::TypeOp;
 
@@ -477,8 +477,16 @@ fn convert<'tcx>(
     let mut bodies = Vec::new();
     let tcx = root.tcx;
     // A closure has to prove the bounds of the function around it. They are given, but rustc does not look at those that
-    // say what outlives the regions behind a `for`.
-    if defs.len() > 1 && root.known.iter().any(|bound| bound.no_bound_vars().is_none()) {
+    // say what outlives the regions behind a `for`. Where an associated type is given for each of these regions, its own
+    // bounds may demand the same.
+    let is_open = |clause: ty::Binder<'tcx, ty::ClauseKind<'tcx>>| match clause.skip_binder() {
+        ty::ClauseKind::TypeOutlives(_) => clause.no_bound_vars().is_none(),
+        ty::ClauseKind::Projection(bound) => {
+            clause.no_bound_vars().is_none() && !tcx.clauses_of(bound.def_id()).clauses.is_empty()
+        }
+        _ => false,
+    };
+    if defs.len() > 1 && root.env.caller_bounds().all_clauses(tcx).iter().any(is_open) {
         return Err("a closure below a type that has to outlive the region of a `for`".into());
     }
     for (n, &def) in defs.iter().enumerate() {
@@ -518,10 +526,25 @@ fn convert<'tcx>(
                 return Err("an associated type with regions has to outlive a region".into());
             }
         }
+        // The function comes last. Wherever a closure is made, the lifetimes are those of the function around it, so the
+        // function can prove its bounds for all closures. Only then is it known which generic types are asked about.
+        let proven = if def == root.def && bodies.iter().chain([&out]).any(makes_closure) {
+            root.spend(Work::Signatures, |root| root.own_bounds()).0?
+        } else {
+            Plan::default()
+        };
         out.generics = root.spend(Work::Signatures, |root| root.known_generics(&bounds, is_known)).0;
+        out.required.outlives.extend(proven.outlives);
+        out.required.generics.extend(proven.generics);
+        out.required.is_impossible |= proven.is_impossible;
         bodies.push(out);
     }
     Ok(bodies)
+}
+
+fn makes_closure(body: &Body) -> bool {
+    let is_one = |action: &Action| matches!(action, Action::Assign(_, Value::Closure { .. }));
+    body.actions.iter().any(is_one) || body.promoted.iter().any(makes_closure)
 }
 
 /// Fills in everything but the signature from rustc's body.
@@ -563,6 +586,13 @@ fn named<'tcx>(tcx: TyCtxt<'tcx>, constant: mir::Const<'tcx>) -> Result<Named<'t
         mir::Const::Unevaluated(item, _) => Named::Item(item.def, item.args, ty),
         mir::Const::Ty(_, value) if matches!(value.kind(), ty::ConstKind::Alias(..)) => {
             return Err("a constant in a type".into());
+        }
+        // The declaration says what these regions are.
+        mir::Const::Ty(_, value)
+            if matches!(value.kind(), ty::ConstKind::Param(_))
+                && (ty.has_free_regions() || ty.has_erased_regions()) =>
+        {
+            return Err("a constant parameter with regions in its type".into());
         }
         _ => {
             let operand = mir::ConstOperand { span: DUMMY_SP, user_ty: None, const_: constant };
@@ -641,9 +671,19 @@ impl<'tcx> Signature<'tcx> {
             body.universals.iter().map(sorted).collect::<Vec<_>>()
         };
         let counts = |body: &Body| (body.late, body.outer, body.inherited, body.ends_locals);
+        // Where the signature demands that two regions are the same, it may name either.
+        let demanded = &self.body.required.outlives;
+        // Nobody demands that `'static` outlives something, because it does.
+        let has = |longer: Slot, shorter: Slot| longer == STATIC || demanded.contains(&(longer, shorter));
+        let is_same = |(&one, &other): (&Slot, &Slot)| one == other || has(one, other) && has(other, one);
+        let (one, two) = (&self.body.signature, &other.body.signature);
+        let has_same_types = one.len() == two.len()
+            && one.iter().zip(two).all(|((local, slots), (its_local, its_slots))| {
+                local == its_local && slots.len() == its_slots.len() && slots.iter().zip(its_slots).all(is_same)
+            });
         relations(&self.body) == relations(&other.body)
             && counts(&self.body) == counts(&other.body)
-            && self.body.signature == other.body.signature
+            && has_same_types
             && self.body.coroutine == other.body.coroutine
             && says_same(&self.body.required, &other.body.required)
             && self.sorted_bounds(tcx) == other.sorted_bounds(tcx)
@@ -754,14 +794,13 @@ fn signature_from_structure<'tcx>(
     out.inherited = root.early.len() as u32;
     out.ends_locals = tcx.hir_body_owner_kind(def).is_fn_or_closure();
 
-    let mut known = std::mem::take(&mut web.outlives);
+    let named = |slot: Slot| (!matches!(slot.kind(), SlotKind::Local(_))).then_some(slot);
+    let mut known = with_names(&std::mem::take(&mut web.outlives), &web.proven.outlives, named);
     for bound in explicit_outlives_bounds(root.env) {
         if let OutlivesBound::RegionSubRegion(shorter, longer) = bound {
             known.extend(root.named(longer).zip(root.named(shorter)));
         }
     }
-    let equal = web.proven.outlives.iter().filter(|&&(one, other)| web.proven.outlives.contains(&(other, one)));
-    known.extend(equal);
     let mut bounds = RegionBoundPairs::default();
     for (spelled, region) in std::mem::take(&mut web.types) {
         let region = root.region(region)?;
@@ -878,8 +917,13 @@ fn signature_by_solver<'tcx>(
     out.inherited = root.early.len() as u32;
     out.ends_locals = tcx.hir_body_owner_kind(def).is_fn_or_closure();
 
-    let mut known =
-        Known { root, demands: Demands::default(), required: Demands::default(), bounds: RegionBoundPairs::default() };
+    let mut known = Known {
+        root,
+        known: Vec::new(),
+        demands: Demands::default(),
+        required: Demands::default(),
+        bounds: RegionBoundPairs::default(),
+    };
     known.add(explicit_outlives_bounds(known.root.env));
     let mut normalized = Vec::new();
     for ty in types {
@@ -897,13 +941,9 @@ fn signature_by_solver<'tcx>(
         }
     }
     let yields = yields.map(|ty| known.normalized(ty)).transpose()?;
-    let Known { demands, required, bounds, .. } = known;
+    let Known { known, demands, required, bounds, .. } = known;
 
-    let known: Vec<_> = demands
-        .outlives
-        .iter()
-        .filter_map(|&(longer, shorter)| Some((root.named(longer)?, root.named(shorter)?)))
-        .collect();
+    let known = with_names(&known, &demands.outlives, |region| root.named(region));
     out.universals = relations(root.universals.len(), &known);
     out.required = root.required(&required)?;
     if kind == DefKind::Closure {
@@ -927,9 +967,35 @@ fn signature_by_solver<'tcx>(
     Ok(Signature { body: out, universals: root.universals.clone(), bounds })
 }
 
+/// What a signature lets its function take for granted, with a named region in the place of every variable that is equal to
+/// one. That two named regions are equal is never taken for granted here: if a type of the signature can only be looked up
+/// when they are, the function has to prove it. A variable without a name says nothing.
+fn with_names<R: Copy + Eq>(known: &[(R, R)], proven: &[(R, R)], named: impl Fn(R) -> Option<Slot>) -> Vec<Outlives> {
+    let name = |region: R| {
+        let mut same = vec![region];
+        let mut next = 0;
+        while let Some(&one) = same.get(next) {
+            if let Some(slot) = named(one) {
+                return Some(slot);
+            }
+            next += 1;
+            for &(longer, shorter) in proven {
+                if longer == one && !same.contains(&shorter) && proven.contains(&(shorter, longer)) {
+                    same.push(shorter);
+                }
+            }
+        }
+        None
+    };
+    known.iter().filter_map(|&(longer, shorter)| Some((name(longer)?, name(shorter)?))).collect()
+}
+
 /// Collects what is known about the regions of a signature.
 struct Known<'a, 'p, 'tcx> {
     root: &'a Root<'p, 'tcx>,
+    /// Which region outlives which other one, as the signature implies it.
+    known: Vec<(ty::Region<'tcx>, ty::Region<'tcx>)>,
+    /// The same, and which variables stand for the same region.
     demands: Demands<'tcx>,
     /// What has to hold for the signature to make sense.
     required: Demands<'tcx>,
@@ -940,7 +1006,10 @@ impl<'tcx> Known<'_, '_, 'tcx> {
     fn add(&mut self, bounds: impl IntoIterator<Item = OutlivesBound<'tcx>>) {
         for bound in bounds {
             match bound {
-                OutlivesBound::RegionSubRegion(shorter, longer) => self.demands.outlives.push((longer, shorter)),
+                OutlivesBound::RegionSubRegion(shorter, longer) => {
+                    self.known.push((longer, shorter));
+                    self.demands.outlives.push((longer, shorter));
+                }
                 OutlivesBound::RegionSubParam(region, param) => {
                     self.bounds.insert(ty::OutlivesClause(GenericKind::Param(param), region));
                 }
@@ -1221,7 +1290,15 @@ impl<'tcx> Converter<'_, '_, 'tcx> {
         let tcx = self.root.tcx;
         Ok(match value {
             Rvalue::Use(operand, _) => Value::Use(self.operand(mir, out, operand)?),
-            Rvalue::Repeat(operand, _) => Value::Repeat(self.operand(mir, out, operand)?),
+            Rvalue::Repeat(operand, len) => {
+                let has_copies = len.try_to_target_usize(tcx).is_none_or(|len| len > 1);
+                // Constants can be repeated even if their type cannot be copied.
+                if has_copies && let mir::Operand::Move(place) = operand {
+                    self.root.copied(place.ty(mir, tcx).ty)?;
+                }
+                self.root.built(to)?;
+                Value::Repeat { operand: self.operand(mir, out, operand)?, has_copies }
+            }
             Rvalue::Ref(_, kind, place) => {
                 let borrow = match kind {
                     mir::BorrowKind::Shared => Borrow::Shared,

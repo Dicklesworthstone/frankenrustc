@@ -62,7 +62,7 @@ pub(super) trait Insight<'a> {
         match value {
             Value::ThreadLocal => self.types().can_have(ty, flaw),
             Value::Discriminant(place) => self.place_has(place, flaw),
-            Value::Use(operand) | Value::Repeat(operand) | Value::Cast(_, operand, _) => {
+            Value::Use(operand) | Value::Repeat { operand, .. } | Value::Cast(_, operand, _) => {
                 self.operand_has(operand, flaw)
             }
             Value::Ref(_, place) | Value::Raw(_, place) | Value::Length(place) => {
@@ -270,7 +270,7 @@ impl<T: Constants> Flow<'_, '_, T> {
     /// What evaluating it does to the variables in it.
     fn value(&mut self, value: Value) {
         match value {
-            Value::Use(operand) | Value::Repeat(operand) | Value::Cast(_, operand, _) => self.operand(operand),
+            Value::Use(operand) | Value::Repeat { operand, .. } | Value::Cast(_, operand, _) => self.operand(operand),
             Value::Compute(operands) | Value::Aggregate { operands, .. } | Value::Closure { operands, .. } => {
                 self.operands(operands);
             }

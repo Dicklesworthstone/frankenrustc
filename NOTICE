@@ -208,6 +208,13 @@ crates/frc-custody/src/build/tree.rs
     Which steps an adjusted or overloaded expression consists of. They are answers to a question,
     not expressions of their own.
 
+crates/frc-custody/src/lib.rs
+    from compiler/rustc_borrowck/src/region_infer/region_context.rs
+    from compiler/rustc_borrowck/src/type_check/free_region_relations.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What a closure demands from the body around it, and which of several regions there it names. The
+    same choices over numbered regions, found by a search when they are needed.
+
 crates/frc-custody/src/live.rs
     from compiler/rustc_borrowck/src/type_check/liveness/trace.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
