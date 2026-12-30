@@ -10,8 +10,13 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use frc_export::StrId;
 use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Xmm};
+use frc_reflex::machine::{RelocationKind, Symbol};
+use frc_reflex::sinew::Code as Function;
 use frc_sinew::{Pass, SignatureData, Type};
+
+use crate::world::{FIXED, PANICS};
 
 /// How the registers are before a call.
 #[derive(Clone, Debug)]
@@ -32,9 +37,13 @@ pub struct Left {
     pub general: [u64; 2],
     pub floats: [u64; 2],
     pub kept: [u64; 6],
-    /// How far the stack pointer is from where it was.
+    /// How far the stack pointer is from where it was. [`PANICKED`] if the function did not come back.
     pub moved: u64,
 }
+
+/// Then `general` and the first one of `floats` are the arguments of the function that a failed check calls, and the
+/// stack was aligned for a call.
+pub const PANICKED: u64 = 0x108;
 
 const GENERAL: [Gpr; 9] = [Gpr::RDI, Gpr::RDX, Gpr::RCX, Gpr::R8, Gpr::R9, Gpr::RAX, Gpr::R10, Gpr::R11, Gpr::RSI];
 /// Where the arguments go one after the other, as places in [`GENERAL`].
@@ -42,6 +51,13 @@ const ARGS: [usize; 6] = [0, 8, 1, 2, 3, 4];
 const KEPT: [Gpr; 6] = [Gpr::RBX, Gpr::RBP, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 
 const BASE: u64 = 0x40_0000;
+/// Where [`FIXED`] is in the program, then the table with the addresses of [`LINKS`], and then the driver.
+pub const FIXED_AT: u64 = BASE + 0x80;
+const TABLE_AT: u64 = FIXED_AT + 16;
+const DRIVER_AT: u64 = BASE + 0x100;
+/// What functions can refer to, by their numbers in the world of the interpreter.
+const LINKS: [u32; 2] = [PANICS, FIXED];
+
 /// Words of a call before those for its stack.
 const WORDS: i32 = 2 + 9 + 8 + 6;
 /// Words that are written after a call.
@@ -112,12 +128,13 @@ impl Run {
 
 /// The program that makes all calls whose words begin at `calls`, up to one without a function. Its own words are at
 /// `own`: where the next call is, the address of its function, and the stack pointer. What it writes comes behind them.
-fn driver(calls: u64, own: u64) -> Vec<u8> {
+/// Also says where in it the function begins that a failed check calls.
+fn driver(calls: u64, own: u64) -> (Vec<u8>, usize) {
     let word = |n: u64| Mem::absolute((own + 8 * n) as i32);
     let out = |n: usize| word(3 + n as u64);
     let mut code = Code::new(&[]);
     let c = &mut code;
-    let mut write = || -> Result<(), isa::Refused> {
+    let mut write = || -> Result<usize, isa::Refused> {
         // prctl(PR_SET_DUMPABLE, 0): a crash is a result like any other here. With a report about each one, it takes a
         // second instead of a millisecond, and making a function small takes hundreds of them.
         isa::mov_r32_u32(c, Gpr::RAX, 157)?;
@@ -171,6 +188,7 @@ fn driver(calls: u64, own: u64) -> Vec<u8> {
         }
         isa::sub_r64_m64(c, Gpr::RSP, word(2))?;
         isa::mov_m64_r64(c, out(OUT - 1), Gpr::RSP)?;
+        let next = c.bytes().len();
         isa::mov_r64_m64(c, Gpr::RSP, word(2))?;
 
         // On to the next call, without what this one had on the stack.
@@ -191,10 +209,22 @@ fn driver(calls: u64, own: u64) -> Vec<u8> {
         // exit(0)
         isa::mov_r32_u32(c, Gpr::RAX, 60)?;
         isa::mov_r32_u32(c, Gpr::RDI, 0)?;
-        isa::syscall(c)
+        isa::syscall(c)?;
+
+        // A check has failed. After a call, the stack pointer is 8 more than a multiple of 16.
+        let panics = c.bytes().len();
+        for (n, register) in [Gpr::RDI, Gpr::RSI, Gpr::RDX].into_iter().enumerate() {
+            isa::mov_m64_r64(c, out(n), register)?;
+        }
+        isa::and_r64_i8(c, Gpr::RSP, 15)?;
+        isa::add_r64_i32(c, Gpr::RSP, 0x100)?;
+        isa::mov_m64_r64(c, out(OUT - 1), Gpr::RSP)?;
+        let back = next as i64 - (c.bytes().len() as i64 + 5);
+        isa::jmp_rel32(c, back)?;
+        Ok(panics)
     };
-    write().expect("every operand fits");
-    code.into_bytes()
+    let panics = write().expect("every operand fits");
+    (code.into_bytes(), panics)
 }
 
 /// The jump that ends at `end` leads here.
@@ -204,14 +234,15 @@ fn patch(c: &mut Code, end: usize) {
 }
 
 /// An executable file for x86-64 Linux with one part that may be read, written and executed.
-fn program(functions: &[Vec<u8>], runs: &[Run]) -> Vec<u8> {
+fn program(functions: &[Function], runs: &[Run]) -> Vec<u8> {
     const HEAD: usize = 64 + 56;
     // How long the driver is does not depend on the addresses, since all of them are below 2 GiB.
-    let mut at = (HEAD + driver(BASE, BASE).len()).next_multiple_of(16);
+    let (code, panics) = driver(BASE, BASE);
+    let mut at = ((DRIVER_AT - BASE) as usize + code.len()).next_multiple_of(16);
     let mut starts = Vec::with_capacity(functions.len());
     for function in functions {
         starts.push(BASE + at as u64);
-        at = (at + function.len()).next_multiple_of(16);
+        at = (at + function.bytes.len()).next_multiple_of(16);
     }
     let calls = at;
     let words: Vec<u64> = runs.iter().flat_map(|run| run.words(starts[run.function])).chain([0]).collect();
@@ -226,17 +257,35 @@ fn program(functions: &[Vec<u8>], runs: &[Run]) -> Vec<u8> {
     let long = |file: &mut Vec<u8>, all: &[u64]| all.iter().for_each(|x| file.extend(x.to_le_bytes()));
     half(&mut file, &[2, 62]);
     word(&mut file, &[1]);
-    long(&mut file, &[BASE + HEAD as u64, 64, 0]);
+    long(&mut file, &[DRIVER_AT, 64, 0]);
     word(&mut file, &[0]);
     half(&mut file, &[64, 56, 1, 64, 0, 0]);
     word(&mut file, &[1, 7]);
     let memory = own - BASE + 4096;
     long(&mut file, &[0, BASE, BASE, size as u64, memory, 4096]);
     assert_eq!(file.len(), HEAD);
-    file.extend(driver(BASE + calls as u64, own));
+    let links = LINKS.map(|link| if link == PANICS { DRIVER_AT + panics as u64 } else { FIXED_AT });
+    file.resize((FIXED_AT - BASE) as usize, 0);
+    file.extend(1..=16);
+    long(&mut file, &links);
+    file.resize((DRIVER_AT - BASE) as usize, 0);
+    file.extend(driver(BASE + calls as u64, own).0);
     for (function, start) in functions.iter().zip(&starts) {
         file.resize((start - BASE) as usize, 0xcc);
-        file.extend(function);
+        let from = file.len();
+        file.extend(&function.bytes);
+        // What a linker does.
+        for one in &function.relocations {
+            let n = LINKS.iter().position(|link| one.to == Symbol::Named(StrId(*link))).expect("a known link");
+            let to = match one.kind {
+                RelocationKind::X64Call | RelocationKind::X64Relative => links[n],
+                RelocationKind::X64Table => TABLE_AT + 8 * n as u64,
+                other => panic!("{other:?} in a test"), // ubs:ignore - a test fails here
+            };
+            let distance = to as i64 + one.addend - (start + u64::from(one.at)) as i64;
+            let distance = i32::try_from(distance).expect("everything is close together");
+            file[from + one.at as usize..][..4].copy_from_slice(&distance.to_le_bytes());
+        }
     }
     file.resize(calls, 0xcc);
     long(&mut file, &words);
@@ -251,7 +300,7 @@ static WRITES: Mutex<()> = Mutex::new(());
 /// if it takes longer than the `limit`, and then has not ended in any way.
 pub fn run(
     name: &str,
-    functions: &[Vec<u8>],
+    functions: &[Function],
     runs: &[Run],
     limit: Duration,
 ) -> Result<Vec<Left>, (Vec<Left>, Option<ExitStatus>)> {

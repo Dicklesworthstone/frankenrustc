@@ -213,6 +213,8 @@ for scalar:
     cvtsi2<t> {x rw}, {rm64 r}          | <p> REX.W 0F 2A /r         | -
     cvtt<t>2si {r32 w}, {xm<s> r}       | <p> 0F 2C /r               | -
     cvtt<t>2si {r64 w}, {xm<s> r}       | <p> REX.W 0F 2C /r         | -
+    cvt<t>2si {r32 w}, {xm<s> r}        | <p> 0F 2D /r               | -
+    cvt<t>2si {r64 w}, {xm<s> r}        | <p> REX.W 0F 2D /r         | -
     round<t> {x rw}, {xm<s> r}, {u8}    | 66 0F 3A <rnd> /r ib       | -        | +sse4.1
     vfmadd231<t> {x rw}, {x.v r}, {xm<s> r} | VEX.66.0F38.<w> B9 /r  | -        | +fma
 

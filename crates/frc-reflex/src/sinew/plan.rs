@@ -8,8 +8,8 @@
 //! It holds because an edge from an earlier block leads to every block but the first. So nothing that is made further
 //! down can be needed there, whichever way control came. The walk refuses bodies in another order.
 
-use frc_sinew::ops::Op;
-use frc_sinew::{Block, Body, Inst, Kind, Link, List, Scalar, Type, Value};
+use frc_sinew::ops::{Op, Word};
+use frc_sinew::{Block, Body, Inst, Kind, Link, List, Panic, PanicData, Scalar, Type, Value};
 
 use crate::machine::{Result, Skip};
 
@@ -155,7 +155,8 @@ impl Plan {
             let start = self.list.len() as u32;
             if !self.same(body, inst) {
                 // Nobody computes something only to promise that it is true.
-                for value in body.operands(inst).filter(|_| inst.op != Op::Assume) {
+                let place = failure(body, inst).and_then(|(_, place)| place);
+                for value in body.operands(inst).filter(|_| inst.op != Op::Assume).chain(place) {
                     let (from, to) = self.values[value.index()];
                     for n in from..to {
                         self.need(self.list[n as usize], at, inside);
@@ -379,6 +380,14 @@ impl Plan {
         let Loop { first, end, .. } = self.loops[at];
         Some(self.calls[end as usize + 1] > self.calls[first as usize])
     }
+}
+
+/// What a check calls if it fails, and the place in the source if that is an argument of this function.
+pub fn failure(body: &Body, inst: &Inst) -> Option<(PanicData, Option<Value>)> {
+    let at = inst.op.row().words.iter().position(|word| *word == Word::Panic)?;
+    let panic = body.panic(Panic(inst.words[at]));
+    let place = if panic.place.is_none() { params(body, Block(0)).last() } else { None };
+    Some((panic, place))
 }
 
 /// The arguments of a block, by the instructions that stand for them.

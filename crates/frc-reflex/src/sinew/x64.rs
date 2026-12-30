@@ -5,12 +5,16 @@
 
 use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Refused, Scale, Xmm};
 use frc_sinew::ops::{Effect, Flags, Op};
-use frc_sinew::{Block, Body, Convention, Edge, Inst, Link, NONE, Pass, Type, Value};
+use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, NONE, Pass, Type, Value};
 
+use self::floats::To;
 use super::Links;
-use super::plan::{Base, Class, How, Plan, shape};
+use super::plan::{Base, Class, How, Plan, failure, shape};
 use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit};
 use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip};
+
+mod floats;
+mod ints;
 
 const RAX: Register = 0;
 const RCX: Register = 1;
@@ -56,6 +60,11 @@ impl Test {
             Test::Either(one, other) => Test::Both(one.negated(), other.negated()),
         }
     }
+}
+
+/// When a sum or a difference did not fit.
+fn runs_over(flags: Flags) -> Test {
+    Test::One(if flags.has(Flags::SIGNED) { Cond::O } else { Cond::B })
 }
 
 /// The second operand of an instruction.
@@ -231,6 +240,14 @@ impl<'l> X64<'l> {
                 Ok(())
             }
         }
+    }
+
+    fn call(&mut self, function: Link) -> Result {
+        ok(isa::call_rel32(self.code(), 0))?;
+        let (to, _) = self.links.link(function);
+        let at = self.here() - 4;
+        self.relocations.push(Relocation { at, kind: RelocationKind::X64Call, to, addend: -4 });
+        Ok(())
     }
 
     /// Writes an instruction that takes an address. If the address is that of a link, the instruction has to end with it.
@@ -583,42 +600,29 @@ impl Walk64<'_, '_> {
         {
             return Ok(());
         }
-        let on_lanes = result.first().is_some_and(|piece| self.piece(*piece).class == Class::Vector);
+        // Whatever only moves a vector does not look at its lanes.
+        let moves = matches!(inst.op, Op::Param | Op::Tuple | Op::Part | Op::Opaque | Op::Bits | Op::Select | Op::Load);
+        if matches!(inst.ty.kind(), Kind::Vector { .. }) && !moves {
+            return Err(Skip("an operation on lanes"));
+        }
         // Only these look at the outcome of a comparison themselves. What follows may change the flags.
-        if !matches!(inst.op, Op::Branch | Op::Select | Op::Param | Op::Tuple | Op::Part) {
+        if !matches!(inst.op, Op::Branch | Op::Select | Op::Check | Op::Param | Op::Tuple | Op::Part) {
             self.settle()?;
         }
         let [a, b, c, d] = inst.words;
+        let signed = inst.flags.has(Flags::SIGNED);
         match inst.op {
             Op::Param => Ok(()),
             // These have the pieces of their operands.
             Op::Tuple | Op::Part | Op::Number | Op::Expose | Op::FromExposed | Op::Opaque => Ok(()),
             Op::Live | Op::Dead | Op::Assume => Ok(()),
 
-            Op::Truncate
-            | Op::Extend
-            | Op::Add
-            | Op::Sub
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Mul
-            | Op::Neg
-            | Op::Not
-            | Op::Shl
-            | Op::Shr
-            | Op::AddOver
-            | Op::SubOver
-                if on_lanes =>
-            {
-                Err(Skip("an operation on lanes"))
-            }
             Op::Truncate if inst.ty != Type::BOOL => Ok(()),
             Op::Truncate => {
                 let to = gpr(self.renew(result[0], self.one(a))?);
                 two(self.target.code(), Two::And, 4, to, Operand::Number(1))
             }
-            Op::Extend => self.extend(result, a, inst.flags.has(Flags::SIGNED)),
+            Op::Extend => self.extend(result, a, signed),
             Op::Bits => self.bits(result, self.plan.of(Value(a))),
 
             Op::Link => {
@@ -660,13 +664,66 @@ impl Walk64<'_, '_> {
                 Ok(())
             }
             Op::Shl => self.shift(result, a, b, Shift::Left),
-            Op::Shr if inst.flags.has(Flags::SIGNED) => self.shift(result, a, b, Shift::RightSigned),
+            Op::Shr if signed => self.shift(result, a, b, Shift::RightSigned),
             Op::Shr => self.shift(result, a, b, Shift::Right),
             Op::AddOver => self.over(result, a, b, Two::Add, Two::AddCarry, inst.flags),
             Op::SubOver => self.over(result, a, b, Two::Sub, Two::SubBorrow, inst.flags),
+            Op::MulOver => {
+                let over = self.multiply_over(result[0], a, b, signed)?;
+                self.flags = Some((result[1], over));
+                Ok(())
+            }
+            Op::Div | Op::Rem => self.divide(result[0], a, b, signed, inst.op == Op::Rem),
+            Op::AddLimited => self.limited(result[0], a, b, Two::Add, signed),
+            Op::SubLimited => self.limited(result[0], a, b, Two::Sub, signed),
+            Op::MulWide => self.multiply_wide(result, inst.words, signed),
+            Op::Min => self.choose(result[0], a, b, if signed { Cond::G } else { Cond::A }),
+            Op::Max => self.choose(result[0], a, b, if signed { Cond::L } else { Cond::B }),
+            Op::RotateLeft | Op::RotateRight => self.rotate(result[0], a, b, inst.op == Op::RotateLeft),
+            Op::FunnelLeft | Op::FunnelRight => self.funnel(result[0], [a, b, c], inst.op == Op::FunnelLeft),
+            Op::CountOnes => self.count_ones(result[0], a),
+            Op::LeadingZeros => self.leading_zeros(result[0], a),
+            Op::TrailingZeros => self.trailing_zeros(result[0], a),
+            Op::SwapBytes => self.swap_bytes(result[0], a),
+            Op::ReverseBits => self.reverse_bits(result[0], a),
 
             Op::Eq | Op::Ne | Op::Lt | Op::Le => self.compare(result[0], inst),
+            Op::Compare => self.order(result[0], a, b, signed),
             Op::Select => self.select(result, a, b, c),
+
+            Op::FloatAdd | Op::FloatSub | Op::FloatMul | Op::FloatDiv => {
+                self.float_arithmetic(result[0], inst.op, a, b)
+            }
+            Op::MulAddRelaxed => self.multiply_add(result[0], [a, b, c]),
+            Op::Sqrt => self.square_root(result[0], a),
+            Op::FloatNeg | Op::FloatAbs => self.sign(result[0], inst.op, a),
+            Op::CopySign => self.copy_sign(result[0], a, b),
+            Op::FloatEq | Op::FloatNe | Op::FloatLt | Op::FloatLe => self.compare_floats(result[0], inst.op, a, b),
+            Op::FloatMin | Op::FloatMax => self.choose_number(result[0], a, b, inst.op == Op::FloatMin),
+            Op::FloatMinimum | Op::FloatMaximum => self.choose_float(result[0], a, b, inst.op == Op::FloatMinimum),
+            Op::Floor => self.integral(result[0], a, To::Down),
+            Op::Ceil => self.integral(result[0], a, To::Up),
+            Op::Trunc => self.integral(result[0], a, To::Zero),
+            Op::Round => self.integral(result[0], a, To::Near),
+            Op::RoundEven => self.integral(result[0], a, To::Even),
+            Op::FloatToFloat => self.resize(result[0], a),
+            Op::IntToFloat => self.int_to_float(result[0], inst.ty, a, signed),
+            Op::FloatToInt => self.float_to_int(result[0], inst.ty, a, signed, inst.flags.has(Flags::NO_WRAP)),
+
+            Op::Check => {
+                let test = self.test(a)?;
+                self.check(inst, if inst.flags.has(Flags::NOT) { test } else { test.not() }, &[])
+            }
+            Op::CheckIndex => self.check_index(inst, a, b),
+            Op::CheckAligned => self.check_aligned(inst, a, b),
+            Op::CheckAdd => self.check_sum(inst, result, Two::Add, Two::AddCarry),
+            Op::CheckSub => self.check_sum(inst, result, Two::Sub, Two::SubBorrow),
+            Op::CheckMul => {
+                let over = self.multiply_over(result[0], a, b, signed)?;
+                self.check(inst, over, &[])
+            }
+            Op::CheckShl => self.check_shift(inst, result, Shift::Left),
+            Op::CheckShr => self.check_shift(inst, result, if signed { Shift::RightSigned } else { Shift::Right }),
 
             Op::Load => self.load(result, a, b as i32),
             Op::Store => self.store(a, b, d as i32),
@@ -835,7 +892,7 @@ impl Walk64<'_, '_> {
         let bytes = self.piece(value[0]).bytes;
         let (a, b) = (self.plan.of(Value(a)), self.plan.of(Value(b)));
         self.halves(value, a, b, bytes, low, high)?;
-        self.flags = Some((*over, Test::One(if flags.has(Flags::SIGNED) { Cond::O } else { Cond::B })));
+        self.flags = Some((*over, runs_over(flags)));
         Ok(())
     }
 
@@ -941,6 +998,95 @@ impl Walk64<'_, '_> {
             self.unlock();
         }
         Ok(())
+    }
+
+    // ---------------------------------------------------------------- checks
+
+    /// If a check `fails`, calls a function that does not come back, with these pieces and the place in the source. That
+    /// code stands apart from what runs, and changes nothing for it.
+    fn check(&mut self, inst: &Inst, fails: Test, pieces: &[u32]) -> Result {
+        match inst.flags.only(Flags::UNWIND) {
+            Flags::LEAVES | Flags::NEVER => {}
+            _ => return Err(Skip("a panic that does not go straight on to the caller")),
+        }
+        let (panic, place) = failure(self.body, inst).ok_or(Skip("a check without a panic"))?;
+        let mut pieces = pieces.to_vec();
+        let to_place = ARGS[pieces.len()];
+        pieces.extend(place.map(|place| self.plan.one(place)));
+        self.moves.clear();
+        self.moves_to(&pieces, &ARGS.map(Place::Register)[..pieces.len()])?;
+        let mut moves = std::mem::take(&mut self.moves);
+
+        let label = self.target.label();
+        let is_cold = std::mem::replace(&mut self.target.cold, true);
+        if is_cold {
+            // All of this rarely runs, so the code stands right here.
+            self.target.jump_if(fails.not(), label)?;
+        } else {
+            self.target.cold = false;
+            self.target.jump_if(fails, label)?;
+            self.target.cold = true;
+            self.target.bind(label);
+        }
+        self.go(&mut moves)?;
+        self.moves = moves;
+        if let Some(link) = panic.place {
+            self.target.address(to_place, Reached { base: self.start(link), index: None, offset: 0 })?;
+            self.add_number(gpr(to_place), panic.offset.into())?;
+        }
+        self.target.call(panic.function)?;
+        // The return address has to lie in this function, for whoever looks up where the panic came from.
+        ok(isa::ud2(self.target.code()))?;
+        if is_cold {
+            self.target.bind(label);
+        }
+        self.target.cold = is_cold;
+        // What comes now may claim registers.
+        self.unlock();
+        Ok(())
+    }
+
+    fn check_index(&mut self, inst: &Inst, index: u32, count: u32) -> Result {
+        let (index, count) = (self.one(index), self.one(count));
+        let (of, by, fails) = match (self.known(index, 8), self.known(count, 8)) {
+            (Some(_), None) => (count, index, Cond::BE),
+            _ => (index, count, Cond::AE),
+        };
+        let by = self.operand(by, 8)?;
+        let of = gpr(self.need(of)?);
+        two(self.target.code(), Two::Compare, 8, of, by)?;
+        self.check(inst, Test::One(fails), &[index, count])
+    }
+
+    fn check_aligned(&mut self, inst: &Inst, address: u32, align: u32) -> Result {
+        let (address, align) = (self.one(address), self.one(align));
+        let mask = match self.piece(align).how {
+            How::Number(align) if align.is_power_of_two() => i32::try_from(align - 1),
+            _ => return Err(Skip("an alignment that is not known here")),
+        };
+        let mask = mask.map_err(|_| Skip("an alignment of more than 2 GiB"))?;
+        let of = gpr(self.need(address)?);
+        ok(isa::test_r64_i32(self.target.code(), of, mask.into()))?;
+        self.check(inst, Test::One(Cond::NE), &[align, address])
+    }
+
+    fn check_sum(&mut self, inst: &Inst, result: &[u32], low: Two, high: Two) -> Result {
+        let [a, b, ..] = inst.words;
+        let bytes = self.piece(result[0]).bytes;
+        self.halves(result, self.plan.of(Value(a)), self.plan.of(Value(b)), bytes, low, high)?;
+        self.check(inst, runs_over(inst.flags), &[])
+    }
+
+    fn check_shift(&mut self, inst: &Inst, result: &[u32], op: Shift) -> Result {
+        let [a, b, ..] = inst.words;
+        self.whole(a)?;
+        self.whole(b)?;
+        let (bytes, bits) = (self.bytes(b), 8 * i32::from(self.bytes(a)));
+        let by = gpr(self.need(self.one(b))?);
+        two(self.target.code(), Two::Compare, bytes, by, Operand::Number(bits))?;
+        // A distance below zero looks like a large one.
+        self.check(inst, Test::One(Cond::AE), &[])?;
+        self.shift(result, a, b, op)
     }
 
     // ---------------------------------------------------------------- memory

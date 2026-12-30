@@ -3,6 +3,8 @@
 //!
 //! `FRC_ROUNDS` sets how many random functions there are, `FRC_SEED` which one comes first.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod limits;
 mod random;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod run;
@@ -13,20 +15,24 @@ mod shapes;
 mod shrink;
 #[path = "../../../frc-sinew/tests/support/mod.rs"]
 mod support;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 #[path = "../../../frc-sinew/tests/support/world.rs"]
 mod world;
 
+use frc_export::StrId;
 use frc_reflex::machine::{Distance, Symbol};
 use frc_reflex::sinew::{Code, Generator, Links};
 use frc_sinew::*;
 
-/// For bodies without links.
-struct None_;
+/// The links of a body lead to what has the same number in the world of the interpreter.
+struct ToWorld<'b> {
+    body: &'b Body,
+    distance: Distance,
+}
 
-impl Links for None_ {
+impl Links for ToWorld<'_> {
     fn link(&self, link: Link) -> (Symbol, Distance) {
-        panic!("{link:?} in a body without links") // ubs:ignore - a test fails here
+        (Symbol::Named(StrId(self.body.links[link.index()])), self.distance)
     }
 }
 
@@ -47,9 +53,12 @@ fn number(name: &str, otherwise: u64) -> u64 {
 }
 
 fn try_code(generator: &mut Generator, body: &Body, registers: &[u8]) -> frc_reflex::machine::Result<Code> {
+    // Some take addresses from the linker's table, and some have them in the code.
+    let distance = if registers.contains(&14) { Distance::Elsewhere } else { Distance::Here };
+    let links = ToWorld { body, distance };
     match registers {
-        [] => generator.x64(body, &None_),
-        some => generator.x64_with(body, &None_, some),
+        [] => generator.x64(body, &links),
+        some => generator.x64_with(body, &links, some),
     }
 }
 
@@ -81,12 +90,13 @@ mod for_real {
     use std::time::Duration;
 
     use frc_sinew::interpret::memory::{Kind as MemoryKind, Numbers, Piece};
-    use frc_sinew::interpret::{End, Stop};
+    use frc_sinew::interpret::{End, Machine, Stop, World};
 
     use super::support::{Random, seeds};
     use super::*;
-    use crate::run::{Left, Run, run};
-    use crate::{shapes, shrink, world};
+    use crate::run::{FIXED_AT, Left, PANICKED, Run, run};
+    use crate::world::{FIXED, Few};
+    use crate::{limits, shapes, shrink, world};
 
     /// A function, and what tells it apart from others in a message.
     struct Case {
@@ -105,8 +115,16 @@ mod for_real {
         how: String,
     }
 
+    /// What becomes of a call.
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    enum Outcome {
+        Returned(Vec<u128>),
+        /// A check failed, and called its function with these arguments.
+        Panicked(Vec<u64>),
+    }
+
     /// What the interpreter says, or nothing if it takes too long.
-    fn expected(case: &Case, args: &[u128]) -> std::result::Result<Option<Vec<u128>>, String> {
+    fn expected(case: &Case, args: &[u128]) -> std::result::Result<Option<Outcome>, String> {
         let result = interpreted(case, args, 0)?;
         // With everything elsewhere in memory. The code runs at other addresses as well.
         if interpreted(case, args, 0x1230)? != result {
@@ -115,12 +133,24 @@ mod for_real {
         Ok(result)
     }
 
-    fn interpreted(case: &Case, args: &[u128], before: u64) -> std::result::Result<Option<Vec<u128>>, String> {
+    /// What the last function without a body got, with the addresses that the generated program has.
+    fn noted(machine: &mut Machine<Few>) -> std::result::Result<Vec<u64>, String> {
+        let (_, args) = machine.world.noted.pop().ok_or("a panic that nobody noted")?;
+        let fixed = machine.world.address(0, FIXED, &mut machine.memory).map_err(|stop| format!("{stop:?}"))?;
+        let number = |arg: &Piece| {
+            let at = arg.as_address().map_err(|error| error.to_string())?;
+            Ok(if at.object == fixed.object { FIXED_AT + (at.number - fixed.number) } else { at.number })
+        };
+        args.iter().map(number).collect()
+    }
+
+    fn interpreted(case: &Case, args: &[u128], before: u64) -> std::result::Result<Option<Outcome>, String> {
         let mut machine = world::machine([case.body.clone()], Numbers::Visible);
         machine.memory.allocate(before, 16, MemoryKind::Static).map_err(|error| error.to_string())?;
         let args: Vec<_> = args.iter().map(|arg| Piece::number(*arg)).collect();
         let pieces = match machine.run(0, &args) {
             Ok(End::Returned(pieces)) => pieces,
+            Ok(End::Unwound(_)) => return noted(&mut machine).map(|args| Some(Outcome::Panicked(args))),
             Err(failure) if failure.stop == Stop::TooLong => return Ok(None),
             other => return Err(format!("the interpreter says {other:?}")),
         };
@@ -133,7 +163,15 @@ mod for_real {
             let bytes = of(n).ok_or("a result without a size")?;
             piece.as_number(bytes).map_err(|_| "a result without a value".to_owned())
         };
-        pieces.iter().enumerate().map(number).collect::<std::result::Result<_, _>>().map(Some)
+        let result = pieces.iter().enumerate().map(number).collect::<std::result::Result<_, _>>()?;
+        Ok(Some(Outcome::Returned(result)))
+    }
+
+    /// Whether the interpreter says that a call has undefined behaviour.
+    fn is_undefined(case: &Case, args: &[u128]) -> bool {
+        let args: Vec<_> = args.iter().map(|arg| Piece::number(*arg)).collect();
+        let end = world::machine([case.body.clone()], Numbers::Visible).run(0, &args);
+        matches!(end, Err(failure) if failure.stop.is_undefined())
     }
 
     /// The parts of the result as the registers hold them.
@@ -178,7 +216,7 @@ mod for_real {
         for (n, case) in cases.iter().enumerate() {
             let wrong = |kind, args: &[u128], how: String| Err(Wrong { case: n, args: args.to_vec(), kind, how });
             match try_code(&mut generator, &case.body, registers) {
-                Ok(code) => functions.push(code.bytes),
+                Ok(code) => functions.push(code),
                 Err(why) => return wrong(why.0, &case.args[0], format!("no code: {}", why.0)),
             }
             for args in &case.args {
@@ -203,9 +241,17 @@ mod for_real {
             Err((left, end)) => (left, Some(end)),
         };
         for ((one, left), &(case, args, ref result)) in runs.iter().zip(&left).zip(&wanted) {
-            let found = found(&cases[case].signature, left);
+            let (found, is_kept) = if left.moved == PANICKED {
+                // Three registers may have arguments, and the interpreter knows how many do.
+                let args = [left.general[0], left.general[1], left.floats[0]];
+                let count = if let Outcome::Panicked(args) = result { args.len() } else { args.len() };
+                (Outcome::Panicked(args[..count].to_vec()), true)
+            } else {
+                let is_kept = left.kept == one.kept && left.moved == 0;
+                (Outcome::Returned(found(&cases[case].signature, left)), is_kept)
+            };
             let is_same = found == *result; // ubs:ignore - what a call gave back, no secret
-            if !is_same || left.kept != one.kept || left.moved != 0 {
+            if !is_same || !is_kept {
                 let how = format!("not {result:x?}, but {found:x?}, from {one:x?} to {left:x?}");
                 return Err(Wrong { case, args: args.clone(), kind: "another result", how });
             }
@@ -301,6 +347,48 @@ mod for_real {
         for set in 0..SETS.len() {
             assert_eq!(compare(name, cases, set), calls);
         }
+    }
+
+    fn compare_limits(name: &str, all: Vec<limits::One>) {
+        let mut cases = Vec::new();
+        for one in all {
+            if let Err(flaw) = verify(&one.body) {
+                panic!("{}: {flaw} in\n{}", one.what, print(&one.body, &Numbered)); // ubs:ignore - a test fails here
+            }
+            let mut case = Case { what: one.what, body: one.body, signature: one.signature, args: Vec::new() };
+            // For the others, undefined behaviour is an error of the interpreter or of this test.
+            case.args = one.args.into_iter().filter(|args| !one.is_partial || !is_undefined(&case, args)).collect();
+            if case.args.is_empty() {
+                assert!(case.what.ends_with("the last one 0x0"), "nothing is left of {}", case.what);
+                continue;
+            }
+            cases.push(case);
+        }
+        for (n, cases) in cases.chunks(1000).enumerate() {
+            compare_all(&format!("{name}-{n}"), cases);
+        }
+    }
+
+    #[test]
+    fn operations_on_two_integers_are_right_at_the_limits_of_each_width() {
+        compare_limits("two-ints", limits::two_ints());
+    }
+
+    #[test]
+    fn other_operations_on_integers_are_right_at_the_limits_of_each_width() {
+        compare_limits("other-ints", limits::other_ints());
+    }
+
+    /// Whoever is called learns what the check compared and where it stands in the source. If the check holds, nothing has
+    /// changed for what comes after it.
+    #[test]
+    fn checks_fail_exactly_when_they_should() {
+        compare_limits("checks", limits::checks());
+    }
+
+    #[test]
+    fn operations_on_floats_are_right_where_something_changes() {
+        compare_limits("floats", limits::all_floats());
     }
 
     /// A value may be in the frame on one way into a loop, and only in a register on the other one.

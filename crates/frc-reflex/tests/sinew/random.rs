@@ -10,6 +10,7 @@ use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
 use crate::support::Random;
+use crate::world::{FIXED, PANICS};
 
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
 const TYPES: [Type; 11] = [
@@ -78,6 +79,9 @@ pub fn function(seed: u64) -> (Body, SignatureData) {
         Type::tuple(&[Scalar::F64, Scalar::I64]),
     ]);
     let result = (ty, pass(&mut random, ty));
+    // Where its caller stands in the source. Only checks look at it.
+    let is_located = random.below(2) == 0;
+    let params = params.into_iter().chain(is_located.then_some((Type::ADDRESS, Pass::Plain))).collect();
     let signature = SignatureData { convention: Convention::Rust, variadic: None, result, params };
 
     let mut builder = Builder::new(State::Concrete);
@@ -85,7 +89,7 @@ pub fn function(seed: u64) -> (Body, SignatureData) {
         builder.slot(SlotData { ty: Type::NOTHING, size: ROOM, align: 16 });
     }
     builder.slot(SlotData { ty: Type::I32, size: 4, align: 4 });
-    builder.called_as(&signature, false);
+    builder.called_as(&signature, is_located);
     let blocks: Vec<Block> = (0..count).map(|_| builder.block(false)).collect();
     let mut w = Writer { random, builder, known: Vec::new(), places: HashMap::new() };
 
@@ -101,8 +105,11 @@ pub fn function(seed: u64) -> (Body, SignatureData) {
         let types = if n == 0 { signature.params.iter().map(|(ty, _)| *ty).collect() } else { args[n].clone() };
         for ty in types {
             let value = w.builder.param(ty);
-            w.known.push(value);
-            w.places.insert(value, (None, LAST));
+            // The arguments of the function are no addresses, but for the last one, where nothing can be loaded from.
+            if n > 0 || ty != Type::ADDRESS {
+                w.known.push(value);
+                w.places.insert(value, (None, LAST));
+            }
         }
         params_of.push(w.known[before..].to_vec());
         if n == 0 {
@@ -243,7 +250,7 @@ impl Writer {
         let int = self.random.one(&INTS);
         let any_int = self.random.one(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::I128]);
         let signed = self.random.one(&[Flags::NONE, Flags::SIGNED]);
-        match self.random.below(20) {
+        match self.random.below(35) {
             0..=2 => {
                 let (a, b) = (self.some(any_int), self.some(any_int));
                 let op = self.random.one(&[Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor]);
@@ -286,7 +293,8 @@ impl Writer {
             11 | 12 => {
                 let ty = self.random.one(&TYPES);
                 let (a, b) = (self.some(ty), self.some(ty));
-                let whether = if self.random.below(2) == 0 { self.compare(int) } else { self.some(Type::BOOL) };
+                let on = self.random.one(&[int, Type::F32, Type::F64]);
+                let whether = if self.random.below(2) == 0 { self.compare(on) } else { self.some(Type::BOOL) };
                 let value = self.push(Op::Select, Flags::NONE, ty, [whether.0, a.0, b.0, 0]);
                 self.places.insert(value, (None, LAST));
             }
@@ -328,12 +336,197 @@ impl Writer {
                 let value = self.load(Type::ADDRESS, at, 8 * n);
                 self.places.insert(value, (None, LAST));
             }
-            _ => self.further(),
+            18 | 19 => self.further(),
+            20..=25 => self.number_work(int, signed),
+            26..=31 => self.float_work(int, signed),
+            _ => self.check(int, signed),
+        }
+    }
+
+    /// Everything else that there is for integers.
+    fn number_work(&mut self, int: Type, signed: Flags) {
+        let of = int.as_scalar().expect("a scalar");
+        let a = self.some(int);
+        match self.random.below(8) {
+            0 => {
+                // Odd and not below zero, so there is always a result.
+                let any = self.some(int);
+                let (half, one) = (self.builder.number(int, mask(of) >> 1), self.builder.number(int, 1));
+                let by = self.push(Op::And, Flags::NONE, int, [any.0, half.0, 0, 0]);
+                let by = self.push(Op::Or, Flags::NONE, int, [by.0, one.0, 0, 0]);
+                let op = self.random.one(&[Op::Div, Op::Rem]);
+                self.push(op, signed, int, [a.0, by.0, 0, 0]);
+            }
+            1 => {
+                let b = self.some(int);
+                let op = self.random.one(&[Op::AddLimited, Op::SubLimited, Op::Min, Op::Max]);
+                self.push(op, signed, int, [a.0, b.0, 0, 0]);
+            }
+            2 => {
+                let by = self.random.one(&INTS);
+                let b = self.some(by);
+                let op = self.random.one(&[Op::RotateLeft, Op::RotateRight]);
+                self.push(op, Flags::NONE, int, [a.0, b.0, 0, 0]);
+            }
+            3 => {
+                let by = self.random.one(&INTS);
+                let (b, any) = (self.some(int), self.some(by));
+                let limit = self.builder.number(by, 8 * u128::from(of.bytes()) - 1);
+                let by = self.push(Op::And, Flags::NONE, by, [any.0, limit.0, 0, 0]);
+                let op = self.random.one(&[Op::FunnelLeft, Op::FunnelRight]);
+                self.push(op, Flags::NONE, int, [a.0, b.0, by.0, 0]);
+            }
+            4 => {
+                let b = self.some(int);
+                let both = self.push(Op::MulOver, signed, Type::tuple(&[of, Scalar::Bool]), [a.0, b.0, 0, 0]);
+                self.parts(both, &[int, Type::BOOL]);
+            }
+            5 => {
+                let [b, c, d] = [(); 3].map(|()| self.some(int));
+                let both = self.push(Op::MulWide, signed, Type::tuple(&[of, of]), [a.0, b.0, c.0, d.0]);
+                self.parts(both, &[int, int]);
+            }
+            6 => {
+                let ty = self.random.one(&[int, Type::BOOL]);
+                let flags = if ty == Type::BOOL { Flags::NONE } else { signed };
+                let (a, b) = (self.some(ty), self.some(ty));
+                self.push(Op::Compare, flags, Type::I8, [a.0, b.0, 0, 0]);
+            }
+            _ => {
+                let ops = [Op::CountOnes, Op::LeadingZeros, Op::TrailingZeros, Op::SwapBytes, Op::ReverseBits];
+                let op = self.random.one(&ops);
+                self.push(op, Flags::NONE, int, [a.0, 0, 0, 0]);
+            }
+        }
+    }
+
+    /// A check that holds most of the time, so that what comes after it runs as well.
+    fn check(&mut self, int: Type, signed: Flags) {
+        let bits = 8 * int.bytes().expect("a type with a size") as u32;
+        let is_free = self.random.below(8) == 0;
+        // The last bits of a value, or all of them.
+        let within = |w: &mut Writer, value: Value, ty: Type, all: u128| {
+            if is_free {
+                return value;
+            }
+            let all = w.builder.number(ty, all);
+            w.push(Op::And, Flags::NONE, ty, [value.0, all.0, 0, 0])
+        };
+        let (op, flags, ty, [a, b]) = match self.random.below(4) {
+            0 => {
+                // Even their product fits, and the first one is larger than the second.
+                let (a, b) = (self.some(int), self.some(int));
+                let limit = 1 << (bits / 2 - 1);
+                let (mut a, b) = (within(self, a, int, limit - 1), within(self, b, int, limit - 1));
+                if !is_free {
+                    let limit = self.builder.number(int, limit);
+                    a = self.push(Op::Or, Flags::NONE, int, [a.0, limit.0, 0, 0]);
+                }
+                (self.random.one(&[Op::CheckAdd, Op::CheckSub, Op::CheckMul]), signed, int, [a, b])
+            }
+            1 => {
+                let by = self.random.one(&INTS);
+                let (a, b) = (self.some(int), self.some(by));
+                let b = within(self, b, by, u128::from(bits) - 1);
+                (self.random.one(&[Op::CheckShl, Op::CheckShr]), signed, int, [a, b])
+            }
+            2 => {
+                let (index, mut count) = (self.some(Type::I64), self.some(Type::I64));
+                let index = within(self, index, Type::I64, 15);
+                if !is_free {
+                    let least = self.builder.number(Type::I64, 16);
+                    count = self.push(Op::Or, Flags::NONE, Type::I64, [count.0, least.0, 0, 0]);
+                }
+                (Op::CheckIndex, Flags::NONE, Type::NOTHING, [index, count])
+            }
+            _ => {
+                let (a, b) = (self.some(int), self.some(int));
+                // Two numbers are rarely the same.
+                let (op, not) = self.random.one(&[(Op::Eq, Flags::NOT), (Op::Ne, Flags::NONE), (Op::Lt, Flags::NOT)]);
+                let order = if op == Op::Lt { signed } else { Flags::NONE };
+                let holds = self.push(op, order, Type::BOOL, [a.0, b.0, 0, 0]);
+                (Op::Check, not, Type::NOTHING, [holds, Value(0)])
+            }
+        };
+        let is_located = self.builder.body().located;
+        let function = self.builder.link(PANICS);
+        let place = if is_located { None } else { Some(self.builder.link(FIXED)) };
+        let offset = if is_located { 0 } else { self.random.below(16) as u32 };
+        let panic = self.builder.panic(PanicData { function, place, offset }).0;
+        let words = if op == Op::Check { [a.0, panic, 0, NONE] } else { [a.0, b.0, panic, NONE] };
+        self.push(op, flags | Flags::LEAVES, ty, words);
+    }
+
+    /// The parts of a tuple, often without one of them.
+    fn parts(&mut self, of: Value, types: &[Type]) {
+        for (n, ty) in (0..).zip(types) {
+            if self.random.below(3) != 0 {
+                self.push(Op::Part, Flags::NONE, *ty, [of.0, n, 0, 0]);
+            }
+        }
+    }
+
+    /// A float that was computed. Every NaN is as good as another, so all become the same one here.
+    fn computed(&mut self, op: Op, flags: Flags, ty: Type, words: [u32; 4]) {
+        let value = self.builder.push(op, flags, ty, words);
+        let nan = self.builder.number(ty, if ty == Type::F32 { 0x7fc0_1234 } else { 0x7ff8_0000_1234_5678 });
+        let is_number = self.builder.two(Op::FloatEq, Flags::NONE, Type::BOOL, value, value);
+        self.push(Op::Select, Flags::NONE, ty, [is_number.0, value.0, nan.0, 0]);
+    }
+
+    fn float_work(&mut self, int: Type, signed: Flags) {
+        let (ty, other) = self.random.one(&[(Type::F32, Type::F64), (Type::F64, Type::F32)]);
+        let (a, b) = (self.some(ty), self.some(ty));
+        match self.random.below(9) {
+            0 | 1 => {
+                let op = self.random.one(&[Op::FloatAdd, Op::FloatSub, Op::FloatMul, Op::FloatDiv]);
+                self.computed(op, Flags::NONE, ty, [a.0, b.0, 0, 0]);
+            }
+            2 => {
+                let op = self.random.one(&[Op::FloatMinimum, Op::FloatMaximum]);
+                self.computed(op, Flags::NONE, ty, [a.0, b.0, 0, 0]);
+            }
+            3 => {
+                // Of two zeros, either one may be the smaller one. After this, both are the same.
+                let op = self.random.one(&[Op::FloatMin, Op::FloatMax]);
+                let (value, zero) = (self.builder.two(op, Flags::NONE, ty, a, b), self.builder.number(ty, 0));
+                self.computed(Op::FloatAdd, Flags::NONE, ty, [value.0, zero.0, 0, 0]);
+            }
+            4 => {
+                let op = self.random.one(&[Op::Sqrt, Op::Floor, Op::Ceil, Op::Trunc, Op::Round, Op::RoundEven]);
+                self.computed(op, Flags::NONE, ty, [a.0, 0, 0, 0]);
+            }
+            5 => {
+                let op = self.random.one(&[Op::FloatNeg, Op::FloatAbs, Op::CopySign]);
+                self.push(op, Flags::NONE, ty, [a.0, if op == Op::CopySign { b.0 } else { 0 }, 0, 0]);
+                self.computed(Op::FloatToFloat, Flags::NONE, other, [a.0, 0, 0, 0]);
+            }
+            6 => {
+                self.push(Op::FloatToInt, signed, int, [a.0, 0, 0, 0]);
+                let a = self.some(int);
+                self.push(Op::IntToFloat, signed, ty, [a.0, 0, 0, 0]);
+            }
+            7 => {
+                // With integers this small nothing is rounded, so it does not matter whether that happens once or twice.
+                let small = [(); 3].map(|()| {
+                    let a = self.some(Type::I8);
+                    self.push(Op::IntToFloat, signed, ty, [a.0, 0, 0, 0])
+                });
+                let [a, b, c] = [(); 3].map(|()| self.random.one(&small).0);
+                self.push(Op::MulAddRelaxed, Flags::NONE, ty, [a, b, c, 0]);
+            }
+            _ => {
+                self.compare(ty);
+            }
         }
     }
 
     fn compare(&mut self, ty: Type) -> Value {
         let (a, b) = (self.some(ty), self.some(ty));
+        if ty.as_scalar().is_some_and(Scalar::is_float) {
+            let op = self.random.one(&[Op::FloatEq, Op::FloatNe, Op::FloatLt, Op::FloatLe]);
+            return self.push(op, Flags::NONE, Type::BOOL, [a.0, b.0, 0, 0]);
+        }
         let (op, flags) = self.random.one(&[
             (Op::Eq, Flags::NONE),
             (Op::Ne, Flags::NONE),
@@ -390,7 +583,7 @@ impl Writer {
         let whether = match self.random.below(3) {
             0 => self.some(Type::BOOL),
             _ => {
-                let ty = self.random.one(&INTS);
+                let ty = self.random.one(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64]);
                 self.compare(ty)
             }
         };

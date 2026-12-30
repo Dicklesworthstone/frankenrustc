@@ -253,7 +253,7 @@ impl<'b, T: Target> Walk<'b, T> {
     }
 
     /// Everything else that was locked has been read.
-    fn lock_only(&mut self, registers: Set) {
+    pub fn lock_only(&mut self, registers: Set) {
         self.read |= self.locked & !registers;
         self.locked = registers;
     }
@@ -338,11 +338,42 @@ impl<'b, T: Target> Walk<'b, T> {
             return Ok(());
         }
         self.claim(register)?;
+        self.bring(piece, register)?;
+        let home = self.homes[piece as usize].register;
+        if home != NO_REGISTER && !again && self.ends(piece) && self.locked & bit(home) == 0 {
+            // Otherwise the next one that is claimed might be this one, and the value would move for nothing.
+            self.release(home);
+        }
+        Ok(())
+    }
+
+    /// Copies a piece into a register that the present instruction may change: one that it has claimed, or one that never
+    /// holds pieces.
+    pub fn bring(&mut self, piece: u32, to: Register) -> Result {
+        self.settle_piece(piece)?;
+        let home = self.homes[piece as usize].register;
+        if home != NO_REGISTER {
+            self.read |= bit(home);
+        }
         let before = self.locked;
         let reached = self.pieces_of_address(piece)?;
-        self.make(piece, register, reached)?;
+        self.make(piece, to, reached)?;
         self.lock_only(before);
         Ok(())
+    }
+
+    /// The result `piece` is in a register that was claimed.
+    pub fn put(&mut self, piece: u32, register: Register) {
+        debug_assert!(self.locked & bit(register) != 0 && self.taken & bit(register) == 0);
+        self.set(register, piece, true);
+    }
+
+    /// A register for the present instruction alone, of the kind that the piece `like` takes.
+    pub fn scratch(&mut self, like: u32) -> Result<Register> {
+        let register = self.free(like)?;
+        self.touched |= bit(register);
+        self.locked |= bit(register);
+        Ok(register)
     }
 
     /// The address in a piece, with its pieces in registers, for an instruction that takes it apart itself.
