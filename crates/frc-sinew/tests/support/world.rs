@@ -19,6 +19,12 @@ pub const WAITS: u32 = 103;
 pub const SLEEPS: u32 = 104;
 /// Ends the program with code 3.
 pub const EXITS: u32 = 105;
+/// The first of the functions whose signatures are in [`Few::called`]. They note what they get, with the bytes of copies
+/// on the stack in place of their addresses, and give back [`ANSWERS`].
+pub const CALLED: u32 = 1000;
+/// Two integers and two floats, for results as in registers. Their lowest bytes make a `bool`, and none is a NaN.
+pub const ANSWERS: [u64; 4] =
+    [0x8123_4567_89ab_cd01, 0x7edc_ba98_f654_3200, 0x4009_21fb_c049_0fdb, 0xc005_bf0a_402d_f854];
 /// What the panic hands on. No object has this address.
 pub const EXCEPTION: u128 = 0x77;
 
@@ -37,6 +43,8 @@ pub struct Few {
     pub bodies: Vec<Rc<Body>>,
     /// What the functions without a body got, one call after the other.
     pub noted: Vec<(u32, Vec<Piece>)>,
+    /// The signatures of the functions from [`CALLED`] on.
+    pub called: Vec<SignatureData>,
     /// What to call when a panic must not go on.
     pub last: Option<u32>,
     /// What each thread calls at its end, with a number. The last one comes first.
@@ -120,7 +128,24 @@ impl World for Few {
                 if self.time < until { Ok(Outcome::Waits) } else { returns(zeros(result)) }
             }
             EXITS => Err(Stop::Exited(3)),
-            _ => Err(Stop::Unknown(format!("function {function}").into())),
+            _ => {
+                let signature = function.checked_sub(CALLED).and_then(|n| self.called.get(n as usize));
+                let signature = signature.ok_or(Stop::Unknown(format!("function {function}").into()))?;
+                let mut seen = Vec::new();
+                for ((_, pass), arg) in signature.params.iter().zip(args) {
+                    let Pass::Stack { size, .. } = *pass else {
+                        seen.push(arg.clone());
+                        continue;
+                    };
+                    let from = arg.as_address()?;
+                    for at in (0..size).step_by(8) {
+                        let word = memory.offset(from, at.into(), true)?;
+                        seen.push(memory.read_piece(word, (size - at).min(8).into())?);
+                    }
+                }
+                self.noted.push((function, seen));
+                returns(answers(result))
+            }
         }
     }
 
@@ -167,6 +192,22 @@ fn zeros(ty: Type) -> Vec<Piece> {
         frc_sinew::Kind::Tuple { parts } => parts,
     };
     (0..count).map(|_| Piece::number(0)).collect()
+}
+
+/// The parts of a result as registers with [`ANSWERS`] have them.
+fn answers(ty: Type) -> Vec<Piece> {
+    let parts: Vec<Scalar> = match ty.kind() {
+        frc_sinew::Kind::Tuple { parts } => (0..parts).filter_map(|n| ty.part(n)).filter_map(Type::as_scalar).collect(),
+        _ => ty.as_scalar().into_iter().collect(),
+    };
+    let (mut ints, mut floats) = (ANSWERS[..2].iter(), ANSWERS[2..].iter());
+    let mut next =
+        |is_float: bool| u128::from(*if is_float { floats.next() } else { ints.next() }.expect("two of each"));
+    let number = |of: Scalar| {
+        let low = next(of.is_float());
+        Piece::number(if of == Scalar::I128 { low | next(false) << 64 } else { low & mask(of) })
+    };
+    parts.into_iter().map(number).collect()
 }
 
 pub const LIMITS: Limits = Limits { memory: 1 << 20, steps: 100_000, depth: 100 };

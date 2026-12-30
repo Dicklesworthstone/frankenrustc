@@ -5,14 +5,15 @@
 
 use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Refused, Scale, Xmm};
 use frc_sinew::ops::{Effect, Flags, Op};
-use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, NONE, Pass, Type, Value};
+use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, List, NONE, Pass, Signature, Type, Value};
 
 use self::floats::To;
 use super::Links;
-use super::plan::{Base, Class, How, Plan, failure, shape};
+use super::plan::{Base, Class, How, Piece, Plan, failure, hidden, shape};
 use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit};
-use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip};
+use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip, Symbol};
 
+mod calls;
 mod floats;
 mod ints;
 
@@ -171,6 +172,8 @@ pub struct X64<'l> {
     /// Fields that wait for a label.
     jumps: Vec<(u32, u32)>,
     relocations: Vec<Relocation>,
+    /// How many bytes at the end of the frame belong to the arguments of callees.
+    sent: u32,
 }
 
 /// Marks a place in the cold code.
@@ -186,6 +189,7 @@ impl<'l> X64<'l> {
             labels: vec![UNBOUND; blocks + 1],
             jumps: Vec::new(),
             relocations: Vec::new(),
+            sent: 0,
         }
     }
 
@@ -242,9 +246,8 @@ impl<'l> X64<'l> {
         }
     }
 
-    fn call(&mut self, function: Link) -> Result {
+    fn call(&mut self, to: Symbol) -> Result {
         ok(isa::call_rel32(self.code(), 0))?;
-        let (to, _) = self.links.link(function);
         let at = self.here() - 4;
         self.relocations.push(Relocation { at, kind: RelocationKind::X64Call, to, addend: -4 });
         Ok(())
@@ -299,7 +302,8 @@ impl<'l> X64<'l> {
                 (gpr(register), -(depth as i32))
             })
             .collect();
-        let size = depth.next_multiple_of(16);
+        // Both are at most 1 GiB.
+        let size = (depth + self.sent).next_multiple_of(16);
 
         let mut code = Code::with_capacity(&[], 64 + self.codes[0].bytes().len() + self.codes[1].bytes().len());
         let c = &mut code;
@@ -444,74 +448,12 @@ impl Target for X64<'_> {
     }
 }
 
-/// Where the pieces of arguments travel, and how many bytes of them on the stack.
-pub fn places(params: &[(Type, Pass)], first: impl Fn(u32) -> Place) -> Result<(Vec<Place>, u32)> {
-    let mut places = Vec::with_capacity(params.len());
-    let (mut ints, mut floats, mut stack) = (0, 0, 0_u32);
-    let count = |ty| {
-        let mut count = 0;
-        shape(ty, |class, _| count += usize::from(class == Class::General)).map(|()| count)
-    };
-    // Whether the argument before found registers for this one as well.
-    let mut together = None;
-    for (n, &(ty, pass)) in params.iter().enumerate() {
-        if let Pass::Stack { .. } = pass {
-            return Err(Skip("an argument that is a copy on the stack"));
-        }
-        let fits = match (together, params.get(n + 1)) {
-            (Some(fits), _) => fits,
-            (None, Some(next)) if pass == Pass::WithNext => ints + count(ty)? + count(next.0)? <= ARGS.len(),
-            _ => ints + count(ty)? <= ARGS.len(),
-        };
-        together = (pass == Pass::WithNext).then_some(fits);
-        if !fits && ty == Type::I128 {
-            stack = stack.next_multiple_of(16);
-        }
-        let mut pieces = Vec::new();
-        shape(ty, |class, bytes| pieces.push((class, bytes)))?;
-        for (class, bytes) in pieces {
-            let place = match class {
-                Class::General if fits => {
-                    ints += 1;
-                    Place::Register(ARGS[ints - 1])
-                }
-                Class::Vector if floats < FLOAT_ARGS => {
-                    floats += 1;
-                    Place::Register(32 + floats - 1)
-                }
-                _ => {
-                    let bytes = u32::from(bytes).max(8);
-                    stack = stack.next_multiple_of(bytes);
-                    stack += bytes;
-                    first(stack - bytes)
-                }
-            };
-            places.push(place);
-        }
-    }
-    Ok((places, stack))
-}
-
-/// The registers of a result.
-pub fn result_places(ty: Type) -> Result<Vec<Place>> {
-    let (mut ints, mut floats) = (0, 0);
-    let mut places = Vec::new();
-    shape(ty, |class, _| {
-        let count = if class == Class::General { &mut ints } else { &mut floats };
-        *count += 1;
-        places.push(Place::Register(match (class, *count) {
-            (Class::General, 1) => RAX,
-            (Class::General, _) => RDX,
-            (Class::Vector, count) => 31 + count,
-        }));
-    })?;
-    if ints > 2 || floats > 2 {
-        return Err(Skip("a result in more than two registers"));
-    }
-    Ok(places)
-}
-
 type Walk64<'b, 'l> = Walk<'b, X64<'l>>;
+
+/// Whether the code of an instruction calls something that comes back.
+fn is_call(inst: &Inst) -> bool {
+    inst.op.row().effect == Effect::Calls || matches!(inst.op, Op::FloatRem | Op::MulAdd)
+}
 
 /// Writes the code of a function.
 pub fn function(body: &Body, plan: &mut Plan, links: &dyn Links, allowed: Set) -> Result<super::Code> {
@@ -519,15 +461,14 @@ pub fn function(body: &Body, plan: &mut Plan, links: &dyn Links, allowed: Set) -
     if signature.variadic.is_some() {
         return Err(Skip("a definition with any number of arguments"));
     }
-    // Callers in C may expect the address of the result as the result.
-    let has_result = signature.params.iter().any(|(_, pass)| *pass == Pass::Result); // ubs:ignore - no secret
-    if signature.convention == Convention::C && has_result {
-        return Err(Skip("a C function with its result in memory"));
+    if let Convention::RustCold = signature.convention {
+        // Its callers count on more registers than those that are saved here.
+        return Err(Skip("a definition that gives back nearly all registers"));
     }
-    plan.fill(body, |link| links.link(link).1 != Distance::Here, |inst| inst.op.row().effect == Effect::Calls)?;
+    plan.fill(body, |link| links.link(link).1 != Distance::Here, is_call)?;
     let mut walk = Walk64::new(body, plan, X64::new(links, body.blocks.len()), allowed)?;
     // The return address and the old frame pointer are between this frame and the arguments on the stack.
-    let (places, _) = places(&signature.params, |at| Place::Frame(16 + at as i32))?;
+    let (places, _) = calls::places(&signature.params, |at| 16 + at as i32)?;
     walk.arrive(&places)?;
     let mut at = 0;
     while let Some(inst) = body.insts.get(at as usize) {
@@ -695,6 +636,9 @@ impl Walk64<'_, '_> {
                 self.float_arithmetic(result[0], inst.op, a, b)
             }
             Op::MulAddRelaxed => self.multiply_add(result[0], [a, b, c]),
+            // No instruction that every x86-64 has does these two exactly.
+            Op::MulAdd => self.library(["fmaf", "fma"], &[a, b, c], result, inst.ty),
+            Op::FloatRem => self.library(["fmodf", "fmod"], &[a, b], result, inst.ty),
             Op::Sqrt => self.square_root(result[0], a),
             Op::FloatNeg | Op::FloatAbs => self.sign(result[0], inst.op, a),
             Op::CopySign => self.copy_sign(result[0], a, b),
@@ -740,7 +684,8 @@ impl Walk64<'_, '_> {
             }
             Op::Branch => self.branch(a, Edge(b), Edge(c)),
             Op::Switch => self.switch(inst),
-            Op::Return => self.give_back(a),
+            Op::Return => self.give_back(inst),
+            Op::Call | Op::CallAddress => self.call(inst, result),
             Op::Abort | Op::Unreachable => ok(isa::ud2(self.target.code())),
             _ => Err(Skip(inst.op.row().name)),
         }
@@ -1034,7 +979,8 @@ impl Walk64<'_, '_> {
             self.target.address(to_place, Reached { base: self.start(link), index: None, offset: 0 })?;
             self.add_number(gpr(to_place), panic.offset.into())?;
         }
-        self.target.call(panic.function)?;
+        let function = self.target.links.link(panic.function).0;
+        self.target.call(function)?;
         // The return address has to lie in this function, for whoever looks up where the panic came from.
         ok(isa::ud2(self.target.code()))?;
         if is_cold {
@@ -1251,31 +1197,6 @@ impl Walk64<'_, '_> {
         self.jump_unless_next(to_other)?;
         for (label, to, mut moves) in asides {
             self.aside(label, to, &mut moves)?;
-        }
-        self.take_back();
-        Ok(())
-    }
-
-    fn give_back(&mut self, value: u32) -> Result {
-        if value != NONE {
-            let value = Value(value);
-            let signature = self.body.signature(self.body.signature.expect("looked up for the arguments"));
-            let pieces = self.plan.of(value);
-            self.prepare(pieces)?;
-            self.moves.clear();
-            self.moves_to(pieces, &result_places(self.body.inst(value).ty)?)?;
-            let mut moves = std::mem::take(&mut self.moves);
-            self.go(&mut moves)?;
-            self.moves = moves;
-            let (ty, pass) = signature.result;
-            if let Pass::Zeros | Pass::Sign = pass {
-                extend(self.target.code(), Gpr::RAX, Gpr::RAX, ty.bytes().unwrap_or(8) as u8, pass == Pass::Sign)?;
-            }
-        }
-        // The way out stands behind the last block that is not a cleanup.
-        let next = self.body.insts.get(self.now as usize + 1);
-        if self.target.cold || next.is_some_and(|next| !self.body.blocks[next.block.index()].cleanup) {
-            self.target.jump(X64::way_out(self.body.blocks.len()))?;
         }
         self.take_back();
         Ok(())

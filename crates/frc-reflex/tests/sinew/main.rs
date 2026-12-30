@@ -87,6 +87,7 @@ fn the_same_function_gets_the_same_code() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod for_real {
+    use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
 
     use frc_sinew::interpret::memory::{Kind as MemoryKind, Numbers, Piece};
@@ -94,8 +95,8 @@ mod for_real {
 
     use super::support::{Random, seeds};
     use super::*;
-    use crate::run::{FIXED_AT, Left, PANICKED, Run, run};
-    use crate::world::{FIXED, Few};
+    use crate::run::{FIXED_AT, GUARD_AT, Left, PANICKED, Run, Stack, Unit, heard, run};
+    use crate::world::{CALLED, FIXED, Few};
     use crate::{limits, shapes, shrink, world};
 
     /// A function, and what tells it apart from others in a message.
@@ -104,6 +105,27 @@ mod for_real {
         body: Body,
         signature: SignatureData,
         args: Vec<Vec<u128>>,
+        /// What it can call: functions with the numbers from 1 on, and the signatures of those that only note what they
+        /// get.
+        others: Vec<Body>,
+        called: Vec<SignatureData>,
+    }
+
+    impl Case {
+        /// A function that calls nobody.
+        fn alone(what: String, (body, signature): (Body, SignatureData), args: Vec<Vec<u128>>) -> Case {
+            Case { what, body, signature, args, others: Vec::new(), called: Vec::new() }
+        }
+
+        fn bodies(&self) -> impl Iterator<Item = &Body> {
+            std::iter::once(&self.body).chain(&self.others)
+        }
+
+        fn machine(&self) -> Machine<Few> {
+            let mut machine = world::machine(self.bodies().cloned(), Numbers::Visible);
+            machine.world.called = self.called.clone();
+            machine
+        }
     }
 
     /// A call that does not do what the interpreter says.
@@ -111,7 +133,7 @@ mod for_real {
         case: usize,
         args: Vec<u128>,
         /// The same for all functions that fail for the same reason, as far as anybody can tell.
-        kind: &'static str,
+        kind: String,
         how: String,
     }
 
@@ -123,12 +145,41 @@ mod for_real {
         Panicked(Vec<u64>),
     }
 
+    #[derive(PartialEq, Eq, Debug)]
+    struct Expected {
+        outcome: Outcome,
+        /// What others got from it, added up, and how often one of them was called.
+        sum: u64,
+        count: u64,
+    }
+
+    /// Why a case is good for nothing: in a few words, and with everything that is known.
+    struct Useless {
+        kind: String,
+        how: String,
+    }
+
+    impl From<String> for Useless {
+        fn from(how: String) -> Self {
+            Useless { kind: how.clone(), how }
+        }
+    }
+
+    impl From<&str> for Useless {
+        fn from(how: &str) -> Self {
+            how.to_owned().into()
+        }
+    }
+
     /// What the interpreter says, or nothing if it takes too long.
-    fn expected(case: &Case, args: &[u128]) -> std::result::Result<Option<Outcome>, String> {
+    fn expected(case: &Case, args: &[u128]) -> std::result::Result<Option<Expected>, Useless> {
         let result = interpreted(case, args, 0)?;
         // With everything elsewhere in memory. The code runs at other addresses as well.
-        if interpreted(case, args, 0x1230)? != result {
-            return Err("a result that depends on where memory is".to_owned());
+        let other = interpreted(case, args, 0x1230)?;
+        if other != result {
+            let kind = "a result that depends on where memory is".to_owned();
+            let how = format!("{kind}: {result:x?} or {other:x?}");
+            return Err(Useless { kind, how });
         }
         Ok(result)
     }
@@ -144,17 +195,38 @@ mod for_real {
         args.iter().map(number).collect()
     }
 
-    fn interpreted(case: &Case, args: &[u128], before: u64) -> std::result::Result<Option<Outcome>, String> {
-        let mut machine = world::machine([case.body.clone()], Numbers::Visible);
+    fn interpreted(case: &Case, args: &[u128], before: u64) -> std::result::Result<Option<Expected>, Useless> {
+        let mut machine = case.machine();
         machine.memory.allocate(before, 16, MemoryKind::Static).map_err(|error| error.to_string())?;
-        let args: Vec<_> = args.iter().map(|arg| Piece::number(*arg)).collect();
-        let pieces = match machine.run(0, &args) {
-            Ok(End::Returned(pieces)) => pieces,
-            Ok(End::Unwound(_)) => return noted(&mut machine).map(|args| Some(Outcome::Panicked(args))),
+        let pieces: Vec<_> = args.iter().map(|arg| Piece::number(*arg)).collect();
+        let outcome = match machine.run(0, &pieces) {
+            Ok(End::Returned(pieces)) => Outcome::Returned(match address_of_result(&case.signature) {
+                Some(n) => vec![args[n]],
+                None => numbers(&case.signature, &pieces)?,
+            }),
+            Ok(End::Unwound(_)) => Outcome::Panicked(noted(&mut machine)?),
             Err(failure) if failure.stop == Stop::TooLong => return Ok(None),
-            other => return Err(format!("the interpreter says {other:?}")),
+            Err(failure) => {
+                let (kind, how) = (format!("{:?}", failure.stop), format!("the interpreter says {failure:?}"));
+                return Err(Useless { kind, how });
+            }
         };
-        let ty = case.signature.result.0;
+        let mut sum = 0;
+        for (function, args) in &machine.world.noted {
+            sum = heard(sum, &case.called[(function - CALLED) as usize], args)?;
+        }
+        Ok(Some(Expected { outcome, sum, count: machine.world.noted.len() as u64 }))
+    }
+
+    /// Which argument is the address where a C function puts its result. It gives that back.
+    fn address_of_result(signature: &SignatureData) -> Option<usize> {
+        let at = signature.params.iter().position(|(_, pass)| *pass == Pass::Result); // ubs:ignore - no secret
+        at.filter(|_| signature.convention == Convention::C)
+    }
+
+    /// The parts of a result as numbers.
+    fn numbers(signature: &SignatureData, pieces: &[Piece]) -> std::result::Result<Vec<u128>, String> {
+        let ty = signature.result.0;
         let of = |n: usize| match ty.kind() {
             Kind::Tuple { .. } => ty.part(n as u32).and_then(Type::bytes),
             _ => ty.bytes(),
@@ -163,20 +235,20 @@ mod for_real {
             let bytes = of(n).ok_or("a result without a size")?;
             piece.as_number(bytes).map_err(|_| "a result without a value".to_owned())
         };
-        let result = pieces.iter().enumerate().map(number).collect::<std::result::Result<_, _>>()?;
-        Ok(Some(Outcome::Returned(result)))
+        pieces.iter().enumerate().map(number).collect()
     }
 
     /// Whether the interpreter says that a call has undefined behaviour.
     fn is_undefined(case: &Case, args: &[u128]) -> bool {
         let args: Vec<_> = args.iter().map(|arg| Piece::number(*arg)).collect();
-        let end = world::machine([case.body.clone()], Numbers::Visible).run(0, &args);
+        let end = case.machine().run(0, &args);
         matches!(end, Err(failure) if failure.stop.is_undefined())
     }
 
     /// The parts of the result as the registers hold them.
     fn found(signature: &SignatureData, left: &Left) -> Vec<u128> {
         let (ty, pass) = signature.result;
+        let ty = if address_of_result(signature).is_some() { Type::ADDRESS } else { ty };
         let parts: Vec<Type> = match ty.kind() {
             Kind::Nothing => Vec::new(),
             Kind::Tuple { parts } => (0..parts).filter_map(|n| ty.part(n)).collect(),
@@ -210,15 +282,21 @@ mod for_real {
     /// Makes all calls. Says how many there were, or what is wrong with the first one that does something else.
     fn check(name: &str, cases: &[Case], registers: &[u8]) -> std::result::Result<usize, Wrong> {
         let mut generator = Generator::default();
-        let mut functions = Vec::new();
+        let mut units = Vec::new();
         // Which case each run is of, with its arguments and its result.
         let (mut runs, mut wanted) = (Vec::new(), Vec::new());
         for (n, case) in cases.iter().enumerate() {
-            let wrong = |kind, args: &[u128], how: String| Err(Wrong { case: n, args: args.to_vec(), kind, how });
-            match try_code(&mut generator, &case.body, registers) {
-                Ok(code) => functions.push(code),
-                Err(why) => return wrong(why.0, &case.args[0], format!("no code: {}", why.0)),
+            let wrong = |kind: &str, args: &[u128], how| {
+                Err(Wrong { case: n, args: args.to_vec(), kind: kind.to_owned(), how })
+            };
+            let mut codes = Vec::new();
+            for body in case.bodies() {
+                match try_code(&mut generator, body, registers) {
+                    Ok(code) => codes.push(code),
+                    Err(why) => return wrong(why.0, &case.args[0], format!("no code: {}", why.0)),
+                }
             }
+            units.push(Unit { codes, called: &case.called });
             for args in &case.args {
                 match expected(case, args) {
                     Ok(Some(result)) => {
@@ -229,14 +307,14 @@ mod for_real {
                         wanted.push((n, args, result));
                     }
                     Ok(None) => {}
-                    Err(how) => return wrong("the interpreter", args, how),
+                    Err(why) => return wrong(&why.kind, args, why.how),
                 }
             }
         }
         // The interpreter stops after 100,000 steps, so one function alone is done in less than a millisecond. While one
         // that never ends is made small, hundreds of programs run until they are stopped.
         let limit = Duration::from_millis(if cases.len() == 1 { 250 } else { 20_000 });
-        let (left, end) = match run(name, &functions, &runs, limit) {
+        let (left, end) = match run(name, &units, &runs, Stack::Large, limit) {
             Ok(left) => (left, None),
             Err((left, end)) => (left, Some(end)),
         };
@@ -244,16 +322,19 @@ mod for_real {
             let (found, is_kept) = if left.moved == PANICKED {
                 // Three registers may have arguments, and the interpreter knows how many do.
                 let args = [left.general[0], left.general[1], left.floats[0]];
-                let count = if let Outcome::Panicked(args) = result { args.len() } else { args.len() };
+                let count = if let Outcome::Panicked(args) = &result.outcome { args.len() } else { args.len() };
                 (Outcome::Panicked(args[..count].to_vec()), true)
             } else {
                 let is_kept = left.kept == one.kept && left.moved == 0;
                 (Outcome::Returned(found(&cases[case].signature, left)), is_kept)
             };
-            let is_same = found == *result; // ubs:ignore - what a call gave back, no secret
-            if !is_same || !is_kept {
+            let found = Expected { outcome: found, sum: left.sum, count: left.count };
+            if found != *result || !is_kept {
                 let how = format!("not {result:x?}, but {found:x?}, from {one:x?} to {left:x?}");
-                return Err(Wrong { case, args: args.clone(), kind: "another result", how });
+                // First of all, others got something else.
+                let is_heard = (left.sum, left.count) == (result.sum, result.count);
+                let kind = if is_heard { "another result" } else { "another call" };
+                return Err(Wrong { case, args: args.clone(), kind: kind.to_owned(), how });
             }
         }
         match end {
@@ -263,7 +344,7 @@ mod for_real {
                     Some(end) => ("a crash", format!("it ended with {end:?}")),
                     None => ("no end", format!("it did not end within {limit:?}")),
                 };
-                Err(Wrong { case: *case, args: args.to_vec(), kind, how })
+                Err(Wrong { case: *case, args: args.to_vec(), kind: kind.to_owned(), how })
             }
             None => Ok(runs.len()),
         }
@@ -279,10 +360,18 @@ mod for_real {
         let case = &cases[wrong.case];
         let small = format!("{name}-{set}-small");
         let mut last = wrong.how;
-        let mut fails = |body: &Body, args: &[u128]| {
+        let mut fails = |bodies: &[Body], args: &[u128]| {
+            let [body, others @ ..] = bodies else { return false };
             let signature = body.signature(body.signature.expect("the text has one"));
-            let case = Case { what: String::new(), body: body.clone(), signature, args: vec![args.to_vec()] };
-            match check(&small, &[case], registers) {
+            // An address as the result would always depend on where memory is, whatever was wrong before.
+            let gives_address = |of: &SignatureData| matches!(of.result.0, Type::ADDRESS);
+            if gives_address(&signature) && !gives_address(&case.signature) {
+                return false;
+            }
+            let mut small_case = Case::alone(String::new(), (body.clone(), signature), vec![args.to_vec()]);
+            small_case.others = others.to_vec();
+            small_case.called = case.called.clone();
+            match check(&small, &[small_case], registers) {
                 Err(other) if other.kind == wrong.kind => {
                     last = other.how;
                     true
@@ -290,12 +379,35 @@ mod for_real {
                 _ => false,
             }
         };
-        let (body, args) = if fails(&case.body, &wrong.args) {
-            shrink::shrink(&case.body, &wrong.args, fails)
-        } else {
-            (case.body.clone(), wrong.args)
-        };
-        panic!("{} with {called}: {last} for {args:x?} in\n{}", case.what, print(&body, &Numbered)) // ubs:ignore
+        let (mut bodies, mut args) = (case.bodies().cloned().collect::<Vec<_>>(), wrong.args);
+        if fails(&bodies, &args) {
+            // One that is smaller may let another one become smaller as well.
+            for n in (0..bodies.len()).cycle().take(2 * bodies.len()) {
+                let with = |body: &Body| {
+                    let mut all = bodies.clone();
+                    all[n] = body.clone();
+                    all
+                };
+                if n == 0 {
+                    let (body, fewer) = shrink::shrink(&bodies[0], &args, |body, args| fails(&with(body), args));
+                    (bodies[0], args) = (body, fewer);
+                } else {
+                    // Its arguments come from its callers.
+                    let signature = bodies[n].signature(bodies[n].signature.expect("every body here has one"));
+                    let none = vec![0; signature.params.len()];
+                    bodies[n] = shrink::shrink(&bodies[n], &none, |body, _| fails(&with(body), &args)).0;
+                }
+            }
+        }
+        let is_linked = |number: u32| bodies.iter().any(|body| body.links.contains(&number));
+        let mut text = print(&bodies[0], &Numbered);
+        for (n, other) in (1..).zip(&bodies[1..]).filter(|(n, _)| is_linked(*n)) {
+            text += &format!("\nfunction {n}:\n{}", print(other, &Numbered));
+        }
+        for (n, signature) in (CALLED..).zip(&case.called).filter(|(n, _)| is_linked(*n)) {
+            text += &format!("\nfunction {n} has {signature:?}");
+        }
+        panic!("{} with {called}: {last} for {args:x?} in\n{text}", case.what) // ubs:ignore
     }
 
     fn some_args(signature: &SignatureData, random: &mut Random) -> Vec<u128> {
@@ -316,7 +428,23 @@ mod for_real {
     /// Blocks with several ways in, where each way has its values in other registers.
     #[test]
     fn random_flow_gives_the_results_of_the_interpreter() {
-        let (first, rounds) = (number("FRC_SEED", 1), number("FRC_ROUNDS", 2000));
+        compare_random("flow", 2000, |seed| Case::alone(String::new(), random::function(seed), Vec::new()));
+    }
+
+    /// Functions that call each other, and others of which nobody knows more than the signature: with arguments of all
+    /// kinds, in registers and on the stack.
+    #[test]
+    fn random_calls_give_the_results_of_the_interpreter() {
+        compare_random("calls", 1000, |seed| {
+            let random::Program { mut bodies, called } = random::program(seed);
+            let others = bodies.split_off(1).into_iter().map(|(body, _)| body).collect();
+            Case { others, called, ..Case::alone(String::new(), bodies.remove(0), Vec::new()) }
+        });
+    }
+
+    /// Compares random functions, each one with three lists of arguments.
+    fn compare_random(name: &str, rounds: u64, make: impl Fn(u64) -> Case) {
+        let (first, rounds) = (number("FRC_SEED", 1), number("FRC_ROUNDS", rounds));
         let mut calls = 0;
         // Not too many at once, so that a file does not get too large.
         for (n, seeds) in seeds(first + rounds - 1).skip(first as usize - 1).collect::<Vec<_>>().chunks(500).enumerate()
@@ -324,14 +452,15 @@ mod for_real {
             let cases: Vec<_> = seeds
                 .iter()
                 .map(|seed| {
-                    let (body, signature) = random::function(*seed);
                     let mut random = Random(seed.rotate_left(17) | 1);
-                    let args = (0..3).map(|_| some_args(&signature, &mut random)).collect();
-                    Case { what: format!("seed {seed:#x}"), body, signature, args }
+                    let mut case = make(*seed);
+                    case.what = format!("seed {seed:#x}");
+                    case.args = (0..3).map(|_| some_args(&case.signature, &mut random)).collect();
+                    case
                 })
                 .collect();
             for set in 0..SETS.len() {
-                calls += compare(&format!("flow{first}"), &cases, set);
+                calls += compare(&format!("{name}{first}"), &cases, set);
             }
             if n % 100 == 99 {
                 println!("{calls} calls so far");
@@ -355,7 +484,7 @@ mod for_real {
             if let Err(flaw) = verify(&one.body) {
                 panic!("{}: {flaw} in\n{}", one.what, print(&one.body, &Numbered)); // ubs:ignore - a test fails here
             }
-            let mut case = Case { what: one.what, body: one.body, signature: one.signature, args: Vec::new() };
+            let mut case = Case::alone(one.what, (one.body, one.signature), Vec::new());
             // For the others, undefined behaviour is an error of the interpreter or of this test.
             case.args = one.args.into_iter().filter(|args| !one.is_partial || !is_undefined(&case, args)).collect();
             if case.args.is_empty() {
@@ -397,9 +526,8 @@ mod for_real {
         let shapes = (1..=6).flat_map(|kept| (1..=12).map(move |busy| (kept, busy)));
         let cases: Vec<_> = shapes
             .map(|(kept, busy)| {
-                let (body, signature) = shapes::two_ways_in(kept, busy);
                 let args = (0..6).map(|n| vec![0x1234_5678_9abc_def1 + n, n % 2, n / 2 + 1]).collect();
-                Case { what: format!("{kept} kept and {busy} others"), body, signature, args }
+                Case::alone(format!("{kept} kept and {busy} others"), shapes::two_ways_in(kept, busy), args)
             })
             .collect();
         compare_all("two-ways-in", &cases);
@@ -412,13 +540,102 @@ mod for_real {
         let shapes = (1..=6).flat_map(|count| (0..=8).map(move |busy| (count, busy)));
         let cases: Vec<_> = shapes
             .map(|(count, busy)| {
-                let (body, signature) = shapes::addresses(count, busy);
                 let mut args = vec![vec![0x1234_5678_9abc_def1, 0], vec![0x1234_5678_9abc_def1, 1]];
                 args.iter_mut().for_each(|args| args.extend((0..count).map(|_| random.below(8) as u128)));
-                Case { what: format!("{count} addresses and {busy} others"), body, signature, args }
+                Case::alone(format!("{count} addresses and {busy} others"), shapes::addresses(count, busy), args)
             })
             .collect();
         compare_all("addresses", &cases);
+    }
+
+    /// So that both ways to write a copy have each remainder.
+    fn sizes() -> impl Iterator<Item = u32> {
+        (1..=180).chain([255, 256, 257, 511, 1000])
+    }
+
+    /// The callee gets every byte, and all other arguments are where they belong.
+    #[test]
+    fn copies_on_the_stack_arrive_whole() {
+        let sizes = sizes().flat_map(|size| [(size, 8, 5), (size, 16, 7), (size, 1, 0)]);
+        let cases: Vec<_> = sizes
+            .map(|(size, align, ahead)| {
+                let (body, signature, called) = shapes::copy(size, align, ahead, false);
+                let what = format!("{size} bytes aligned to {align} behind {ahead} others");
+                Case { called: vec![called], ..Case::alone(what, (body, signature), vec![Vec::new()]) }
+            })
+            .collect();
+        compare_all("copies", &cases);
+    }
+
+    /// Nobody knows what comes behind the last byte. Here nobody may read it.
+    #[test]
+    fn copies_on_the_stack_read_no_byte_too_many() {
+        let mut generator = Generator::default();
+        let mut calleds = Vec::new();
+        let (mut codes, mut runs, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, size) in sizes().enumerate() {
+            let (body, signature, called) = shapes::copy(size, 8, n % 8, true);
+            codes.push(code(&mut generator, &body, &[]));
+            runs.push(Run::new(n, &signature, &[u128::from(GUARD_AT) - u128::from(size)], || 0));
+            // There are only zeros. The numbers beside them are those of the same function with a slot.
+            let (body, signature, _) = shapes::copy(size, 8, n % 8, false);
+            let mut machine = world::machine([body], Numbers::Visible);
+            machine.world.called = vec![called.clone()];
+            assert!(machine.run(0, &[]).is_ok(), "{signature:?}");
+            let (_, mut args) = machine.world.noted.pop().expect("a call");
+            args[n % 8..][..size.div_ceil(8) as usize].fill(Piece::number(0));
+            sums.push(heard(0, &called, &args).expect("numbers"));
+            calleds.push([called]);
+        }
+        let units: Vec<_> =
+            codes.into_iter().zip(&calleds).map(|(code, called)| Unit { codes: vec![code], called }).collect();
+        match run("no-byte-too-many", &units, &runs, Stack::Large, Duration::from_secs(20)) {
+            Ok(left) => assert!(left.iter().map(|left| left.sum).eq(sums), "another call"),
+            Err((left, end)) => panic!("after {} calls: {end:?}", left.len()), // ubs:ignore - a test fails here
+        }
+    }
+
+    /// A C function returns the address of a result in memory, whatever it did in between.
+    #[test]
+    fn c_functions_give_back_the_address_of_their_result() {
+        let cases: Vec<_> = (0..=9)
+            .map(|busy| {
+                let (body, signature, called) = shapes::result_in_memory(busy);
+                let args = [0, 1].map(|way| vec![0x7654_3210_0ff0, 0x1234_5678_9abc_def1, way]).to_vec();
+                Case { called: vec![called], ..Case::alone(format!("{busy} others"), (body, signature), args) }
+            })
+            .collect();
+        compare_all("result-in-memory", &cases);
+    }
+
+    /// If a function needs more than a page of the stack, it touches each one on its way down, so that it finds the page
+    /// that nobody may touch, and does not write to whatever lies behind that.
+    #[test]
+    fn large_frames_do_not_step_over_the_guard_page() {
+        // One with 7000 bytes begins and ends beyond the guard page, although it is smaller than two pages.
+        let sizes = [16, 1000, 4000, 4064, 4080, 4096, 4112, 5000, 7000, 8176, 8192, 8208, 12_000, 100_000, 200_000];
+        let from_end_to_end = |size: &u32| {
+            let (what, args) = (format!("a slot of {size} bytes"), vec![vec![1], vec![!0 >> 64]]);
+            Case::alone(what, shapes::large_frame(*size, (size - 8) / 8), args)
+        };
+        compare_all("large-frames", &sizes.iter().map(from_end_to_end).collect::<Vec<_>>());
+
+        let mut generator = Generator::default();
+        for size in sizes {
+            // Only the lowest addresses, which may lie behind the guard page.
+            let (body, signature) = shapes::large_frame(size, 8.min((size - 8) / 8));
+            let units = [Unit { codes: vec![code(&mut generator, &body, &[])], called: &[] }];
+            let runs = [Run::new(0, &signature, &[1], || 0)];
+            let end = run(&format!("small-stack-{size}"), &units, &runs, Stack::Small, Duration::from_secs(5));
+            // The small stack has room for the first two.
+            match end {
+                Ok(_) => assert!(size <= 1000, "a frame with {size} bytes went on behind the guard page"),
+                Err((_, end)) => {
+                    let is_fault = matches!(end.and_then(|end| end.signal()), Some(11));
+                    assert!(size > 1000 && is_fault, "a frame with {size} bytes ended with {end:?}");
+                }
+            }
+        }
     }
 
     /// The simplest cycle first: two registers that change places. Then longer ones, two at once, and so many values that
@@ -464,7 +681,7 @@ mod for_real {
                         args
                     })
                     .collect();
-                Case { what: format!("{types:?} in the order {order:?}"), body, signature, args }
+                Case::alone(format!("{types:?} in the order {order:?}"), (body, signature), args)
             })
             .collect();
         compare_all("circle", &cases);

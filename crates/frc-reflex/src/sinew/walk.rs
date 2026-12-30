@@ -77,6 +77,8 @@ pub enum Place {
     Register(Register),
     /// In the frame, by the distance from the frame pointer.
     Frame(i32),
+    /// Not what is there, but the address of that place. Nothing can move to it.
+    Near(i32),
     /// Nowhere. This piece is a number or an address that takes no register to make.
     Made(u32),
 }
@@ -262,6 +264,14 @@ impl<'b, T: Target> Walk<'b, T> {
     /// them, although the instruction goes on.
     pub fn unlock(&mut self) {
         self.lock_only(0);
+    }
+
+    /// Whatever this locks is locked only until it ends.
+    pub fn briefly(&mut self, what: impl FnOnce(&mut Self) -> Result) -> Result {
+        let before = self.locked;
+        what(self)?;
+        self.lock_only(before);
+        Ok(())
     }
 
     /// A free register for the result `piece`, which the code that follows has to fill.
@@ -558,6 +568,29 @@ impl<'b, T: Target> Walk<'b, T> {
         Ok(())
     }
 
+    /// Stores what is needed after this instruction and is in one of these registers, because a callee may change them.
+    /// The registers keep what is in them.
+    pub fn store_all(&mut self, among: Set) -> Result {
+        for register in each(self.alone & among) {
+            let piece = self.held[register as usize];
+            if !self.ends(piece) {
+                let to = self.place_in_frame(piece)?;
+                let Piece { class, bytes, .. } = *self.piece(piece);
+                self.target.store(class, bytes, to, register)?;
+                self.alone &= !bit(register);
+            }
+        }
+        Ok(())
+    }
+
+    /// Nothing is in these registers any more. What is needed later has been stored.
+    pub fn forget(&mut self, among: Set) {
+        for register in each(self.taken & among) {
+            self.release(register);
+        }
+        self.locked &= !among;
+    }
+
     fn place_in_frame(&mut self, piece: u32) -> Result<i32> {
         let home = self.homes[piece as usize].frame;
         if home != 0 {
@@ -634,7 +667,7 @@ impl<'b, T: Target> Walk<'b, T> {
     pub fn go(&mut self, moves: &mut Vec<Move>) -> Result {
         // What has been put aside, so that something else could take its place.
         let mut aside = None;
-        let is_made = |one: &Move| matches!(one.from, Place::Made(_));
+        let is_made = |one: &Move| matches!(one.from, Place::Made(_) | Place::Near(_));
         loop {
             let mut at = 0;
             let mut changed = false;
@@ -667,16 +700,23 @@ impl<'b, T: Target> Walk<'b, T> {
             aside = Some(reader.class);
         }
         for one in moves.drain(..) {
-            let Place::Made(piece) = one.from else { continue };
             let to = match one.to {
                 Place::Register(to) => to,
                 _ => T::spare(one.class),
             };
-            let reached = match self.piece(piece).how {
-                How::Address(n) => Some(self.reach_address(self.plan.addresses[n as usize])?),
-                _ => None,
-            };
-            self.make(piece, to, reached)?;
+            match one.from {
+                Place::Near(at) => {
+                    self.target.address(to, Reached { base: Start::Frame, index: None, offset: at })?;
+                }
+                Place::Made(piece) => {
+                    let reached = match self.piece(piece).how {
+                        How::Address(n) => Some(self.reach_address(self.plan.addresses[n as usize])?),
+                        _ => None,
+                    };
+                    self.make(piece, to, reached)?;
+                }
+                _ => continue,
+            }
             self.one_move(Move { from: Place::Register(to), ..one }, None)?;
         }
         Ok(())
@@ -708,7 +748,7 @@ impl<'b, T: Target> Walk<'b, T> {
                 }
                 Ok(())
             }
-            (_, Place::Made(_)) | (Place::Made(_), _) => Err(NOWHERE),
+            (_, Place::Made(_) | Place::Near(_)) | (Place::Made(_) | Place::Near(_), _) => Err(NOWHERE),
         }
     }
 

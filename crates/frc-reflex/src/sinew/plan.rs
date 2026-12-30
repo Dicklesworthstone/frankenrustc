@@ -9,7 +9,7 @@
 //! down can be needed there, whichever way control came. The walk refuses bodies in another order.
 
 use frc_sinew::ops::{Op, Word};
-use frc_sinew::{Block, Body, Inst, Kind, Link, List, Panic, PanicData, Scalar, Type, Value};
+use frc_sinew::{Block, Body, Convention, Inst, Kind, Link, List, Panic, PanicData, Pass, Scalar, Type, Value};
 
 use crate::machine::{Result, Skip};
 
@@ -155,8 +155,7 @@ impl Plan {
             let start = self.list.len() as u32;
             if !self.same(body, inst) {
                 // Nobody computes something only to promise that it is true.
-                let place = failure(body, inst).and_then(|(_, place)| place);
-                for value in body.operands(inst).filter(|_| inst.op != Op::Assume).chain(place) {
+                for value in body.operands(inst).filter(|_| inst.op != Op::Assume).chain(hidden(body, inst)) {
                     let (from, to) = self.values[value.index()];
                     for n in from..to {
                         self.need(self.list[n as usize], at, inside);
@@ -388,6 +387,17 @@ pub fn failure(body: &Body, inst: &Inst) -> Option<(PanicData, Option<Value>)> {
     let panic = body.panic(Panic(inst.words[at]));
     let place = if panic.place.is_none() { params(body, Block(0)).last() } else { None };
     Some((panic, place))
+}
+
+/// An argument of the function that an instruction needs without naming it: where the caller stands in the source, for a
+/// check that fails, or the address of the result, which a C function returns as well.
+pub fn hidden(body: &Body, inst: &Inst) -> Option<Value> {
+    if inst.op != Op::Return {
+        return failure(body, inst)?.1;
+    }
+    let signature = body.signature(body.signature?);
+    let at = signature.params.iter().position(|(_, pass)| *pass == Pass::Result)?; // ubs:ignore - no secret
+    if signature.convention == Convention::C { params(body, Block(0)).nth(at) } else { None }
 }
 
 /// The arguments of a block, by the instructions that stand for them.

@@ -3,6 +3,8 @@
 use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
+use crate::world::CALLED;
+
 const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15;
 
 /// A function that gets these and gives back 64 bits.
@@ -16,6 +18,96 @@ fn begin(params: &[Type]) -> (Builder, SignatureData, Vec<Value>) {
     b.enter(start);
     let params = signature.params.iter().map(|(ty, _)| b.param(*ty)).collect();
     (b, signature, params)
+}
+
+/// Calls the function whose signature is the first one in [`Few::called`](crate::world::Few::called).
+fn call(b: &mut Builder, signature: &SignatureData, args: &[Value]) -> Value {
+    let (link, list, how) = (b.link(CALLED), b.list(args), b.signature(signature));
+    b.push(Op::Call, Flags::LEAVES, signature.result.0, [link.0, list.0, how.0, NONE])
+}
+
+fn plain(types: &[Type]) -> Vec<(Type, Pass)> {
+    types.iter().map(|ty| (*ty, Pass::Plain)).collect()
+}
+
+/// Hands on a copy of so many bytes behind `ahead` integers, with others behind it. The bytes come from the argument if
+/// there is one, or else from a slot, where each one differs from its neighbours. Also says what it calls.
+pub fn copy(size: u32, align: u32, ahead: usize, from_argument: bool) -> (Body, SignatureData, SignatureData) {
+    let (mut b, signature, args) = begin(if from_argument { &[Type::ADDRESS] } else { &[] });
+    let from = if from_argument {
+        args[0]
+    } else {
+        b.slot(SlotData { ty: Type::NOTHING, size: size.into(), align: 16 });
+        let slot = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [0; 4]);
+        for at in 0..size {
+            let byte = b.number(Type::I8, u128::from(at * 37 % 251 + 1));
+            b.push(Op::Store, Flags::align(1), Type::NOTHING, [slot.0, byte.0, 0, at]);
+        }
+        slot
+    };
+    let mut params = plain(&vec![Type::I64; ahead]);
+    params.extend([(Type::ADDRESS, Pass::Stack { size, align }), (Type::I16, Pass::Sign), (Type::F64, Pass::Plain)]);
+    params.extend(plain(&[Type::I64; 7]));
+    let called = SignatureData { convention: Convention::C, variadic: None, result: (Type::I64, Pass::Plain), params };
+    let number =
+        |b: &mut Builder, n: usize| b.number(Type::I64, FACTOR.wrapping_mul(n as u128 + 1) & mask(Scalar::I64));
+    let mut args: Vec<_> = (0..ahead).map(|n| number(&mut b, n)).collect();
+    args.extend([from, b.number(Type::I16, 0x8765), b.number(Type::F64, 0x4009_21fb_5444_2d18)]);
+    args.extend((0..7).map(|n| number(&mut b, ahead + n)));
+    let answer = call(&mut b, &called, &args);
+    b.give_back(Some(answer));
+    (b.finish(), signature, called)
+}
+
+/// A C function whose first argument is the address of its result. It gives that back on both ways out, although so many
+/// others are needed as well. Also says what it calls.
+///
+/// The arguments are that address, a number, and which way to take.
+pub fn result_in_memory(busy: usize) -> (Body, SignatureData, SignatureData) {
+    let mut b = Builder::new(State::Concrete);
+    let mut params = plain(&[Type::ADDRESS, Type::I64, Type::BOOL]);
+    params[0].1 = Pass::Result;
+    let nothing = (Type::NOTHING, Pass::Plain);
+    let signature = SignatureData { convention: Convention::C, variadic: None, result: nothing, params };
+    let called = SignatureData {
+        convention: Convention::C,
+        variadic: None,
+        result: (Type::I64, Pass::Plain),
+        params: plain(&vec![Type::I64; busy]),
+    };
+    b.called_as(&signature, false);
+    let [start, one, other] = [false; 3].map(|cleanup| b.block(cleanup));
+    b.enter(start);
+    let args = [Type::ADDRESS, Type::I64, Type::BOOL].map(|ty| b.param(ty));
+    let made = products(&mut b, args[1], busy);
+    choose(&mut b, args[2], (one, &[]), (other, &[]));
+    b.enter(one);
+    b.give_back(None);
+    b.enter(other);
+    call(&mut b, &called, &made);
+    call(&mut b, &called, &made);
+    b.give_back(None);
+    (b.finish(), signature, called)
+}
+
+/// A function with a slot of so many bytes, that writes to a few places in it and reads them again. They are so far from
+/// each other, and the first one is where the slot begins, at the lowest address.
+pub fn large_frame(size: u32, step: u32) -> (Body, SignatureData) {
+    let (mut b, signature, args) = begin(&[Type::I64]);
+    b.slot(SlotData { ty: Type::NOTHING, size: size.into(), align: 16 });
+    let slot = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [0; 4]);
+    let made = products(&mut b, args[0], 9);
+    let at = |n: usize| step * n as u32;
+    for (n, value) in made.iter().enumerate() {
+        b.push(Op::Store, Flags::align(1), Type::NOTHING, [slot.0, value.0, 0, at(n)]);
+    }
+    let mut sum = args[0];
+    for n in 0..made.len() {
+        let value = b.push(Op::Load, Flags::align(1), Type::I64, [slot.0, at(n), 0, NONE]);
+        sum = add(&mut b, sum, value);
+    }
+    b.give_back(Some(sum));
+    (b.finish(), signature)
 }
 
 /// Adds a value to a sum, so that the order matters.

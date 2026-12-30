@@ -523,6 +523,18 @@ pub fn all_floats() -> Vec<One> {
         for op in [Op::FloatEq, Op::FloatNe, Op::FloatLt, Op::FloatLe] {
             list.add(op, Flags::NONE, &two, Type::BOOL, After::Nothing);
         }
+        // How large the quotient is makes no difference, although nobody could write it down.
+        list.add(Op::FloatRem, Flags::NONE, &two, ty, After::AnyNan);
+        // Most of these round, and some of them only once: the product is not rounded for itself.
+        let narrow = ty == Type::F32;
+        let least = if narrow { f64::from(f32::EPSILON) } else { f64::EPSILON };
+        let sizes = [0.0, 1.0 + least, 1.0 - least, 1.0 / 3.0, 3.0, 1e16, 1e-30, 1.0 + 2.0 * least, f64::INFINITY];
+        let round: Vec<u128> = sizes
+            .into_iter()
+            .flat_map(|size| [size, -size])
+            .map(|size| if narrow { u128::from((size as f32).to_bits()) } else { u128::from(size.to_bits()) })
+            .collect();
+        list.add(Op::MulAdd, Flags::NONE, &[(ty, &round[..]); 3], ty, After::AnyNan);
         // Whether this rounds once or twice is open, and with these numbers it does not round.
         let small: Vec<u128> = [0.0, 1.0, -3.0, 0.5, 1024.0]
             .map(|size: f64| if ty == Type::F32 { (size as f32).to_bits().into() } else { size.to_bits().into() })
