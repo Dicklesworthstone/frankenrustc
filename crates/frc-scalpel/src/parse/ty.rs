@@ -2,9 +2,9 @@
 
 use super::item::Place;
 use super::path::Style;
-use super::{Gate, Parsed, Parser};
+use super::{Gate, Parsed, Parser, begins_type};
 use crate::lex::Edition;
-use crate::token::{Fragment, Kind, Word};
+use crate::token::{Fragment, Kind, Token, Word};
 use crate::tree::{ASYNC, CONST, DYN, GEN, MAYBE, MAYBE_CONST, MUT, NEGATIVE, NodeKind, OF_TRAIT, PAREN, PIN};
 
 impl Parser<'_> {
@@ -20,6 +20,13 @@ impl Parser<'_> {
 
     /// `variadic` says whether `...` is one.
     pub(super) fn ty_with(&mut self, plus: bool, variadic: bool) -> Parsed {
+        self.ty_before_path(plus, variadic)?;
+        // `[a]::b` has to be `<[a]>::b`.
+        if self.kind == Kind::PathSep && self.recovers { self.fail() } else { Ok(()) }
+    }
+
+    /// A type that a path can go on behind, as in `Fn() -> [a]::b`.
+    pub(super) fn ty_before_path(&mut self, plus: bool, variadic: bool) -> Parsed {
         self.enter()?;
         let start = self.here();
         let at = self.at;
@@ -434,54 +441,13 @@ impl Parser<'_> {
 
     /// Whether a type can start with the next token.
     pub(super) fn starts_type(&self) -> bool {
-        match self.kind {
-            Kind::Ident | Kind::RawIdent => {
-                self.can_start_type(0) || matches!(self.word(), Word::Const | Word::Async) && self.starts_fn()
-            }
-            Kind::OpenParen
-            | Kind::OpenBracket
-            | Kind::Bang
-            | Kind::Star
-            | Kind::And
-            | Kind::AndAnd
-            | Kind::Question
-            | Kind::Lifetime
-            | Kind::RawLifetime
-            | Kind::Lt
-            | Kind::Shl
-            | Kind::PathSep => true,
-            Kind::OpenGroup => self.opens(|fragment| matches!(fragment, Fragment::Ty | Fragment::Path)),
-            _ => false,
-        }
-    }
-
-    /// The same for a word further on.
-    fn can_start_type(&self, distance: u32) -> bool {
-        let word = self.ahead(distance).word();
-        matches!(word, Word::Underscore | Word::For | Word::Impl | Word::Fn | Word::Unsafe | Word::Extern | Word::Dyn)
-            || self.starts_path(distance)
+        begins_type(Token { kind: self.kind, ..self.tokens.list[self.at as usize] }, self.edition())
+            || matches!(self.word(), Word::Const | Word::Async) && self.starts_fn()
     }
 
     /// Whether a type can start with a token further on.
     pub(super) fn type_ahead(&self, distance: u32) -> bool {
-        let token = self.ahead(distance);
-        match token.kind {
-            Kind::Ident | Kind::RawIdent => self.can_start_type(distance),
-            Kind::OpenGroup => token.opens(|fragment| matches!(fragment, Fragment::Ty | Fragment::Path)),
-            Kind::OpenParen
-            | Kind::OpenBracket
-            | Kind::Bang
-            | Kind::Star
-            | Kind::And
-            | Kind::AndAnd
-            | Kind::Question
-            | Kind::Lifetime
-            | Kind::RawLifetime
-            | Kind::Lt
-            | Kind::Shl
-            | Kind::PathSep => true,
-            _ => false,
-        }
+        begins_type(self.ahead(distance), self.edition_at(self.index(distance)))
     }
 }
 

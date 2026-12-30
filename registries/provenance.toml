@@ -360,6 +360,13 @@ paths = ["compiler/rustc_middle/src/mir/consts.rs", "compiler/rustc_monomorphize
 changes = "Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place looks like, from `span_as_caller_location`. Writes records in place of items and constants."
 
 [[port]]
+file = "crates/frc-igor/src/expand.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_interface/src/passes.rs"]
+changes = "How the expander is started and what is done with its result, from `configure_and_expand` and `resolver_for_lowering_raw`. Stands between the expander and the resolver, to record what macros make."
+
+[[port]]
 file = "crates/frc-igor/src/plans.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -388,6 +395,13 @@ paths = ["compiler/rustc_codegen_llvm/src/debuginfo/mod.rs", "compiler/rustc_spa
 changes = "Where a debugger shows code that came out of a macro, from `walk_chain_collapsed` and `lookup_debug_loc`. Works on exported spans."
 
 [[port]]
+file = "crates/frc-scalpel/src/hygiene.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_span/src/hygiene.rs"]
+changes = "How the context of a token changes when a macro writes it, and what `$crate` and names look for in it. One table per crate, without locks and without what other crates export."
+
+[[port]]
 file = "crates/frc-scalpel/src/item.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -410,11 +424,39 @@ paths = ["src/lib.rs"]
 changes = "Which escapes are allowed in which literal. Only says whether they are right, and makes no text."
 
 [[port]]
+file = "crates/frc-scalpel/src/macros/define.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_expand/src/mbe/macro_check.rs", "compiler/rustc_expand/src/mbe/macro_rules.rs", "compiler/rustc_expand/src/mbe/metavar_expr.rs", "compiler/rustc_expand/src/mbe/quoted.rs"]
+changes = "Which definitions are right, and what they mean. Reads both sides in one pass into flat lists of steps, and makes no error messages."
+
+[[port]]
+file = "crates/frc-scalpel/src/macros/follow.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_expand/src/mbe/macro_rules.rs"]
+changes = "What may stand behind a fragment, from `FirstSets`, `check_matcher_core` and `is_in_follow`. Works on the steps of a left side."
+
+[[port]]
+file = "crates/frc-scalpel/src/macros/matcher.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast/src/tokenstream.rs", "compiler/rustc_expand/src/mbe/macro_parser.rs", "compiler/rustc_parse/src/parser/nonterminal.rs"]
+changes = "Which rule takes a call and what its variables stand for. Keeps what was found in one list for all threads of the matcher, and fragments as ranges of tokens, without syntax trees."
+
+[[port]]
+file = "crates/frc-scalpel/src/macros/transcribe.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_expand/src/mbe/transcribe.rs"]
+changes = "How often a repetition runs, and which tokens come out with which spacing and context. Runs over a flat list of steps and appends to an array."
+
+[[port]]
 file = "crates/frc-scalpel/src/parse.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_parse/src/parser/mod.rs"]
-changes = "Which tokens can be split, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
+paths = ["compiler/rustc_ast/src/token.rs", "compiler/rustc_parse/src/parser/mod.rs", "compiler/rustc_parse/src/parser/nonterminal.rs"]
+changes = "Which tokens can be split, with which tokens an expression, a type or a fragment can start, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
 
 [[port]]
 file = "crates/frc-scalpel/src/parse/expr.rs"

@@ -96,6 +96,9 @@ impl Parser<'_> {
                 self.range_behind(start)?;
             }
             kind if kind.is_literal() => {
+                if self.recovers && self.is_name_with_digits() {
+                    return self.fail();
+                }
                 self.literal_with_sign()?;
                 self.range_behind(start)?;
             }
@@ -105,6 +108,35 @@ impl Parser<'_> {
         }
         self.leave();
         Ok(())
+    }
+
+    /// Whether a number is none because of its suffix, or is too large. rustc takes `1x` for a name that starts wrongly,
+    /// although `-1x` is a pattern.
+    fn is_name_with_digits(&self) -> bool {
+        let token = self.tokens.list[self.at as usize];
+        if !matches!(token.kind, Kind::Int | Kind::Float) || token.suffix() == 0 {
+            return false;
+        }
+        let text = self.tokens.text(self.at);
+        let (number, suffix) = text.split_at(text.len() - token.suffix());
+        let (base, digits) = match number.as_bytes() {
+            [b'0', b'x', digits @ ..] => (16, digits),
+            [b'0', b'o', digits @ ..] => (8, digits),
+            [b'0', b'b', digits @ ..] => (2, digits),
+            digits => (10, digits),
+        };
+        if token.kind == Kind::Float || suffix.starts_with('f') {
+            return base != 10 || !matches!(suffix, "f16" | "f32" | "f64" | "f128");
+        }
+        let is_type = matches!(
+            suffix,
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+        );
+        let mut digits = digits.iter().filter(|&&digit| digit != b'_');
+        let value = digits.try_fold(0_u128, |value, &digit| {
+            value.checked_mul(base.into())?.checked_add(char::from(digit).to_digit(base)?.into())
+        });
+        !is_type || value.is_none()
     }
 
     /// What a macro had `$x` for, and what can follow it.

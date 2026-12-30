@@ -46,6 +46,7 @@ impl Parser<'_> {
                 }
                 _ => false,
             };
+            let has_angles = has_arguments && self.kind != Kind::OpenParen;
             if has_segments {
                 let segment = self.open(NodeKind::Segment, token);
                 if has_arguments {
@@ -63,6 +64,9 @@ impl Parser<'_> {
                 }
             }
             if self.kind != Kind::PathSep || matches!(self.ahead(1).kind, Kind::OpenBrace | Kind::Star) {
+                if has_angles && style == Style::Expr && self.recovers && self.has_angles_too_many() {
+                    return self.fail();
+                }
                 break;
             }
             self.bump();
@@ -73,6 +77,19 @@ impl Parser<'_> {
         }
         self.close(path);
         Ok(())
+    }
+
+    /// `a::<b>> ::c` could be a comparison, but rustc takes the second `>` for a mistake.
+    fn has_angles_too_many(&self) -> bool {
+        let is_angle = |kind| matches!(kind, Kind::Gt | Kind::Shr);
+        if !is_angle(self.kind) {
+            return false;
+        }
+        let mut distance = 1;
+        while is_angle(self.ahead(distance).kind) {
+            distance += 1;
+        }
+        self.ahead(distance).kind == Kind::PathSep
     }
 
     /// A path that a macro had `$x` for. It cannot go on behind that.
@@ -175,7 +192,12 @@ impl Parser<'_> {
             }
             Ok(())
         })?;
-        self.output(false)?;
+        if self.kind == Kind::RArrow {
+            let output = self.open(NodeKind::Output, self.at);
+            self.bump();
+            self.ty_before_path(false, false)?;
+            self.close(output);
+        }
         self.close(node);
         Ok(())
     }

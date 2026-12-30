@@ -259,6 +259,13 @@ pub enum NodeKind {
     Unread,
 }
 
+impl NodeKind {
+    /// Whether it is always an item. A macro call can be something else.
+    pub fn is_item(self) -> bool {
+        (NodeKind::ExternCrate as u8..=NodeKind::MacroDef as u8).contains(&(self as u8)) && self != NodeKind::MacroCall
+    }
+}
+
 pub const CONST: u16 = 1;
 pub const ASYNC: u16 = 1 << 1;
 pub const GEN: u16 = 1 << 2;

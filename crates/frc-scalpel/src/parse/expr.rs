@@ -3,7 +3,7 @@
 
 use super::item::Place;
 use super::path::Style;
-use super::{GENERIC, Gate, LET, NO_STRUCT, Parsed, Parser, Rules, STATEMENT};
+use super::{GENERIC, Gate, LET, NO_STRUCT, Parsed, Parser, Rules, STATEMENT, begins_expr};
 use crate::lex::{Edition, hash_of};
 use crate::token::{Fragment, Kind, Token, Word};
 use crate::tree::{
@@ -398,57 +398,7 @@ impl Parser<'_> {
 
     /// Whether an expression can start with the next token.
     pub(super) fn starts_expr(&self) -> bool {
-        match self.kind {
-            Kind::Ident | Kind::RawIdent => {
-                self.at_path()
-                    || matches!(
-                        self.word(),
-                        Word::Async
-                            | Word::Box
-                            | Word::Break
-                            | Word::Const
-                            | Word::Continue
-                            | Word::Do
-                            | Word::False
-                            | Word::For
-                            | Word::Gen
-                            | Word::If
-                            | Word::Let
-                            | Word::Loop
-                            | Word::Match
-                            | Word::Move
-                            | Word::Return
-                            | Word::Safe
-                            | Word::Static
-                            | Word::True
-                            | Word::Try
-                            | Word::Unsafe
-                            | Word::While
-                            | Word::Yield
-                    )
-            }
-            Kind::OpenParen
-            | Kind::OpenBrace
-            | Kind::OpenBracket
-            | Kind::Bang
-            | Kind::Minus
-            | Kind::Star
-            | Kind::Or
-            | Kind::OrOr
-            | Kind::And
-            | Kind::AndAnd
-            | Kind::DotDot
-            | Kind::DotDotDot
-            | Kind::DotDotEq
-            | Kind::Lt
-            | Kind::Shl
-            | Kind::PathSep
-            | Kind::Lifetime
-            | Kind::RawLifetime
-            | Kind::Pound => true,
-            Kind::OpenGroup => self.opens(is_expr_like),
-            kind => kind.is_literal(),
-        }
+        begins_expr(Token { kind: self.kind, ..self.tokens.list[self.at as usize] }, self.edition())
     }
 
     /// What needs no operator.
@@ -819,12 +769,14 @@ impl Parser<'_> {
 
     /// Whether an expression is a block, or an operator with one behind it.
     fn ends_with_block(&self, node: usize) -> bool {
-        let is_block = |node: usize| {
-            let node = self.tree.nodes[node];
-            node.kind == NodeKind::Block && !node.has(ASYNC | GEN | TRY | CONST)
-        };
         let right = || parts(&self.tree.nodes, node).nth(1);
-        is_block(node) || self.kind_of(node) == NodeKind::Binary && right().is_some_and(is_block)
+        self.is_block_node(node)
+            || self.kind_of(node) == NodeKind::Binary && right().is_some_and(|right| self.is_block_node(right))
+    }
+
+    fn is_block_node(&self, node: usize) -> bool {
+        let node = self.tree.nodes[node];
+        node.kind == NodeKind::Block && !node.has(ASYNC | GEN | TRY | CONST)
     }
 
     fn while_loop(&mut self, label: Option<u32>) -> Parsed {
@@ -854,7 +806,12 @@ impl Parser<'_> {
         }
         self.guarded_pattern()?;
         self.expect_word(Word::In)?;
+        let values = self.here();
         self.with_rules(NO_STRUCT, |this| this.expr_from(0))?;
+        if self.recovers && self.kind != Kind::OpenBrace && self.is_block_node(values) {
+            // `for a in {} $x`: rustc thinks that the values are missing.
+            return self.fail();
+        }
         self.block_expr()?;
         self.close(node);
         Ok(())
@@ -1308,9 +1265,4 @@ enum StatementEnd {
 
 pub(super) fn starts_closure_behind_const(next: Token) -> bool {
     matches!(next.kind, Kind::Or | Kind::OrOr) || matches!(next.word(), Word::Move | Word::Use | Word::Static)
-}
-
-/// What can be an expression where a macro had `$x`.
-fn is_expr_like(fragment: Fragment) -> bool {
-    fragment.is_expr() || matches!(fragment, Fragment::Literal | Fragment::Block | Fragment::Path)
 }

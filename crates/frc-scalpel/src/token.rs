@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::hygiene::Context;
-use crate::lex::Edition;
+use crate::lex::{Edition, hash_of};
 use crate::text::Text;
 
 /// What a token is. Signs that belong together are one token, as in rustc's parser: `>>=` and not `>`, `>`, `=`.
@@ -121,6 +121,11 @@ impl Kind {
 
     pub fn is_close(self) -> bool {
         matches!(self, Kind::CloseParen | Kind::CloseBracket | Kind::CloseBrace)
+    }
+
+    /// Everything else that is written, such as `>>=` and `$`.
+    pub fn is_sign(self) -> bool {
+        (Kind::Eq as u8..=Kind::Question as u8).contains(&(self as u8))
     }
 
     /// The bracket that closes this one.
@@ -271,6 +276,11 @@ impl Token {
         is_bracket.then(|| Fragment::ALL[usize::from(self.detail & 15)])
     }
 
+    /// Whether both or neither are brackets of a group, and these groups say the same of what is in them.
+    pub fn is_group_like(self, other: Token) -> bool {
+        self.fragment() == other.fragment() && (self.fragment().is_none() || self.detail == other.detail)
+    }
+
     /// Whether this starts a group with this fragment.
     #[inline]
     pub(crate) fn opens(self, is_wanted: impl Fn(Fragment) -> bool) -> bool {
@@ -284,12 +294,13 @@ impl Token {
 
     /// The hash of a name, without `r#`, `k#` or the quote of a lifetime. It depends on nothing but the bytes.
     pub fn hash(self) -> Option<u32> {
-        ((self.kind as u8) <= Kind::RawLifetime as u8).then_some(self.payload)
+        self.has_name().then_some(self.payload)
     }
 
     /// How many `#` stand before a raw string.
     pub fn hashes(self) -> u8 {
-        if matches!(self.kind, Kind::RawStr | Kind::RawByteStr | Kind::RawCStr) { self.detail } else { 0 }
+        let is_raw = matches!(self.kind, Kind::RawStr | Kind::RawByteStr | Kind::RawCStr | Kind::DocStr);
+        if is_raw { self.detail } else { 0 }
     }
 
     /// The bytes of a literal's suffix, such as `u8`.
@@ -301,6 +312,49 @@ impl Token {
     pub(crate) fn len(self) -> u32 {
         let is_long = (Kind::Int as u8..=Kind::InnerBlockDoc as u8).contains(&(self.kind as u8));
         if is_long { self.payload } else { u32::from(self.short) }
+    }
+
+    /// What stands after the last token.
+    pub(crate) const EOF: Token = Token::sign(Kind::Eof);
+
+    /// A sign or bracket that no text belongs to.
+    pub(crate) const fn sign(kind: Kind) -> Token {
+        Token { kind, detail: 0, short: 0, payload: 0 }
+    }
+
+    /// The token for a name of ASCII letters that is short enough.
+    pub(crate) fn name(name: &str) -> Token {
+        let word = WORDS.iter().find(|(text, _)| *text == name).map_or(Word::None, |&(_, word)| word);
+        Token { kind: Kind::Ident, detail: word as u8, short: name.len() as u16, payload: hash_of(name) }
+    }
+
+    /// `$crate`, made of the token for `crate`.
+    pub fn dollar_crate(self) -> Token {
+        Token { detail: Word::DollarCrate as u8, ..self }
+    }
+
+    /// A bracket of a group. `is_literal` and `is_string` are said of expressions, `is_path` of types.
+    pub fn group(kind: Kind, fragment: Fragment, [is_literal, is_string, is_path]: [bool; 3]) -> Token {
+        let flag = |is: bool, flag: u8| if is { flag } else { 0 };
+        let flags = flag(is_literal, IS_LITERAL) | flag(is_string, IS_STRING) | flag(is_path, IS_PATH);
+        Token { detail: fragment as u8 | flags, ..Token::sign(kind) }
+    }
+
+    /// Whether brackets around other tokens start with this one, or it starts what stands for `$x`.
+    #[inline]
+    pub(crate) fn is_open(self) -> bool {
+        self.kind.is_open() || self.kind == Kind::OpenGroup
+    }
+
+    #[inline]
+    pub(crate) fn is_close(self) -> bool {
+        self.kind.is_close() || self.kind == Kind::CloseGroup
+    }
+
+    /// Whether this is a name, a keyword or a lifetime.
+    #[inline]
+    pub(crate) fn has_name(self) -> bool {
+        self.kind as u8 <= Kind::RawLifetime as u8
     }
 }
 
@@ -385,15 +439,14 @@ impl Tokens {
 
     /// These tokens as the parser reads them. `sources` holds their text and nothing else.
     pub fn view<'t>(&'t self, sources: &'t [Source<'t>]) -> View<'t> {
-        View { list: &self.list, starts: &self.starts, marks: &[], sources: Sources(sources) }
+        View { list: &self.list, starts: &self.starts, marks: &[], sources: Sources { files: sources, made: "" } }
     }
 }
 
 #[inline]
 fn partner_in(list: &[Token], bracket: u32) -> u32 {
     let token = list[bracket as usize];
-    let is_open = token.kind.is_open() || token.kind == Kind::OpenGroup;
-    if is_open { bracket + token.payload } else { bracket - token.payload }
+    if token.is_open() { bracket + token.payload } else { bracket - token.payload }
 }
 
 /// Whether something follows a sign without a space. Macros of the compiler and of other crates get to know it.
@@ -445,12 +498,27 @@ impl Mark {
         self.0 & Mark::FRAGMENT != 0
     }
 
-    pub(crate) fn as_fragment(self) -> Mark {
+    /// The mark of the same name or lifetime where it stands for `$x`.
+    pub fn as_fragment(self) -> Mark {
         Mark(self.0 | Mark::FRAGMENT)
+    }
+
+    /// The mark of anything else at the same place.
+    pub(crate) fn as_no_fragment(self) -> Mark {
+        Mark(self.0 & !Mark::FRAGMENT)
     }
 
     pub(crate) fn with_spacing(self, spacing: Spacing) -> Mark {
         Mark(self.0 & !(3 << 29) | (spacing as u32) << 29)
+    }
+
+    #[inline]
+    pub(crate) fn with_context(self, context: Context) -> Mark {
+        Mark(self.0 & !(Context::COUNT - 1) | context.0)
+    }
+
+    pub(crate) fn with_edition(self, edition: Edition) -> Mark {
+        Mark(self.0 & !(3 << 27) | (edition as u32) << 27)
     }
 }
 
@@ -464,14 +532,24 @@ impl std::fmt::Debug for Mark {
 /// A text, and the position of its first byte among those of all texts.
 pub type Source<'t> = (u32, &'t Text);
 
+/// From here on, positions belong to text that is in no file, because a macro made it.
+pub const MADE: u32 = 1 << 31;
+
 /// The texts that tokens come from, by their positions.
 #[derive(Clone, Copy)]
-pub struct Sources<'t>(pub &'t [Source<'t>]);
+pub struct Sources<'t> {
+    pub files: &'t [Source<'t>],
+    /// What starts at [`MADE`].
+    pub made: &'t str,
+}
 
 impl<'t> Sources<'t> {
     pub fn text(self, place: Range<usize>) -> &'t str {
-        let after = self.0.partition_point(|&(from, _)| from as usize <= place.start);
-        let (from, text) = self.0[after - 1];
+        if place.start >= MADE as usize {
+            return &self.made[place.start - MADE as usize..place.end - MADE as usize];
+        }
+        let after = self.files.partition_point(|&(from, _)| from as usize <= place.start);
+        let (from, text) = self.files[after - 1];
         &text.as_str()[place.start - from as usize..place.end - from as usize]
     }
 }
@@ -506,6 +584,59 @@ impl<'t> View<'t> {
     /// Whether the next token starts where this one ends.
     pub(crate) fn touches_next(self, token: u32) -> bool {
         self.starts.get(token as usize + 1).is_some_and(|&next| next as usize == self.place(token).end)
+    }
+}
+
+/// A list of tokens that grows, as a macro gets or makes them.
+#[derive(Default, Clone)]
+pub struct Stream {
+    pub list: Vec<Token>,
+    pub starts: Vec<u32>,
+    pub marks: Vec<Mark>,
+}
+
+impl Stream {
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.list.truncate(len);
+        self.starts.truncate(len);
+        self.marks.truncate(len);
+    }
+
+    #[inline]
+    pub fn push(&mut self, token: Token, start: u32, mark: Mark) {
+        self.list.push(token);
+        self.starts.push(start);
+        self.marks.push(mark);
+    }
+
+    /// Links two brackets with each other.
+    #[inline]
+    pub fn link(&mut self, open: usize, close: usize) {
+        let distance = (close - open) as u32;
+        self.list[open].payload = distance;
+        self.list[close].payload = distance;
+    }
+
+    /// Some of the tokens. The last one has to be [`Kind::Eof`] if a parser is to read them.
+    pub fn view<'t>(&'t self, tokens: Range<usize>, sources: Sources<'t>) -> View<'t> {
+        View {
+            list: &self.list[tokens.clone()],
+            starts: &self.starts[tokens.clone()],
+            marks: &self.marks[tokens],
+            sources,
+        }
     }
 }
 

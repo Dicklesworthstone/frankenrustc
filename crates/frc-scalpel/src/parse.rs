@@ -66,6 +66,9 @@ pub enum Gate {
     GcaMinConstItems,
     GuardPatterns,
     ImplRestriction,
+    MacroGuardMatcher,
+    MacroMetavarExpr,
+    MacroMetavarExprConcat,
     MinSpecialization,
     MoreQualifiedPaths,
     MutRef,
@@ -453,19 +456,7 @@ impl<'t> Parser<'t> {
     /// Whether a word is a keyword where this token stands, and so not a name.
     #[inline]
     fn is_reserved(&self, word: Word, index: usize) -> bool {
-        match word {
-            Word::None
-            | Word::Unicode
-            | Word::Auto
-            | Word::Default
-            | Word::Raw
-            | Word::Reuse
-            | Word::Safe
-            | Word::Union => false,
-            Word::Async | Word::Await | Word::Dyn | Word::Try => self.edition_at(index) >= Edition::E2018,
-            Word::Gen => self.edition_at(index) >= Edition::E2024,
-            _ => true,
-        }
+        is_reserved(word, || self.edition_at(index))
     }
 
     /// Whether a token is a name that anything could have.
@@ -626,9 +617,124 @@ impl<'t> Parser<'t> {
     }
 }
 
+/// Whether a word is a keyword, and so not a name. That of some words depends on the edition.
+#[inline]
+pub(crate) fn is_reserved(word: Word, edition: impl FnOnce() -> Edition) -> bool {
+    match word {
+        Word::None
+        | Word::Unicode
+        | Word::Auto
+        | Word::Default
+        | Word::Raw
+        | Word::Reuse
+        | Word::Safe
+        | Word::Union => false,
+        Word::Async | Word::Await | Word::Dyn | Word::Try => edition() >= Edition::E2018,
+        Word::Gen => edition() >= Edition::E2024,
+        _ => true,
+    }
+}
+
+/// Whether an expression can start with a token. After `rustc_ast/src/token.rs` at 6f5af70d5 (MIT or Apache-2.0), as the
+/// next one: which calls a macro takes depends on them, so rustc keeps them as they are.
+pub(crate) fn begins_expr(token: Token, edition: Edition) -> bool {
+    match token.kind {
+        Kind::RawIdent => true,
+        Kind::Ident => {
+            let word = token.word();
+            !is_reserved(word, || edition)
+                || is_in_paths(word)
+                || matches!(
+                    word,
+                    Word::Async
+                        | Word::Box
+                        | Word::Break
+                        | Word::Const
+                        | Word::Continue
+                        | Word::Do
+                        | Word::False
+                        | Word::For
+                        | Word::Gen
+                        | Word::If
+                        | Word::Let
+                        | Word::Loop
+                        | Word::Match
+                        | Word::Move
+                        | Word::Return
+                        | Word::Safe
+                        | Word::Static
+                        | Word::True
+                        | Word::Try
+                        | Word::Unsafe
+                        | Word::While
+                        | Word::Yield
+                )
+        }
+        Kind::OpenParen
+        | Kind::OpenBrace
+        | Kind::OpenBracket
+        | Kind::Bang
+        | Kind::Minus
+        | Kind::Star
+        | Kind::Or
+        | Kind::OrOr
+        | Kind::And
+        | Kind::AndAnd
+        | Kind::DotDot
+        | Kind::DotDotDot
+        | Kind::DotDotEq
+        | Kind::Lt
+        | Kind::Shl
+        | Kind::PathSep
+        | Kind::Lifetime
+        | Kind::RawLifetime
+        | Kind::Pound => true,
+        Kind::OpenGroup => token.opens(|fragment| {
+            fragment.is_expr() || matches!(fragment, Fragment::Literal | Fragment::Block | Fragment::Path)
+        }),
+        kind => kind.is_literal(),
+    }
+}
+
+/// Whether a type can start with a token.
+pub(crate) fn begins_type(token: Token, edition: Edition) -> bool {
+    match token.kind {
+        Kind::RawIdent => true,
+        Kind::Ident => {
+            let word = token.word();
+            !is_reserved(word, || edition)
+                || is_in_paths(word)
+                || matches!(
+                    word,
+                    Word::Underscore
+                        | Word::For
+                        | Word::Impl
+                        | Word::Fn
+                        | Word::Unsafe
+                        | Word::Extern
+                        | Word::Typeof
+                        | Word::Dyn
+                )
+        }
+        Kind::OpenParen
+        | Kind::OpenBracket
+        | Kind::Bang
+        | Kind::Star
+        | Kind::And
+        | Kind::AndAnd
+        | Kind::Question
+        | Kind::Lifetime
+        | Kind::RawLifetime
+        | Kind::Lt
+        | Kind::Shl
+        | Kind::PathSep => true,
+        _ => token.opens(|fragment| matches!(fragment, Fragment::Ty | Fragment::Path)),
+    }
+}
+
 /// The words that can be a part of a path although they are keywords.
 #[inline]
-fn is_in_paths(word: Word) -> bool {
+pub(crate) fn is_in_paths(word: Word) -> bool {
     matches!(word, Word::Crate | Word::DollarCrate | Word::SelfLower | Word::SelfUpper | Word::Super)
 }
 

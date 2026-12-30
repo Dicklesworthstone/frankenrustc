@@ -131,7 +131,7 @@ impl Parser<'_> {
         }
         self.enter()?;
         let node = self.open(NodeKind::Use, self.at);
-        let has_group = self.kind == Kind::OpenGroup;
+        let has_group = self.opens(|fragment| fragment == Fragment::Vis);
         let is_public = self.visibility(false)?;
         if has_group && !is_public && !self.starts_item() {
             // An empty `$x:vis` is nothing at all, so that rustc goes on with whatever can come here.
@@ -354,7 +354,7 @@ impl Parser<'_> {
             Word::Unsafe | Word::Const if self.is_trait(0) => What::Trait,
             Word::Unsafe | Word::Const if self.is_impl(0) => What::Impl,
             Word::Const => {
-                if next.kind == Kind::OpenBrace {
+                if self.is_block(1) {
                     What::ConstBlock
                 } else if super::expr::starts_closure_behind_const(next) {
                     return None;

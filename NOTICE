@@ -300,6 +300,13 @@ crates/frc-igor/src/collect.rs
     Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place
     looks like, from `span_as_caller_location`. Writes records in place of items and constants.
 
+crates/frc-igor/src/expand.rs
+    from compiler/rustc_interface/src/passes.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    How the expander is started and what is done with its result, from `configure_and_expand` and
+    `resolver_for_lowering_raw`. Stands between the expander and the resolver, to record what macros
+    make.
+
 crates/frc-igor/src/plans.rs
     from compiler/rustc_borrowck/src/type_check/constraint_conversion.rs
     from compiler/rustc_borrowck/src/type_check/mod.rs
@@ -332,6 +339,12 @@ crates/frc-reflex/src/program.rs
     Where a debugger shows code that came out of a macro, from `walk_chain_collapsed` and
     `lookup_debug_loc`. Works on exported spans.
 
+crates/frc-scalpel/src/hygiene.rs
+    from compiler/rustc_span/src/hygiene.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    How the context of a token changes when a macro writes it, and what `$crate` and names look for
+    in it. One table per crate, without locks and without what other crates export.
+
 crates/frc-scalpel/src/item.rs
     from compiler/rustc_parse/src/parser/item.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
@@ -346,11 +359,43 @@ crates/frc-scalpel/src/lex.rs
     Where a token ends, what editions change, which literals are wrong, and which signs belong
     together. One pass in place of three, eight bytes at a time, with hashes in place of symbols.
 
-crates/frc-scalpel/src/parse.rs
-    from compiler/rustc_parse/src/parser/mod.rs
+crates/frc-scalpel/src/macros/define.rs
+    from compiler/rustc_expand/src/mbe/macro_check.rs
+    from compiler/rustc_expand/src/mbe/macro_rules.rs
+    from compiler/rustc_expand/src/mbe/metavar_expr.rs
+    from compiler/rustc_expand/src/mbe/quoted.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    Which tokens can be split, and which syntax is noted as unstable. Works on an array of tokens
-    with partners for the brackets, and makes no error messages.
+    Which definitions are right, and what they mean. Reads both sides in one pass into flat lists of
+    steps, and makes no error messages.
+
+crates/frc-scalpel/src/macros/follow.rs
+    from compiler/rustc_expand/src/mbe/macro_rules.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What may stand behind a fragment, from `FirstSets`, `check_matcher_core` and `is_in_follow`.
+    Works on the steps of a left side.
+
+crates/frc-scalpel/src/macros/matcher.rs
+    from compiler/rustc_ast/src/tokenstream.rs
+    from compiler/rustc_expand/src/mbe/macro_parser.rs
+    from compiler/rustc_parse/src/parser/nonterminal.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which rule takes a call and what its variables stand for. Keeps what was found in one list for
+    all threads of the matcher, and fragments as ranges of tokens, without syntax trees.
+
+crates/frc-scalpel/src/macros/transcribe.rs
+    from compiler/rustc_expand/src/mbe/transcribe.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    How often a repetition runs, and which tokens come out with which spacing and context. Runs over
+    a flat list of steps and appends to an array.
+
+crates/frc-scalpel/src/parse.rs
+    from compiler/rustc_ast/src/token.rs
+    from compiler/rustc_parse/src/parser/mod.rs
+    from compiler/rustc_parse/src/parser/nonterminal.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which tokens can be split, with which tokens an expression, a type or a fragment can start, and
+    which syntax is noted as unstable. Works on an array of tokens with partners for the brackets,
+    and makes no error messages.
 
 crates/frc-scalpel/src/parse/expr.rs
     from compiler/rustc_ast/src/classify.rs
