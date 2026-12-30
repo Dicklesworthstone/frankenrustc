@@ -427,7 +427,7 @@ pub fn write<'p>(
     let mut w = Writer { p, target, sections, by_name, names, symbols: HashMap::new(), waiting: Vec::new() };
     let code = w.section(".text", ALLOC | EXECUTE);
     w.sections[usize::from(code)].data = text.code.clone();
-    w.sections[usize::from(code)].align = 16;
+    w.sections[usize::from(code)].align = text.align.max(16);
     for function in &text.functions {
         let id = w.symbol(Symbol::Function(function.inst));
         w.define(id, code, function.frame.start.into(), function.frame.size.into());

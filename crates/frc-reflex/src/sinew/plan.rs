@@ -9,11 +9,16 @@
 //! down can be needed there, whichever way control came. The walk refuses bodies in another order.
 
 use frc_sinew::ops::{Op, Word};
-use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, List, Panic, PanicData, Pass, Scalar, Type, Value};
+use frc_sinew::{
+    Block, Body, Convention, Edge, Inst, Kind, Link, List, Panic, PanicData, Pass, Scalar, SlotData, Type, Value,
+};
 
 use crate::machine::{Result, Skip};
 
 pub const NONE: u32 = u32::MAX;
+
+/// Both ends of a frame are at a multiple of this.
+pub const FRAME_ALIGN: u64 = 16;
 
 /// Which registers a piece can be in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,15 +118,32 @@ pub fn shape(ty: Type, mut each: impl FnMut(Class, u8)) -> Result {
         Kind::Nothing => Ok(()),
         Kind::Scalar(of) => scalar(of),
         Kind::Tuple { parts } => (0..parts).filter_map(|n| ty.part(n)?.as_scalar()).try_for_each(&mut scalar),
-        Kind::Vector { .. } => match ty.bytes() {
-            Some(bytes @ (4 | 8 | 16)) => {
-                each(Class::Vector, bytes as u8);
-                Ok(())
+        // This is how LLVM lets it travel.
+        Kind::Vector { of, lanes: 1 } => scalar(of),
+        Kind::Vector { of, lanes } => {
+            let mut left = of.bytes() * u64::from(lanes);
+            if left > MOST_BYTES {
+                return Err(Skip("a vector of more than 512 bytes"));
             }
-            _ => Err(Skip("a vector of an unusual size")),
-        },
+            for bytes in [16, 8, 4, 2, 1] {
+                while left >= bytes {
+                    each(Class::Vector, bytes as u8);
+                    left -= bytes;
+                }
+            }
+            Ok(())
+        }
         Kind::Generic(_) => Err(Skip("a type with parameters")),
     }
+}
+
+/// The largest vector that a processor of this kind has a register for has 64 bytes. All others are rare.
+const MOST_BYTES: u64 = 512;
+
+/// Whether a value of one type lies in the same pieces as one of the other type, which has as many bytes.
+pub fn is_like(one: Type, other: Type) -> bool {
+    let is_general = |ty: Type| ty.lane().is_some_and(|of| !of.is_float()) && ty.lanes().is_none_or(|lanes| lanes == 1);
+    is_general(one) == is_general(other)
 }
 
 impl Plan {
@@ -162,7 +184,7 @@ impl Plan {
                     }
                 }
                 self.keep(body, inst, at + 1);
-                let how = self.again(inst, &is_far);
+                let how = self.again(inst, &body.slots, &is_far);
                 shape(inst.ty, |class, bytes| {
                     self.list.push(self.pieces.len() as u32);
                     self.pieces.push(Piece { how: How::Computed, made: at, last: at, uses: 0, class, bytes });
@@ -244,9 +266,7 @@ impl Plan {
             Op::Number | Op::Expose | Op::FromExposed if inst.ty.as_scalar().is_some() => (0, 1),
             Op::Opaque => (0, u32::MAX),
             Op::Bits => {
-                let is_general = |ty: Type| ty.as_scalar().is_some_and(|of| !of.is_float());
-                let from = body.inst(Value(a)).ty;
-                if is_general(from) != is_general(inst.ty) {
+                if !is_like(body.inst(Value(a)).ty, inst.ty) {
                     return false;
                 }
                 (0, u32::MAX)
@@ -260,7 +280,7 @@ impl Plan {
     }
 
     /// Whether the result can be made again where it is needed, instead of being kept.
-    fn again(&mut self, inst: &Inst, is_far: &impl Fn(Link) -> bool) -> How {
+    fn again(&mut self, inst: &Inst, slots: &[SlotData], is_far: &impl Fn(Link) -> bool) -> How {
         let [a, b, c, d] = inst.words;
         let alone = |base, offset| Address { base, index: NONE, scale: 1, offset };
         if matches!(inst.op, Op::Const | Op::Undefined) {
@@ -271,7 +291,7 @@ impl Plan {
             return How::Computed;
         }
         let address = match inst.op {
-            Op::Slot => Some(alone(Base::Slot(a), b as i32)),
+            Op::Slot if slots[a as usize].align <= FRAME_ALIGN => Some(alone(Base::Slot(a), b as i32)),
             Op::Link => match (is_far(Link(a)), i32::try_from(inst.long(1))) {
                 (false, Ok(offset)) => Some(alone(Base::Link(a), offset)),
                 (true, Ok(0)) => Some(alone(Base::Table(a), 0)),
@@ -335,6 +355,14 @@ impl Plan {
             }
             _ => 0,
         }
+    }
+
+    /// Whether a piece is this other one, or an address that is made from it.
+    pub fn takes(&self, piece: u32, other: u32) -> bool {
+        let How::Address(n) = self.pieces[piece as usize].how else { return piece == other };
+        let Address { base, index, .. } = self.addresses[n as usize];
+        let is_base = matches!(base, Base::Piece(base) if self.takes(base, other));
+        piece == other || is_base || index != NONE && self.takes(index, other)
     }
 
     /// A piece is needed here, and with it whatever it takes to make it.

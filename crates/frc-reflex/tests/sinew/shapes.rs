@@ -3,7 +3,7 @@
 use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
-use crate::world::{CALLED, THROWS};
+use crate::world::{CALLED, FIXED, PANICS, THROWS};
 
 const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15;
 
@@ -106,6 +106,35 @@ pub fn large_frame(size: u32, step: u32) -> (Body, SignatureData) {
         let value = b.push(Op::Load, Flags::align(1), Type::I64, [slot.0, at(n), 0, NONE]);
         sum = add(&mut b, sum, value);
     }
+    b.give_back(Some(sum));
+    (b.finish(), signature)
+}
+
+/// A function with a slot of so many bytes between two others, which is at a multiple of `align`. Gives back what the
+/// first and the last bytes of all three hold after each of them was written, and how far the slot is from such a multiple.
+pub fn aligned_slot(size: u32, align: u32) -> (Body, SignatureData) {
+    let (mut b, signature, args) = begin(&[Type::I64]);
+    for (size, align) in [(24, 8), (size, align), (24, 16)] {
+        b.slot(SlotData { ty: Type::NOTHING, size: size.into(), align: align.into() });
+    }
+    // Each time as if nobody had asked before.
+    let address = |b: &mut Builder, slot, at| b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [slot, at, 0, 0]);
+    let places = [(0, 0), (0, 16), (1, 0), (1, size - 8), (2, 0), (2, 16)];
+    let made = products(&mut b, args[0], places.len());
+    for ((slot, at), value) in places.into_iter().zip(made) {
+        let to = address(&mut b, slot, at);
+        b.push(Op::Store, Flags::align(8), Type::NOTHING, [to.0, value.0, 0, 0]);
+    }
+    let mut sum = args[0];
+    for (slot, at) in places {
+        let from = address(&mut b, slot, at);
+        let value = b.push(Op::Load, Flags::align(8), Type::I64, [from.0, 0, 0, NONE]);
+        sum = add(&mut b, sum, value);
+    }
+    let slot = address(&mut b, 1, 0);
+    let (number, mask) = (b.one(Op::Expose, Flags::NONE, Type::I64, slot), b.number(Type::I64, u128::from(align - 1)));
+    let beside = b.two(Op::And, Flags::NONE, Type::I64, number, mask);
+    sum = add(&mut b, sum, beside);
     b.give_back(Some(sum));
     (b.finish(), signature)
 }
@@ -233,7 +262,85 @@ pub fn panics(busy: usize, calls: usize) -> (Body, SignatureData, Vec<SignatureD
     (b.finish(), signature, vec![thrower, hearer])
 }
 
-/// Calls in all ways that there are for a panic in them: none may come, it goes on to the caller, somebody catches it, it
+/// What panics in [`last_use`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Panics {
+    /// A sum of the two values that does not fit.
+    Check,
+    Call,
+    /// Somebody catches it.
+    Caught,
+}
+
+/// Has two values and an address that takes two registers to make, and nobody needs them after this instruction but the
+/// cleanup or the handler, unless the address is needed `again`. `busy` other values are needed if there is no panic. The
+/// arguments are two numbers and where the address begins. Also says what is called: what panics gets a number or an
+/// address, and who hears of it gets the values and the address, or the address and the exception.
+pub fn last_use(panics: Panics, busy: usize, again: bool) -> (Body, SignatureData, Vec<SignatureData>) {
+    let (mut b, signature, args) = begin(&[Type::I64, Type::I64, Type::ADDRESS]);
+    let of = |types: &[Type], result| SignatureData {
+        convention: Convention::Rust,
+        variadic: None,
+        result: (result, Pass::Plain),
+        params: plain(types),
+    };
+    let called = vec![
+        of(&[Type::I64], Type::I64),
+        of(&[Type::ADDRESS], Type::NOTHING),
+        of(&[Type::I64, Type::I64, Type::ADDRESS], Type::NOTHING),
+        of(&[Type::ADDRESS, Type::ADDRESS], Type::NOTHING),
+    ];
+    let others = products(&mut b, args[0], busy);
+    let own = products(&mut b, args[1], 2);
+    let at = b.push(Op::Index, Flags::NONE, Type::ADDRESS, [args[2].0, args[1].0, 8, 16]);
+    // Where the handler is comes from memory, so that nobody can make it again.
+    let slot = b.slot(SlotData { ty: Type::ADDRESS, size: 8, align: 8 });
+    let place = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [slot.0, 0, 0, 0]);
+    let handler = b.link(CALLED + 3);
+    let handler = b.push(Op::Link, Flags::NONE, Type::ADDRESS, [handler.0, 0, 0, 0]);
+    b.push(Op::Store, Flags::align(8), Type::NOTHING, [place.0, handler.0, 0, 0]);
+    let handler = b.push(Op::Load, Flags::align(8), Type::ADDRESS, [place.0, 0, 0, NONE]);
+
+    let cleanup = (panics != Panics::Caught).then(|| b.block(true));
+    let mut sum = match cleanup {
+        None => {
+            let function = b.link(THROWS + 1);
+            let function = b.push(Op::Link, Flags::NONE, Type::ADDRESS, [function.0, 0, 0, 0]);
+            let is_caught = b.push(Op::Catch, Flags::NONE, Type::BOOL, [function.0, at.0, handler.0, 0]);
+            b.one(Op::Extend, Flags::NONE, Type::I64, is_caught)
+        }
+        Some(cleanup) => {
+            let edge = b.edge(cleanup, &[own[0], own[1], at]);
+            if panics == Panics::Check {
+                let (function, place) = (b.link(PANICS), Some(b.link(FIXED)));
+                let panic = b.panic(PanicData { function, place, offset: 3 });
+                let words = [own[0].0, own[1].0, panic.0, edge.0];
+                b.push(Op::CheckAdd, Flags::SIGNED | Flags::CLEANS, Type::I64, words)
+            } else {
+                let (link, list, how) = (b.link(THROWS), b.list(&own[..1]), b.signature(&called[0]));
+                b.push(Op::Call, Flags::CLEANS, Type::I64, [link.0, list.0, how.0, edge.0])
+            }
+        }
+    };
+    if again {
+        let at = b.one(Op::Bits, Flags::NONE, Type::I64, at);
+        sum = add(&mut b, sum, at);
+    }
+    for value in others {
+        sum = add(&mut b, sum, value);
+    }
+    b.give_back(Some(sum));
+    if let Some(cleanup) = cleanup {
+        b.enter(cleanup);
+        let all = [b.param(Type::I64), b.param(Type::I64), b.param(Type::ADDRESS)];
+        let (link, list, how) = (b.link(CALLED + 2), b.list(&all), b.signature(&called[2]));
+        b.push(Op::Call, Flags::ABORTS, Type::NOTHING, [link.0, list.0, how.0, NONE]);
+        b.push(Op::Resume, Flags::NONE, Type::NOTHING, [0; 4]);
+    }
+    (b.finish(), signature, called)
+}
+
+/// Calls in all ways that there are for a panic in them: it goes on to the caller, somebody catches it, none may come, it
 /// has a cleanup, and one that only ends the program. In the cleanup is a call whose panic ends the program as well.
 pub fn all_kinds() -> Body {
     let (mut b, _, args) = begin(&[Type::I64]);
@@ -247,11 +354,11 @@ pub fn all_kinds() -> Body {
         let (link, list, called) = (b.link(CALLED), b.list(args), signature(b, args.len()));
         b.push(Op::Call, how, Type::NOTHING, [link.0, list.0, called.0, cold]);
     };
-    call(&mut b, Flags::NEVER, &args, NONE);
     call(&mut b, Flags::LEAVES, &args, NONE);
     let link = b.link(CALLED);
     let function = b.push(Op::Link, Flags::NONE, Type::ADDRESS, [link.0, 0, 0, 0]);
     b.push(Op::Catch, Flags::NONE, Type::BOOL, [function.0, function.0, function.0, 0]);
+    call(&mut b, Flags::NEVER, &args, NONE);
     for to in [cleans, ends] {
         let edge = b.edge(to, &[]);
         call(&mut b, Flags::CLEANS, &args, edge.0);

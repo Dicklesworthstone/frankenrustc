@@ -52,7 +52,7 @@ fn op(c: &mut Code, op: Pair, bytes: u8, to: Xmm, by: Xmm) -> Result {
 }
 
 /// The bits of a float.
-fn bits_of(c: &mut Code, bytes: u8, to: Gpr, from: Xmm) -> Result {
+pub(super) fn bits_of(c: &mut Code, bytes: u8, to: Gpr, from: Xmm) -> Result {
     ok(if bytes == 8 { isa::movq_r64_x(c, to, from) } else { isa::movd_r32_x(c, to, from) })
 }
 

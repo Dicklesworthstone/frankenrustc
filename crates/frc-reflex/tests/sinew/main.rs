@@ -15,12 +15,15 @@ mod shapes;
 mod shrink;
 #[path = "../../../frc-sinew/tests/support/mod.rs"]
 mod support;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../../frc-sinew/tests/support/vectors.rs"]
+mod vectors;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 #[path = "../../../frc-sinew/tests/support/world.rs"]
 mod world;
 
 use frc_export::StrId;
-use frc_reflex::machine::{Distance, Symbol};
+use frc_reflex::machine::{Distance, RelocationKind, Symbol};
 use frc_reflex::sinew::{Code, Generator, Links};
 use frc_sinew::*;
 
@@ -28,11 +31,16 @@ use frc_sinew::*;
 struct ToWorld<'b> {
     body: &'b Body,
     distance: Distance,
+    of_threads: Distance,
 }
 
 impl Links for ToWorld<'_> {
     fn link(&self, link: Link) -> (Symbol, Distance) {
         (Symbol::Named(StrId(self.body.links[link.index()])), self.distance)
+    }
+
+    fn thread_local(&self, link: Link) -> (Symbol, Distance) {
+        (self.link(link).0, self.of_threads)
     }
 
     fn abort(&self) -> Option<Symbol> {
@@ -59,7 +67,8 @@ fn number(name: &str, otherwise: u64) -> u64 {
 fn try_code(generator: &mut Generator, body: &Body, registers: &[u8]) -> frc_reflex::machine::Result<Code> {
     // Some take addresses from the linker's table, and some have them in the code.
     let distance = if registers.contains(&14) { Distance::Elsewhere } else { Distance::Here };
-    let links = ToWorld { body, distance };
+    let of_threads = if registers.contains(&6) || registers.contains(&2) { Distance::Loaded } else { distance };
+    let links = ToWorld { body, distance, of_threads };
     match registers {
         [] => generator.x64(body, &links),
         some => generator.x64_with(body, &links, some),
@@ -103,7 +112,7 @@ mod for_real {
     use super::*;
     use crate::run::{FIXED_AT, GUARD_AT, How, Left, Run, Stack, Unit, failed, heard, run};
     use crate::world::{ALWAYS, CALLED, ENDS, FIXED, Few, PANICS, THROWS, known};
-    use crate::{limits, shapes, shrink, world};
+    use crate::{limits, shapes, shrink, vectors, world};
 
     /// A function, and what tells it apart from others in a message.
     struct Case {
@@ -390,6 +399,10 @@ mod for_real {
             if gives_address(&signature) && !gives_address(&case.signature) {
                 return false;
             }
+            // The driver only looks at the first half of a register for floats.
+            if signature.result.0.lanes().is_some() {
+                return false;
+            }
             let mut small_case = Case::alone(String::new(), (body.clone(), signature), vec![args.to_vec()]);
             small_case.others = others.to_vec();
             small_case.called = case.called.clone();
@@ -468,6 +481,14 @@ mod for_real {
         });
     }
 
+    /// Vectors of all sizes: with the instructions that the processor has, and lane by lane.
+    #[test]
+    fn random_functions_with_vectors_give_the_results_of_the_interpreter() {
+        compare_random("vectors", 1000, |seed| {
+            Case::alone(String::new(), (vectors::vectors(seed), vectors::signature()), Vec::new())
+        });
+    }
+
     /// Compares random functions, each one with three lists of arguments.
     fn compare_random(name: &str, rounds: u64, make: impl Fn(u64) -> Case) {
         let (first, rounds) = (number("FRC_SEED", 1), number("FRC_ROUNDS", rounds));
@@ -541,6 +562,18 @@ mod for_real {
         compare_limits("checks", limits::checks());
     }
 
+    /// What was there before, what is there afterwards, and nothing beside it. That nobody comes in between, one thread
+    /// alone cannot show. For that, `tests/agree.rs` of Igor runs a program with several.
+    #[test]
+    fn small_atomic_operations_give_the_old_value_and_leave_the_new_one() {
+        compare_limits("small-atomics", limits::atomics(&[Type::I8, Type::I16]));
+    }
+
+    #[test]
+    fn large_atomic_operations_give_the_old_value_and_leave_the_new_one() {
+        compare_limits("large-atomics", limits::atomics(&[Type::I32, Type::I64, Type::ADDRESS]));
+    }
+
     #[test]
     fn operations_on_floats_are_right_where_something_changes() {
         compare_limits("floats", limits::all_floats());
@@ -583,7 +616,10 @@ mod for_real {
     #[test]
     fn copies_on_the_stack_arrive_whole() {
         let sizes = sizes().flat_map(|size| [(size, 8, 5), (size, 16, 7), (size, 1, 0)]);
+        // The stack has to be at a multiple of the alignment as well, and the driver leaves it at one of 16.
+        let far = [32, 64, 128, 4096].into_iter().flat_map(|align| [(8, align, 9), (align, align, 0), (200, align, 7)]);
         let cases: Vec<_> = sizes
+            .chain(far)
             .map(|(size, align, ahead)| {
                 let (body, signature, called) = shapes::copy(size, align, ahead, false);
                 let what = format!("{size} bytes aligned to {align} behind {ahead} others");
@@ -591,6 +627,20 @@ mod for_real {
             })
             .collect();
         compare_all("copies", &cases);
+    }
+
+    /// A frame is only at a multiple of 16. In one with several places, another distance would write into a neighbour.
+    #[test]
+    fn a_slot_can_need_more_than_the_frame_has() {
+        let aligns = [8, 16, 32, 64, 128, 4096];
+        let shapes = aligns.into_iter().flat_map(|align| [8, 64, 4096].map(|size| (size, align)));
+        let cases: Vec<_> = shapes
+            .map(|(size, align)| {
+                let what = format!("a slot of {size} bytes aligned to {align}");
+                Case::alone(what, shapes::aligned_slot(size, align), vec![vec![1], vec![!0 >> 64]])
+            })
+            .collect();
+        compare_all("aligned-slots", &cases);
     }
 
     /// Nobody knows what comes behind the last byte. Here nobody may read it.
@@ -691,6 +741,30 @@ mod for_real {
         compare_all("panics", &cases);
     }
 
+    /// No result takes the registers of these values, and an address is made before the call, since what it is made of
+    /// may be nowhere after it.
+    #[test]
+    fn what_only_a_panic_needs_is_still_there() {
+        let all = [shapes::Panics::Check, shapes::Panics::Call, shapes::Panics::Caught];
+        let shapes = all.into_iter().flat_map(|panics| (0..18).map(move |n| (panics, n / 2, n % 2 != 0)));
+        let cases: Vec<_> = shapes
+            .flat_map(|(panics, busy, again)| {
+                let (body, signature, called) = shapes::last_use(panics, busy, again);
+                if let Err(flaw) = verify(&body) {
+                    panic!("{panics:?}: {flaw} in\n{}", print(&body, &Numbered)); // ubs:ignore - a test fails here
+                }
+                // The first sum fits, and the second one does not.
+                let args = [1, 1 << 60].map(|number| vec![0x1234_5678_9abc_def1, number, 0x7654_3210_0ff0]).to_vec();
+                [0, 1 << 63].map(|throws| {
+                    let what = format!("{panics:?} with {busy} others, again: {again}, and the panics {throws:#x}");
+                    let (called, alone) = (called.clone(), (body.clone(), signature.clone()));
+                    Case { called, throws, ..Case::alone(what, alone, args.clone()) }
+                })
+            })
+            .collect();
+        compare_all("last-use", &cases);
+    }
+
     /// The real unwinder first looks for somebody who ends a panic, and only then cleans up. The one here does not, so it
     /// would not notice the difference between a cleanup and the end of the program.
     #[test]
@@ -698,9 +772,18 @@ mod for_real {
         let code = code(&mut Generator::default(), &shapes::all_kinds(), &[]);
         let found: Vec<_> = code.calls.iter().map(|call| call.pad.map(|(_, action)| action)).collect();
         let (cleans, catches, stops) = (Some(Action::Cleans), Some(Action::Catches), Some(Action::Stops));
-        // Apart from what runs without a panic are the call of the handler, and then the cleanup.
-        assert_eq!(found, [None, catches, cleans, stops, None, stops, None]);
+        // The third is a call that no panic leaves. The search for a handler still comes through it. Apart from what runs
+        // without a panic are the call of the handler, the cleanup, and then two calls in one entry: the panic goes on,
+        // and the program ends.
+        assert_eq!(found, [None, catches, None, cleans, stops, None, stops, None]);
         assert!(code.calls.is_sorted_by(|one, other| one.end <= other.start), "{:?}", code.calls);
+        // Nothing goes on behind the function that ends the program.
+        let ends = Symbol::Named(StrId(world::ENDS));
+        let calls = code.relocations.iter().filter(|call| call.kind == RelocationKind::X64Call && call.to != ends);
+        for call in calls.map(|call| call.at) {
+            let is_named = code.calls.iter().any(|entry| entry.start <= call && call < entry.end);
+            assert!(is_named, "the table does not name the call at {call}: {:?}", code.calls);
+        }
     }
 
     /// A C function returns the address of a result in memory, whatever it did in between.

@@ -24,7 +24,7 @@ use frc_reflex::sinew::Code as Function;
 use frc_sinew::interpret::memory::Piece;
 use frc_sinew::{Pass, Scalar, SignatureData, Type};
 
-use crate::world::{ANSWERS, ENDS, EXCEPTION, FIXED, PANICS, known};
+use crate::world::{ANSWERS, ENDS, EXCEPTION, FIXED, PANICS, ROOM, known};
 
 /// Functions that call each other by their places here, and the signatures of those that [`known`] knows.
 pub struct Unit<'c> {
@@ -91,7 +91,11 @@ pub const FIXED_AT: u64 = BASE + 0x80;
 const OWN_AT: u64 = BASE + 0x100;
 /// The stack of a program that has a small one, or 0.
 const STACK_AT: u64 = BASE + 0x2f0;
-const DRIVER_AT: u64 = BASE + 0x300;
+/// Where [`ROOM`] is. Unlike in the interpreter, whatever one call leaves there is still there for the next one. It is also
+/// the thread's own memory, which ends where the thread pointer points to, at the address of that place.
+const ROOM_AT: u64 = BASE + 0x300;
+const THREAD_AT: u64 = ROOM_AT + 64;
+const DRIVER_AT: u64 = THREAD_AT + 16;
 
 /// A page that nobody may touch, with others around it that hold zeros. A small stack begins shortly behind it.
 pub const GUARD_AT: u64 = 0x2000_0000;
@@ -222,8 +226,17 @@ fn masks(signature: &SignatureData) -> Vec<u64> {
     if signature.variadic.is_some() {
         masks[LOOKS - 2] = 0xff;
     }
-    masks[LOOKS - 1] = 15;
+    masks[LOOKS - 1] = aligned(signature) - 1;
     masks
+}
+
+/// The arguments on the stack begin at a multiple of this.
+fn aligned(signature: &SignatureData) -> u64 {
+    let each = signature.params.iter().map(|(_, pass)| match pass {
+        Pass::Stack { align, .. } => u64::from(*align),
+        _ => 16,
+    });
+    each.fold(16, u64::max)
 }
 
 /// Adds up what a stand-in finds if it gets what the interpreter has noted.
@@ -253,8 +266,8 @@ pub fn heard(sum: u64, signature: &SignatureData, noted: &[Piece]) -> Result<u64
     if signature.variadic.is_some() {
         words[LOOKS - 2] = floats;
     }
-    // After a call, the stack pointer is 8 more than a multiple of 16.
-    words[LOOKS - 1] = 8;
+    // After a call, the return address lies below the arguments.
+    words[LOOKS - 1] = aligned(signature) - 8;
     Ok(words.iter().fold(sum, |sum, word| (sum ^ word).wrapping_mul(FACTOR).rotate_right(29)))
 }
 
@@ -344,6 +357,11 @@ fn driver() -> Written<Driver> {
     isa::mov_r32_u32(c, Gpr::RAX, 157)?;
     isa::mov_r32_u32(c, Gpr::RDI, 4)?;
     isa::mov_r32_u32(c, Gpr::RSI, 0)?;
+    isa::syscall(c)?;
+    // arch_prctl(ARCH_SET_FS, THREAD_AT)
+    isa::mov_r32_u32(c, Gpr::RAX, 158)?;
+    isa::mov_r32_u32(c, Gpr::RDI, 0x1002)?;
+    isa::mov_r64_i32(c, Gpr::RSI, THREAD_AT as i64)?;
     isa::syscall(c)?;
     // mmap(.., PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0), then mprotect(GUARD_AT, 4096, 0)
     isa::mov_r32_u32(c, Gpr::RAX, 9)?;
@@ -767,6 +785,9 @@ fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
     assert_eq!(image.put(&driver.code), DRIVER_AT);
     let [panics, ends, resumes, throws] =
         [driver.panics, driver.ends, driver.resumes, driver.throws].map(|at| DRIVER_AT + at as u64);
+    image.write(THREAD_AT, &THREAD_AT.to_le_bytes());
+    // `mov rax, [rax + 8]` and `ret`: finds a thread-local for a library that is loaded late.
+    let finder = image.put(b"\x48\x8b\x40\x08\xc3");
     let stand_in = image.put(&stand_in(throws).expect(code));
     let library = RUNTIME.map(|(name, work)| (name, image.put(&runtime(name, work).expect(code))));
     let starts: Vec<Vec<u64>> =
@@ -791,6 +812,7 @@ fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
                     Symbol::Named(StrId(PANICS)) => panics,
                     Symbol::Named(StrId(ENDS)) => ends,
                     Symbol::Named(StrId(FIXED)) => FIXED_AT,
+                    Symbol::Named(StrId(ROOM)) => ROOM_AT,
                     Symbol::Named(StrId(n)) => match known(n) {
                         Some((signature, panics)) => called[signature][panics as usize],
                         None => starts[n as usize],
@@ -803,12 +825,21 @@ fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
                     }
                     other => panic!("{other:?} in a test"), // ubs:ignore - a test fails here
                 };
+                let field = start + u64::from(one.at);
+                let from_thread = to.wrapping_sub(THREAD_AT);
                 let to = match one.kind {
                     RelocationKind::X64Call | RelocationKind::X64Relative => to,
                     RelocationKind::X64Table => image.put_words(&[to]),
+                    RelocationKind::X64ThreadLocal => {
+                        image.write(field, &(from_thread as i64 + one.addend).to_le_bytes()[..4]);
+                        continue;
+                    }
+                    RelocationKind::X64ThreadLocalTable => image.put_words(&[from_thread]),
+                    RelocationKind::X64ThreadLocalFinder => image.put_words(&[finder, from_thread]),
+                    // It only marks the call.
+                    RelocationKind::X64ThreadLocalFind => continue,
                     other => panic!("{other:?} in a test"), // ubs:ignore - a test fails here
                 };
-                let field = start + u64::from(one.at);
                 let distance = i32::try_from(to as i64 + one.addend - field as i64).expect("all is close together");
                 image.write(field, &distance.to_le_bytes());
             }

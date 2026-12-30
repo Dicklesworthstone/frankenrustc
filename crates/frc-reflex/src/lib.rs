@@ -38,6 +38,8 @@ use x64::X64;
 #[derive(Default)]
 pub struct Text {
     pub code: Vec<u8>,
+    /// What the function with the largest alignment needs. For most of them 16 is enough.
+    pub align: u64,
     /// Their places count from the start of `code`.
     pub relocations: Vec<Relocation>,
     pub functions: Vec<Function>,
@@ -65,7 +67,9 @@ impl Text {
         rows: &[Row],
         filler: u8,
     ) {
-        let start = self.code.len().next_multiple_of(16);
+        let align = p.instances[one.inst.index()].attributes.align.unwrap_or(1).max(16);
+        self.align = self.align.max(align);
+        let start = self.code.len().next_multiple_of(align as usize);
         self.code.resize(start, filler);
         self.code.extend_from_slice(code);
         let start = start as u32;
