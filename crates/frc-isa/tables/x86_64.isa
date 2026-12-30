@@ -236,3 +236,30 @@ andps {x rw}, {xm128 r}                 | 0F 54 /r                   | -
 andnps {x rw}, {xm128 r}                | 0F 55 /r                   | -
 orps {x rw}, {xm128 r}                  | 0F 56 /r                   | -
 xorps {x rw}, {xm128 r}                 | 0F 57 /r                   | -
+
+# Integers in lanes. A comparison sets all bits of a lane or none.
+
+table lanes: op          o
+             paddb       FC
+             paddw       FD
+             paddd       FE
+             paddq       D4
+             psubb       F8
+             psubw       F9
+             psubd       FA
+             psubq       FB
+             pcmpeqb     74
+             pcmpeqw     75
+             pcmpeqd     76
+             pcmpgtb     64
+             pcmpgtw     65
+             pcmpgtd     66
+             punpcklbw   60
+             punpcklqdq  6C
+
+for lanes:
+    <op> {x rw}, {xm128 r}              | 66 0F <o> /r               | -
+
+pshufd {x w}, {xm128 r}, {u8}           | 66 0F 70 /r ib             | -
+pshuflw {x w}, {xm128 r}, {u8}          | F2 0F 70 /r ib             | -
+pmovmskb {r32 w}, {x.rm r}              | 66 0F D7 /r                | -
