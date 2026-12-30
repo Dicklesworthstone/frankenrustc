@@ -1,0 +1,49 @@
+//! From Sinew to machine code, in two walks over a body.
+//!
+//! The first one, [`plan`], finds the loops and where each value is needed last. The second one, [`walk`], writes code
+//! from top to bottom and keeps values in registers as long as there are any. What each operation looks like is up to the
+//! target, so far only x86-64.
+//!
+//! An operation without code here stops the function with its name. Nothing is ever guessed.
+
+mod plan;
+mod walk;
+mod x64;
+
+use frc_sinew::{Body, Link};
+
+use crate::machine::{Distance, Relocation, Result, Symbol};
+
+/// What the links of a body lead to.
+pub trait Links {
+    fn link(&self, link: Link) -> (Symbol, Distance);
+}
+
+/// The code of a function.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Code {
+    pub bytes: Vec<u8>,
+    pub relocations: Vec<Relocation>,
+    /// How many bytes the function takes on the stack, without the return address and the frame pointer.
+    pub frame: u32,
+}
+
+/// Writes functions one after the other, and keeps the memory that it takes for the next one.
+#[derive(Default)]
+pub struct Generator {
+    plan: plan::Plan,
+}
+
+impl Generator {
+    /// The code of a body for x86-64. The verifier must have found nothing wrong with it.
+    pub fn x64(&mut self, body: &Body, links: &dyn Links) -> Result<Code> {
+        x64::function(body, &mut self.plan, links, x64::ALL)
+    }
+
+    /// The same with only some of the registers, by their numbers: those for integers from 0, those for floats from 32.
+    /// Tests use this to find out what happens when there are too few.
+    pub fn x64_with(&mut self, body: &Body, links: &dyn Links, registers: &[u8]) -> Result<Code> {
+        let allowed = registers.iter().fold(0, |set, register| set | walk::bit(*register));
+        x64::function(body, &mut self.plan, links, allowed & x64::ALL)
+    }
+}

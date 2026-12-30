@@ -5,6 +5,9 @@
 //! allocation and no scheduling. Every local lives in the frame.
 //!
 //! Functions that contain something without code here are left out as a whole and reported with the reason.
+//!
+//! [`sinew`] is the generator that will take its place. It starts from Sinew and keeps values in registers. No build uses
+//! it yet.
 
 pub mod a64;
 pub mod convention;
@@ -15,6 +18,7 @@ pub mod machine;
 pub mod object;
 pub mod program;
 pub mod simd;
+pub mod sinew;
 pub mod unwind;
 pub mod x64;
 
