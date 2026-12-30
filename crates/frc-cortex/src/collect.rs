@@ -1645,10 +1645,10 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             match one.of {
                 Bounded::Type(ty) => {
                     let start = self.now.at();
-                    let is_param = matches!(written.ty(ty), Ty::Param(_));
                     let ty = self.ty(ty, Some(Region::Static))?;
                     let of = self.now.part(ty, start);
-                    if one.bounds.is_empty() && !is_param {
+                    // `Self` may be a parameter too.
+                    if one.bounds.is_empty() && self.types.kind(ty) != Kind::Param {
                         out.push(Fact::WellFormed(of));
                     }
                     let front = out.len();
