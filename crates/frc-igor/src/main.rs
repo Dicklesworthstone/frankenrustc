@@ -20,6 +20,8 @@
 //!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items` leaves
 //!   one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one ending in
 //!   `.built`, with a comparison of the bodies that Custody and rustc build.
+//! - `FRC_IGOR_ALL_FEATURES`: set to compare the checks of `items` also in crates with unstable features that Cortex does
+//!   not know. That says something about crates without errors, such as the standard library.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
 //!   caches of rustc's solver as empty as rustc finds them otherwise. `FRC_IGOR_BUILT_FIRST` does the same for `built`.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless

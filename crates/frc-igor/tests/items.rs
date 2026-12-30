@@ -49,7 +49,7 @@ fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
         assert!(step.others.is_empty(), "{:#?}", step.others);
         assert_eq!(step.equal, step.items);
         // All that the program declares.
-        assert_eq!(step.items, 84);
+        assert_eq!(step.items, 90);
     }
     assert!(!run.messages.contains("error"), "{}", run.messages);
 }

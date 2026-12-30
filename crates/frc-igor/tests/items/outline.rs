@@ -221,3 +221,19 @@ where
 }
 pub trait Implies: Iterator<Item: Copy> {}
 pub fn implies<T: Implies>(_: T) {}
+
+/// Without a bound, a clause says that the type is well-formed. rustc drops it for a parameter, also under the name `Self`.
+pub trait Empty {
+    fn of_self(&self)
+    where
+        Self:;
+    fn of_vec(&self)
+    where
+        Vec<Self>:,
+        Self: Sized;
+}
+#[rustfmt::skip]
+impl<T> Empty for T {
+    fn of_self(&self) where Self: {}
+    fn of_vec(&self) where Vec<Self>:, Self: Sized {}
+}

@@ -141,12 +141,23 @@ fn has_strange_layout(tcx: TyCtxt<'_>, adt: LocalDefId) -> bool {
     repr.int.is_some() || adt.variants().iter().any(is_said) && adt.variants().iter().any(has_fields)
 }
 
-/// Some traits may be implemented only by code that `core` itself makes, such as `derive`.
-fn may_implement(tcx: TyCtxt<'_>, of: DefId, item: LocalDefId) -> bool {
-    let span = tcx.def_span(item);
-    tcx.trait_def(of).specialization_kind != TraitSpecializationKind::AlwaysApplicable
+/// What Cortex does not check about an item, although it can read it.
+pub fn unchecked(tcx: TyCtxt<'_>, item: LocalDefId) -> Option<&'static str> {
+    let parent = tcx.opt_local_parent(item).filter(|_| tcx.def_kind(item).is_assoc());
+    let block = parent.unwrap_or(item).to_def_id();
+    if !matches!(tcx.def_kind(block), DefKind::Impl { .. }) {
+        return None;
+    }
+    if tcx.constness(block) != hir::Constness::NotConst {
+        return Some("a `const` implementation");
+    }
+    let of = tcx.impl_opt_trait_id(block)?;
+    // Some traits may be implemented only by code that `core` itself makes, such as `derive`.
+    let span = tcx.def_span(block);
+    let is_ours = tcx.trait_def(of).specialization_kind != TraitSpecializationKind::AlwaysApplicable
         || span.allows_unstable(sym::specialization)
-        || span.allows_unstable(sym::min_specialization)
+        || span.allows_unstable(sym::min_specialization);
+    (!is_ours).then_some("a trait that only `derive` may implement")
 }
 
 impl<'tcx> Reader<'_, 'tcx, '_> {
@@ -192,16 +203,10 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                     is_unsafe = header.safety.is_unsafe();
                     let path = header.trait_ref.path;
                     let found = path.res.opt_def_id().ok_or("an `impl` for something else");
-                    if header.trait_ref.trait_def_id().is_some_and(|of| !may_implement(this.tcx, of, def)) {
-                        ty = this.written.add_type(Ty::Other("a trait that only `derive` may implement"));
-                    }
                     match found.and_then(|of| Ok((this.items.def(of), this.last_args(path, of)?))) {
                         Ok(found) => of_trait = Some(found),
                         Err(why) => ty = this.written.add_type(Ty::Other(why)),
                     }
-                }
-                if let hir::Constness::Const { .. } = of.constness {
-                    ty = this.written.add_type(Ty::Other("a `const` implementation"));
                 }
                 ItemKind::Impl { of_trait, ty, members, is_negative, is_unsafe }
             }),

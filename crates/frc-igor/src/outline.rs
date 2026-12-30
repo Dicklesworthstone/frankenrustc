@@ -692,7 +692,11 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
         });
         *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;
     }
+    for (&item, failed) in defs.iter().zip(&mut failed) {
+        *failed = failed.or_else(|| written::unchecked(tcx, item));
+    }
     let feature = FEATURES.iter().find(|&&name| tcx.features().enabled(Symbol::intern(name)));
+    let feature = feature.filter(|_| std::env::var_os("FRC_IGOR_ALL_FEATURES").is_none());
     // rustc reports what is wrong with an item of an `impl` when it checks the `impl`, and rejects all implementations of a
     // trait if one is wrong.
     let is_refused = |place: usize| results[place].is_err() || failed[place].is_some();

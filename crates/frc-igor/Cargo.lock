@@ -548,6 +548,7 @@ dependencies = [
  "frc-export",
  "frc-reflex",
  "frc-scalpel",
+ "frc-sinew",
  "frc-spark",
  "rustix",
 ]
@@ -569,6 +570,13 @@ name = "frc-scalpel"
 version = "0.0.0"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "frc-sinew"
+version = "0.0.0"
+dependencies = [
+ "frc-export",
 ]
 
 [[package]]
