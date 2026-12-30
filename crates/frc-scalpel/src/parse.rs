@@ -6,6 +6,10 @@
 //! syntax is parsed and noted, because the standard library uses it, and whether the crate may use it is not a question
 //! for a parser.
 //!
+//! Tokens can also come from a macro. What a `$x` stood for is a group then, and stays one thing whatever is around it:
+//! `$a * 2` with `1 + 1` is `(1 + 1) * 2`. In such groups, and in what a macro is called with, rustc does not guess what a
+//! wrong text was meant to be, so that a part of it that fits just ends there ([`Parser::recovers`]).
+//!
 //! What rustc finds wrong with the finished tree is not found here, such as a function without a body outside of a trait
 //! (see `rustc_ast_passes/src/ast_validation.rs`).
 
@@ -17,7 +21,7 @@ mod ty;
 
 use crate::lex::{Edition, hash_of};
 use crate::text::Text;
-use crate::token::{Kind, Token, Tokens, Word};
+use crate::token::{Fragment, Kind, Token, Tokens, View, Word};
 use crate::tree::{Node, NodeKind, SECOND};
 
 /// Why a parse ended before its end.
@@ -100,8 +104,10 @@ pub const DEEPEST: u32 = 1000;
 /// Parses a file. With `bodies`, also what is in its functions. Else each body is one [`NodeKind::Unread`], and [`body`]
 /// parses it.
 pub fn file(text: &Text, tokens: &Tokens, edition: Edition, bodies: bool) -> Parsed<Tree> {
+    let sources = [(0, text)];
     // A tree has about half as many nodes as the file has tokens.
-    let mut parser = Parser::new(text, tokens, edition, 0, tokens.list.len() / 2);
+    let memory = Tree { nodes: Vec::with_capacity(tokens.list.len() / 2), gates: Vec::new() };
+    let mut parser = Parser::new(tokens.view(&sources), edition, 0, memory);
     parser.bodies = bodies;
     let file = parser.open(NodeKind::File, 0);
     parser.inner_attributes()?;
@@ -114,10 +120,38 @@ pub fn file(text: &Text, tokens: &Tokens, edition: Edition, bodies: bool) -> Par
 
 /// Parses the body of a function that starts at this `{`, as [`file`] would have done.
 pub fn body(text: &Text, tokens: &Tokens, edition: Edition, brace: u32) -> Parsed<Tree> {
+    let sources = [(0, text)];
     let size = tokens.partner(brace) - brace;
-    let mut parser = Parser::new(text, tokens, edition, brace, size as usize / 2);
+    let memory = Tree { nodes: Vec::with_capacity(size as usize / 2), gates: Vec::new() };
+    let mut parser = Parser::new(tokens.view(&sources), edition, brace, memory);
     parser.block_expr()?;
     Ok(parser.tree)
+}
+
+/// Where a part of what a macro is called with ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct End {
+    /// The first token that does not belong to it, or not as a whole.
+    pub at: u32,
+    /// What is left of that token, if its first sign belongs to the part, as in `Vec<Vec<u8>>` for `Vec<$x>`.
+    pub rest: Option<Kind>,
+    /// What the token that opens the group says about its content.
+    pub flags: u8,
+}
+
+/// Finds the end of what `$x` takes, which starts at this token. The tree is only of use for this, and its memory for the
+/// next one. After `parse_nonterminal` in `rustc_parse/src/parser/nonterminal.rs` at 6f5af70d5 (MIT or Apache-2.0).
+pub(crate) fn part(tokens: View, at: u32, fragment: Fragment, memory: &mut Tree) -> Parsed<End> {
+    let mut tree = std::mem::take(memory);
+    tree.nodes.clear();
+    tree.gates.clear();
+    // Each token has its own edition here.
+    let mut parser = Parser::new(tokens, Edition::E2024, at, tree);
+    parser.recovers = false;
+    let result = parser.part(fragment);
+    let end = End { at: parser.at, rest: parser.split.then_some(parser.kind), flags: parser.flags_of(fragment) };
+    *memory = parser.tree;
+    result.map(|()| end)
 }
 
 const PIN: u32 = hash_of("pin");
@@ -135,10 +169,13 @@ const GENERIC: Rules = 1 << 2;
 const LET: Rules = 1 << 3;
 
 struct Parser<'t> {
-    text: &'t Text,
-    tokens: &'t Tokens,
+    tokens: View<'t>,
+    /// That of all tokens without a mark.
     edition: Edition,
     bodies: bool,
+    /// Whether rustc would guess here what a wrong text was meant to be, so that some texts are errors that would else just
+    /// end before the next token.
+    recovers: bool,
     /// The next token.
     at: u32,
     /// Its kind, or that of what is left of it.
@@ -153,19 +190,51 @@ struct Parser<'t> {
 }
 
 impl<'t> Parser<'t> {
-    fn new(text: &'t Text, tokens: &'t Tokens, edition: Edition, at: u32, nodes: usize) -> Parser<'t> {
-        let tree = Tree { nodes: Vec::with_capacity(nodes), gates: Vec::new() };
-        let kind = tokens.list[at as usize].kind;
-        Parser { text, tokens, edition, bodies: true, at, kind, split: false, rules: 0, depth: 0, lets: 0, tree }
+    /// A parser that starts at this token, with an empty tree.
+    fn new(tokens: View<'t>, edition: Edition, at: u32, tree: Tree) -> Parser<'t> {
+        Parser {
+            tokens,
+            edition,
+            bodies: true,
+            recovers: true,
+            at,
+            kind: tokens.list[at as usize].kind,
+            split: false,
+            rules: 0,
+            depth: 0,
+            lets: 0,
+            tree,
+        }
     }
 
     // Tokens.
 
+    #[inline]
+    fn index(&self, distance: u32) -> usize {
+        ((self.at + distance) as usize).min(self.tokens.list.len() - 1)
+    }
+
     /// A token further on. There is always one, because the last one repeats.
     #[inline]
     fn ahead(&self, distance: u32) -> Token {
-        let list = &self.tokens.list;
-        list[((self.at + distance) as usize).min(list.len() - 1)]
+        self.tokens.list[self.index(distance)]
+    }
+
+    /// The edition of a token. In what a macro made, each one has its own.
+    #[inline]
+    fn edition_at(&self, index: usize) -> Edition {
+        self.tokens.marks.get(index).map_or(self.edition, |mark| mark.edition())
+    }
+
+    /// The edition of the next token.
+    #[inline]
+    fn edition(&self) -> Edition {
+        self.edition_at(self.at as usize)
+    }
+
+    /// Whether a macro had `$x` where the next token stands, and the token is a name or lifetime.
+    fn is_from_fragment(&self) -> bool {
+        self.tokens.marks.get(self.at as usize).is_some_and(|mark| mark.is_fragment())
     }
 
     /// The word that the next token is.
@@ -243,6 +312,12 @@ impl<'t> Parser<'t> {
         matches!(self.kind, Kind::Plus | Kind::PlusEq)
     }
 
+    /// What rustc takes for a wrong `->` behind a function pointer.
+    #[inline]
+    fn at_wrong_arrow(&self) -> bool {
+        matches!(self.kind, Kind::Colon | Kind::FatArrow)
+    }
+
     /// Whether the last token was a `+`.
     fn is_after_plus(&self) -> bool {
         self.split && self.tokens.list[self.at as usize].kind == Kind::PlusEq
@@ -251,13 +326,15 @@ impl<'t> Parser<'t> {
 
     #[cold]
     fn fail<T>(&self) -> Parsed<T> {
-        // `k#fn` is a keyword in every edition, and `builtin # name(…)` is syntax for macros of the library.
+        // `builtin # name(…)` is syntax for macros of the library.
         let is_builtin = || {
             self.kind == Kind::Pound && self.at > 0 && self.tokens.list[self.at as usize - 1].hash() == Some(BUILTIN)
         };
-        let is_forced = |at: usize| self.tokens.list.get(at).is_some_and(|token| token.kind == Kind::ForcedKeyword);
-        let is_odd = is_forced(self.at as usize) || is_forced(self.at as usize + 1) || is_builtin();
-        Err(Stop { why: if is_odd { Why::Unknown } else { Why::Token }, token: self.at })
+        // `k#fn` is a keyword in every edition. How far on it can stand and still be the reason depends on what comes before
+        // it, as in `extern "C" k#fn`.
+        let is_forced = || self.tokens.list.iter().any(|token| token.kind == Kind::ForcedKeyword);
+        let why = if is_builtin() || is_forced() { Why::Unknown } else { Why::Token };
+        Err(Stop { why, token: self.at })
     }
 
     #[cold]
@@ -281,9 +358,101 @@ impl<'t> Parser<'t> {
         self.tree.gates.push((gate, self.at));
     }
 
-    /// Whether a word is a keyword in this edition, and so not a name.
+    // What macros put in for `$x`.
+
+    /// Whether the next token starts a group with such a fragment.
     #[inline]
-    fn is_reserved(&self, word: Word) -> bool {
+    fn opens(&self, is_wanted: impl Fn(Fragment) -> bool) -> bool {
+        self.kind == Kind::OpenGroup && self.tokens.list[self.at as usize].opens(is_wanted)
+    }
+
+    /// Parses the group that comes next. Its content decides nothing about what is around it, nor the other way round.
+    fn inside<T>(&mut self, part: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        let end = self.tokens.partner(self.at);
+        let recovers = std::mem::replace(&mut self.recovers, false);
+        self.enter()?;
+        self.bump();
+        let result = part(self)?;
+        // What fitted `$x` in the first place can end elsewhere now, because the words around it have another edition.
+        if self.at != end {
+            return self.fail();
+        }
+        self.bump();
+        self.leave();
+        self.recovers = recovers;
+        Ok(result)
+    }
+
+    /// Whether `{` or `$x:block` stands so far on.
+    #[inline]
+    fn is_block(&self, distance: u32) -> bool {
+        let token = self.ahead(distance);
+        token.kind == Kind::OpenBrace || token.opens(|fragment| fragment == Fragment::Block)
+    }
+
+    /// What `$x` takes when a macro is called.
+    fn part(&mut self, fragment: Fragment) -> Parsed {
+        match fragment {
+            Fragment::Item => self.item(item::Place::Module),
+            Fragment::Block => self.block(),
+            Fragment::Stmt => self.statement_of_macro(),
+            Fragment::PatParam | Fragment::PatInferred | Fragment::Pat => {
+                if fragment == Fragment::Pat {
+                    self.pattern()?
+                } else {
+                    self.simple_pattern()?
+                }
+                // Behind a pattern, `@` is an error, and `||` is a wrong `|`.
+                let is_group = || self.tokens.list[self.at as usize - 1].fragment().is_some_and(Fragment::is_pat);
+                let is_wrong = match self.kind {
+                    Kind::At => !is_group(),
+                    Kind::OrOr => fragment == Fragment::Pat,
+                    _ => false,
+                };
+                if is_wrong { self.fail() } else { Ok(()) }
+            }
+            Fragment::Expr | Fragment::Expr2021 | Fragment::ExprInferred => self.expr(),
+            Fragment::Literal => self.literal_with_sign(),
+            Fragment::Meta => {
+                let node = self.open(NodeKind::Attr, self.at);
+                self.attribute_content(node)
+            }
+            Fragment::Path => self.path(path::Style::Type),
+            Fragment::Ty => {
+                let is_group = self.opens(|fragment| fragment == Fragment::Ty);
+                self.ty()?;
+                if is_group {
+                    return Ok(());
+                }
+                let is_wrong = self.at_plus() || self.at_wrong_arrow() && self.wants_arrow(0, true);
+                if is_wrong { self.fail() } else { Ok(()) }
+            }
+            Fragment::Vis => self.visibility(true).map(|_| ()),
+            Fragment::Guard => self.guard(),
+        }
+    }
+
+    /// What a group with this part of the text says about its content.
+    fn flags_of(&self, fragment: Fragment) -> u8 {
+        use crate::token::{IS_LITERAL, IS_PATH, IS_STRING};
+        let Some(root) = self.tree.nodes.first() else { return 0 };
+        match root.kind {
+            NodeKind::Literal if fragment.is_expr() => IS_LITERAL | IS_STRING,
+            NodeKind::Neg if fragment.is_expr() => {
+                let mut parts = crate::tree::parts(&self.tree.nodes, 0);
+                let is_literal = parts.next().is_some_and(|part| self.kind_of(part) == NodeKind::Literal);
+                if is_literal { IS_LITERAL } else { 0 }
+            }
+            NodeKind::Path if fragment == Fragment::Ty => IS_PATH,
+            _ => 0,
+        }
+    }
+
+    // Names.
+
+    /// Whether a word is a keyword where this token stands, and so not a name.
+    #[inline]
+    fn is_reserved(&self, word: Word, index: usize) -> bool {
         match word {
             Word::None
             | Word::Unicode
@@ -293,25 +462,32 @@ impl<'t> Parser<'t> {
             | Word::Reuse
             | Word::Safe
             | Word::Union => false,
-            Word::Async | Word::Await | Word::Dyn | Word::Try => self.edition >= Edition::E2018,
-            Word::Gen => self.edition >= Edition::E2024,
+            Word::Async | Word::Await | Word::Dyn | Word::Try => self.edition_at(index) >= Edition::E2018,
+            Word::Gen => self.edition_at(index) >= Edition::E2024,
             _ => true,
         }
     }
 
     /// Whether a token is a name that anything could have.
     #[inline]
-    fn is_name(&self, token: Token) -> bool {
+    fn is_name_at(&self, index: usize) -> bool {
+        let token = self.tokens.list[index];
         match token.kind {
-            Kind::Ident => !self.is_reserved(token.word()),
+            Kind::Ident => !self.is_reserved(token.word(), index),
             Kind::RawIdent => true,
             _ => false,
         }
     }
 
+    /// The same for a token further on.
+    #[inline]
+    fn is_name(&self, distance: u32) -> bool {
+        self.is_name_at(self.index(distance))
+    }
+
     #[inline]
     fn at_name(&self) -> bool {
-        self.is_name(self.tokens.list[self.at as usize])
+        self.is_name_at(self.at as usize)
     }
 
     /// Takes a name and returns its token.
@@ -340,10 +516,15 @@ impl<'t> Parser<'t> {
             && self.ahead(distance).hash() == Some(PIN)
     }
 
-    /// Whether what stands here can be the start of a path.
+    /// Whether a token so far on can be the start of a path.
     #[inline]
-    fn starts_path(&self, token: Token) -> bool {
-        matches!(token.kind, Kind::PathSep | Kind::Lt | Kind::Shl) || is_in_paths(token.word()) || self.is_name(token)
+    fn starts_path(&self, distance: u32) -> bool {
+        let token = self.ahead(distance);
+        match token.kind {
+            Kind::Ident | Kind::RawIdent => is_in_paths(token.word()) || self.is_name(distance),
+            Kind::PathSep | Kind::Lt | Kind::Shl => true,
+            _ => token.opens(|fragment| fragment == Fragment::Path),
+        }
     }
 
     /// Whether the next token can start a path. It can be half of one, and no half of a sign starts a path but `<`.
@@ -352,7 +533,7 @@ impl<'t> Parser<'t> {
         match self.kind {
             Kind::Ident | Kind::RawIdent => is_in_paths(self.word()) || self.at_name(),
             Kind::PathSep | Kind::Lt | Kind::Shl => true,
-            _ => false,
+            _ => self.opens(|fragment| fragment == Fragment::Path),
         }
     }
 
@@ -448,7 +629,7 @@ impl<'t> Parser<'t> {
 /// The words that can be a part of a path although they are keywords.
 #[inline]
 fn is_in_paths(word: Word) -> bool {
-    matches!(word, Word::Crate | Word::SelfLower | Word::SelfUpper | Word::Super)
+    matches!(word, Word::Crate | Word::DollarCrate | Word::SelfLower | Word::SelfUpper | Word::Super)
 }
 
 /// The first sign of a token, and what is left without it. Only where a single sign can stand before another one.

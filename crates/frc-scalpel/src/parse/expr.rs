@@ -5,7 +5,7 @@ use super::item::Place;
 use super::path::Style;
 use super::{GENERIC, Gate, LET, NO_STRUCT, Parsed, Parser, Rules, STATEMENT};
 use crate::lex::{Edition, hash_of};
-use crate::token::{Kind, Token, Word};
+use crate::token::{Fragment, Kind, Token, Word};
 use crate::tree::{
     ASYNC, BASE, CLOSED, CONST, ELSE, GEN, GUARD, HIGH, INIT, LOW, MOVE, MUT, NodeKind, POSTFIX, RAW, REST, SECOND,
     SEMI, SHORT, STATIC, SUPER, TRY, TURBOFISH, TYPED, UNSAFE, USE, parts,
@@ -152,10 +152,14 @@ impl Parser<'_> {
                     }
                     self.wrap(start, NodeKind::Binary, at, half);
                     self.bump();
-                    // `a--` is not an expression either. That goes for these words behind it too, though they are ones.
+                    // `a--` is not an expression either. That goes for these behind it too, though they can start one.
                     let is_twice = self.kind == Kind::Minus && self.tokens.list[at as usize].kind == Kind::Minus;
-                    let is_odd = is_twice && matches!(self.ahead(1).word(), Word::Become | Word::Underscore);
-                    if is_odd && self.tokens.touches_next(at) {
+                    let is_odd = || {
+                        let next = self.ahead(1);
+                        let is_doc = matches!(next.kind, Kind::OuterLineDoc | Kind::OuterBlockDoc);
+                        is_doc || matches!(next.word(), Word::Become | Word::Underscore)
+                    };
+                    if is_twice && is_odd() && self.tokens.touches_next(at) {
                         return self.fail();
                     }
                     self.with_rules(self.rules & !STATEMENT, |this| this.expr_from(strength + 1))?;
@@ -171,7 +175,7 @@ impl Parser<'_> {
                     self.bump();
                     let ty = self.here();
                     self.ty_no_plus()?;
-                    if self.kind == Kind::FatArrow && self.wants_arrow(ty, true) {
+                    if self.at_wrong_arrow() && self.wants_arrow(ty, true) {
                         return self.fail();
                     }
                     if matches!(self.kind, Kind::Question | Kind::Dot | Kind::OpenParen | Kind::OpenBracket) {
@@ -309,7 +313,7 @@ impl Parser<'_> {
             _ => return self.fail(),
         }
         match self.word() {
-            Word::Await if self.edition >= Edition::E2018 => {
+            Word::Await if self.edition() >= Edition::E2018 => {
                 self.bump();
                 self.wrap(start, NodeKind::Await, at, 0);
                 return self.not_called();
@@ -378,7 +382,7 @@ impl Parser<'_> {
         if token.kind == Kind::Int {
             return Ok(());
         }
-        let text = self.tokens.text(self.text, at);
+        let text = self.tokens.text(at);
         if text.contains(['+', '-']) {
             return self.fail();
         }
@@ -442,6 +446,7 @@ impl Parser<'_> {
             | Kind::Lifetime
             | Kind::RawLifetime
             | Kind::Pound => true,
+            Kind::OpenGroup => self.opens(is_expr_like),
             kind => kind.is_literal(),
         }
     }
@@ -480,6 +485,7 @@ impl Parser<'_> {
                     Word::While => self.while_loop(Some(at))?,
                     Word::For => self.for_loop(Some(at))?,
                     Word::Loop => self.endless_loop(Some(at))?,
+                    _ if self.kind != Kind::OpenBrace => return self.fail(),
                     _ => self.block_with(self.at, 0, Some(at))?,
                 }
             }
@@ -488,10 +494,27 @@ impl Parser<'_> {
                 self.leaf(NodeKind::Literal, at, 0);
                 self.bump();
             }
+            Kind::OpenGroup => self.pasted_expr()?,
             _ => return self.fail(),
         }
         self.rules = rules;
         Ok(())
+    }
+
+    /// What a macro had `$x` for.
+    fn pasted_expr(&mut self) -> Parsed {
+        match self.tokens.list[self.at as usize].fragment() {
+            Some(fragment) if fragment.is_expr() => self.inside(|this| {
+                this.expr()?;
+                // This is not in the fragment itself, but rustc has seen one here.
+                this.eat(Kind::Comma);
+                Ok(())
+            }),
+            Some(Fragment::Literal) => self.literal_with_sign(),
+            Some(Fragment::Block) => self.block(),
+            Some(Fragment::Path) => self.path(Style::Type),
+            _ => self.fail(),
+        }
     }
 
     fn keyword_expr(&mut self, rules: Rules) -> Parsed {
@@ -520,9 +543,9 @@ impl Parser<'_> {
             Word::Loop => self.endless_loop(None),
             Word::Unsafe => {
                 self.bump();
-                self.block_with(at, UNSAFE, None)
+                if self.kind == Kind::OpenBrace { self.block_with(at, UNSAFE, None) } else { self.fail() }
             }
-            Word::Const if next.kind == Kind::OpenBrace => {
+            Word::Const if self.is_block(1) => {
                 self.bump();
                 self.block_with(at, CONST, None)
             }
@@ -531,7 +554,10 @@ impl Parser<'_> {
             Word::Break => {
                 let node = self.open(NodeKind::Break, at);
                 self.bump();
-                self.optional_label()?;
+                // `break 'a: loop {}` needs brackets. It has no label of its own then, but one of the loop.
+                if self.optional_label()? && self.kind == Kind::Colon {
+                    return self.fail();
+                }
                 if self.starts_expr() && (self.kind != Kind::OpenBrace || self.rules & NO_STRUCT == 0) {
                     self.expr()?;
                 }
@@ -544,7 +570,8 @@ impl Parser<'_> {
                 let has_label = self.optional_label()?;
                 self.close(node);
                 // rustc takes any word here for a label without its quote.
-                if !has_label && matches!(self.kind, Kind::Ident | Kind::RawIdent) { self.fail() } else { Ok(()) }
+                let is_word = matches!(self.kind, Kind::Ident | Kind::RawIdent);
+                if self.recovers && !has_label && is_word { self.fail() } else { Ok(()) }
             }
             Word::Yield => {
                 self.gate(Gate::YieldExpr);
@@ -576,14 +603,14 @@ impl Parser<'_> {
                 self.bump();
                 Ok(())
             }
-            Word::Try if self.edition >= Edition::E2018 => {
-                if next.kind != Kind::OpenBrace && next.hash() != Some(BIKESHED) {
+            Word::Try if self.edition() >= Edition::E2018 => {
+                if !self.is_block(1) && next.hash() != Some(BIKESHED) {
                     return self.fail();
                 }
                 self.try_block()
             }
-            Word::Async if self.edition >= Edition::E2018 => self.async_block_or_closure(),
-            Word::Gen if self.edition >= Edition::E2024 => self.async_block_or_closure(),
+            Word::Async if self.edition() >= Edition::E2018 => self.async_block_or_closure(),
+            Word::Gen if self.edition() >= Edition::E2024 => self.async_block_or_closure(),
             _ => self.fail(),
         }
     }
@@ -601,7 +628,8 @@ impl Parser<'_> {
 
     /// Goes over a label. No keyword can be one.
     fn label(&mut self) -> Parsed {
-        if self.has_keyword_name() || self.tokens.text(self.text, self.at) == "'_" {
+        let word = self.tokens.list[self.at as usize].word_of_lifetime();
+        if self.is_reserved(word, self.at as usize) {
             return self.fail();
         }
         self.bump();
@@ -611,11 +639,6 @@ impl Parser<'_> {
     fn optional_label(&mut self) -> Parsed<bool> {
         let is_there = matches!(self.kind, Kind::Lifetime | Kind::RawLifetime);
         if is_there {
-            // `break 'a: loop {}` needs brackets.
-            if self.ahead(1).kind == Kind::Colon {
-                // It has no label of its own then, but one of the loop.
-                return self.fail();
-            }
             self.leaf(NodeKind::Label, self.at, 0);
             self.label()?;
         }
@@ -656,7 +679,8 @@ impl Parser<'_> {
             Kind::OpenBrace if self.rules & NO_STRUCT == 0 => self.struct_literal(start),
             // rustc tries whether this is a struct, for a better message.
             Kind::OpenBrace
-                if matches!(self.ahead(1).kind, Kind::Ident | Kind::RawIdent)
+                if self.recovers
+                    && matches!(self.ahead(1).kind, Kind::Ident | Kind::RawIdent)
                     && matches!(self.ahead(2).kind, Kind::Comma | Kind::Colon) =>
             {
                 self.unknown()
@@ -721,19 +745,33 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// The condition of `if`, `while` or a match arm. `let` can only stand between `&&`.
-    fn condition(&mut self, rules: Rules, any_edition: bool) -> Parsed {
+    /// The condition of `if`, `while` or a match arm. `let` can only stand between `&&`, and with other conditions only if
+    /// this edition, and that of the `let` itself, is the one of 2024. Match arms have no such rule.
+    fn condition(&mut self, rules: Rules, edition: Option<Edition>) -> Parsed {
         let start = self.here();
         let before = std::mem::take(&mut self.lets);
         self.with_rules(rules | LET, |this| this.expr_from(0))?;
         let lets = std::mem::replace(&mut self.lets, before);
         if lets != 0 {
             let is_alone = self.kind_of(start) == NodeKind::Let;
-            if self.lets_in_chain(start) != lets || !is_alone && !any_edition && self.edition < Edition::E2024 {
+            let is_old = |edition: Edition| {
+                let mut lets = self.tree.nodes[start..].iter().filter(|node| node.kind == NodeKind::Let);
+                edition < Edition::E2024 || lets.any(|node| self.edition_at(node.token as usize) < Edition::E2024)
+            };
+            if self.lets_in_chain(start) != lets || !is_alone && edition.is_some_and(is_old) {
                 return self.fail();
             }
         }
         Ok(())
+    }
+
+    /// `if` and a condition behind a pattern, or a `$x` with both.
+    pub(super) fn guard(&mut self) -> Parsed {
+        if self.opens(|fragment| fragment == Fragment::Guard) {
+            return self.inside(Self::guard);
+        }
+        self.expect_word(Word::If)?;
+        self.condition(0, None)
     }
 
     /// How many `let` there are between the `&&` of an expression.
@@ -755,8 +793,13 @@ impl Parser<'_> {
 
     fn if_expr(&mut self) -> Parsed {
         let node = self.open(NodeKind::If, self.at);
+        let edition = self.edition();
         self.bump();
-        self.condition(NO_STRUCT, false)?;
+        self.condition(NO_STRUCT, Some(edition))?;
+        if self.kind != Kind::OpenBrace && self.ends_with_block(node + 1) {
+            // `if a == {} $x`: rustc thinks that the condition is not complete.
+            return self.fail();
+        }
         self.block()?;
         if self.eat_word(Word::Else) {
             if self.word() == Word::If {
@@ -766,7 +809,7 @@ impl Parser<'_> {
             } else {
                 self.block()?;
             }
-        } else if self.kind == Kind::OpenBrace && self.rules & STATEMENT == 0 {
+        } else if self.recovers && self.kind == Kind::OpenBrace && self.rules & STATEMENT == 0 {
             // In `match if a == b { c } { … }`, rustc takes `b { c }` for a struct if it can be one.
             return self.unknown();
         }
@@ -774,13 +817,25 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Whether an expression is a block, or an operator with one behind it.
+    fn ends_with_block(&self, node: usize) -> bool {
+        let is_block = |node: usize| {
+            let node = self.tree.nodes[node];
+            node.kind == NodeKind::Block && !node.has(ASYNC | GEN | TRY | CONST)
+        };
+        let right = || parts(&self.tree.nodes, node).nth(1);
+        is_block(node) || self.kind_of(node) == NodeKind::Binary && right().is_some_and(is_block)
+    }
+
     fn while_loop(&mut self, label: Option<u32>) -> Parsed {
+        let edition = self.edition();
         let node = self.open_loop(NodeKind::While, label);
-        self.condition(NO_STRUCT, false)?;
+        self.condition(NO_STRUCT, Some(edition))?;
         self.block_expr()?;
         self.close(node);
         // As for `if`.
-        if self.kind == Kind::OpenBrace && self.rules & STATEMENT == 0 { self.unknown() } else { Ok(()) }
+        let is_unclear = self.recovers && self.kind == Kind::OpenBrace && self.rules & STATEMENT == 0;
+        if is_unclear { self.unknown() } else { Ok(()) }
     }
 
     fn endless_loop(&mut self, label: Option<u32>) -> Parsed {
@@ -792,7 +847,7 @@ impl Parser<'_> {
 
     fn for_loop(&mut self, label: Option<u32>) -> Parsed {
         let node = self.open_loop(NodeKind::For, label);
-        if self.edition >= Edition::E2018 && self.word() == Word::Await {
+        if self.word() == Word::Await && self.edition() >= Edition::E2018 {
             self.gate(Gate::AsyncForLoop);
             self.bump();
             self.flag(node, ASYNC);
@@ -859,9 +914,9 @@ impl Parser<'_> {
             if self.kind == Kind::Comma && !self.can_be_never(self.last_alternative(arm + 1)) {
                 return self.fail();
             }
-            if self.eat_word(Word::If) {
+            if self.word() == Word::If || self.opens(|fragment| fragment == Fragment::Guard) {
                 self.flag(arm, GUARD);
-                self.condition(0, true)?;
+                self.guard()?;
             }
             if self.eat(Kind::FatArrow) {
                 let body = self.here();
@@ -928,6 +983,9 @@ impl Parser<'_> {
         }
         if self.kind == Kind::RArrow {
             self.output(true)?;
+            if self.kind != Kind::OpenBrace {
+                return self.fail();
+            }
             self.block_expr()?;
         } else {
             self.with_rules(self.rules & !(STATEMENT | LET), |this| this.expr_from(0))?;
@@ -939,10 +997,11 @@ impl Parser<'_> {
     /// `async`, `gen` or both, if they are keywords.
     pub(super) fn coroutine_words(&mut self) -> u16 {
         let mut how = 0;
-        if self.edition >= Edition::E2018 && self.eat_word(Word::Async) {
+        if self.word() == Word::Async && self.edition() >= Edition::E2018 {
+            self.bump();
             how |= ASYNC;
         }
-        if self.edition >= Edition::E2024 && self.word() == Word::Gen {
+        if self.is_gen(0) {
             self.gate(Gate::GenBlocks);
             self.bump();
             how |= GEN;
@@ -966,24 +1025,24 @@ impl Parser<'_> {
     /// `async { … }`, `gen move { … }` or a closure.
     fn async_block_or_closure(&mut self) -> Parsed {
         let at = self.at;
-        let words = 1 + u32::from(self.word() == Word::Async && self.is_gen(self.ahead(1)));
+        let words = 1 + u32::from(self.word() == Word::Async && self.is_gen(1));
         let has_captures = matches!(self.ahead(words).word(), Word::Move | Word::Use);
-        if self.ahead(words + u32::from(has_captures)).kind != Kind::OpenBrace {
+        if !self.is_block(words + u32::from(has_captures)) {
             return if self.word() == Word::Async { self.closure() } else { self.fail() };
         }
         let how = self.coroutine_words() | self.captures()?;
         self.block_with(at, how, None)
     }
 
-    fn is_gen(&self, token: Token) -> bool {
-        self.edition >= Edition::E2024 && token.is(Word::Gen)
+    fn is_gen(&self, distance: u32) -> bool {
+        self.ahead(distance).is(Word::Gen) && self.edition_at(self.index(distance)) >= Edition::E2024
     }
 
     /// `try { … }` or `try bikeshed type { … }`.
     fn try_block(&mut self) -> Parsed {
         let node = self.open(NodeKind::Block, self.at);
         self.flag(node, TRY);
-        if self.ahead(1).kind == Kind::OpenBrace {
+        if self.is_block(1) {
             self.gate(Gate::TryBlocks);
             self.bump();
         } else {
@@ -1002,6 +1061,9 @@ impl Parser<'_> {
 
     /// `{ … }` that can start with inner attributes.
     pub(super) fn block_expr(&mut self) -> Parsed {
+        if self.opens(|fragment| fragment == Fragment::Block) {
+            return self.inside(Self::block);
+        }
         self.block_with(self.at, 0, None)
     }
 
@@ -1019,6 +1081,9 @@ impl Parser<'_> {
 
     /// `{ … }` that cannot start with inner attributes.
     pub(super) fn block(&mut self) -> Parsed {
+        if self.opens(|fragment| fragment == Fragment::Block) {
+            return self.inside(Self::block);
+        }
         let node = self.open(NodeKind::Block, self.at);
         self.block_inside(false)?;
         self.close(node);
@@ -1026,6 +1091,9 @@ impl Parser<'_> {
     }
 
     fn block_inside(&mut self, attributes: bool) -> Parsed {
+        if self.opens(|fragment| fragment == Fragment::Block) {
+            return self.inside(|this| this.block_inside(false));
+        }
         self.expect(Kind::OpenBrace)?;
         if attributes {
             self.inner_attributes()?;
@@ -1038,38 +1106,75 @@ impl Parser<'_> {
 
     fn statement(&mut self) -> Parsed {
         let start = self.here();
+        if self.opens(|fragment| fragment == Fragment::Stmt) {
+            // A `;` behind it is a statement of its own. And in `match a {} | b`, the `|` goes on with the `match`, because the
+            // macro may have been called with a whole expression.
+            self.inside(|this| this.statement_without_end(0))?;
+            return Ok(());
+        }
+        let end = self.statement_without_end(STATEMENT)?;
+        match end {
+            StatementEnd::None => {}
+            StatementEnd::Semi => self.expect(Kind::Semi)?,
+            _ if self.eat(Kind::Semi) => self.flag(start, SEMI),
+            StatementEnd::MaybeSemi => {}
+            StatementEnd::Expr => {
+                if !self.is_complete(start) && !matches!(self.kind, Kind::CloseBrace | Kind::Eof) {
+                    return self.fail();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A statement without the `;` behind it. `rules` says how its expression ends, unless that starts with a path.
+    fn statement_without_end(&mut self, rules: Rules) -> Parsed<StatementEnd> {
+        let start = self.here();
         self.outer_attributes()?;
         let is_word = matches!(self.kind, Kind::Ident | Kind::RawIdent);
-        let mut is_whole = false;
         if is_word && (self.word() == Word::Let || self.word() == Word::Super && self.ahead(1).is(Word::Let)) {
-            return self.let_statement(start);
-        } else if self.kind == Kind::Semi {
+            self.let_statement(start)?;
+            return Ok(StatementEnd::Semi);
+        }
+        if self.kind == Kind::Semi {
             if self.here() != start {
                 return self.fail();
             }
             self.leaf(NodeKind::Empty, self.at, 0);
             self.bump();
-            return Ok(());
-        } else if (is_word || self.kind == Kind::PathSep) && self.at_path() && !self.is_item_with_free_word() {
-            is_whole = self.path_statement(start)?;
-        } else if is_word && self.starts_item() {
-            return self.item_behind(start, Place::Statement);
-        } else {
-            if self.kind == Kind::CloseBrace {
-                return self.fail();
-            }
-            self.with_rules(STATEMENT, |this| this.expr_behind(start, 0))?;
+            return Ok(StatementEnd::None);
         }
-        if self.eat(Kind::Semi) {
-            self.flag(start, SEMI);
-        } else if !is_whole && !self.is_complete(start) && self.kind != Kind::CloseBrace {
+        let is_type_path = matches!(self.kind, Kind::Lt | Kind::Shl);
+        if !is_type_path && self.at_path() && !self.is_item_with_free_word() {
+            return self.path_statement(start);
+        }
+        if self.opens(|fragment| fragment == Fragment::Stmt) {
+            let node = self.here();
+            let end = self.inside(|this| this.statement_without_end(STATEMENT))?;
+            self.adopt(start, node);
+            return Ok(end);
+        }
+        if is_word && self.starts_item() || self.opens(|fragment| matches!(fragment, Fragment::Item | Fragment::Vis)) {
+            self.item_behind(start, Place::Statement)?;
+            return Ok(StatementEnd::None);
+        }
+        if self.kind == Kind::CloseBrace {
             return self.fail();
         }
-        Ok(())
+        self.with_rules(rules, |this| this.expr_behind(start, 0))?;
+        Ok(StatementEnd::Expr)
     }
 
-    /// A statement that starts with a path, but is no item. Returns whether it is a macro call that needs no `;`.
-    fn path_statement(&mut self, start: usize) -> Parsed<bool> {
+    /// What `$x:stmt` takes.
+    pub(super) fn statement_of_macro(&mut self) -> Parsed {
+        self.statement_without_end(STATEMENT)?;
+        // `a = b else {}` is an error of its own.
+        let is_wrong = self.word() == Word::Else && self.kind_of(0) == NodeKind::Assign;
+        if is_wrong { self.fail() } else { Ok(()) }
+    }
+
+    /// A statement that starts with a path, but is no item.
+    fn path_statement(&mut self, start: usize) -> Parsed<StatementEnd> {
         let node = self.here();
         self.path(Style::Expr)?;
         let mut rules = STATEMENT;
@@ -1078,9 +1183,17 @@ impl Parser<'_> {
             Kind::Bang => {
                 self.macro_call(node)?;
                 let has_braces = self.tokens.list[self.at as usize - 1].kind == Kind::CloseBrace;
-                if has_braces && !matches!(self.kind, Kind::Dot | Kind::Question) {
+                let is_whole = match self.kind {
+                    Kind::Semi | Kind::Eof => true,
+                    Kind::Dot | Kind::Question => false,
+                    Kind::CloseGroup if !has_braces => {
+                        self.tokens.list[self.at as usize].fragment() == Some(Fragment::Stmt)
+                    }
+                    _ => has_braces,
+                };
+                if is_whole {
                     self.adopt(start, node);
-                    return Ok(true);
+                    return Ok(StatementEnd::MaybeSemi);
                 }
                 rules = self.rules;
             }
@@ -1096,10 +1209,10 @@ impl Parser<'_> {
         if is_macro {
             self.with_rules(STATEMENT, |this| this.operators(start, 0))?;
         }
-        Ok(false)
+        Ok(StatementEnd::Expr)
     }
 
-    /// `let pattern: type = value else { … };`.
+    /// `let pattern: type = value else { … }`, without the `;`.
     fn let_statement(&mut self, start: usize) -> Parsed {
         let node = self.open(NodeKind::LetStatement, self.at);
         if self.word() == Word::Super {
@@ -1118,18 +1231,22 @@ impl Parser<'_> {
             let value = self.here();
             self.expr()?;
             if self.word() == Word::Else {
-                let is_after_brace = self.tokens.list[self.at as usize - 1].kind == Kind::CloseBrace;
-                if self.is_lazy(value) || is_after_brace && self.ends_with_brace(value)? {
+                let last = self.tokens.list[self.at as usize - 1].kind;
+                let can_end_so = matches!(last, Kind::CloseBrace | Kind::CloseGroup);
+                if self.is_lazy(value) || can_end_so && self.ends_with_brace(value)? {
                     return self.fail();
                 }
                 self.bump();
                 self.flag(node, ELSE);
                 self.block()?;
             }
+        } else if matches!(self.operator(), Some((_, Operator::AssignOp))) {
+            // `let a += 1` is an error of its own.
+            return self.fail();
         }
         self.close(node);
         self.adopt(start, node);
-        self.expect(Kind::Semi)
+        Ok(())
     }
 
     /// Whether an expression is `a && b` or `a || b`.
@@ -1177,6 +1294,23 @@ impl Parser<'_> {
     }
 }
 
+/// What a statement still needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementEnd {
+    None,
+    /// `;`.
+    Semi,
+    /// `;` belongs to it if it is there.
+    MaybeSemi,
+    /// `;`, if it is neither the value of the block nor an expression with braces.
+    Expr,
+}
+
 pub(super) fn starts_closure_behind_const(next: Token) -> bool {
     matches!(next.kind, Kind::Or | Kind::OrOr) || matches!(next.word(), Word::Move | Word::Use | Word::Static)
+}
+
+/// What can be an expression where a macro had `$x`.
+fn is_expr_like(fragment: Fragment) -> bool {
+    fragment.is_expr() || matches!(fragment, Fragment::Literal | Fragment::Block | Fragment::Path)
 }

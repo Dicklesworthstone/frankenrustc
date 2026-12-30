@@ -2,7 +2,7 @@
 //! `rustc_parse/src/parser/generics.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use super::{GENERIC, Gate, Parsed, Parser};
-use crate::token::{Kind, Token, Word};
+use crate::token::{Fragment, IS_PATH, Kind, Token, Word};
 use crate::tree::{CONST, GLOBAL, NAMED, NodeKind, OF_TRAIT, SEGMENTS};
 
 /// Where a path stands, which decides what may follow a name.
@@ -20,6 +20,9 @@ impl Parser<'_> {
     /// A path that does not start with `<`.
     pub(super) fn path(&mut self, style: Style) -> Parsed {
         let start = self.here();
+        if self.kind == Kind::OpenGroup {
+            return self.pasted_path(start, style);
+        }
         let is_global = self.eat(Kind::PathSep);
         let path = self.open(NodeKind::Path, self.at);
         debug_assert_eq!(path, start);
@@ -70,6 +73,18 @@ impl Parser<'_> {
         }
         self.close(path);
         Ok(())
+    }
+
+    /// A path that a macro had `$x` for. It cannot go on behind that.
+    fn pasted_path(&mut self, start: usize, style: Style) -> Parsed {
+        let token = self.tokens.list[self.at as usize];
+        let is_path = |fragment| fragment == Fragment::Path || fragment == Fragment::Ty && token.detail & IS_PATH != 0;
+        if !self.opens(is_path) {
+            return self.fail();
+        }
+        self.inside(|this| this.path(Style::Type))?;
+        let has_arguments = self.here() != start + 1;
+        if style == Style::Plain && has_arguments { self.fail() } else { Ok(()) }
     }
 
     /// Gives each name of a path a node, because one that is not the last has arguments.
@@ -220,10 +235,13 @@ impl Parser<'_> {
         match self.kind {
             Kind::OpenBrace | Kind::Minus => true,
             Kind::Ident => match self.word() {
-                Word::True | Word::False => true,
+                Word::True | Word::False => !self.is_from_fragment(),
                 Word::Const => self.ahead(1).kind == Kind::OpenBrace,
                 _ => false,
             },
+            Kind::OpenGroup => {
+                self.opens(|fragment| fragment.is_expr() || matches!(fragment, Fragment::Block | Fragment::Literal))
+            }
             kind => kind.is_literal(),
         }
     }
@@ -267,24 +285,13 @@ impl Parser<'_> {
         if !matches!(self.kind, Kind::Lifetime | Kind::RawLifetime) {
             return self.fail();
         }
-        let is_static = || self.tokens.text(self.text, self.at) == "'static";
-        if self.has_keyword_name() && !is_static() {
+        let word = self.tokens.list[self.at as usize].word_of_lifetime();
+        if !matches!(word, Word::Static | Word::Underscore) && self.is_reserved(word, self.at as usize) {
             return self.fail();
         }
         self.leaf(NodeKind::Lifetime, self.at, 0);
         self.bump();
         Ok(())
-    }
-
-    /// Whether the next token is a lifetime called like a keyword, other than `'_`.
-    pub(super) fn has_keyword_name(&self) -> bool {
-        if self.kind != Kind::Lifetime {
-            return false;
-        }
-        let text = &self.tokens.text(self.text, self.at)[1..];
-        // Nearly all of them have one letter, and no keyword has.
-        (2..=8).contains(&text.len())
-            && crate::token::WORDS.iter().any(|&(word, which)| word == text && self.is_reserved(which))
     }
 
     /// Whether there are generics between `<` and `>` here and not a path that starts with `<`, after `impl` or `for`.

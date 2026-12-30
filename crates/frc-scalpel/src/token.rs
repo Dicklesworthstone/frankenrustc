@@ -1,7 +1,9 @@
-//! Tokens of 8 bytes.
+//! Tokens of 8 bytes, those that the lexer finds in a file and those that macros make.
 
 use std::ops::Range;
 
+use crate::hygiene::Context;
+use crate::lex::Edition;
 use crate::text::Text;
 
 /// What a token is. Signs that belong together are one token, as in rustc's parser: `>>=` and not `>`, `>`, `=`.
@@ -29,6 +31,8 @@ pub enum Kind {
     RawStr,
     RawByteStr,
     RawCStr,
+    /// What documentation says, without the signs of the comment: the raw string that macros get to see in its place.
+    DocStr,
 
     /// `/// text`.
     OuterLineDoc,
@@ -93,13 +97,17 @@ pub enum Kind {
     Dollar,
     Question,
 
+    /// Starts what a `$x` of a macro stands for, see [`Token::fragment`]. No text belongs to it.
+    OpenGroup,
+    CloseGroup,
+
     /// Stands after the last token.
     Eof,
 }
 
 impl Kind {
     pub fn is_literal(self) -> bool {
-        (Kind::Int as u8..=Kind::RawCStr as u8).contains(&(self as u8))
+        (Kind::Int as u8..=Kind::DocStr as u8).contains(&(self as u8))
     }
 
     /// Comments that count as attributes.
@@ -137,13 +145,15 @@ macro_rules! words {
             $($name,)*
             /// A name with letters outside of ASCII. Two spellings can be the same name after normalization (NFC).
             Unicode,
+            /// `$crate`, which only macros write: the crate that the macro comes from.
+            DollarCrate,
         }
 
         pub(crate) const WORDS: &[(&str, Word)] = &[$(($text, Word::$name),)*];
 
         impl Word {
             const fn from_number(number: u8) -> Word {
-                const ALL: &[Word] = &[Word::None, $(Word::$name,)* Word::Unicode];
+                const ALL: &[Word] = &[Word::None, $(Word::$name,)* Word::Unicode, Word::DollarCrate];
                 ALL[number as usize]
             }
         }
@@ -162,12 +172,77 @@ words! {
     Where "where", While "while", Yield "yield",
 }
 
+/// What a `$x` of a macro can stand for, where the parser has to take it as one thing. Names, lifetimes and `tt` are not
+/// among them, because they are put into the result as they are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum Fragment {
+    Item,
+    Block,
+    Stmt,
+    /// `$x:pat_param`.
+    PatParam,
+    /// `$x:pat` before edition 2021, which means the same.
+    PatInferred,
+    /// `$x:pat`, with `|` between alternatives.
+    Pat,
+    Expr,
+    /// `$x:expr_2021`.
+    Expr2021,
+    /// `$x:expr` before edition 2024, which means the same.
+    ExprInferred,
+    Literal,
+    Meta,
+    Path,
+    Ty,
+    Vis,
+    Guard,
+}
+
+impl Fragment {
+    const ALL: [Fragment; 15] = [
+        Fragment::Item,
+        Fragment::Block,
+        Fragment::Stmt,
+        Fragment::PatParam,
+        Fragment::PatInferred,
+        Fragment::Pat,
+        Fragment::Expr,
+        Fragment::Expr2021,
+        Fragment::ExprInferred,
+        Fragment::Literal,
+        Fragment::Meta,
+        Fragment::Path,
+        Fragment::Ty,
+        Fragment::Vis,
+        Fragment::Guard,
+    ];
+
+    #[inline]
+    pub fn is_expr(self) -> bool {
+        matches!(self, Fragment::Expr | Fragment::Expr2021 | Fragment::ExprInferred)
+    }
+
+    #[inline]
+    pub fn is_pat(self) -> bool {
+        matches!(self, Fragment::PatParam | Fragment::PatInferred | Fragment::Pat)
+    }
+}
+
+/// Of a group with an expression: it is a literal, or one with `-` before it.
+pub(crate) const IS_LITERAL: u8 = 1 << 7;
+/// Of a group with an expression: it is a literal. rustc calls them all strings here.
+pub(crate) const IS_STRING: u8 = 1 << 6;
+/// Of a group with a type: it is a path.
+pub(crate) const IS_PATH: u8 = 1 << 7;
+
 /// One token. Where it stands is in [`Tokens::starts`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct Token {
     pub kind: Kind,
-    /// For names, the number of a [`Word`]. For raw strings, how many `#` there are. For numbers, the base.
+    /// For names, the number of a [`Word`]. For raw strings, how many `#` there are. For numbers, the base. For groups, the
+    /// number of a [`Fragment`] and what else is known about it.
     pub(crate) detail: u8,
     /// Bytes. For literals only those of the suffix, for documentation 0, because these can be long.
     pub(crate) short: u16,
@@ -181,6 +256,25 @@ impl Token {
     #[inline]
     pub fn word(self) -> Word {
         if self.kind == Kind::Ident { Word::from_number(self.detail) } else { Word::None }
+    }
+
+    /// The word in a lifetime: `static` for `'static`.
+    #[inline]
+    pub(crate) fn word_of_lifetime(self) -> Word {
+        if self.kind == Kind::Lifetime { Word::from_number(self.detail) } else { Word::None }
+    }
+
+    /// What is in a group, if this is one of its brackets.
+    #[inline]
+    pub fn fragment(self) -> Option<Fragment> {
+        let is_bracket = matches!(self.kind, Kind::OpenGroup | Kind::CloseGroup);
+        is_bracket.then(|| Fragment::ALL[usize::from(self.detail & 15)])
+    }
+
+    /// Whether this starts a group with this fragment.
+    #[inline]
+    pub(crate) fn opens(self, is_wanted: impl Fn(Fragment) -> bool) -> bool {
+        self.kind == Kind::OpenGroup && self.fragment().is_some_and(is_wanted)
     }
 
     #[inline]
@@ -286,8 +380,132 @@ impl Tokens {
     /// The partner of a bracket.
     #[inline]
     pub fn partner(&self, bracket: u32) -> u32 {
-        let token = self.list[bracket as usize];
-        if token.kind.is_open() { bracket + token.payload } else { bracket - token.payload }
+        partner_in(&self.list, bracket)
+    }
+
+    /// These tokens as the parser reads them. `sources` holds their text and nothing else.
+    pub fn view<'t>(&'t self, sources: &'t [Source<'t>]) -> View<'t> {
+        View { list: &self.list, starts: &self.starts, marks: &[], sources: Sources(sources) }
+    }
+}
+
+#[inline]
+fn partner_in(list: &[Token], bracket: u32) -> u32 {
+    let token = list[bracket as usize];
+    let is_open = token.kind.is_open() || token.kind == Kind::OpenGroup;
+    if is_open { bracket + token.payload } else { bracket - token.payload }
+}
+
+/// Whether something follows a sign without a space. Macros of the compiler and of other crates get to know it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Spacing {
+    /// White space follows, or it is not known.
+    Alone,
+    /// Another sign follows.
+    Joint,
+    /// Something else follows.
+    JointHidden,
+}
+
+/// What a token brings along from where it was written. The tokens that a macro makes come from many places.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Mark(u32);
+
+impl Mark {
+    const FRAGMENT: u32 = 1 << 31;
+
+    pub fn new(context: Context, edition: Edition, spacing: Spacing) -> Mark {
+        debug_assert!(context.0 < Context::COUNT);
+        Mark(context.0 | (edition as u32) << 27 | (spacing as u32) << 29)
+    }
+
+    #[inline]
+    pub fn context(self) -> Context {
+        Context(self.0 & (Context::COUNT - 1))
+    }
+
+    /// The edition of the file where the token was written, or of the macro that wrote it.
+    #[inline]
+    pub fn edition(self) -> Edition {
+        [Edition::E2015, Edition::E2018, Edition::E2021, Edition::E2024][(self.0 >> 27 & 3) as usize]
+    }
+
+    pub fn spacing(self) -> Spacing {
+        match self.0 >> 29 & 3 {
+            0 => Spacing::Alone,
+            1 => Spacing::Joint,
+            _ => Spacing::JointHidden,
+        }
+    }
+
+    /// Whether this is a name or lifetime that stands where a macro had `$x`.
+    #[inline]
+    pub fn is_fragment(self) -> bool {
+        self.0 & Mark::FRAGMENT != 0
+    }
+
+    pub(crate) fn as_fragment(self) -> Mark {
+        Mark(self.0 | Mark::FRAGMENT)
+    }
+
+    pub(crate) fn with_spacing(self, spacing: Spacing) -> Mark {
+        Mark(self.0 & !(3 << 29) | (spacing as u32) << 29)
+    }
+}
+
+impl std::fmt::Debug for Mark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fragment = if self.is_fragment() { " from $x" } else { "" };
+        write!(f, "{:?} {:?} {:?}{fragment}", self.context(), self.edition(), self.spacing())
+    }
+}
+
+/// A text, and the position of its first byte among those of all texts.
+pub type Source<'t> = (u32, &'t Text);
+
+/// The texts that tokens come from, by their positions.
+#[derive(Clone, Copy)]
+pub struct Sources<'t>(pub &'t [Source<'t>]);
+
+impl<'t> Sources<'t> {
+    pub fn text(self, place: Range<usize>) -> &'t str {
+        let after = self.0.partition_point(|&(from, _)| from as usize <= place.start);
+        let (from, text) = self.0[after - 1];
+        &text.as_str()[place.start - from as usize..place.end - from as usize]
+    }
+}
+
+/// Tokens as the parser reads them: those of a file, or what a macro gets or makes. The last one is [`Kind::Eof`].
+#[derive(Clone, Copy)]
+pub struct View<'t> {
+    pub list: &'t [Token],
+    pub starts: &'t [u32],
+    /// One for each token, or none if all of them stand in a file of one edition.
+    pub marks: &'t [Mark],
+    pub sources: Sources<'t>,
+}
+
+impl<'t> View<'t> {
+    /// The bytes of a token.
+    pub fn place(self, token: u32) -> Range<usize> {
+        let start = self.starts[token as usize];
+        start as usize..(start + self.list[token as usize].len()) as usize
+    }
+
+    pub fn text(self, token: u32) -> &'t str {
+        self.sources.text(self.place(token))
+    }
+
+    /// The partner of a bracket.
+    #[inline]
+    pub fn partner(self, bracket: u32) -> u32 {
+        partner_in(self.list, bracket)
+    }
+
+    /// Whether the next token starts where this one ends.
+    pub(crate) fn touches_next(self, token: u32) -> bool {
+        self.starts.get(token as usize + 1).is_some_and(|&next| next as usize == self.place(token).end)
     }
 }
 

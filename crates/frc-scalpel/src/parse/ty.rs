@@ -4,7 +4,7 @@ use super::item::Place;
 use super::path::Style;
 use super::{Gate, Parsed, Parser};
 use crate::lex::Edition;
-use crate::token::{Kind, Token, Word};
+use crate::token::{Fragment, Kind, Word};
 use crate::tree::{ASYNC, CONST, DYN, GEN, MAYBE, MAYBE_CONST, MUT, NEGATIVE, NodeKind, OF_TRAIT, PAREN, PIN};
 
 impl Parser<'_> {
@@ -71,6 +71,8 @@ impl Parser<'_> {
                 self.leaf(NodeKind::VariadicType, at, 0);
             }
             Kind::Lifetime | Kind::RawLifetime | Kind::Question | Kind::Tilde => self.bare_bounds(plus)?,
+            Kind::OpenGroup if self.opens(|fragment| fragment == Fragment::Ty) => self.inside(Self::ty)?,
+            Kind::OpenGroup => self.ty_of_words(start, plus)?,
             _ => return self.fail(),
         }
         self.leave();
@@ -109,7 +111,7 @@ impl Parser<'_> {
                     self.wrap(start, NodeKind::FnType, at, 0);
                     return self.fn_type(start);
                 }
-                if self.word() == Word::Dyn && self.starts_dyn() {
+                if self.recovers && self.word() == Word::Dyn && self.starts_dyn() {
                     return self.fail();
                 }
                 self.path(Style::Type)?;
@@ -128,7 +130,7 @@ impl Parser<'_> {
                 return self.bounds_of_type(node, plus);
             }
             Word::Const | Word::Use => return self.bare_bounds(plus),
-            Word::Async if self.edition >= Edition::E2018 => return self.bare_bounds(plus),
+            Word::Async if self.edition() >= Edition::E2018 => return self.bare_bounds(plus),
             _ => {}
         }
         self.path(Style::Type)?;
@@ -146,13 +148,13 @@ impl Parser<'_> {
 
     /// Whether `dyn` is a keyword here. In the edition of 2015 it can be a name.
     fn starts_dyn(&self) -> bool {
-        if self.edition >= Edition::E2018 {
+        if self.edition() >= Edition::E2018 {
             return true;
         }
         let next = self.ahead(1);
         matches!(next.kind, Kind::OpenParen | Kind::Question | Kind::Lifetime | Kind::RawLifetime)
             || next.is(Word::For)
-            || matches!(next.kind, Kind::Ident | Kind::RawIdent) && self.starts_path(next)
+            || !matches!(next.kind, Kind::PathSep | Kind::Lt | Kind::Shl) && self.starts_path(1)
     }
 
     /// The bounds of a type with `impl` or `dyn`. Where no `+` is allowed, there can only be one.
@@ -299,7 +301,7 @@ impl Parser<'_> {
             if !self.starts_bound() {
                 // Behind bounds, rustc takes types and all keywords but `where` for wrong bounds.
                 let is_keyword = self.kind == Kind::Ident && self.word() != Word::Where && !self.at_name();
-                if is_keyword || self.starts_type() {
+                if self.recovers && (is_keyword || self.starts_type()) {
                     return self.fail();
                 }
                 break;
@@ -331,6 +333,7 @@ impl Parser<'_> {
             Kind::Ident | Kind::RawIdent => {
                 matches!(self.word(), Word::For | Word::Const | Word::Async | Word::Use) || self.at_path()
             }
+            Kind::OpenGroup => self.at_path(),
             _ => false,
         }
     }
@@ -391,7 +394,7 @@ impl Parser<'_> {
             self.bump();
             flags |= CONST;
         }
-        if self.edition >= Edition::E2018 && self.word() == Word::Async {
+        if self.word() == Word::Async && self.edition() >= Edition::E2018 {
             self.gate(Gate::AsyncTraitBounds);
             self.bump();
             flags |= ASYNC;
@@ -433,8 +436,7 @@ impl Parser<'_> {
     pub(super) fn starts_type(&self) -> bool {
         match self.kind {
             Kind::Ident | Kind::RawIdent => {
-                self.can_start_type(self.tokens.list[self.at as usize])
-                    || matches!(self.word(), Word::Const | Word::Async) && self.starts_fn()
+                self.can_start_type(0) || matches!(self.word(), Word::Const | Word::Async) && self.starts_fn()
             }
             Kind::OpenParen
             | Kind::OpenBracket
@@ -448,22 +450,24 @@ impl Parser<'_> {
             | Kind::Lt
             | Kind::Shl
             | Kind::PathSep => true,
+            Kind::OpenGroup => self.opens(|fragment| matches!(fragment, Fragment::Ty | Fragment::Path)),
             _ => false,
         }
     }
 
     /// The same for a word further on.
-    fn can_start_type(&self, token: Token) -> bool {
-        let word = token.word();
+    fn can_start_type(&self, distance: u32) -> bool {
+        let word = self.ahead(distance).word();
         matches!(word, Word::Underscore | Word::For | Word::Impl | Word::Fn | Word::Unsafe | Word::Extern | Word::Dyn)
-            || self.starts_path(token)
+            || self.starts_path(distance)
     }
 
     /// Whether a type can start with a token further on.
     pub(super) fn type_ahead(&self, distance: u32) -> bool {
         let token = self.ahead(distance);
         match token.kind {
-            Kind::Ident | Kind::RawIdent => self.can_start_type(token),
+            Kind::Ident | Kind::RawIdent => self.can_start_type(distance),
+            Kind::OpenGroup => token.opens(|fragment| matches!(fragment, Fragment::Ty | Fragment::Path)),
             Kind::OpenParen
             | Kind::OpenBracket
             | Kind::Bang

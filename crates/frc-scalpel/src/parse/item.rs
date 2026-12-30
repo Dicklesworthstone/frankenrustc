@@ -4,7 +4,7 @@
 use super::path::{Style, is_any_name};
 use super::{Gate, Parsed, Parser};
 use crate::lex::{Edition, hash_of};
-use crate::token::{Kind, Token, Word};
+use crate::token::{Fragment, IS_STRING, Kind, Word};
 use crate::tree::{
     AUTO, CONST, DEFAULT, FINAL, GLOB, GLOBAL, IN, INNER, LOADED, MUT, NAMED, NEGATIVE, NESTED, NodeKind, OF_TRAIT,
     PIN, REF, SAFE, TUPLE, TYPED, UNSAFE,
@@ -85,17 +85,24 @@ impl Parser<'_> {
             self.expect(Kind::Bang)?;
         }
         self.expect(Kind::OpenBracket)?;
-        if self.eat_word(Word::Unsafe) {
-            self.flag(node, UNSAFE);
-            self.expect(Kind::OpenParen)?;
-            self.attribute_inside()?;
-            self.expect(Kind::CloseParen)?;
-        } else {
-            self.attribute_inside()?;
-        }
+        self.attribute_content(node)?;
         self.expect(Kind::CloseBracket)?;
         self.close(node);
         Ok(())
+    }
+
+    /// What stands between the brackets of the attribute that this node is.
+    pub(super) fn attribute_content(&mut self, node: usize) -> Parsed {
+        if self.opens(|fragment| fragment == Fragment::Meta) {
+            return self.inside(|this| this.attribute_content(node));
+        }
+        if !self.eat_word(Word::Unsafe) {
+            return self.attribute_inside();
+        }
+        self.flag(node, UNSAFE);
+        self.expect(Kind::OpenParen)?;
+        self.attribute_inside()?;
+        self.expect(Kind::CloseParen)
     }
 
     fn attribute_inside(&mut self) -> Parsed {
@@ -119,10 +126,18 @@ impl Parser<'_> {
 
     /// An item whose attributes are there already, from `start` on.
     pub(super) fn item_behind(&mut self, start: usize, place: Place) -> Parsed {
+        if self.opens(|fragment| fragment == Fragment::Item) {
+            return self.pasted_item(start, place);
+        }
         self.enter()?;
         let node = self.open(NodeKind::Use, self.at);
+        let has_group = self.kind == Kind::OpenGroup;
         let is_public = self.visibility(false)?;
-        let is_all_public = is_public && self.tokens.list[self.at as usize - 1].is(Word::Pub);
+        if has_group && !is_public && !self.starts_item() {
+            // An empty `$x:vis` is nothing at all, so that rustc goes on with whatever can come here.
+            return self.unknown();
+        }
+        let is_all_public = is_public && self.tree.nodes[node + 1].size == 1;
         let mut how = 0;
         if self.word() == Word::Default && self.ahead(1).kind == Kind::Ident && !self.ahead(1).is(Word::As) {
             self.bump();
@@ -225,6 +240,25 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// An item that a macro had `$x` for. It was parsed as one of a module, whatever this place is.
+    fn pasted_item(&mut self, start: usize, place: Place) -> Parsed {
+        let node = self.here();
+        self.inside(|this| this.item(Place::Module))?;
+        let kind = self.kind_of(node);
+        let is_here = match place {
+            Place::Module | Place::Statement => true,
+            Place::Trait | Place::Impl => {
+                matches!(kind, NodeKind::Fn | NodeKind::Const | NodeKind::TypeAlias | NodeKind::MacroCall)
+            }
+            Place::Foreign => {
+                matches!(kind, NodeKind::Fn | NodeKind::Static | NodeKind::TypeAlias | NodeKind::MacroCall)
+            }
+            Place::Type => false,
+        };
+        self.adopt(start, node);
+        if is_here { Ok(()) } else { self.fail() }
+    }
+
     /// Whether an item starts here. A macro call is none, because it could be an expression too.
     pub(super) fn starts_item(&self) -> bool {
         matches!(self.word(), Word::Pub | Word::Final)
@@ -235,7 +269,7 @@ impl Parser<'_> {
     pub(super) fn is_item_with_free_word(&self) -> bool {
         let next = self.ahead(1);
         match self.word() {
-            Word::Union => self.is_name(next),
+            Word::Union => self.is_name(1),
             Word::Auto => next.is(Word::Trait),
             Word::Async => next.is(Word::Fn),
             Word::Reuse => self.is_reuse(),
@@ -252,8 +286,7 @@ impl Parser<'_> {
     }
 
     fn is_reuse(&self) -> bool {
-        let next = self.ahead(1);
-        next.kind != Kind::PathSep && self.starts_path(next) || self.is_impl(1)
+        self.ahead(1).kind != Kind::PathSep && self.starts_path(1) || self.is_impl(1)
     }
 
     fn is_impl(&self, distance: u32) -> bool {
@@ -299,7 +332,7 @@ impl Parser<'_> {
             Word::Trait => What::Trait,
             Word::Impl if self.is_restricted_trait() => What::Trait,
             Word::Impl => What::Impl,
-            Word::Union if self.is_name(next) => What::Union,
+            Word::Union if self.is_name(1) => What::Union,
             Word::Reuse if self.is_reuse() => What::Reuse,
             Word::Auto if next.is(Word::Trait) => What::Trait,
             Word::Static => {
@@ -349,24 +382,37 @@ impl Parser<'_> {
         }
         next.is(Word::Fn)
             || is_first(next.word())
-                && self.is_reserved(next.word())
+                && self.is_reserved(next.word(), self.index(1))
                 && !self.is_unsafe_foreign_mod()
                 && !self.is_async_gen_block()
                 && !matches!(self.ahead(2).word(), Word::Auto | Word::Trait | Word::Impl)
-            || word == Word::Extern && is_abi(next) && self.ahead(2).is(Word::Fn)
+            || word == Word::Extern && self.abi_size(1) != 0 && self.ahead(1 + self.abi_size(1)).is(Word::Fn)
     }
 
     fn is_async_gen_block(&self) -> bool {
         self.word() == Word::Async
             && self.ahead(1).is(Word::Gen)
-            && (self.ahead(2).kind == Kind::OpenBrace
-                || matches!(self.ahead(2).word(), Word::Move | Word::Use) && self.ahead(3).kind == Kind::OpenBrace)
+            && (self.is_block(2) || matches!(self.ahead(2).word(), Word::Move | Word::Use) && self.is_block(3))
     }
 
     fn is_unsafe_foreign_mod(&self) -> bool {
         self.word() == Word::Unsafe
             && self.ahead(1).is(Word::Extern)
-            && self.ahead(2 + u32::from(is_abi(self.ahead(2)))).kind == Kind::OpenBrace
+            && self.ahead(2 + self.abi_size(2)).kind == Kind::OpenBrace
+    }
+
+    /// How many tokens so far on are the string behind `extern`.
+    fn abi_size(&self, distance: u32) -> u32 {
+        let token = self.ahead(distance);
+        let is_literal =
+            |fragment: Fragment| fragment == Fragment::Literal || fragment.is_expr() && token.detail & IS_STRING != 0;
+        if matches!(token.kind, Kind::Str | Kind::RawStr) {
+            1
+        } else if token.opens(is_literal) {
+            self.tokens.partner(self.at + distance) + 1 - (self.at + distance)
+        } else {
+            0
+        }
     }
 
     /// Takes the name of an item for its node.
@@ -384,7 +430,10 @@ impl Parser<'_> {
     }
 
     /// `pub`, `pub(crate)` or `pub(in path)`, if it is there.
-    fn visibility(&mut self, before_type: bool) -> Parsed<bool> {
+    pub(super) fn visibility(&mut self, before_type: bool) -> Parsed<bool> {
+        if self.opens(|fragment| fragment == Fragment::Vis) {
+            return self.inside(|this| this.visibility(true));
+        }
         if self.word() != Word::Pub {
             return Ok(false);
         }
@@ -491,15 +540,26 @@ impl Parser<'_> {
     fn abi(&mut self) -> Parsed {
         let at = self.at;
         self.expect_word(Word::Extern)?;
-        let token = self.tokens.list[self.at as usize];
-        if is_abi(token) && token.suffix() == 0 {
-            self.leaf(NodeKind::Abi, self.at, 0);
-            self.bump();
-        } else if self.kind.is_literal() {
-            return self.fail();
-        } else {
-            self.leaf(NodeKind::Abi, at, 0);
+        if self.kind == Kind::OpenGroup && self.abi_size(0) != 0 {
+            return self.inside(Self::abi_name);
         }
+        if self.kind.is_literal() {
+            return self.abi_name();
+        }
+        self.leaf(NodeKind::Abi, at, 0);
+        Ok(())
+    }
+
+    fn abi_name(&mut self) -> Parsed {
+        if self.kind == Kind::OpenGroup && self.abi_size(0) != 0 {
+            return self.inside(Self::abi_name);
+        }
+        let token = self.tokens.list[self.at as usize];
+        if !matches!(token.kind, Kind::Str | Kind::RawStr) || token.suffix() != 0 {
+            return self.fail();
+        }
+        self.leaf(NodeKind::Abi, self.at, 0);
+        self.bump();
         Ok(())
     }
 
@@ -646,7 +706,7 @@ impl Parser<'_> {
             self.generics()?;
         }
         // `impl async A` is no syntax, but `async` could start a bound.
-        if self.word() == Word::Async && (self.edition >= Edition::E2018 || self.is_name(self.ahead(1))) {
+        if self.word() == Word::Async && (self.edition() >= Edition::E2018 || self.is_name(1)) {
             return self.fail();
         }
         if self.kind == Kind::Bang && self.type_ahead(1) {
@@ -788,11 +848,9 @@ impl Parser<'_> {
         self.params(place)?;
         self.output(true)?;
         self.where_clause()?;
-        match self.kind {
-            Kind::OpenBrace => {}
+        if !self.is_block(0) {
             // `contract_requires { … }` and the like, which only macros of the library write.
-            Kind::Ident => return self.unknown(),
-            _ => return self.expect(Kind::Semi),
+            return if self.kind == Kind::Ident { self.unknown() } else { self.expect(Kind::Semi) };
         }
         if self.bodies {
             return self.block_expr();
@@ -824,12 +882,12 @@ impl Parser<'_> {
         let needs_name = self.kind != Kind::DotDotDot
             && match place {
                 Place::Type => false,
-                Place::Trait => self.edition >= Edition::E2018,
+                Place::Trait => self.edition() >= Edition::E2018,
                 _ => true,
             };
         let is_const = !matches!(place, Place::Type | Place::Foreign)
             && self.word() == Word::Const
-            && self.is_name(self.ahead(1))
+            && self.is_name(1)
             && self.ahead(2).kind == Kind::Colon;
         if is_const {
             self.gate(Gate::FunctionArgConstGenerics);
@@ -855,6 +913,9 @@ impl Parser<'_> {
 
     /// Whether what comes looks like `name:`, `mut name:` or `&name:`.
     fn has_name(&self) -> bool {
+        if self.opens(Fragment::is_pat) {
+            return self.tokens.list[self.tokens.partner(self.at) as usize + 1].kind == Kind::Colon;
+        }
         let distance = u32::from(matches!(self.kind, Kind::And | Kind::AndAnd) || self.word() == Word::Mut);
         is_any_name(self.ahead(distance)) && self.ahead(distance + 1).kind == Kind::Colon
     }
@@ -905,7 +966,8 @@ impl Parser<'_> {
                 self.tree.nodes[node].token = self.at;
                 self.bump();
                 // A type is wrong here, but rustc says nothing if there is none behind the `:`.
-                if self.eat(Kind::Colon) && !matches!(self.kind, Kind::Comma | Kind::CloseParen) {
+                let has_colon = self.recovers && self.eat(Kind::Colon);
+                if has_colon && !matches!(self.kind, Kind::Comma | Kind::CloseParen) {
                     return self.fail();
                 }
             }
@@ -919,11 +981,6 @@ impl Parser<'_> {
         self.tree.nodes[node].kind = NodeKind::SelfParam;
         Ok(true)
     }
-}
-
-/// Whether a token can be the string behind `extern`.
-fn is_abi(token: Token) -> bool {
-    matches!(token.kind, Kind::Str | Kind::RawStr)
 }
 
 const _: () = assert!(DEFAULT & (CONST | UNSAFE | SAFE | OF_TRAIT | NEGATIVE) == 0);

@@ -2,7 +2,7 @@
 
 use super::path::Style;
 use super::{Gate, Parsed, Parser};
-use crate::token::{Kind, Word};
+use crate::token::{Fragment, IS_LITERAL, Kind, Word};
 use crate::tree::{CLOSED, DOTS, HIGH, LOW, MUT, NodeKind, PIN, REF, REF_MUT, REST, SHORT};
 
 impl Parser<'_> {
@@ -30,7 +30,11 @@ impl Parser<'_> {
         if self.word() == Word::If {
             self.gate(Gate::GuardPatterns);
             self.bump();
-            self.expr()?;
+            if self.opens(|fragment| fragment == Fragment::Guard) {
+                self.guard()?
+            } else {
+                self.expr()?
+            }
             self.wrap(start, NodeKind::GuardPat, at, 0);
         }
         Ok(())
@@ -95,11 +99,25 @@ impl Parser<'_> {
                 self.literal_with_sign()?;
                 self.range_behind(start)?;
             }
+            Kind::OpenGroup => self.pasted_pattern(start)?,
             Kind::ForcedKeyword => return self.unknown(),
             _ => return self.fail(),
         }
         self.leave();
         Ok(())
+    }
+
+    /// What a macro had `$x` for, and what can follow it.
+    fn pasted_pattern(&mut self, start: usize) -> Parsed {
+        match self.tokens.list[self.at as usize].fragment() {
+            Some(Fragment::Pat) => self.inside(Self::pattern),
+            Some(Fragment::PatParam | Fragment::PatInferred) => self.inside(Self::simple_pattern),
+            Some(Fragment::Path) => self.pattern_with_path(start),
+            _ => {
+                self.literal_with_sign()?;
+                self.range_behind(start)
+            }
+        }
     }
 
     fn pattern_of_words(&mut self, start: usize) -> Parsed {
@@ -253,17 +271,39 @@ impl Parser<'_> {
 
     /// `1`, `-1`, `"a"` or `true`.
     pub(super) fn literal_with_sign(&mut self) -> Parsed {
-        let at = self.at;
-        let is_negative = self.eat(Kind::Minus);
-        if is_negative {
-            self.tree.nodes.push(crate::tree::Node { kind: NodeKind::Neg, count: 0, flags: 0, token: at, size: 2 });
+        // rustc takes any expression where a macro had `$x:expr`, and finds out later whether it can be a pattern.
+        if self.opens(Fragment::is_expr) {
+            return self.inside(Self::expr);
         }
-        if !self.kind.is_literal() && !matches!(self.word(), Word::True | Word::False) {
+        if self.opens(|fragment| fragment == Fragment::Literal) {
+            return self.inside(Self::literal_with_sign);
+        }
+        if self.kind == Kind::Minus {
+            let node = self.open(NodeKind::Neg, self.at);
+            self.bump();
+            self.literal()?;
+            self.close(node);
+            return Ok(());
+        }
+        self.literal()
+    }
+
+    /// A literal without a sign, which can come out of a macro.
+    pub(super) fn literal(&mut self) -> Parsed {
+        if self.kind.is_literal() || matches!(self.word(), Word::True | Word::False) {
+            self.leaf(NodeKind::Literal, self.at, 0);
+            self.bump();
+            return Ok(());
+        }
+        let token = self.tokens.list[self.at as usize];
+        let is_group = token
+            .opens(|fragment| fragment == Fragment::Literal || fragment.is_expr() && token.detail & IS_LITERAL != 0);
+        if !is_group {
             return self.fail();
         }
-        self.leaf(NodeKind::Literal, self.at, 0);
-        self.bump();
-        Ok(())
+        let node = self.here();
+        self.literal_with_sign()?;
+        if self.kind_of(node) == NodeKind::Literal { Ok(()) } else { self.fail() }
     }
 
     /// Makes a range of the literal or path at `start` if `..` or the like follows.
@@ -291,7 +331,8 @@ impl Parser<'_> {
         token.kind == Kind::Minus
             || token.kind.is_literal()
             || matches!(token.word(), Word::True | Word::False)
-            || self.starts_path(token)
+            || self.starts_path(distance)
+            || token.opens(|fragment| fragment.is_expr() || matches!(fragment, Fragment::Literal | Fragment::Block))
     }
 
     fn range_end(&mut self) -> Parsed {

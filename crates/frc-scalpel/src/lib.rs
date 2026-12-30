@@ -6,6 +6,7 @@
 //! [`token::Fault`] or a [`parse::Stop`] goes to rustc, which has the last word on it, so a fault that rustc does not share
 //! costs time and nothing else.
 
+pub mod hygiene;
 pub mod item;
 pub mod lex;
 pub mod parse;
