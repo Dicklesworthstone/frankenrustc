@@ -12,6 +12,7 @@
 //! - [`Builder`] writes a body, and [`verify()`] says whether it means something.
 //! - [`import`] makes bodies from what `rustc` exports.
 //! - [`interpret`] carries it out, and [`run`] does so with a whole program.
+//! - [`by_lane`] takes operations on vectors apart, for targets that do not have them.
 //! - [`print`] and [`parse`] turn it into text and back.
 //!
 //! A body knows functions, statics and types with parameters only by numbers of whoever made it.
@@ -19,6 +20,7 @@
 mod body;
 pub mod import;
 pub mod interpret;
+mod lanes;
 pub mod ops;
 pub mod run;
 mod text;
@@ -29,6 +31,7 @@ pub use body::{
     Block, BlockData, Body, Builder, Cases, Convention, Edge, Home, Inst, Link, List, NONE, Panic, PanicData, Pass,
     Range, Scope, ScopeData, Signature, SignatureData, Slot, SlotData, State, Value, Variable, mask,
 };
+pub use lanes::by_lane;
 pub use text::{Error, Named, Names, Numbered, parse, print, same};
 pub use types::{Kind, PARTS, Scalar, Type};
 pub use verify::{Fault, Flaw, verify};

@@ -6,6 +6,7 @@ use frc_sinew::interpret::{End, Failure, Stop, World};
 use frc_sinew::ops::{Op, Where};
 use frc_sinew::*;
 
+use crate::lanes::left;
 use crate::read;
 use crate::world::{EXCEPTION, FIXED, ROOM, machine};
 
@@ -77,8 +78,7 @@ macro_rules! stops {
 fn check(result: &str, insts: &str, expected: &Expected, numbers: Numbers) -> Body {
     let body = around(result, insts);
     let ty = body.signature(body.signature.expect("written above")).result.0;
-    let found = run(&body, numbers);
-    let is_right = match (&found, expected) {
+    let is_right = |found: &std::result::Result<End, Failure>| match (found, expected) {
         (Ok(End::Returned(pieces)), Returns(expected)) => {
             let of = |n: usize| ty.part(n as u32).or(ty.lane().map(Type::scalar)).expect("a type with parts");
             let expected = expected.iter().enumerate().map(|(n, it)| number(*it, of(n)));
@@ -88,7 +88,14 @@ fn check(result: &str, insts: &str, expected: &Expected, numbers: Numbers) -> Bo
         (Err(failure), Stops(is_right)) => is_right(&failure.stop),
         _ => false,
     };
-    assert!(is_right, "{insts}\ngives {found:?}");
+    let found = run(&body, numbers);
+    assert!(is_right(&found), "{insts}\ngives {found:?}");
+    // The same without any operation on vectors. It does not have to notice everything that is undefined.
+    if let Some(body) = by_lane(&body, |_, _| false).filter(|_| !matches!(expected, Stops(_))) {
+        assert_eq!(left(&body), [], "{insts}");
+        let found = run(&body, numbers);
+        assert!(is_right(&found), "{insts}\nlane by lane is\n{}\nand gives {found:?}", print(&body, &Numbered));
+    }
     body
 }
 

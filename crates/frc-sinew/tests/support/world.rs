@@ -46,8 +46,8 @@ pub const TABLE: u32 = 203;
 /// Which of the signatures in [`Few::called`] a function has, and whether it panics: 0 for never, 1 for sometimes and 2 for
 /// always.
 pub fn known(function: u32) -> Option<(usize, u64)> {
-    let n = function.checked_sub(CALLED)?;
-    Some(((n % 1000) as usize, u64::from(n / 1000)))
+    let (first, panics) = [(ALWAYS, 2), (THROWS, 1), (CALLED, 0)].into_iter().find(|(first, _)| function >= *first)?;
+    Some(((function - first) as usize, panics))
 }
 
 /// Bodies call each other by their places in the list.

@@ -81,6 +81,7 @@ impl Case {
         let mut bodies = vec![self.body(None)];
         if self.has_lanes() {
             bodies.push(self.body(Some(LANES as u32)));
+            bodies.push(by_lane(&bodies[1], |_, _| false).expect("it works on vectors"));
         }
         let mut machine = machine(bodies, Numbers::Visible);
         let mut waiting = Vec::with_capacity(LANES);
@@ -134,15 +135,18 @@ impl Case {
         let args: Vec<_> = (0..self.operands.len())
             .flat_map(|n| samples.iter().map(move |(sample, _)| Piece::number(sample[n])))
             .collect();
-        let Ok(End::Returned(pieces)) = machine.run(1, &args) else {
-            panic!("{} on vectors does not return", self.name())
-        };
-        assert_eq!(pieces.len(), samples.len());
-        let yes = if is_comparison(self.op) { u128::MAX >> (128 - 8 * self.size(0)) } else { 1 };
-        for (piece, (sample, expected)) in pieces.iter().zip(samples) {
-            let expected = if is_comparison(self.op) { expected * yes } else { *expected };
-            let sample = &sample[..self.operands.len()];
-            assert_eq!(*piece, Piece::number(expected), "{} of {sample:#x?} in a vector", self.name());
+        // At once, and lane by lane.
+        for body in [1, 2] {
+            let Ok(End::Returned(pieces)) = machine.run(body, &args) else {
+                panic!("{} on vectors does not return", self.name())
+            };
+            assert_eq!(pieces.len(), samples.len());
+            let yes = if is_comparison(self.op) { u128::MAX >> (128 - 8 * self.size(0)) } else { 1 };
+            for (piece, (sample, expected)) in pieces.iter().zip(samples) {
+                let expected = if is_comparison(self.op) { expected * yes } else { *expected };
+                let sample = &sample[..self.operands.len()];
+                assert_eq!(*piece, Piece::number(expected), "{} of {sample:#x?} in a vector", self.name());
+            }
         }
     }
 

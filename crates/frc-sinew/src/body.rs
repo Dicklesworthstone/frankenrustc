@@ -441,6 +441,24 @@ impl Builder {
         Builder { body, current: None, at: 0 }
     }
 
+    /// Begins to write a body once more: everything that instructions refer to is there, and none of them.
+    pub(crate) fn again(old: &Body) -> Builder {
+        let body = Body {
+            state: old.state,
+            signature: old.signature,
+            located: old.located,
+            insts: Vec::with_capacity(old.insts.len() * 4),
+            blocks: old.blocks.iter().map(|block| BlockData { first: 0, end: 0, cleanup: block.cleanup }).collect(),
+            slots: old.slots.clone(),
+            scopes: old.scopes.clone(),
+            links: old.links.clone(),
+            types: old.types.clone(),
+            variables: Vec::new(),
+            words: old.words.clone(),
+        };
+        Builder { body, current: None, at: 0 }
+    }
+
     /// The body. Every block has to be written by now.
     pub fn finish(self) -> Body {
         self.body

@@ -6,10 +6,13 @@
 
 mod calls;
 mod examples;
+mod lanes;
 mod numbers;
 #[path = "../support/mod.rs"]
 mod support;
 mod threads;
+#[path = "../support/vectors.rs"]
+mod vectors;
 #[path = "../support/world.rs"]
 mod world;
 
