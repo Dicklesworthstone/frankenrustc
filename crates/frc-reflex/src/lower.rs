@@ -206,11 +206,12 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         for step in &place.projection {
             ty = match step {
                 Projection::Deref => self.pointee(ty)?,
-                Projection::Field { ty, .. } | Projection::OpaqueCast { ty } | Projection::UnwrapBinder { ty } => {
-                    self.slot_ty(*ty)
-                }
+                Projection::Field { ty, .. }
+                | Projection::Subslice { ty, .. }
+                | Projection::OpaqueCast { ty }
+                | Projection::UnwrapBinder { ty } => self.slot_ty(*ty),
                 Projection::Index { .. } | Projection::ConstantIndex { .. } => self.element(ty)?.0,
-                Projection::Subslice { .. } | Projection::Downcast { .. } => ty,
+                Projection::Downcast { .. } => ty,
                 _ => return Err(Skip("a projection that no final body has")),
             };
         }
@@ -956,8 +957,9 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                     }
                     (ty, metadata) = (of, Metadata::None);
                 }
-                Projection::Subslice { from, to, from_end } => {
+                Projection::Subslice { from, to, from_end, ty: part } => {
                     let (_, stride, _) = self.element(ty)?;
+                    ty = self.slot_ty(*part);
                     mem = mem.plus((from * stride) as i64)?;
                     if metadata == Metadata::Register {
                         if !from_end {
