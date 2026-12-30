@@ -4,9 +4,9 @@ use std::hint::black_box;
 
 macro_rules! all {
     ($($t:ident)*) => { $(
-        let values: [$t; 16] = [
+        let values: [$t; 19] = [
             0.0, -0.0, 1.0, -1.5, 0.1, 1e10, -1e10, 3.9e9, 1.8e19, 9.3e18, <$t>::MAX, <$t>::MIN_POSITIVE,
-            <$t>::INFINITY, <$t>::NEG_INFINITY, <$t>::NAN, 255.5,
+            <$t>::INFINITY, <$t>::NEG_INFINITY, <$t>::NAN, 255.5, 1.7e38, -1.7e38, 3.3e38,
         ];
         for a in values {
             let a = black_box(a);
@@ -14,6 +14,7 @@ macro_rules! all {
             println!("  {:?} {:?} {:?}", a.floor(), a.trunc(), a.to_bits());
             println!("  {} {} {} {} {}", a as u8, a as i8, a as u16, a as i16, a as u32);
             println!("  {} {} {} {} {}", a as i32, a as u64, a as i64, a as usize, a as isize);
+            println!("  {} {}", a as u128, a as i128);
             println!("  {:?} {:?}", a as f32, a as f64);
             for b in values {
                 let b = black_box(b);

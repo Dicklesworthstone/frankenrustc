@@ -575,8 +575,38 @@ mod for_real {
     }
 
     #[test]
+    fn each_lane_has_one_bit_and_nothing_is_above_them() {
+        compare_limits("lane-bits", limits::bits_of_lanes());
+    }
+
+    #[test]
     fn operations_on_floats_are_right_where_something_changes() {
         compare_limits("floats", limits::all_floats());
+    }
+
+    /// Each number is looked for, and what differs from it in one bit. For 128 bits some differ in one half only.
+    #[test]
+    fn switches_find_every_number_and_no_other_one() {
+        let halves = [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff_8000_0000, 0x1234_5678_9abc_def0, u64::MAX];
+        let pairs = halves.iter().flat_map(|low| halves.map(|high| u128::from(*low) | u128::from(high) << 64));
+        let pairs: Vec<_> = pairs.collect();
+        let mut cases = Vec::new();
+        for (ty, bits) in [(Type::I8, 8), (Type::I16, 16), (Type::I32, 32), (Type::I64, 64), (Type::I128, 128)] {
+            let mask = u128::MAX >> (128 - bits);
+            let mut all: Vec<_> = pairs.iter().map(|number| number & mask).collect();
+            all.sort_unstable();
+            all.dedup();
+            // Each number is once first, where only the others can hide a mistake, and once last.
+            for few in [1, 2, 5, all.len()] {
+                for numbers in all.chunks(few) {
+                    let near = |number: &u128| (0..bits).step_by(7).map(|bit| number ^ 1 << bit).collect::<Vec<_>>();
+                    let args = numbers.iter().flat_map(|number| [vec![*number], near(number)].concat());
+                    let args = args.chain([0, mask]).map(|number| vec![number, 0x1234_5678_9abc_def1]).collect();
+                    cases.push(Case::alone(format!("{ty:?} is one of {numbers:x?}"), shapes::which(ty, numbers), args));
+                }
+            }
+        }
+        compare_all("switches", &cases);
     }
 
     /// A value may be in the frame on one way into a loop, and only in a register on the other one.
@@ -812,20 +842,28 @@ mod for_real {
         compare_all("large-frames", &sizes.iter().map(from_end_to_end).collect::<Vec<_>>());
 
         let mut generator = Generator::default();
+        let mut has_room =
+            |name: &str, body: &Body, signature: &SignatureData, called: &[SignatureData], stack: u64| {
+                let units = [Unit { codes: vec![code(&mut generator, body, &[])], called }];
+                let args: &[u128] = if signature.params.is_empty() { &[] } else { &[1] };
+                let runs = [Run::new(0, signature, args, || 0)];
+                match run(&format!("small-stack-{name}"), &units, &runs, Stack::Small(stack), Duration::from_secs(5)) {
+                    Ok(_) => true,
+                    Err((_, Some(end))) if end.signal() == Some(11) => false,
+                    Err((_, end)) => panic!("{name} ended with {end:?}"), // ubs:ignore - a test fails here
+                }
+            };
         for size in sizes {
             // Only the lowest addresses, which may lie behind the guard page.
             let (body, signature) = shapes::large_frame(size, 8.min((size - 8) / 8));
-            let units = [Unit { codes: vec![code(&mut generator, &body, &[])], called: &[] }];
-            let runs = [Run::new(0, &signature, &[1], || 0)];
-            let end = run(&format!("small-stack-{size}"), &units, &runs, Stack::Small, Duration::from_secs(5));
             // The small stack has room for the first two.
-            match end {
-                Ok(_) => assert!(size <= 1000, "a frame with {size} bytes went on behind the guard page"),
-                Err((_, end)) => {
-                    let is_fault = matches!(end.and_then(|end| end.signal()), Some(11));
-                    assert!(size > 1000 && is_fault, "a frame with {size} bytes ended with {end:?}");
-                }
-            }
+            assert_eq!(has_room(&format!("frame-{size}"), &body, &signature, &[], 2048), size <= 1000, "{size} bytes");
+        }
+        // The stack pointer goes down to a multiple of what an argument needs. That can lie behind the guard page as well.
+        let (body, signature, called) = shapes::copy(8, 1 << 15, 0, false);
+        for (stack, is_enough) in [(5 * 4096, false), (12 * 4096, true)] {
+            let name = format!("argument-{stack}");
+            assert_eq!(has_room(&name, &body, &signature, std::slice::from_ref(&called), stack), is_enough, "{name}");
         }
     }
 

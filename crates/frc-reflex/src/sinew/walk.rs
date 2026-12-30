@@ -9,7 +9,7 @@ use std::collections::BinaryHeap;
 
 use frc_sinew::{Block, Body};
 
-use super::plan::{Address, Base, Class, How, NONE, Piece, Plan, params};
+use super::plan::{Address, Base, Class, FRAME_ALIGN, How, NONE, Piece, Plan, params};
 use crate::machine::{Result, Skip};
 
 /// A register, by its number: those for integers and addresses from 0, those for floats and vectors from 32.
@@ -137,7 +137,7 @@ pub struct Walk<'b, T: Target> {
     /// Addresses that were put into the frame only for the edges here.
     lent: Vec<u32>,
     pub frame: Frame,
-    /// Where the slots of the body are.
+    /// Where the slots of the body are, see [`Frame::room`].
     pub slots: Vec<i32>,
 }
 
@@ -152,13 +152,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// A new place. No code runs into it, so frames may not become so large that a distance does not fit.
+    /// A new place. No code runs into it, so frames may not become so large that a distance does not fit. If the place needs
+    /// more than the alignment of the frame, it begins at the first multiple in here, and there is room for that.
     pub fn room(&mut self, bytes: u64, align: u64) -> Result<i32> {
-        if align > 16 {
-            return Err(Skip("a local aligned to more than 16 bytes"));
-        }
-        let depth = u64::from(self.depth).checked_add(bytes).map(|depth| depth.next_multiple_of(align));
-        match depth {
+        let bytes = bytes.checked_add(align.saturating_sub(FRAME_ALIGN));
+        let depth = bytes.and_then(|bytes| bytes.checked_add(self.depth.into()));
+        match depth.and_then(|depth| depth.checked_next_multiple_of(align.min(FRAME_ALIGN))) {
             Some(depth @ ..=0x4000_0000) => {
                 self.depth = depth as u32;
                 Ok(-(depth as i32))
@@ -642,6 +641,11 @@ impl<'b, T: Target> Walk<'b, T> {
             self.release(register);
         }
         self.locked &= !among;
+    }
+
+    /// 8 bytes in the frame that nothing else uses during this instruction.
+    pub fn place_for_now(&mut self) -> Result<i32> {
+        self.frame.place(self.now, self.now, false)
     }
 
     fn place_in_frame(&mut self, piece: u32) -> Result<i32> {

@@ -11,16 +11,18 @@ const SMALL_COPY: u32 = 128;
 
 /// What to call.
 #[derive(Clone, Copy)]
-enum Callee {
+pub(super) enum Callee {
     Symbol(Symbol),
     /// The function whose address is in this piece.
     Piece(u32),
+    /// A function that takes the address of this place in the frame as its fifth argument.
+    Filling(Symbol, i32),
 }
 
 /// Where a panic in a call goes.
 #[derive(Clone, Copy)]
 pub(super) enum Thrown {
-    /// There is none.
+    /// There is none, not even further down: the callee is a routine for memory or numbers.
     Nowhere,
     /// On to the caller.
     Out,
@@ -41,16 +43,33 @@ struct Sent {
     bytes: u8,
 }
 
-/// Where the pieces of arguments travel, and how many bytes of them on the stack. `frame` says how a place there is called
-/// by its distance from the first one.
-pub(super) fn places(params: &[(Type, Pass)], frame: impl Fn(u32) -> i32) -> Result<(Vec<Place>, u32)> {
+/// The pieces of a value that goes from one function to another.
+fn travels(ty: Type, each: impl FnMut(Class, u8)) -> Result {
+    // LLVM fills others up until they have as many bytes as a register.
+    if ty.lanes().is_some_and(|lanes| lanes > 1) && !matches!(ty.bytes(), Some(4 | 8 | 16)) {
+        return Err(Skip("a vector of an unusual size that goes to another function"));
+    }
+    shape(ty, each)
+}
+
+/// The arguments of a call that travel on the stack.
+#[derive(Clone, Copy)]
+pub(super) struct Stack {
+    pub bytes: u32,
+    /// The first one is at a multiple of this.
+    pub align: u32,
+}
+
+/// Where the pieces of arguments travel. `frame` says how a place on the stack is called by its distance from the first one.
+pub(super) fn places(params: &[(Type, Pass)], frame: impl Fn(u32) -> i32) -> Result<(Vec<Place>, Stack)> {
     let mut places = Vec::with_capacity(params.len());
     let (mut ints, mut floats, mut stack) = (0, 0_u8, 0_u32);
+    let mut most = FRAME_ALIGN as u32;
     // How many registers of each kind arguments take.
     let count = |some: &[(Type, Pass)]| {
         let (mut ints, mut floats) = (0, 0_u8);
         for (ty, _) in some {
-            shape(*ty, |class, _| match class {
+            travels(*ty, |class, _| match class {
                 Class::General => ints += 1,
                 Class::Vector => floats += 1,
             })?;
@@ -61,9 +80,10 @@ pub(super) fn places(params: &[(Type, Pass)], frame: impl Fn(u32) -> i32) -> Res
     let mut together = None;
     for (n, &(ty, pass)) in params.iter().enumerate() {
         if let Pass::Stack { size, align } = pass {
-            if align > 16 {
-                return Err(Skip("an argument on the stack that is aligned to more than 16 bytes"));
+            if align > 1 << 29 {
+                return Err(FAR);
             }
+            most = most.max(align);
             stack = stack.next_multiple_of(align.max(8));
             places.push(Place::Near(frame(stack)));
             // What comes next starts at a multiple of 8 by itself.
@@ -95,7 +115,9 @@ pub(super) fn places(params: &[(Type, Pass)], frame: impl Fn(u32) -> i32) -> Res
                     Place::Register(32 + floats - 1)
                 }
                 _ => {
-                    let bytes = u32::from(bytes).max(8);
+                    // For LLVM, a small vector is the beginning of a large one.
+                    let is_vector = ty.lanes().is_some_and(|lanes| lanes > 1);
+                    let bytes = if is_vector { 16 } else { u32::from(bytes).max(8) };
                     stack = stack.next_multiple_of(bytes);
                     stack += bytes;
                     Place::Frame(frame(stack - bytes))
@@ -104,7 +126,7 @@ pub(super) fn places(params: &[(Type, Pass)], frame: impl Fn(u32) -> i32) -> Res
             places.push(place);
         }
     }
-    Ok((places, stack))
+    Ok((places, Stack { bytes: stack, align: most }))
 }
 
 /// Whether a cleanup does nothing but call a function that does not come back.
@@ -120,7 +142,7 @@ fn ends_the_program(body: &Body, block: Block) -> bool {
 fn result_places(ty: Type) -> Result<Vec<Register>> {
     let (mut ints, mut floats) = (0, 0);
     let mut places = Vec::new();
-    shape(ty, |class, _| {
+    travels(ty, |class, _| {
         let count = if class == Class::General { &mut ints } else { &mut floats };
         *count += 1;
         places.push(match (class, *count) {
@@ -155,7 +177,8 @@ impl Walk64<'_, '_> {
         // A function that takes any number of arguments wants to know how many registers for floats have one.
         let floats = places.iter().filter(|place| matches!(place, Place::Register(32..))).count();
         let floats = signature.variadic.is_some().then_some(floats);
-        self.target.sent = self.target.sent.max(stack);
+        let most = &mut self.target.sent;
+        *most = Stack { bytes: most.bytes.max(stack.bytes), align: most.align.max(stack.align) };
         self.call_with(callee, &sent, &places, floats, thrown)?;
         self.results(result, inst.ty)
     }
@@ -163,8 +186,9 @@ impl Walk64<'_, '_> {
     /// Where a panic in this call or check goes.
     pub(super) fn thrown(&self, inst: &Inst) -> Result<Thrown> {
         match inst.flags.only(Flags::UNWIND) {
-            Flags::NEVER => Ok(Thrown::Nowhere),
-            Flags::LEAVES => Ok(Thrown::Out),
+            // A function that no panic leaves ends the program itself, but only when a handler has been found, and the search
+            // for one comes through here. It would end at a call that the table does not name.
+            Flags::NEVER | Flags::LEAVES => Ok(Thrown::Out),
             Flags::ABORTS => Ok(Thrown::Stop),
             _ => cold(inst).map(Thrown::To).ok_or(Skip("a panic that goes nowhere")),
         }
@@ -274,19 +298,29 @@ impl Walk64<'_, '_> {
             Type::F64 => names[1],
             _ => return Err(Skip("an operation on lanes")),
         };
-        let sent = |value: &u32| Sent { piece: self.one(*value), pass: Pass::Plain, bytes: 8 };
-        let sent: Vec<_> = args.iter().map(sent).collect();
-        let places: Vec<_> = (32..).map(Place::Register).take(args.len()).collect();
-        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None, Thrown::Nowhere)?;
-        self.results(result, ty)
+        self.routine(Callee::Symbol(Symbol::Runtime(name)), args, result, ty)
     }
 
     /// A function of the C library that works on memory.
     pub(super) fn memory(&mut self, name: &'static str, args: [u32; 3], result: &[u32]) -> Result {
-        let sent = args.map(|value| Sent { piece: self.one(value), pass: Pass::Plain, bytes: 8 });
-        let places = [ARGS[0], ARGS[1], ARGS[2]].map(Place::Register);
-        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None, Thrown::Nowhere)?;
-        self.results(result, if result.is_empty() { Type::NOTHING } else { Type::I32 })
+        let ty = if result.is_empty() { Type::NOTHING } else { Type::I32 };
+        self.routine(Callee::Symbol(Symbol::Runtime(name)), &args, result, ty)
+    }
+
+    /// A function that never panics, and whose few arguments and results travel in registers.
+    pub(super) fn routine(&mut self, callee: Callee, args: &[u32], result: &[u32], ty: Type) -> Result {
+        let (mut ints, mut floats) = (ARGS.into_iter(), 32..32 + FLOAT_ARGS);
+        let (mut sent, mut places) = (Vec::new(), Vec::new());
+        for &piece in args.iter().flat_map(|value| self.plan.of(Value(*value))) {
+            let next = match self.piece(piece).class {
+                Class::General => ints.next(),
+                Class::Vector => floats.next(),
+            };
+            places.push(Place::Register(next.ok_or(Skip("a routine with too many arguments"))?));
+            sent.push(Sent { piece, pass: Pass::Plain, bytes: 8 });
+        }
+        self.call_with(callee, &sent, &places, None, Thrown::Nowhere)?;
+        self.results(result, ty)
     }
 
     /// Brings the arguments to their places and calls. After that, only registers that a callee gives back still have
@@ -340,9 +374,12 @@ impl Walk64<'_, '_> {
         if let Some(floats) = floats {
             ok(isa::mov_r32_u32(self.target.code(), Gpr::RAX, floats as i64))?;
         }
+        if let Callee::Filling(_, at) = callee {
+            ok(isa::lea_r64_mem(self.target.code(), gpr(ARGS[4]), Mem::base(Gpr::RBP, at)))?;
+        }
         let start = self.target.here();
         match callee {
-            Callee::Symbol(to) => self.target.call(to)?,
+            Callee::Symbol(to) | Callee::Filling(to, _) => self.target.call(to)?,
             Callee::Piece(_) => ok(isa::call_r64(self.target.code(), gpr(CALLEE)))?,
         }
         self.forget(!X64::SAVED);

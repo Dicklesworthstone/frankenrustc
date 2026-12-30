@@ -432,6 +432,30 @@ pub fn circle(types: &[Type], order: &[usize]) -> (Body, SignatureData) {
     (b.finish(), signature)
 }
 
+/// Tells which of these numbers the first argument is, or that it is none of them. The result depends on the second
+/// argument as well. Every other number has a block of its own, and the rest hand something on to a common one.
+pub fn which(ty: Type, numbers: &[u128]) -> (Body, SignatureData) {
+    let (mut b, signature, args) = begin(&[ty, Type::I64]);
+    let own: Vec<_> = numbers.iter().step_by(2).map(|_| b.block(false)).collect();
+    let common = b.block(false);
+    let results = products(&mut b, args[1], numbers.len() + 1);
+    let mut cases = Vec::new();
+    for (n, number) in numbers.iter().enumerate() {
+        let edge = if n % 2 == 0 { b.edge(own[n / 2], &[]) } else { b.edge(common, &[results[n]]) };
+        cases.push((*number, edge));
+    }
+    let (cases, other) = (b.cases(&cases), b.edge(common, &[results[numbers.len()]]));
+    b.push(Op::Switch, Flags::NONE, Type::NOTHING, [args[0].0, cases.0, other.0, 0]);
+    for (n, block) in own.into_iter().enumerate() {
+        b.enter(block);
+        b.give_back(Some(results[2 * n]));
+    }
+    b.enter(common);
+    let result = b.param(Type::I64);
+    b.give_back(Some(result));
+    (b.finish(), signature)
+}
+
 /// A loop with two ways in, like those of coroutines. `kept` values are needed in all rounds. On the first way they have
 /// already been in the frame, on the second one they have only been in registers, and `busy` others drive them out.
 ///

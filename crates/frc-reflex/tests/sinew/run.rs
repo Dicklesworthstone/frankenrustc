@@ -97,11 +97,10 @@ const ROOM_AT: u64 = BASE + 0x300;
 const THREAD_AT: u64 = ROOM_AT + 64;
 const DRIVER_AT: u64 = THREAD_AT + 16;
 
-/// A page that nobody may touch, with others around it that hold zeros. A small stack begins shortly behind it.
-pub const GUARD_AT: u64 = 0x2000_0000;
+/// A page that nobody may touch, with others around it that hold zeros. A small stack lies behind it. The next multiple of
+/// more than a page lies before it, so that whoever rounds the stack pointer down can step over it.
+pub const GUARD_AT: u64 = 0x2000_1000;
 const AROUND: u64 = 64 * 4096;
-/// How much of a small stack there is.
-const SMALL_STACK: u64 = 2048;
 
 /// Words of a call before those for its stack.
 const WORDS: i32 = 2 + 9 + 8 + 6 + 2;
@@ -746,8 +745,8 @@ impl Image {
 pub enum Stack {
     /// The one that it gets from the system.
     Large,
-    /// A small one behind the page at [`GUARD_AT`].
-    Small,
+    /// One with so many bytes, right behind the page at [`GUARD_AT`].
+    Small(u64),
 }
 
 /// Writes the table that [`unwinder`] reads, with the calls of these functions in the order that the generator gives.
@@ -849,8 +848,8 @@ fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
     let calls: Vec<u64> = runs.iter().flat_map(words).chain([0]).collect();
     let calls = image.put_words(&calls);
     image.write(OWN_AT, &calls.to_le_bytes());
-    if stack == Stack::Small {
-        image.write(STACK_AT, &(GUARD_AT + 4096 + SMALL_STACK).to_le_bytes());
+    if let Stack::Small(bytes) = stack {
+        image.write(STACK_AT, &(GUARD_AT + 4096 + bytes).to_le_bytes());
     }
 
     let size = image.0.len() as u64;

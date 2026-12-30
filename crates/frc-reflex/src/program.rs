@@ -1,10 +1,11 @@
 //! One crate's export, decoded, with the answers that code generation asks for all the time in dense tables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use frc_export::*;
 
 use crate::intrinsics::Known;
+use crate::machine::Distance;
 
 /// A value that fits into one register, or into two if it has 16 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,10 +104,43 @@ pub struct Program<'a> {
     pub instances: Vec<Instance>,
     pub callees: Vec<Callee>,
     pub statics: HashMap<DefId, Static>,
+    open: Open,
     pub callers: HashMap<SpanId, Point>,
     /// These two are empty if there is no debug information to write.
     pub files: Vec<File>,
     spans: Vec<Span>,
+}
+
+/// What this crate defines and the linker or the loader may still take from somewhere else, so that its address has to come
+/// from a table: a library may become a part of a shared one, and there every name that others see can be replaced. For
+/// the rule, see `should_assume_dso_local` in `compiler/rustc_codegen_llvm/src/mono_item.rs`.
+#[derive(Default)]
+struct Open {
+    functions: HashSet<InstId>,
+    statics: HashSet<DefId>,
+}
+
+impl Open {
+    fn new(x: &Export<'_>, is_program: bool) -> Result<Self, Fault> {
+        let mut open = Open::default();
+        for item in all::<Unit>(x)?.into_iter().flat_map(|unit| unit.items) {
+            let is_open = match item.linkage {
+                Linkage::Internal => false,
+                Linkage::AvailableExternally | Linkage::ExternalWeak => true,
+                _ => item.visibility == Visibility::Default && !is_program,
+            };
+            match item.item {
+                Item::Fn { inst } if is_open => _ = open.functions.insert(inst),
+                Item::Static { def } if is_open => _ = open.statics.insert(def),
+                _ => {}
+            }
+        }
+        Ok(open)
+    }
+}
+
+fn is_program(x: &Export<'_>, meta: &Meta) -> bool {
+    meta.crate_types.iter().all(|kind| x.str(*kind) == Ok("bin"))
 }
 
 fn all<T: Record>(x: &Export<'_>) -> Result<Vec<T>, Fault> {
@@ -131,6 +165,7 @@ impl<'a> Program<'a> {
             None => (Vec::new(), Vec::new()),
         };
         Ok(Program {
+            open: Open::new(&export, is_program(&export, &meta))?,
             meta,
             files,
             spans,
@@ -194,7 +229,20 @@ impl<'a> Program<'a> {
 
     /// Whether this crate's code ends up in a program, where the thread-locals of all libraries lie at fixed distances.
     pub fn is_program(&self) -> bool {
-        self.meta.crate_types.iter().all(|kind| self.str(*kind) == "bin")
+        is_program(&self.export, &self.meta)
+    }
+
+    /// Where the code of an instance is, as seen from this crate.
+    pub fn distance(&self, inst: InstId) -> Distance {
+        let is_here = self.instances[inst.index()].here && !self.open.functions.contains(&inst);
+        if is_here { Distance::Here } else { Distance::Elsewhere }
+    }
+
+    /// The same for the memory of a static. A thread-local one in a library needs [`Distance::Loaded`] instead.
+    pub fn static_distance(&self, def: DefId) -> Distance {
+        let is_defined = self.statics.get(&def).is_some_and(|one| one.memory.is_some());
+        let is_here = is_defined && !self.open.statics.contains(&def);
+        if is_here { Distance::Here } else { Distance::Elsewhere }
     }
 
     /// The name of an instance's or static's symbol.

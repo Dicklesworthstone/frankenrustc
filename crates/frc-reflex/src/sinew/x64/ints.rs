@@ -9,7 +9,7 @@ use super::*;
 const HALVES: [(u64, u8); 3] = [(0x0f0f_0f0f_0f0f_0f0f, 4), (0x3333_3333_3333_3333, 2), (0x5555_5555_5555_5555, 1)];
 
 /// `to = to op mask`. It takes the spare register for 8 bytes.
-fn with_mask(c: &mut Code, op: Two, bytes: u8, to: Gpr, mask: u64) -> Result {
+pub(super) fn with_mask(c: &mut Code, op: Two, bytes: u8, to: Gpr, mask: u64) -> Result {
     if bytes == 8 {
         ok(isa::movabs_r64_i64(c, SPARE, mask as i64))?;
         return two(c, op, 8, to, Operand::Register(SPARE));
@@ -18,13 +18,55 @@ fn with_mask(c: &mut Code, op: Two, bytes: u8, to: Gpr, mask: u64) -> Result {
 }
 
 /// Turns the bytes of a number around.
-fn turn_bytes(c: &mut Code, bytes: u8, to: Gpr) -> Result {
+pub(super) fn turn_bytes(c: &mut Code, bytes: u8, to: Gpr) -> Result {
     ok(match bytes {
         1 => Ok(()),
         2 => isa::rol_r16_u5(c, to, 8),
         4 => isa::bswap_r32(c, to),
         _ => isa::bswap_r64(c, to),
     })
+}
+
+/// Turns the bytes around, then the halves of each byte, then those of each half, and then the bits of each pair.
+pub(super) fn turn_bits(c: &mut Code, bytes: u8, to: Gpr, other: Gpr) -> Result {
+    let wide = bytes.max(4);
+    turn_bytes(c, bytes, to)?;
+    for (mask, by) in HALVES {
+        ok(isa::mov_r64_r64(c, other, to))?;
+        shift(c, Shift::Right, wide, other, Some(by))?;
+        with_mask(c, Two::And, wide, other, mask)?;
+        with_mask(c, Two::And, wide, to, mask)?;
+        shift(c, Shift::Left, wide, to, Some(by))?;
+        two(c, Two::Or, wide, to, Operand::Register(other))?;
+    }
+    Ok(())
+}
+
+/// Adds up neighbours: single bits, then pairs, then halves of bytes, and then all bytes with one multiplication. There
+/// are 4 or 8 of them.
+pub(super) fn add_up_bits(c: &mut Code, wide: u8, to: Gpr, other: Gpr) -> Result {
+    let [nibbles, pairs, ones] = HALVES;
+    ok(isa::mov_r64_r64(c, other, to))?;
+    shift(c, Shift::Right, wide, other, Some(ones.1))?;
+    with_mask(c, Two::And, wide, other, ones.0)?;
+    two(c, Two::Sub, wide, to, Operand::Register(other))?;
+    ok(isa::mov_r64_r64(c, other, to))?;
+    shift(c, Shift::Right, wide, other, Some(pairs.1))?;
+    with_mask(c, Two::And, wide, other, pairs.0)?;
+    with_mask(c, Two::And, wide, to, pairs.0)?;
+    two(c, Two::Add, wide, to, Operand::Register(other))?;
+    ok(isa::mov_r64_r64(c, other, to))?;
+    shift(c, Shift::Right, wide, other, Some(nibbles.1))?;
+    two(c, Two::Add, wide, to, Operand::Register(other))?;
+    with_mask(c, Two::And, wide, to, nibbles.0)?;
+    // The highest byte becomes the sum of all.
+    if wide == 8 {
+        ok(isa::movabs_r64_i64(c, SPARE, 0x0101_0101_0101_0101))?;
+        ok(isa::imul_r64_r64(c, to, SPARE))?;
+    } else {
+        ok(isa::imul_r32_r32_i32(c, to, to, 0x0101_0101))?;
+    }
+    shift(c, Shift::Right, wide, to, Some(8 * wide - 8))
 }
 
 impl Walk64<'_, '_> {
@@ -256,36 +298,12 @@ impl Walk64<'_, '_> {
         }
     }
 
-    /// Adds up neighbours: single bits, then pairs, then halves of bytes, and then all bytes with one multiplication.
     pub(super) fn count_ones(&mut self, result: u32, a: u32) -> Result {
         self.whole(a)?;
         let bytes = self.bytes(a);
         let to = self.filled(result, self.one(a), bytes, false)?;
         let other = gpr(self.scratch(result)?);
-        let c = self.target.code();
-        let wide = bytes.max(4);
-        let [nibbles, pairs, ones] = HALVES;
-        ok(isa::mov_r64_r64(c, other, to))?;
-        shift(c, Shift::Right, wide, other, Some(ones.1))?;
-        with_mask(c, Two::And, wide, other, ones.0)?;
-        two(c, Two::Sub, wide, to, Operand::Register(other))?;
-        ok(isa::mov_r64_r64(c, other, to))?;
-        shift(c, Shift::Right, wide, other, Some(pairs.1))?;
-        with_mask(c, Two::And, wide, other, pairs.0)?;
-        with_mask(c, Two::And, wide, to, pairs.0)?;
-        two(c, Two::Add, wide, to, Operand::Register(other))?;
-        ok(isa::mov_r64_r64(c, other, to))?;
-        shift(c, Shift::Right, wide, other, Some(nibbles.1))?;
-        two(c, Two::Add, wide, to, Operand::Register(other))?;
-        with_mask(c, Two::And, wide, to, nibbles.0)?;
-        // The highest byte becomes the sum of all.
-        if wide == 8 {
-            ok(isa::movabs_r64_i64(c, SPARE, 0x0101_0101_0101_0101))?;
-            ok(isa::imul_r64_r64(c, to, SPARE))?;
-        } else {
-            ok(isa::imul_r32_r32_i32(c, to, to, 0x0101_0101))?;
-        }
-        shift(c, Shift::Right, wide, to, Some(8 * wide - 8))
+        add_up_bits(self.target.code(), bytes.max(4), to, other)
     }
 
     /// How many zeros stand before the highest one.
@@ -331,24 +349,12 @@ impl Walk64<'_, '_> {
         turn_bytes(self.target.code(), bytes, to)
     }
 
-    /// Turns the bytes around, then the halves of each byte, then those of each half, and then the bits of each pair.
     pub(super) fn reverse_bits(&mut self, result: u32, a: u32) -> Result {
         self.whole(a)?;
         let bytes = self.bytes(a);
-        let wide = bytes.max(4);
         let to = gpr(self.renew(result, self.one(a))?);
         let other = gpr(self.scratch(result)?);
-        let c = self.target.code();
-        turn_bytes(c, bytes, to)?;
-        for (mask, by) in HALVES {
-            ok(isa::mov_r64_r64(c, other, to))?;
-            shift(c, Shift::Right, wide, other, Some(by))?;
-            with_mask(c, Two::And, wide, other, mask)?;
-            with_mask(c, Two::And, wide, to, mask)?;
-            shift(c, Shift::Left, wide, to, Some(by))?;
-            two(c, Two::Or, wide, to, Operand::Register(other))?;
-        }
-        Ok(())
+        turn_bits(self.target.code(), bytes, to, other)
     }
 
     /// -1 if the first one is smaller, 0 if they are equal, and else 1.

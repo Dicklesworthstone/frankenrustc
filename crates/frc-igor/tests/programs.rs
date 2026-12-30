@@ -349,7 +349,7 @@ fn what_is_missing_is_refused() {
 // ------------------------------------------------------------------------------------------- the programs of rustc
 
 /// Programs that depend on something that Rust leaves open. Two correct runs of them can differ.
-const OPEN: [(&str, &str); 10] = [
+const OPEN: [(&str, &str); 11] = [
     ("allocator/xcrate-use2.rs", "it counts allocations, and an optimizer may leave out those that nobody needs"),
     ("binop/binops.rs", "it prints an address"),
     ("cast/cast-region-to-uint.rs", "it prints an address"),
@@ -357,6 +357,8 @@ const OPEN: [(&str, &str); 10] = [
     ("collections/hashmap/hashmap-debug-format.rs", "it prints a map, whose order is random"),
     ("lto/thin-lto-inlines.rs", "it reads the machine code of functions"),
     ("mir/mir_raw_fat_ptr.rs", "it asks whether two equal constants have the same address"),
+    // The backtrace of a panic that ends the program always has them.
+    ("runtime/running-with-no-runtime.rs", "it prints an address"),
     ("simd/target-feature-mixup.rs", "it asks whether code for another processor crashes, and that may do without"),
     ("statics/const_generics.rs", "it asks whether two equal constants have the same address"),
     // `std` calls it as a function of C, so this is undefined behaviour, and the interpreter says so.
@@ -599,12 +601,11 @@ fn check_code(file: &Path, revision: &str, more: &[String], folder: &Path) -> Re
     if let Some((_, why)) = says.clone().find_map(|line| line.split_once(" llvm because of ")) {
         return Err(format!("LLVM makes the code because of {why}"));
     }
-    let count = |what: &str| {
-        let numbers = says.clone().filter_map(|line| line.split_once(what)?.1.split(' ').next()?.parse::<u32>().ok());
-        numbers.sum::<u32>()
+    let count = |before: &str| -> u32 {
+        says.clone().filter_map(|line| line.split_once(before)?.1.split([' ', ',']).next()?.parse::<u32>().ok()).sum()
     };
-    let (all, by_sinew) = (count(" reflex "), count(" sinew "));
-    println!("{} {revision}: {all} functions, {by_sinew} from Sinew", file.display());
+    let (all, left) = (count(" reflex "), count(" us, llvm "));
+    println!("{} {revision}: {all} functions, and {left} from LLVM", file.display());
     if all == 0 {
         return Ok(Verdict::Different("no function has code from Reflex".into()));
     }

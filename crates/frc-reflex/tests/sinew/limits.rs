@@ -4,7 +4,7 @@
 use frc_sinew::ops::{Flags, Op, Word};
 use frc_sinew::*;
 
-use crate::world::{FIXED, PANICS};
+use crate::world::{FIXED, PANICS, ROOM};
 
 /// A function that does nothing else, and what to call it with.
 pub struct One {
@@ -286,10 +286,6 @@ pub fn two_ints() -> Vec<One> {
         for op in [Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor] {
             list.add(op, Flags::NONE, &both, ty, After::Nothing);
         }
-        // Whether an addition of 128 bits runs over does not fit into the registers for a result. The rest is RFX.02/5.
-        if ty == Type::I128 {
-            continue;
-        }
         for op in [Op::Mul, Op::Shl, Op::RotateLeft, Op::RotateRight] {
             list.add(op, Flags::NONE, &both, ty, After::Nothing);
         }
@@ -297,11 +293,18 @@ pub fn two_ints() -> Vec<One> {
             list.add(op, Flags::NONE, &both, Type::BOOL, After::Nothing);
         }
         for sign in SIGNS {
-            for op in [Op::AddOver, Op::SubOver, Op::MulOver] {
-                list.add(op, sign, &both, with_bool(ty), After::Nothing);
-            }
-            for op in [Op::Shr, Op::Div, Op::Rem, Op::AddLimited, Op::SubLimited, Op::Min, Op::Max] {
+            for op in [Op::Shr, Op::AddLimited, Op::SubLimited, Op::Min, Op::Max] {
                 list.add(op, sign, &both, ty, After::Nothing);
+            }
+            // Of 128 bits, a number and whether it fits do not go into the registers for a result, and what divides is a
+            // routine that is not here. `tests/agree.rs` of Igor has programs with both.
+            if ty != Type::I128 {
+                for op in [Op::AddOver, Op::SubOver, Op::MulOver] {
+                    list.add(op, sign, &both, with_bool(ty), After::Nothing);
+                }
+                for op in [Op::Div, Op::Rem] {
+                    list.add(op, sign, &both, ty, After::Nothing);
+                }
             }
             for op in [Op::Lt, Op::Le] {
                 list.add(op, sign, &both, Type::BOOL, After::Nothing);
@@ -315,7 +318,7 @@ pub fn two_ints() -> Vec<One> {
 /// Those that take one, three or four.
 pub fn other_ints() -> Vec<One> {
     let mut list = List { all: Vec::new() };
-    for ty in INTS {
+    for ty in INTS.into_iter().chain([Type::I128]) {
         let runs = runs(ty);
         for op in [Op::Neg, Op::Not, Op::CountOnes, Op::LeadingZeros, Op::TrailingZeros, Op::SwapBytes, Op::ReverseBits]
         {
@@ -326,6 +329,15 @@ pub fn other_ints() -> Vec<One> {
         let by: Vec<_> = (0..u128::from(bits(ty))).collect();
         for op in [Op::FunnelLeft, Op::FunnelRight] {
             list.add(op, Flags::NONE, &[(ty, &values[..]), (ty, &few), (ty, &by)], ty, After::Nothing);
+        }
+        if ty == Type::I128 {
+            // Each distance, since a half more or less changes the way.
+            let by: Vec<_> = (0..=128).collect();
+            for op in [Op::Shl, Op::Shr, Op::RotateLeft, Op::RotateRight] {
+                list.add(op, Flags::NONE, &[(ty, &values), (ty, &by)], ty, After::Nothing);
+            }
+            list.add(Op::Shr, Flags::SIGNED, &[(ty, &values), (ty, &by)], ty, After::Nothing);
+            continue;
         }
         let half = 1 << (bits(ty) - 1);
         let limits = [0, 1, half - 1, half, all(ty)];
@@ -449,7 +461,7 @@ pub fn checks() -> Vec<One> {
     };
     for is_not in [Flags::NONE, Flags::NOT] {
         add(Op::Check, is_not, None, &[(Type::BOOL, &[0, 1])]);
-        for ty in INTS {
+        for ty in INTS.into_iter().chain([Type::I128]) {
             let values = ints(ty);
             let both = [(ty, &values[..]), (ty, &values[..])];
             add(Op::Check, is_not, Some(Op::Eq), &both);
@@ -473,6 +485,12 @@ pub fn checks() -> Vec<One> {
         for op in [Op::CheckAdd, Op::CheckSub] {
             add(op, sign, None, &[(Type::I128, &values), (Type::I128, &values)]);
         }
+        for by in INTS {
+            let distances = ints(by);
+            for op in [Op::CheckShl, Op::CheckShr] {
+                add(op, sign, None, &[(Type::I128, &values), (by, &distances)]);
+            }
+        }
     }
     for ty in INTS {
         let values = ints(ty);
@@ -486,6 +504,188 @@ pub fn checks() -> Vec<One> {
                     add(op, sign, None, &[(ty, &values), (by, &distances)]);
                 }
             }
+        }
+    }
+    all
+}
+
+/// Where the memory of an atomic operation lies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum There {
+    /// In the frame.
+    Slot,
+    /// At the address of a link.
+    Static,
+    /// The same for a variable that each thread has for itself.
+    Thread,
+    /// At an address that takes two registers to make.
+    Indexed,
+}
+
+/// An atomic operation on memory that holds the first operand, with the others. Returns what the operation gives if
+/// anybody `asks` for it, and a number that depends on all bytes there and around it afterwards, and on whether an
+/// exchange took place. The last argument is always 1.
+fn atomic(
+    (op, flags): (Op, Flags),
+    operands: &[Type],
+    given: Given,
+    there: There,
+    asks: bool,
+) -> (Body, SignatureData) {
+    let mut b = Builder::new(State::Concrete);
+    let own = arguments(operands.len(), given);
+    let mut params: Vec<_> = own.iter().map(|n| (operands[*n], Pass::Plain)).collect();
+    params.push((Type::I64, Pass::Plain));
+    let ty = operands[0];
+    let of = ty.as_scalar().expect("a scalar");
+    let result = Type::tuple(&[of, Scalar::I64]);
+    let signature =
+        SignatureData { convention: Convention::Rust, variadic: None, result: (result, Pass::Plain), params };
+    b.called_as(&signature, false);
+    let start = b.block(false);
+    b.enter(start);
+    let mut operand = [0; 4];
+    for n in own {
+        operand[n] = b.param(operands[n]).0;
+    }
+    let one = b.param(Type::I64);
+    given.complete(&mut b, operands, &mut operand);
+
+    let room = if let There::Static | There::Thread = there {
+        let link = b.link(ROOM);
+        let op = if there == There::Static { Op::Link } else { Op::ThreadLocal };
+        b.push(op, Flags::NONE, Type::ADDRESS, [link.0, 0, 0, 0])
+    } else {
+        let slot = b.slot(SlotData { ty: Type::NOTHING, size: 24, align: 8 });
+        b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [slot.0, 0, 0, 0])
+    };
+    for n in 0..3 {
+        let bytes = b.number(Type::I64, 0x8765_4321_0fed_cba9 + n);
+        b.push(Op::Store, Flags::align(8), Type::NOTHING, [room.0, bytes.0, 0, 8 * n as u32]);
+    }
+    let at = if there == There::Indexed {
+        let slot = b.slot(SlotData { ty: Type::ADDRESS, size: 8, align: 8 });
+        let place = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [slot.0, 0, 0, 0]);
+        b.push(Op::Store, Flags::align(8), Type::NOTHING, [place.0, room.0, 0, 0]);
+        let base = b.push(Op::Load, Flags::align(8), Type::ADDRESS, [place.0, 0, 0, NONE]);
+        b.push(Op::Index, Flags::NONE, Type::ADDRESS, [base.0, one.0, 8, 0])
+    } else {
+        b.push(Op::Offset, Flags::NONE, Type::ADDRESS, [room.0, 8, 0, 0])
+    };
+    let align = Flags::align(ty.bytes().expect("a type with a size"));
+    b.push(Op::Store, align, Type::NOTHING, [at.0, operand[0], 0, 0]);
+
+    let [_, second, third, _] = operand;
+    let mut done = None;
+    let given_back = match op {
+        Op::AtomicLoad => Some(b.push(op, flags, ty, [at.0, 0, 0, 0])),
+        Op::AtomicStore => {
+            b.push(op, flags, Type::NOTHING, [at.0, second, 0, 0]);
+            None
+        }
+        Op::AtomicCompareSwap => {
+            let both = b.push(op, flags, with_bool(ty), [at.0, second, third, 0]);
+            done = Some(b.push(Op::Part, Flags::NONE, Type::BOOL, [both.0, 1, 0, 0]));
+            asks.then(|| b.push(Op::Part, Flags::NONE, ty, [both.0, 0, 0, 0]))
+        }
+        _ => Some(b.push(op, flags, ty, [at.0, second, 0, 0])),
+    };
+    let mut sum = match done {
+        // Right from the flags, or by way of a register.
+        Some(done) if asks => {
+            let [yes, no] = [77, 5].map(|number| b.number(Type::I64, number));
+            b.push(Op::Select, Flags::NONE, Type::I64, [done.0, yes.0, no.0, 0])
+        }
+        Some(done) => b.one(Op::Extend, Flags::NONE, Type::I64, done),
+        None => one,
+    };
+    // The address that a thread has for its variable leads to this place. If it were a bit off, all of the above would be so
+    // too, and nobody would notice.
+    let room = if there == There::Thread {
+        let link = b.link(ROOM);
+        b.push(Op::Link, Flags::NONE, Type::ADDRESS, [link.0, 0, 0, 0])
+    } else {
+        room
+    };
+    for n in 0..3 {
+        let bytes = b.push(Op::Load, Flags::align(8), Type::I64, [room.0, 8 * n, 0, NONE]);
+        let factor = b.number(Type::I64, 0x9e37_79b9_7f4a_7c15);
+        sum = b.two(Op::Mul, Flags::NONE, Type::I64, sum, factor);
+        sum = b.two(Op::Xor, Flags::NONE, Type::I64, sum, bytes);
+    }
+    let first = given_back.filter(|_| asks).unwrap_or_else(|| b.number(ty, 0));
+    let list = b.list(&[first, sum]);
+    let both = b.push(Op::Tuple, Flags::NONE, result, [list.0, 0, 0, 0]);
+    b.give_back(Some(both));
+    (b.finish(), signature)
+}
+
+pub fn atomics(types: &[Type]) -> Vec<One> {
+    let mut all = Vec::new();
+    let failed = |order: Flags| Flags(order.0 << 3);
+    for &ty in types {
+        let bits = bits(ty);
+        let half = 1 << (bits - 1);
+        let pattern = 0x0123_4567_89ab_cdef & self::all(ty);
+        let values = [0, 1, half - 1, half, self::all(ty), pattern];
+        let operand = (ty, &values[..]);
+        let mut add = |op: Op, flags: Flags, operands: &[(Type, &[u128])]| {
+            let types: Vec<_> = operands.iter().map(|(ty, _)| *ty).collect();
+            for given in ways(operands) {
+                for there in [There::Slot, There::Static, There::Thread, There::Indexed] {
+                    for asks in [true, false] {
+                        let (body, signature) = atomic((op, flags), &types, given, there, asks);
+                        let mut args = rows(operands, given);
+                        args.iter_mut().for_each(|args| args.push(1));
+                        let name = given.name(operands.len());
+                        let what = format!("{} {flags:?} on {types:?} in {there:?}, asks: {asks}{name}", op.row().name);
+                        all.push(One { what, body, signature, args, is_partial: false });
+                    }
+                }
+            }
+        };
+        for order in [Flags::RELAXED, Flags::ACQUIRE, Flags::SEQUENTIAL] {
+            add(Op::AtomicLoad, order, &[operand]);
+        }
+        for order in [Flags::RELAXED, Flags::RELEASE, Flags::SEQUENTIAL] {
+            add(Op::AtomicStore, order, &[operand; 2]);
+        }
+        add(Op::AtomicSwap, Flags::RELAXED, &[operand; 2]);
+        add(Op::AtomicCompareSwap, Flags::SEQUENTIAL | failed(Flags::SEQUENTIAL), &[operand; 3]);
+        add(Op::AtomicCompareSwap, Flags::RELAXED | failed(Flags::RELAXED) | Flags::WEAK, &[operand; 3]);
+        for op in [Op::AtomicAdd, Op::AtomicSub, Op::AtomicAnd, Op::AtomicNand, Op::AtomicOr, Op::AtomicXor] {
+            add(op, Flags::SEQUENTIAL, &[operand; 2]);
+        }
+        if ty != Type::ADDRESS {
+            for op in [Op::AtomicMin, Op::AtomicMax] {
+                add(op, Flags::ACQUIRE_RELEASE, &[operand; 2]);
+                add(op, Flags::ACQUIRE_RELEASE | Flags::SIGNED, &[operand; 2]);
+            }
+        }
+    }
+    all
+}
+
+/// Which lanes of a vector equal those of another one, as a number with a bit for each. A register has more lanes than a
+/// small vector, and those are equal as well.
+pub fn bits_of_lanes() -> Vec<One> {
+    let mut all = Vec::new();
+    for (of, lanes) in INTS.into_iter().flat_map(|of| [1, 2, 3, 4, 7, 8, 16, 32, 64].map(|lanes| (of, lanes))) {
+        for number in INTS.into_iter().chain([Type::I128]).filter(|number| bits(*number) >= lanes) {
+            let mut b = Builder::new(State::Concrete);
+            let params = vec![(of, Pass::Plain); 2];
+            let result = (number, Pass::Plain);
+            let signature = SignatureData { convention: Convention::Rust, variadic: None, result, params };
+            b.called_as(&signature, false);
+            let start = b.block(false);
+            b.enter(start);
+            let ty = Type::vector(of.as_scalar().expect("a scalar"), lanes);
+            let [one, other] = [(); 2].map(|()| b.param(of)).map(|lane| b.one(Op::Splat, Flags::NONE, ty, lane));
+            let equal = b.two(Op::Eq, Flags::NONE, ty, one, other);
+            let answer = b.one(Op::LaneBits, Flags::NONE, number, equal);
+            b.give_back(Some(answer));
+            let what = format!("which of {lanes} lanes of {of:?} are equal, in {number:?}");
+            all.push(One { what, body: b.finish(), signature, args: vec![vec![1, 1], vec![1, 2]], is_partial: false });
         }
     }
     all

@@ -168,7 +168,7 @@ impl Make<'_> {
         }
     }
 
-    fn new(&mut self, ty: Type) -> Value {
+    fn loaded(&mut self, ty: Type) -> Value {
         let bytes = ty.bytes().expect("a vector") as u32;
         let offset = self.random.below((ROOM - bytes) as usize + 1) as u32;
         self.load(ty, self.room, offset)
@@ -184,7 +184,7 @@ impl Make<'_> {
     fn like_or_new(&mut self) -> Value {
         if self.values.is_empty() {
             let ty = self.some_type(None);
-            return self.new(ty);
+            return self.loaded(ty);
         }
         self.any()
     }
@@ -193,7 +193,7 @@ impl Make<'_> {
     fn like(&mut self, other: Value) -> Value {
         let ty = self.ty(other);
         let same: Vec<Value> = self.values.iter().copied().filter(|value| self.ty(*value) == ty).collect();
-        if same.is_empty() || self.random.below(8) == 0 { self.new(ty) } else { self.random.one(&same) }
+        if same.is_empty() || self.random.below(8) == 0 { self.loaded(ty) } else { self.random.one(&same) }
     }
 
     /// One of the lanes of a vector.
@@ -234,7 +234,7 @@ impl Make<'_> {
         for _ in 0..count {
             if self.values.is_empty() || self.random.below(12) == 0 {
                 let ty = self.some_type(None);
-                let new = self.new(ty);
+                let new = self.loaded(ty);
                 self.values.push(new);
             }
             let a = self.any();
@@ -303,8 +303,13 @@ impl Make<'_> {
             12 => {
                 let has_room = |int: &Scalar| 8 * int.bytes() >= lanes.into();
                 let all: Vec<Scalar> = INTS.into_iter().chain([Scalar::I128]).filter(has_room).collect();
-                let bits = Type::scalar(self.random.one(&all));
-                let bits = self.b.one(Op::LaneBits, Flags::NONE, bits, a);
+                let number = self.random.one(&all);
+                let from = if self.random.below(2) == 0 { self.mask(a) } else { a };
+                let bits = self.b.one(Op::LaneBits, Flags::NONE, Type::scalar(number), from);
+                if number != Scalar::I128 && self.random.below(2) == 0 {
+                    // There is nothing above the bit of the last lane.
+                    return Some(self.splat(bits, lanes.min((MOST / number.bytes()) as u32)));
+                }
                 let to = self.some_type(Some(lanes));
                 self.b.one(Op::LanesOfBits, Flags::NONE, to, bits)
             }

@@ -135,6 +135,9 @@ pub fn function<'p, M: Machine>(
     if instance.attributes.naked {
         return Err(Skip("a naked function"));
     }
+    if instance.attributes.section.is_some() {
+        return Err(Skip("a function in a section of its own"));
+    }
     m.start(body.blocks.len());
     let abi = instance.abi.ok_or(Skip("no calling convention"))?;
     buffers.sites.clear();
@@ -151,6 +154,17 @@ pub fn function<'p, M: Machine>(
     walk.comes_from(body.span, OUTERMOST);
     walk.landings()?;
     walk.m.finish()
+}
+
+/// Whether `-C overflow-checks=no` drops an assertion.
+fn is_optional(why: &Assertion) -> bool {
+    match why {
+        Assertion::NegOverflow { .. } => true,
+        Assertion::Overflow { op, .. } => {
+            matches!(op, Binary::Add | Binary::Sub | Binary::Mul | Binary::Shl | Binary::Shr)
+        }
+        _ => false,
+    }
 }
 
 /// The scope of a function's own code.
@@ -729,6 +743,11 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                     None => self.m.trap(),
                 }
             }
+            // rustc decides at this point whether arithmetic is checked, because the code may come from another crate.
+            TerminatorKind::Assert { why, to, .. } if !self.p.meta.overflow_checks && is_optional(why) => {
+                self.condition = None;
+                self.go(*to, next)
+            }
             TerminatorKind::Assert { cond, expected, to, .. } => {
                 let label = self.m.label();
                 if let Some(value) = self.known(cond) {
@@ -1076,19 +1095,12 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         let (symbol, distance) = match self.p.allocs[alloc.index()] {
             Alloc::Memory { .. } => (Symbol::Memory(alloc), Distance::Here),
             Alloc::Vtable { memory, .. } => (Symbol::Memory(memory), Distance::Here),
-            Alloc::Function { inst } => (Symbol::Function(inst), self.distance(inst)),
-            Alloc::Static { def } => {
-                let here = self.p.statics.get(&def).is_some_and(|one| one.memory.is_some());
-                (Symbol::Static(def), if here { Distance::Here } else { Distance::Elsewhere })
-            }
+            Alloc::Function { inst } => (Symbol::Function(inst), self.p.distance(inst)),
+            Alloc::Static { def } => (Symbol::Static(def), self.p.static_distance(def)),
             // These are never read. Only their number counts.
             Alloc::TypeId { .. } => return self.m.constant(to, offset),
         };
         self.m.symbol(to, symbol, offset as i64, distance)
-    }
-
-    pub fn distance(&self, inst: InstId) -> Distance {
-        if self.p.instances[inst.index()].here { Distance::Here } else { Distance::Elsewhere }
     }
 
     /// Loads one part of an operand. A constant float goes through the integer register.
@@ -1272,12 +1284,8 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             }
             Rvalue::ThreadLocal { link, .. } => match &self.filled.links[link.index()] {
                 Link::Static { def } => {
-                    let here = self.p.statics.get(def).is_some_and(|one| one.memory.is_some());
-                    let distance = match here {
-                        _ if !self.p.is_program() => Distance::Loaded,
-                        true => Distance::Here,
-                        false => Distance::Elsewhere,
-                    };
+                    let is_program = self.p.is_program();
+                    let distance = if is_program { self.p.static_distance(*def) } else { Distance::Loaded };
                     self.m.thread_local(M::A.ints[0], Symbol::Static(*def), distance)?;
                     self.store(to, Value::One(Prim::WORD))
                 }
@@ -1482,7 +1490,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         match kind {
             Cast::ReifyFnPointer | Cast::ClosureFnPointer => {
                 let Some(Link::Code { inst }) = link else { return Err(Skip("a pointer to an unknown function")) };
-                self.m.symbol(M::A.ints[0], Symbol::Function(*inst), 0, self.distance(*inst))?;
+                self.m.symbol(M::A.ints[0], Symbol::Function(*inst), 0, self.p.distance(*inst))?;
                 self.store(to, target.value)
             }
             Cast::Unsize => {

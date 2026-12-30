@@ -93,6 +93,8 @@ const EXECUTE: u64 = 4;
 /// Texts that end with a zero. The linker keeps only one of each.
 const TEXTS: u64 = 0x30;
 const TLS: u64 = 0x400;
+/// The linker keeps it even if nothing refers to it. Only GNU's variant of the format knows this flag.
+const RETAIN: u64 = 0x20_0000;
 
 #[derive(Default)]
 struct Section {
@@ -235,11 +237,13 @@ impl<'p> Writer<'p> {
         for one in all {
             let Some(alloc) = one.memory.map(|id| &p.allocs[id.index()]) else { continue };
             let changes = one.mutable || matches!(alloc, Alloc::Memory { mutable: true, .. });
+            // `#[used(compiler)]`, which is unstable, asks for less and gets the same.
+            let flags = if one.used { ALLOC | WRITE | RETAIN } else { ALLOC | WRITE };
             let section = match one.section {
-                Some(name) => self.section(p.str(name), ALLOC | WRITE),
-                None if one.thread_local => self.section(".tdata", ALLOC | WRITE | TLS),
-                None if changes => self.section(".data", ALLOC | WRITE),
-                None => self.section(".data.rel.ro", ALLOC | WRITE),
+                Some(name) => self.section(p.str(name), flags),
+                None if one.thread_local => self.section(".tdata", flags | TLS),
+                None if changes => self.section(".data", flags),
+                None => self.section(".data.rel.ro", flags),
             };
             let (at, size) = self.memory(alloc, section);
             let id = self.symbol(Symbol::Static(one.def));
@@ -574,7 +578,9 @@ fn file(w: &Writer<'_>) -> Vec<u8> {
         out.extend(header.each.to_le_bytes());
     }
     let mut head = Vec::with_capacity(64);
-    head.extend(*b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    let is_gnu = w.sections.iter().any(|section| section.flags & RETAIN != 0);
+    head.extend(*b"\x7fELF\x02\x01\x01");
+    head.extend([if is_gnu { 3 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0]);
     head.extend(1u16.to_le_bytes());
     head.extend(w.target.machine().to_le_bytes());
     head.extend(1u32.to_le_bytes());

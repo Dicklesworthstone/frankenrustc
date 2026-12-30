@@ -7,7 +7,7 @@
 //! Functions that contain something without code here are left out as a whole and reported with the reason.
 //!
 //! [`sinew`] is the generator that will take its place. It starts from Sinew and keeps values in registers. Whoever asks
-//! for it gets its code for all functions that it can do, and that of the first one for the others.
+//! for it gets no code from the first one.
 
 pub mod a64;
 pub mod convention;
@@ -27,7 +27,7 @@ use convention::{Convention, Rules};
 use debug::{Debug, Row};
 use frc_export::InstId;
 use lower::Buffers;
-use machine::{Distance, Machine, Relocation, Skip, Symbol};
+use machine::{Distance, Machine, Relocation, Symbol};
 use object::{Extra, Target};
 use program::Program;
 use sinew::functions::{Functions, Why};
@@ -43,12 +43,8 @@ pub struct Text {
     /// Their places count from the start of `code`.
     pub relocations: Vec<Relocation>,
     pub functions: Vec<Function>,
-    /// How many of them come from [`sinew`].
-    pub by_sinew: usize,
-    /// What [`sinew`] was asked for and could not do.
-    pub declined: Vec<(InstId, Why)>,
-    /// Functions without any code.
-    pub skipped: Vec<(InstId, Skip)>,
+    /// Functions without code.
+    pub skipped: Vec<(InstId, Why)>,
     /// What a panic finds in the functions that it does not just leave.
     pub tables: Vec<u8>,
     /// What debuggers read, if the build asks for it.
@@ -136,8 +132,8 @@ fn extra<M: Machine>(p: &Program<'_>, text: &Text, shared: bool, machine: &mut M
 }
 
 /// The object file with everything that this crate defines, except for the functions in [`Text::skipped`]. LLVM generates
-/// those if `may_share` says so for the text. [`sinew`] gets to try every function first if there is a `source`, which is
-/// the same crate as the importer sees it.
+/// those if `may_share` says so for the text. The code comes from [`sinew`] if there is a `source`, which is the same crate
+/// as the importer sees it.
 pub fn object<'p>(
     p: &'p Program<'p>,
     source: Option<&frc_sinew::import::Program<'p>>,
@@ -149,8 +145,8 @@ pub fn object<'p>(
         target: Target,
         may_share: impl Fn(&Text) -> bool,
     ) -> Result<(Text, Vec<u8>), String> {
-        let mut first = source.map(|source| Functions::new(p, source));
-        let mut text = generate(p, &conventions::<M>(p), &mut M::default(), first.as_mut(), p.here());
+        let mut sinew = source.map(|source| Functions::new(p, source));
+        let mut text = generate(p, &conventions::<M>(p), &mut M::default(), sinew.as_mut(), p.here());
         let shared = may_share(&text);
         let extra = extra(p, &text, shared, &mut M::default()).map_err(|why| why.0)?;
         let object = object::write(p, target, &mut text, &extra, shared).map_err(|why| why.to_string())?;
@@ -170,41 +166,38 @@ fn added<M: Machine>(symbol: &str, machine: &M) -> Extra {
     Extra { symbol: symbol.to_string(), code, relocations, above: machine.above() }
 }
 
-/// Generates the code of the given instances. `first` gets to try each of them before the generator for `M` does, and
-/// writes code for x86-64.
+/// Generates the code of the given instances. It comes from `sinew` if that is there, which writes code for x86-64, and
+/// from the generator for `M` otherwise.
 pub fn generate<'p, M: Machine>(
     p: &'p Program<'p>,
     conventions: &'p [Convention],
     machine: &mut M,
-    mut first: Option<&mut Functions<'_, 'p>>,
+    mut sinew: Option<&mut Functions<'_, 'p>>,
     instances: impl IntoIterator<Item = InstId>,
 ) -> Text {
     let mut text = Text { debug: p.meta.debug.as_ref().map(|about| Debug::new(p, about)), ..Text::default() };
     let mut buffers = Buffers::default();
     for inst in instances {
-        if let Some(first) = &mut first {
-            match first.code(inst) {
-                Ok(code) => {
-                    let table = code.calls.iter().any(|call| call.pad.is_some()).then(|| {
-                        let start = text.tables.len() as u32;
-                        unwind::calls(code.calls.iter().copied(), &mut text.tables);
-                        start
-                    });
-                    let one = Function { inst, frame: Frame { saved: code.saved, table, ..Frame::default() } };
-                    text.add(p, one, &code.bytes, &code.relocations, &first.rows, M::FILLER);
-                    text.by_sinew += 1;
-                    continue;
-                }
-                Err(why) => text.declined.push((inst, why)),
+        let done = match &mut sinew {
+            Some(sinew) => sinew.code(inst).map(|code| {
+                let table = code.calls.iter().any(|call| call.pad.is_some()).then(|| {
+                    let start = text.tables.len() as u32;
+                    unwind::calls(code.calls.iter().copied(), &mut text.tables);
+                    start
+                });
+                let one = Function { inst, frame: Frame { saved: code.saved, table, ..Frame::default() } };
+                text.add(p, one, &code.bytes, &code.relocations, &sinew.rows, M::FILLER);
+            }),
+            None => {
+                lower::function(p, machine, conventions, &mut buffers, inst).map_err(|why| why.0.into()).map(|()| {
+                    let table = buffers.table(&mut text.tables);
+                    let one = Function { inst, frame: Frame { above: machine.above(), table, ..Frame::default() } };
+                    text.add(p, one, machine.code(), machine.relocations(), &buffers.rows, M::FILLER);
+                })
             }
-        }
-        match lower::function(p, machine, conventions, &mut buffers, inst) {
-            Ok(()) => {
-                let table = buffers.table(&mut text.tables);
-                let one = Function { inst, frame: Frame { above: machine.above(), table, ..Frame::default() } };
-                text.add(p, one, machine.code(), machine.relocations(), &buffers.rows, M::FILLER);
-            }
-            Err(why) => text.skipped.push((inst, why)),
+        };
+        if let Err(why) = done {
+            text.skipped.push((inst, why));
         }
     }
     text

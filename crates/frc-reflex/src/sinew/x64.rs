@@ -3,22 +3,27 @@
 //! What a register holds above the size of a value means nothing. So additions and the like may work on 32 bits, and only
 //! what looks at the upper bits or at the flags has to be exact.
 
-use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Refused, Scale, Xmm};
+use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Refused, Scale, Segment, Xmm};
 use frc_sinew::ops::{Effect, Flags, Op};
-use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, List, NONE, Pass, Signature, Type, Value};
+use frc_sinew::{Block, Body, Convention, Edge, Inst, Link, List, NONE, Pass, Signature, Type, Value};
 
 use self::calls::Thrown;
 use self::floats::To;
 use super::Links;
-use super::plan::{Base, Class, How, Piece, Plan, cold, failure, hidden, shape};
+use super::plan::{Base, Class, FRAME_ALIGN, How, Piece, Plan, cold, failure, hidden, shape};
 use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit};
 use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip, Symbol};
 use crate::unwind::{Action, Call, Saved};
 
+mod atomics;
 mod calls;
 mod floats;
 mod ints;
+mod lanes;
 mod memory;
+mod wide;
+
+pub use self::lanes::keeps;
 
 const RAX: Register = 0;
 const RCX: Register = 1;
@@ -175,8 +180,8 @@ pub struct X64<'l> {
     /// Fields that wait for a label.
     jumps: Vec<(u32, u32)>,
     relocations: Vec<Relocation>,
-    /// How many bytes at the end of the frame belong to the arguments of callees.
-    sent: u32,
+    /// The end of the frame, which belongs to the arguments of callees.
+    sent: calls::Stack,
     /// Where the two codes come from, see [`super::Code::places`].
     places: [Vec<(u32, u32)>; 2],
     /// Where the last `return` comes from. All of them share the way out.
@@ -212,7 +217,7 @@ impl<'l> X64<'l> {
             labels: vec![UNBOUND; blocks + 1],
             jumps: Vec::new(),
             relocations: Vec::new(),
-            sent: 0,
+            sent: calls::Stack { bytes: 0, align: FRAME_ALIGN as u32 },
             places: Default::default(),
             end: 0,
             sites: Vec::new(),
@@ -365,8 +370,10 @@ impl<'l> X64<'l> {
                 (gpr(register), -(depth as i32))
             })
             .collect();
-        // Both are at most 1 GiB.
-        let size = (depth + self.sent).next_multiple_of(16);
+        // The stack pointer goes up again by at most this, to a multiple of what the arguments need. All three are at most
+        // 1 GiB.
+        let more = self.sent.align - FRAME_ALIGN as u32;
+        let size = (depth + self.sent.bytes).next_multiple_of(FRAME_ALIGN as u32) + more;
 
         let mut code = Code::with_capacity(&[], 64 + self.codes[0].bytes().len() + self.codes[1].bytes().len());
         let c = &mut code;
@@ -386,6 +393,10 @@ impl<'l> X64<'l> {
             let back = again - (c.bytes().len() as i64 + 2);
             ok(isa::jcc_rel8(c, Cond::NE, back))?;
             ok(isa::sub_r64_i32(c, Gpr::RSP, i64::from(size) % PAGE))?;
+        }
+        if more != 0 {
+            ok(isa::add_r64_i32(c, Gpr::RSP, more.into()))?;
+            two(c, Two::And, 8, Gpr::RSP, Operand::Number(-(self.sent.align as i32)))?;
         }
         for &(register, at) in &saved {
             ok(isa::mov_m64_r64(c, Mem::base(Gpr::RBP, at), register))?;
@@ -439,6 +450,14 @@ impl<'l> X64<'l> {
         }
         // The unwinder stops looking at the first one behind the place that it wants.
         calls.sort_unstable_by_key(|call| call.start);
+        // No panic comes out of what lies between two calls, so one entry can be for both.
+        calls.dedup_by(|next, last| {
+            let is_same = next.pad == last.pad;
+            if is_same {
+                last.end = next.end;
+            }
+            is_same
+        });
         Ok(super::Code { bytes, relocations: self.relocations, frame: size, saved: kept, places, calls })
     }
 }
@@ -462,7 +481,7 @@ impl Target for X64<'_> {
         let from = Mem::base(Gpr::RBP, from);
         ok(match (class, bytes) {
             (Class::General, _) => isa::mov_r64_m64(self.code(), gpr(to), from),
-            (_, 4) => isa::movss_x_m32(self.code(), xmm(to), from),
+            (_, ..=4) => isa::movss_x_m32(self.code(), xmm(to), from),
             (_, 8) => isa::movsd_x_m64(self.code(), xmm(to), from),
             _ => isa::movups_x_m128(self.code(), xmm(to), from),
         })
@@ -472,7 +491,7 @@ impl Target for X64<'_> {
         let to = Mem::base(Gpr::RBP, to);
         ok(match (class, bytes) {
             (Class::General, _) => isa::mov_m64_r64(self.code(), to, gpr(from)),
-            (_, 4) => isa::movss_m32_x(self.code(), to, xmm(from)),
+            (_, ..=4) => isa::movss_m32_x(self.code(), to, xmm(from)),
             (_, 8) => isa::movsd_m64_x(self.code(), to, xmm(from)),
             _ => isa::movups_m128_x(self.code(), to, xmm(from)),
         })
@@ -537,7 +556,7 @@ fn is_call(body: &Body, inst: &Inst) -> bool {
     match inst.op {
         Op::FloatRem | Op::MulAdd => true,
         Op::Copy | Op::Move | Op::Fill | Op::CompareBytes => memory::small(body, inst).is_none(),
-        op => op.row().effect == Effect::Calls,
+        op => op.row().effect == Effect::Calls || wide::is_call(body, inst),
     }
 }
 
@@ -632,17 +651,18 @@ impl Walk64<'_, '_> {
         {
             return Ok(());
         }
-        // Whatever only moves a vector does not look at its lanes.
-        let moves = matches!(inst.op, Op::Param | Op::Tuple | Op::Part | Op::Opaque | Op::Bits | Op::Select | Op::Load);
-        if matches!(inst.ty.kind(), Kind::Vector { .. }) && !moves {
-            return Err(Skip("an operation on lanes"));
-        }
         // Only these look at the outcome of a comparison themselves. What follows may change the flags.
         if !matches!(inst.op, Op::Branch | Op::Select | Op::Check | Op::Param | Op::Tuple | Op::Part) {
             self.settle()?;
         }
         let [a, b, c, d] = inst.words;
         let signed = inst.flags.has(Flags::SIGNED);
+        if lanes::computes(self.body, inst) {
+            return self.lanes(result, inst);
+        }
+        if wide::computes(self.body, inst) {
+            return self.wide(result, inst);
+        }
         match inst.op {
             Op::Param => Ok(()),
             // These have the pieces of their operands.
@@ -657,11 +677,22 @@ impl Walk64<'_, '_> {
             Op::Extend => self.extend(result, a, signed),
             Op::Bits => self.bits(result, self.plan.of(Value(a))),
 
+            // Only a slot that needs more than the alignment of the frame. The frame does not move, so this is always the
+            // same address.
+            Op::Slot => {
+                let align = self.body.slots[a as usize].align as i32;
+                let first = Mem::base(Gpr::RBP, self.slots[a as usize] + (align - FRAME_ALIGN as i32));
+                let to = gpr(self.define(result[0])?);
+                ok(isa::lea_r64_mem(self.target.code(), to, first))?;
+                two(self.target.code(), Two::And, 8, to, Operand::Number(-align))?;
+                self.add_number(to, b.into())
+            }
             Op::Link => {
                 let to = self.define(result[0])?;
                 self.target.address(to, Reached { base: self.start(Link(a)), index: None, offset: 0 })?;
                 self.add_number(gpr(to), inst.long(1))
             }
+            Op::ThreadLocal => self.thread_local(result[0], Link(a)),
             Op::Offset => {
                 let to = gpr(self.renew(result[0], self.one(a))?);
                 self.add_number(to, inst.long(1))
@@ -766,6 +797,20 @@ impl Walk64<'_, '_> {
             Op::Copy | Op::Move => self.copy(inst),
             Op::Fill => self.fill_memory(inst),
             Op::CompareBytes => self.compare_memory(result, inst),
+            Op::AtomicLoad => self.atomic_load(result, a, at),
+            Op::AtomicStore => self.atomic_store(inst),
+            Op::AtomicSwap
+            | Op::AtomicAdd
+            | Op::AtomicSub
+            | Op::AtomicAnd
+            | Op::AtomicNand
+            | Op::AtomicOr
+            | Op::AtomicXor
+            | Op::AtomicMin
+            | Op::AtomicMax => self.atomic_change(result[0], inst),
+            Op::AtomicCompareSwap => self.atomic_compare_swap(result, inst),
+            Op::Fence => self.fence(inst),
+            Op::Pause => ok(isa::pause(self.target.code())),
 
             Op::Jump => {
                 let (to, args) = self.edge(Edge(a));
@@ -1139,23 +1184,36 @@ impl Walk64<'_, '_> {
 
     fn check_shift(&mut self, inst: &Inst, result: &[u32], op: Shift) -> Result {
         let [a, b, ..] = inst.words;
-        self.whole(a)?;
         self.whole(b)?;
         let (bytes, bits) = (self.bytes(b), 8 * i32::from(self.bytes(a)));
+        // 128 in a byte looks like a number below zero.
+        let bits = if bytes == 1 { i32::from(bits as i8) } else { bits };
         let by = gpr(self.need(self.one(b))?);
         two(self.target.code(), Two::Compare, bytes, by, Operand::Number(bits))?;
         // A distance below zero looks like a large one.
         self.check(inst, Test::One(Cond::AE), &[])?;
-        self.shift(result, a, b, op)
+        if self.is_pair(a) { self.shift_pair(result, a, b, op) } else { self.shift(result, a, b, op) }
     }
 
     // ---------------------------------------------------------------- memory
 
     fn load(&mut self, result: &[u32], a: u32, offset: i32) -> Result {
-        for (n, &piece) in (0..).zip(result) {
-            let at = self.reach(self.one(a), offset.checked_add(8 * n).ok_or(FAR)?)?;
-            let to = self.define(piece)?;
+        let mut offset = Some(offset);
+        for &piece in result {
             let the = self.piece(piece);
+            let at = self.reach(self.one(a), offset.ok_or(FAR)?)?;
+            offset = offset.and_then(|offset| offset.checked_add(the.bytes.into()));
+            let to = self.define(piece)?;
+            if the.class == Class::Vector && the.bytes < 4 {
+                // No instruction reads so few bytes into such a register.
+                self.target.access(at, |c, at| match the.bytes {
+                    1 => isa::movzx_r32_m8(c, SPARE, at),
+                    _ => isa::movzx_r32_m16(c, SPARE, at),
+                })?;
+                ok(isa::movd_x_r32(self.target.code(), xmm(to), SPARE))?;
+                self.unlock();
+                continue;
+            }
             self.target.access(at, |c, at| match (the.class, the.bytes) {
                 (Class::General, 1) => isa::movzx_r32_m8(c, gpr(to), at),
                 (Class::General, 2) => isa::movzx_r32_m16(c, gpr(to), at),
@@ -1165,20 +1223,31 @@ impl Walk64<'_, '_> {
                 (_, 8) => isa::movsd_x_m64(c, xmm(to), at),
                 _ => isa::movups_x_m128(c, xmm(to), at),
             })?;
+            // A large vector has more pieces than there may be registers.
+            self.unlock();
         }
         Ok(())
     }
 
-    fn store(&mut self, a: u32, value: u32, offset: i32) -> Result {
-        let ty = self.body.inst(Value(value)).ty;
-        let bytes = if self.is_pair(value) { 8 } else { ty.bytes().unwrap_or(0) as u8 };
-        // An instruction with a number behind the distance to a link would need another distance.
-        let to_link = match self.piece(self.one(a)).how {
+    /// Whether an address is that of a link. An instruction with a number behind the distance to it would need another
+    /// distance.
+    fn is_link(&self, a: u32) -> bool {
+        match self.piece(self.one(a)).how {
             How::Address(n) => matches!(self.plan.addresses[n as usize].base, Base::Link(_)),
             _ => false,
-        };
-        for (n, &piece) in (0..).zip(self.plan.of(Value(value))) {
-            let offset = offset.checked_add(8 * n).ok_or(FAR)?;
+        }
+    }
+
+    fn store(&mut self, a: u32, value: u32, offset: i32) -> Result {
+        let ty = self.body.inst(Value(value)).ty;
+        let to_link = self.is_link(a);
+        let pieces = self.plan.of(Value(value));
+        let mut next = Some(offset);
+        for &piece in pieces {
+            // A number can be the lowest part of a larger one, and then it has the same piece.
+            let bytes = if pieces.len() == 1 { ty.bytes().unwrap_or(0) as u8 } else { self.piece(piece).bytes };
+            let offset = next.ok_or(FAR)?;
+            next = offset.checked_add(bytes.into());
             let number = self.known(piece, bytes).filter(|_| !to_link && self.piece(piece).class == Class::General);
             if let Some(number) = number {
                 let at = self.reach(self.one(a), offset)?;
@@ -1192,8 +1261,13 @@ impl Walk64<'_, '_> {
                 continue;
             }
             // The value first: if it is an address itself, making it can take three registers.
-            let from = self.need(piece)?;
+            let mut from = self.need(piece)?;
             let at = self.reach(self.one(a), offset)?;
+            if from >= 32 && bytes < 4 {
+                // No instruction writes so few bytes from such a register.
+                ok(isa::movd_r32_x(self.target.code(), SPARE, xmm(from)))?;
+                from = SPARE.number();
+            }
             self.target.access(at, |c, at| match (from < 32, bytes) {
                 (true, 1) => isa::mov_m8_r8(c, at, gpr(from)),
                 (true, 2) => isa::mov_m16_r16(c, at, gpr(from)),
@@ -1272,31 +1346,40 @@ impl Walk64<'_, '_> {
 
     fn switch(&mut self, inst: &Inst) -> Result {
         let [a, cases, other, _] = inst.words;
-        self.whole(a)?;
-        let bytes = self.bytes(a);
         let (to_other, other) = self.edge(Edge(other));
         let cases: Vec<_> = self.body.cases(frc_sinew::Cases(cases)).map(|(is, edge)| (is, self.edge(edge))).collect();
         for (_, (_, args)) in &cases {
             self.prepare(args)?;
         }
         self.prepare(&other)?;
-        let of = self.need(self.one(a))?;
+        let mut pieces = Vec::new();
+        for &piece in self.plan.of(Value(a)) {
+            pieces.push((gpr(self.need(piece)?), self.piece(piece).bytes));
+        }
         let mut asides = Vec::new();
         for (is, (to, args)) in &cases {
-            let is = match bytes {
-                1 => i64::from(*is as i8),
-                2 => i64::from(*is as i16),
-                4 => i64::from(*is as i32),
-                _ => *is as i64,
-            };
-            let by = match i32::try_from(is) {
-                Ok(is) => Operand::Number(is),
-                Err(_) => {
-                    self.target.number(Class::General, SPARE.number(), is as u64)?;
-                    Operand::Register(SPARE)
+            // Of a pair, the upper half only counts if the lower one is right.
+            let next = (pieces.len() > 1).then(|| self.target.label());
+            for (n, &(of, bytes)) in pieces.iter().enumerate() {
+                if let (Some(next), 1..) = (next, n) {
+                    self.target.jump_one(Cond::NE, next)?;
                 }
-            };
-            two(self.target.code(), Two::Compare, bytes, gpr(of), by)?;
+                let is = is >> (64 * n);
+                let is = match bytes {
+                    1 => i64::from(is as i8),
+                    2 => i64::from(is as i16),
+                    4 => i64::from(is as i32),
+                    _ => is as i64,
+                };
+                let by = match i32::try_from(is) {
+                    Ok(is) => Operand::Number(is),
+                    Err(_) => {
+                        self.target.number(Class::General, SPARE.number(), is as u64)?;
+                        Operand::Register(SPARE)
+                    }
+                };
+                two(self.target.code(), Two::Compare, bytes, of, by)?;
+            }
             let moves = self.way(*to, args)?;
             if moves.is_empty() {
                 self.target.jump_one(Cond::E, to.0)?;
@@ -1304,6 +1387,9 @@ impl Walk64<'_, '_> {
                 let aside = self.target.label();
                 self.target.jump_one(Cond::E, aside)?;
                 asides.push((aside, *to, moves));
+            }
+            if let Some(next) = next {
+                self.target.bind(next);
             }
         }
         let mut moves = self.way(to_other, &other)?;

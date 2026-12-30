@@ -1,9 +1,8 @@
 //! The functions of a crate on their way through Sinew: each body is imported from the export, verified, and becomes code.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
-use frc_export::{Alloc, DefId, InstId, Item, Linkage, Scope, Unit, Visibility};
+use frc_export::{Alloc, InstId, Scope};
 use frc_sinew::import::{Import, Importer, LIBRARY, Program as Source, Target};
 use frc_sinew::{Body, Link, verify};
 
@@ -18,7 +17,6 @@ pub type Why = Cow<'static, str>;
 /// Makes one function after the other, and keeps the memory that this takes.
 pub struct Functions<'s, 'p> {
     p: &'p Program<'p>,
-    open: Open,
     importer: Importer<'s, 'p>,
     generator: Generator,
     import: Import,
@@ -26,57 +24,27 @@ pub struct Functions<'s, 'p> {
     pub rows: Vec<Row>,
 }
 
-/// What this crate defines and the linker or the loader may still take from somewhere else, so that its address has to come
-/// from a table: a library may become a part of a shared one, and there every name that others see can be replaced. For
-/// the rule, see `should_assume_dso_local` in `compiler/rustc_codegen_llvm/src/mono_item.rs`.
-#[derive(Default)]
-struct Open {
-    functions: HashSet<InstId>,
-    statics: HashSet<DefId>,
-}
-
-impl Open {
-    fn new(p: &Program<'_>) -> Self {
-        let mut open = Open::default();
-        // Whoever writes the object reads these again, and says so if one is broken.
-        for item in p.export.table::<Unit>().iter().flatten().flat_map(|unit| unit.items) {
-            let is_open = match item.linkage {
-                Linkage::Internal => false,
-                Linkage::AvailableExternally | Linkage::ExternalWeak => true,
-                _ => item.visibility == Visibility::Default && !p.is_program(),
-            };
-            match item.item {
-                Item::Fn { inst } if is_open => _ = open.functions.insert(inst),
-                Item::Static { def } if is_open => _ = open.statics.insert(def),
-                _ => {}
-            }
-        }
-        open
-    }
-}
-
 /// The export has other numbers for the same things.
 struct ToExport<'f> {
     p: &'f Program<'f>,
-    open: &'f Open,
     body: &'f Body,
     abort: Option<InstId>,
 }
 
 impl Links for ToExport<'_> {
     fn link(&self, link: Link) -> (Symbol, Distance) {
-        let near = |is_here| if is_here { Distance::Here } else { Distance::Elsewhere };
-        let is_here = |inst: InstId| self.p.instances[inst.index()].here && !self.open.functions.contains(&inst);
+        let function = |inst| (Symbol::Function(inst), self.p.distance(inst));
+        let a_static = |def| (Symbol::Static(def), self.p.static_distance(def));
         let target = Target::of(self.body.links[link.index()]).expect("the importer made this number");
         match target {
-            Target::Instance(inst) => (Symbol::Function(inst), near(is_here(inst))),
+            Target::Instance(inst) => function(inst),
             Target::Memory(alloc) => match self.p.allocs[alloc.index()] {
                 Alloc::Vtable { memory, .. } => (Symbol::Memory(memory), Distance::Here),
-                Alloc::Function { inst } => (Symbol::Function(inst), near(is_here(inst))),
-                Alloc::Static { def } => self.link_static(def),
+                Alloc::Function { inst } => function(inst),
+                Alloc::Static { def } => a_static(def),
                 Alloc::Memory { .. } | Alloc::TypeId { .. } => (Symbol::Memory(alloc), Distance::Here),
             },
-            Target::Static(def) => self.link_static(def),
+            Target::Static(def) => a_static(def),
             Target::Place(span) => (Symbol::Caller(span), Distance::Here),
             Target::Library(row) => (Symbol::Runtime(LIBRARY[row as usize / 2][row as usize % 2]), Distance::Elsewhere),
         }
@@ -92,19 +60,11 @@ impl Links for ToExport<'_> {
     }
 }
 
-impl ToExport<'_> {
-    fn link_static(&self, def: DefId) -> (Symbol, Distance) {
-        let is_defined = self.p.statics.get(&def).is_some_and(|one| one.memory.is_some());
-        let is_here = is_defined && !self.open.statics.contains(&def);
-        (Symbol::Static(def), if is_here { Distance::Here } else { Distance::Elsewhere })
-    }
-}
-
 impl<'s, 'p> Functions<'s, 'p> {
     /// `source` is the same crate, as the importer sees it.
     pub fn new(p: &'p Program<'p>, source: &'s Source<'p>) -> Self {
         let (importer, generator, import) = (Importer::new(source), Generator::default(), Import::default());
-        Functions { p, open: Open::new(p), importer, generator, import, rows: Vec::new() }
+        Functions { p, importer, generator, import, rows: Vec::new() }
     }
 
     /// The code of a function for x86-64.
@@ -123,7 +83,7 @@ impl<'s, 'p> Functions<'s, 'p> {
         if let Err(flaw) = verify(body) {
             return Err(format!("a body that the verifier refuses: {flaw:?}").into());
         }
-        let links = ToExport { p: self.p, open: &self.open, body, abort: self.import.abort };
+        let links = ToExport { p: self.p, body, abort: self.import.abort };
         let code = self.generator.x64(body, &links).map_err(|skip| skip.0)?;
 
         self.rows.clear();

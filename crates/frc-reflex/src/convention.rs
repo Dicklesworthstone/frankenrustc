@@ -195,6 +195,10 @@ impl Cursor<'_> {
                 return Way::Pieces { first, count: self.pieces.len() as u32 - first, loose };
             }
             PassMode::Indirect { on_stack: None, .. } => return Way::Pointer(self.int()),
+            // The stack is only aligned to 16 bytes before a call.
+            PassMode::Indirect { on_stack: Some(_), .. } if class.align > 16 => {
+                Err("an argument on the stack that is aligned to more than 16 bytes")
+            }
             PassMode::Indirect { on_stack: Some(_), .. } => {
                 let size = class.size as u32;
                 return Way::Block { at: self.stack(size, class.align as u32), size };
@@ -212,7 +216,10 @@ impl Convention {
     pub fn of(p: &Program<'_>, abi: &Abi, rules: Rules) -> Convention {
         let mut pieces = Vec::new();
         let mut result = Cursor { rules, ints: 0, floats: 0, stack: 0, pieces: &mut pieces };
-        let way = result.way(p, &abi.ret);
+        let way = match p.str(abi.convention) {
+            "Rust" | "rust-cold" | "C" | "sysv64" => result.way(p, &abi.ret),
+            _ => Way::Unsupported("an unusual calling convention"),
+        };
         let mut cursor = Cursor { rules, ints: 0, floats: 0, stack: 0, pieces: &mut pieces };
         if matches!(way, Way::Pointer(_)) && rules.result_address_is_argument {
             cursor.ints = 1;

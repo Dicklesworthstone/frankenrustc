@@ -5,11 +5,10 @@
 //! go to LLVM and into a second object file. Some crates go to LLVM as a whole, see [`beyond_reflex`]. `FRC_IGOR_TIME`
 //! prints what happened and why.
 //!
-//! With `FRC_IGOR_CODEGEN=sinew`, the generator that starts from Sinew comes first, and Reflex's older one gets what that
-//! has no code for.
+//! With `FRC_IGOR_CODEGEN=sinew`, the code comes from the generator that starts from Sinew, and not from Reflex's older one.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -177,10 +176,8 @@ fn has_asm(tcx: TyCtxt<'_>) -> bool {
 struct Made {
     object: Vec<u8>,
     functions: usize,
-    /// How many of them come from Sinew, and how many do not for each reason. Nothing if nobody asked for that.
-    sinew: Option<(usize, BTreeMap<Why, usize>)>,
     /// The symbols of the functions that it left out, each with the reason.
-    left: Vec<(String, &'static str)>,
+    left: Vec<(String, Why)>,
     /// Whether LLVM has something to do.
     shared: bool,
 }
@@ -202,15 +199,11 @@ fn code(tcx: TyCtxt<'_>) -> Result<Made, String> {
         by_sinew.then(|| import::Program::new(program.export)).transpose().map_err(|fault| fault.to_string())?;
     let has_asm = has_asm(tcx);
     let may_share = |text: &Text| has_asm || !text.skipped.is_empty();
-    let (mut text, object) = frc_reflex::object(&program, source.as_ref(), may_share)?;
+    let (text, object) = frc_reflex::object(&program, source.as_ref(), may_share)?;
     let name = |inst: InstId| program.instances[inst.index()].symbol.map_or("", |name| program.str(name)).to_string();
-    let left = text.skipped.iter().map(|(inst, why)| (name(*inst), why.0)).collect();
-    let mut reasons = BTreeMap::new();
-    for (_, why) in std::mem::take(&mut text.declined) {
-        *reasons.entry(why).or_default() += 1;
-    }
-    let sinew = by_sinew.then_some((text.by_sinew, reasons));
-    Ok(Made { object, functions: text.functions.len(), sinew, left, shared: may_share(&text) })
+    let shared = may_share(&text);
+    let left = text.skipped.into_iter().map(|(inst, why)| (name(inst), why)).collect();
+    Ok(Made { object, functions: text.functions.len(), left, shared })
 }
 
 impl CodegenBackend for Backend {
@@ -221,16 +214,12 @@ impl CodegenBackend for Backend {
             let name = tcx.crate_name(LOCAL_CRATE);
             let time = start.elapsed().as_micros();
             match &made {
-                Ok(Made { functions, sinew, left, shared, .. }) => {
+                Ok(Made { functions, left, shared, .. }) => {
                     let asm = if *shared && left.is_empty() { ", llvm has global assembly" } else { "" };
                     let debug = tcx.sess.opts.debuginfo != DebugInfo::None;
                     let debug = if debug { ", debug information without variables and types" } else { "" };
                     eprintln!("igor: {name} reflex {functions} functions {time} us, llvm {}{asm}{debug}", left.len());
                     left.iter().for_each(|(name, why)| eprintln!("    {name}: {why}"));
-                    if let Some((by_sinew, reasons)) = sinew {
-                        eprintln!("igor: {name} sinew {by_sinew} of these functions");
-                        reasons.iter().for_each(|(why, count)| eprintln!("    not {count}: {why}"));
-                    }
                 }
                 Err(why) => eprintln!("igor: {name} llvm because of {why}"),
             }

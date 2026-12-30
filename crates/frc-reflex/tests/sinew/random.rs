@@ -16,6 +16,7 @@ use crate::support::Random;
 use crate::world::{ALWAYS, CALLED, ENDS, FIXED, PANICS, THROWS};
 
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
+const ALL_INTS: [Type; 5] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128];
 const TYPES: [Type; 11] = [
     Type::I8,
     Type::I16,
@@ -569,7 +570,7 @@ impl Writer<'_> {
             return if self.random.below(6) == 0 { self.attempt() } else { self.call() };
         }
         let int = self.random.one(&INTS);
-        let any_int = self.random.one(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::I128]);
+        let any_int = self.random.one(&ALL_INTS);
         let signed = self.random.one(&[Flags::NONE, Flags::SIGNED]);
         match self.random.below(38) {
             0..=2 => {
@@ -969,7 +970,7 @@ impl Writer<'_> {
                     self.builder.push(Op::Branch, Flags::NONE, Type::NOTHING, [whether.0, to.0, other.0, 0])
                 }
                 _ => {
-                    let ty = self.random.one(&INTS);
+                    let ty = self.random.one(&ALL_INTS);
                     let on = self.some(ty);
                     let limit = self.builder.number(ty, most(&forward));
                     let on = self.push(Op::And, Flags::NONE, ty, [on.0, limit.0, 0, 0]);
@@ -995,7 +996,7 @@ impl Writer<'_> {
             }
             return;
         }
-        let ty = self.random.one(&INTS);
+        let ty = self.random.one(&ALL_INTS);
         let on = self.some(ty);
         let limit = self.builder.number(ty, most(&forward));
         let again = self.builder.number(ty, mask(ty.as_scalar().expect("a scalar")));

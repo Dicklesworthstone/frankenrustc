@@ -116,13 +116,13 @@ fn write_object(file: &str, out: &str) -> Outcome {
     let (text, object) = frc_reflex::object(&p, None, |_| false).map_err(|e| format!("{file}: {e}"))?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
-        println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why.0);
+        println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why);
     }
     Ok(())
 }
 
 fn skipped(files: &[&str]) -> Outcome {
-    let (mut why, mut unknown): (BTreeMap<&str, u32>, BTreeMap<String, u32>) = Default::default();
+    let (mut why, mut unknown): (BTreeMap<String, u32>, BTreeMap<String, u32>) = Default::default();
     let (mut done, mut left) = (0, 0);
     for file in files {
         let bytes = read(file)?;
@@ -131,7 +131,7 @@ fn skipped(files: &[&str]) -> Outcome {
         done += text.functions.len();
         left += text.skipped.len();
         for (_, reason) in &text.skipped {
-            *why.entry(reason.0).or_default() += 1;
+            *why.entry(reason.to_string()).or_default() += 1;
         }
         for (id, callee) in (0..).zip(&p.callees) {
             if *callee == Callee::Unknown && p.instances[id as usize].behind.is_none() {

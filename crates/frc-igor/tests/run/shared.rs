@@ -27,6 +27,38 @@ extern "C" fn early() {
     CALLS.fetch_add(100, Ordering::Relaxed);
 }
 
+/// The linker puts these together from all crates, and says where they begin and end. The crate `linkme` makes its lists
+/// like that. Nothing else refers to them, so they have to say that they are needed.
+#[used]
+#[unsafe(link_section = "gathered")]
+static ONE: u32 = 17;
+
+#[used]
+#[unsafe(link_section = "gathered")]
+static OTHERS: [u32; 2] = [18, 19];
+
+/// A list in which nobody has put anything yet.
+#[used]
+#[unsafe(link_section = "nobody")]
+static NOTHING: [u32; 0] = [];
+
+unsafe extern "C" {
+    #[link_name = "__start_gathered"]
+    static FIRST: u32;
+    #[link_name = "__stop_gathered"]
+    static END: u32;
+    #[link_name = "__start_nobody"]
+    static NO_FIRST: u32;
+    #[link_name = "__stop_nobody"]
+    static NO_END: u32;
+}
+
+fn gathered(first: *const u32, end: *const u32) -> Vec<u32> {
+    let mut all = unsafe { std::slice::from_raw_parts(first, end.offset_from_unsigned(first)) }.to_vec();
+    all.sort_unstable();
+    all
+}
+
 #[cfg(target_arch = "x86_64")]
 global_asm!(".globl shared_seven", "shared_seven:", "mov eax, 7", "ret");
 #[cfg(target_arch = "aarch64")]
@@ -118,6 +150,7 @@ fn main() {
     let ending = std::env::args().nth(1).unwrap_or_default();
     println!("{}", unsafe { shared_seven() });
     println!("{}", unsafe { length(c"twelve bytes".as_ptr()) });
+    println!("{:?} {:?}", gathered(&raw const FIRST, &raw const END), gathered(&raw const NO_FIRST, &raw const NO_END));
     println!("{}", sum(40, 2, &|n| n * 2 + u64::from(note("in a closure"))));
     println!("{:x?}", swapped(&[1_u32, 0x1234_5678]));
     println!("{:x?}", swapped(&[1_u8, 0x12]));
@@ -143,9 +176,9 @@ fn main() {
     println!("{:?}", small.map(|x| unsafe { (-x as f32).to_int_unchecked::<i128>() }));
 
     if ending == "1" {
-        let result = std::panic::catch_unwind(|| sum(1, 2, &|n| panic!("with {n}")));
+        let result = std::panic::catch_unwind(|| sum(1, 2, &|n| panic!("with {n}"))); // ubs:ignore - wants a panic
         println!("{}", result.is_err());
-        sum(3, 4, &|n| panic!("and with {n}"));
+        sum(3, 4, &|n| panic!("and with {n}")); // ubs:ignore - wants a panic
     }
 }
 

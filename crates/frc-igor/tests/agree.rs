@@ -1806,22 +1806,23 @@ fn numbers(last: u32) -> Vec<String> {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn run_the_same(runner: Runner) {
     std::thread::scope(|scope| {
-        // The last number says how many functions LLVM generates at least.
+        // The last numbers say how many functions LLVM generates at least, for each of the generators. The older one has
+        // no code that makes an enum from 128 bits.
         let programs = [
-            ("atomics", 0, 0),
-            ("data", 0, 0),
-            ("floats", 0, 0),
-            ("ints", 0, 0),
-            ("maps", 0, 0),
-            ("packed", 0, 0),
-            ("ends", 21, 0),
-            ("panics", 7, 0),
-            ("shared", 1, 3),
+            ("atomics", 0, [0, 0]),
+            ("data", 0, [0, 0]),
+            ("floats", 0, [0, 0]),
+            ("ints", 0, [2, 0]),
+            ("maps", 0, [0, 0]),
+            ("packed", 0, [0, 0]),
+            ("ends", 21, [0, 0]),
+            ("panics", 7, [0, 0]),
+            ("shared", 1, [3, 3]),
         ];
         for (program, endings, left) in programs {
             for panic in ["abort", "unwind"] {
                 scope.spawn(move || {
-                    let ours = generators(runner).iter().map(|by| {
+                    let ours = generators(runner).iter().zip(left).map(|(by, left)| {
                         let mut igor = igor_program();
                         igor.env("FRC_IGOR_CODEGEN", by);
                         let (ours, messages) = built(igor, runner, program, panic, &format!("reflex-{by}-{panic}"));
@@ -1830,14 +1831,11 @@ fn run_the_same(runner: Runner) {
                             let (_, rest) = messages.split_once(before)?;
                             rest.split_once(after)?.0.parse::<u32>().ok()
                         };
-                        let all = number(&format!("igor: {program} reflex "), " functions ").expect(&about);
+                        assert_ne!(number(&format!("igor: {program} reflex "), " functions ").expect(&about), 0);
                         assert!(
                             number(" us, llvm ", "\n").is_some_and(|n| n >= left && (n > 0) == (left > 0)),
                             "{about}"
                         );
-                        let by_sinew = number(&format!("igor: {program} sinew "), " of these functions");
-                        assert_eq!(by_sinew.is_some(), *by == "sinew", "{about}");
-                        assert!(by_sinew.is_none_or(|n| 2 * n > all), "{about}");
                         ours
                     });
                     let ours: Vec<PathBuf> = ours.collect();
@@ -1853,6 +1851,34 @@ fn run_the_same(runner: Runner) {
             }
         }
     });
+}
+
+/// The bodies in an export always have these checks. Whoever makes the code has to drop them if the build does not want them.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn arithmetic_wraps_if_the_build_says_so() {
+    let program = |mut compiler: Command, folder: &str, checks: &str| {
+        compiler.arg(format!("-Coverflow-checks={checks}"));
+        built(compiler, HERE, "wraps", "unwind", &format!("{folder}-{checks}"))
+    };
+    let theirs = ["no", "yes"].map(|checks| program(plain_rustc(), "rustc", checks).0);
+    let endings = |program: &Path| -> Vec<_> {
+        numbers(5).iter().map(|ending| outcome(HERE, program, std::slice::from_ref(ending))).collect()
+    };
+    let expected = theirs.each_ref().map(|program| endings(program));
+    // Without the checks only what no option turns off ends the program, and with them the first line does.
+    let codes = expected.each_ref().map(|all| all.iter().map(|one| one.0[0]).collect::<Vec<_>>());
+    assert_eq!(codes[0], [Some(0), Some(101), Some(101), Some(101), Some(101), Some(101)]);
+    assert_eq!(codes[1], [Some(101); 6]);
+    for by in generators(HERE) {
+        for (checks, expected) in ["no", "yes"].into_iter().zip(&expected) {
+            let mut igor = igor_program();
+            igor.env("FRC_IGOR_CODEGEN", by);
+            let (ours, messages) = program(igor, &format!("reflex-{by}"), checks);
+            assert!(messages.contains("igor: wraps reflex ") && messages.contains(" us, llvm 0\n"), "{messages}");
+            assert_eq!(&endings(&ours), expected, "{by} {checks}");
+        }
+    }
 }
 
 /// In a program, the linker makes up for an address that was wrongly taken as near. In a shared library, it refuses it.

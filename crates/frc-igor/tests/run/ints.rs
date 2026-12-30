@@ -73,6 +73,59 @@ fn many(a: u8, b: i16, c: u32, d: i64, e: u128, f: i8, g: u64, h: bool, i: char,
     format!("{a} {b} {c} {d} {e} {f} {g} {h} {i} {j}")
 }
 
+/// Some of these differ only in their upper 64 bits, or only in their lower ones.
+fn which(number: u128) -> &'static str {
+    match number {
+        0 => "nothing",
+        1 => "one",
+        0x1_0000_0000_0000_0000 => "one in the upper half",
+        0x1_0000_0000_0000_0001 => "one in both",
+        0xffff_ffff_8000_0000 => "half of one half",
+        u128::MAX => "all",
+        _ => "another one",
+    }
+}
+
+fn which_signed(number: i128) -> i128 {
+    match number {
+        -1 => 1,
+        i128::MIN => 2,
+        -0x1_0000_0000_0000_0000 => 3,
+        7..=9 => 4,
+        _ => number / 3,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug)]
+#[allow(dead_code)]
+enum Level {
+    Low = 3,
+    Middle = 4,
+    High = 200,
+}
+
+#[repr(i128)]
+#[derive(Debug, Clone, Copy)]
+enum Far {
+    Below = -0x1_0000_0000_0000_0000,
+    Here = 0,
+    Above = 0x1_0000_0000_0000_0000,
+}
+
+/// With debug assertions, rustc looks whether there is such a variant, for enums of each size with 128 bits.
+fn variants() {
+    for number in [3_u8, 4, 200].map(black_box) {
+        // SAFETY: There is a variant for each of them.
+        println!("{:?}", unsafe { std::mem::transmute::<u8, Level>(number) });
+    }
+    for far in [Far::Below, Far::Here, Far::Above].map(black_box) {
+        // SAFETY: It comes from such a variant.
+        let again = unsafe { std::mem::transmute::<i128, Far>(black_box(far as i128)) };
+        println!("{again:?} {}", far as i128);
+    }
+}
+
 fn main() {
     all!(u8 i8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
     if !is_wanted("others") {
@@ -80,6 +133,15 @@ fn main() {
     }
     constants!(u8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
     println!("{}", many(1, -2, 3, -4, 5 << 90, -6, 7, true, 'ß', -9));
+    for number in
+        [0, 1, 2, 1 << 64, (1 << 64) + 1, (1 << 64) + 2, 1 << 65, 0xffff_ffff_8000_0000, u128::MAX, u128::MAX - 1]
+    {
+        println!("{number:x} is {}, and signed {}", which(black_box(number)), which_signed(black_box(number as i128)));
+    }
+    for number in [i128::MIN, i128::MIN + 1, -(1 << 64), -(1 << 64) - 1, 7, 8, 9, 10] {
+        println!("{number} is {}", which_signed(black_box(number)));
+    }
+    variants();
     let c = black_box('é');
     show("char", (c as u32, c as u8, char::from_u32(black_box(0x1F600)), char::from_u32(black_box(0xD800))));
     let (yes, no) = (black_box(true), black_box(false));
