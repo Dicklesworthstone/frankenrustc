@@ -352,6 +352,21 @@ impl Body {
         })
     }
 
+    /// The values that an instruction reads, and then those that its edges hand on.
+    pub fn operands(&self, inst: &Inst) -> impl Iterator<Item = Value> {
+        let row = inst.op.row();
+        let own = row.words.into_iter().zip(inst.words).flat_map(move |(what, word)| {
+            let one = match what {
+                Word::Value => Some(Value(word)),
+                Word::Maybe if word != NONE => Some(Value(word)),
+                _ => None,
+            };
+            let many = (what == Word::List).then(|| self.list(List(word)));
+            one.into_iter().chain(many.into_iter().flatten())
+        });
+        own.chain(self.edges(inst).flat_map(|edge| self.edge(edge).1))
+    }
+
     /// Whether two accesses in these scopes cannot meet, unless both only read.
     pub fn apart(&self, one: Scope, other: Scope) -> bool {
         let (mut a, mut b) = (one, other);

@@ -1,5 +1,7 @@
 //! Text and verifier, on written bodies and on random ones.
 
+#[path = "support/shrink.rs"]
+mod shrink;
 mod support;
 #[path = "support/world.rs"]
 mod world;
@@ -834,8 +836,8 @@ fn random_bodies_can_be_carried_out() {
             let room = machine.world.address(0, world::ROOM, &mut machine.memory).expect("there is room");
             let room = machine.memory.offset(room, 24, true).expect("this is inside");
             let number = |ty: Type| Piece::number(seed as u128 >> 20 & mask(ty.as_scalar().expect("a scalar")));
-            let args: Vec<_> =
-                params.iter().map(|(ty, _)| if *ty == Type::ADDRESS { room.into() } else { number(*ty) }).collect();
+            let arg = |ty: Type| if ty == Type::ADDRESS { room.into() } else { number(ty) };
+            let args: Vec<_> = params.iter().map(|(ty, _)| arg(*ty)).collect();
             machine.run(0, &args)
         });
         assert_eq!(end, again, "seed {seed:#x}");
@@ -1028,6 +1030,78 @@ fn no_text_makes_the_parser_panic() {
         }
     }
     assert!(read > 100 && refused > 1000, "{read} read, {refused} refused");
+}
+
+/// A function whose blocks, arguments and stores have little to do with why it fails.
+const LARGE: &str = r#"
+concrete
+signature rust(i64, i8, i32 sign, bool) -> i64+i64
+slot s0 nothing 32 8
+b0:
+  v0: i64 = param 0
+  v1: i8 = param 1
+  v2: i32 = param 2
+  v3: bool = param 3
+  v4: address = slot s0 +8
+  store v4 v0 a0 +0
+  v6: i64 = const 5
+  branch v3 b1(v0 v6 v1) b2(v2)
+b2:
+  v8: i32 = param 0
+  v9: i64 = extend.signed v8
+  jump b1(v9 v0 v1)
+b1:
+  v11: i64 = param 0
+  v12: i64 = param 1
+  v13: i8 = param 2
+  v14: i64 = add v11 v12
+  store v4 v14 a0 +0
+  v16: i64 = const 1
+  v17: i64 = sub v12 v16
+  v18: i64 = const 0
+  v19: bool = lt.signed v18 v17
+  branch v19 b1(v14 v17 v13) b3(v13)
+b3:
+  v21: i8 = param 0
+  v22: i8 = const 11
+  v23: i8 = shl v21 v22
+  v24: i64 = extend v23
+  v25: i64 = load v4 +0 a0 -
+  v26: i64 = mul v24 v25
+  v27: i64+i64 = tuple (v25 v26)
+  return v27
+"#;
+
+#[test]
+fn a_function_that_fails_is_shrunk_to_what_matters() {
+    // As if a generator shifted 8 bits by the whole distance: the result differs if that is 8 or more.
+    let mut tries = 0;
+    let mut fails = |body: &Body, args: &[u128]| {
+        tries += 1;
+        let run = |body: Body| {
+            let args: Vec<_> = args.iter().map(|arg| Piece::number(*arg)).collect();
+            match world::machine([body], Numbers::Visible).run(0, &args) {
+                Ok(End::Returned(pieces)) => pieces.iter().map(|piece| piece.as_number(8).ok()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }
+        };
+        // Such a shift gives zero.
+        let text = print(body, &Numbered);
+        let line = text.lines().find(|line| line.contains(": i8 = shl "));
+        let Some((name, _)) = line.and_then(|line| line.split_once(" = ")) else { return false };
+        let is_far = text.contains(": i8 = const 11");
+        let wrong = text.replace(line.unwrap_or_default(), &format!("{name} = const 0"));
+        is_far && run(read(&text)) != run(read(&wrong))
+    };
+    let (body, args) = (read(LARGE), [100, 3, 7, 1]);
+    is_sound(&body);
+    assert!(fails(&body, &args));
+    let (small, args) = shrink::shrink(&body, &args, &mut fails);
+    assert!(fails(&small, &args), "the smallest function fails as well");
+    // Two numbers, the shift and the return.
+    let text = print(&small, &Numbered);
+    assert!(small.insts.len() == 4 && small.blocks.len() == 1 && args.is_empty(), "{args:?} for\n{text}");
+    assert!(tries < 1000, "{tries} tries");
 }
 
 #[test]
