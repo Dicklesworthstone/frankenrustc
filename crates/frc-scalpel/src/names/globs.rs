@@ -20,7 +20,7 @@ pub(super) struct Noted {
 }
 
 /// All of these globs, in the order in which they count.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Globs {
     noted: Vec<Noted>,
     /// The modules of other crates among them, each once.
@@ -31,7 +31,10 @@ impl<W: World> Names<W> {
     /// Brings a name to all modules that have it from a noted glob. This has to come before anything that reads or changes
     /// what the name stands for in a module of this crate.
     pub(super) fn bring(&mut self, name: Name) {
-        let brought = self.table.brought(name);
+        if self.globs.noted.is_empty() {
+            return;
+        }
+        let brought = self.table.of_name(name).brought as usize;
         if brought < self.globs.noted.len() {
             self.bring_since(name, brought);
         }
@@ -39,7 +42,7 @@ impl<W: World> Names<W> {
 
     fn bring_since(&mut self, name: Name, brought: usize) {
         let len = self.globs.noted.len();
-        self.table.set_brought(name, len);
+        self.table.of_name_mut(name).brought = len as u32;
         // Most names are in none of the modules.
         if self.globs.foreign.iter().all(|&module| self.children(module).named(name).is_empty()) {
             return;
@@ -93,11 +96,11 @@ impl<W: World> Names<W> {
             return;
         }
         for &name in changed {
-            if self.table.brought(name) == len {
+            let brought = std::mem::replace(&mut self.table.of_name_mut(name).brought, len as u32) as usize;
+            if brought == len {
                 continue;
             }
-            debug_assert_eq!(self.table.brought(name), before);
-            self.table.set_brought(name, len);
+            debug_assert_eq!(brought, before);
             for &at in &added {
                 let (import, module) = (globs[at].0, globs[at].1);
                 let all = self.foreign_named(module, name);

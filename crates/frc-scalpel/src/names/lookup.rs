@@ -231,6 +231,21 @@ impl<W: World> Names<W> {
         now
     }
 
+    /// Whether a call before this place can still make `macro_rules!`. A call that is done never becomes open again, so
+    /// nobody has to pass it twice.
+    fn has_open_call(&mut self, rules: RulesId) -> bool {
+        let mut at = self.passed[rules.0 as usize];
+        let is_open = loop {
+            match self.follow(at) {
+                Rules::Nothing => break false,
+                Rules::Macro { before, .. } => at = self.passed[before.0 as usize],
+                Rules::Call(_) => break true,
+            }
+        };
+        self.passed[rules.0 as usize] = at;
+        is_open
+    }
+
     /// Looks a name up, from the inside to the outside.
     pub(super) fn find(&mut self, ident: Ident, range: Range, place: &Place, how: How) -> Result<DeclId, Miss> {
         self.find_key(self.key(ident), ident.context, range, place, how)
@@ -248,7 +263,20 @@ impl<W: World> Names<W> {
         // What was found, from the inside. The first is the answer, but if it is a weak one, which a glob or a macro made,
         // it must not hide another one.
         let mut found: Vec<(DeclId, Scope)> = Vec::new();
+        let of_name = self.table.of_name(key.name);
+        if matches!(scope, Scope::Helpers(_)) && !of_name.has_helper {
+            scope = Scope::EarlyHelpers;
+        }
         loop {
+            if let Scope::Rules(rules) = scope
+                && !of_name.has_rules
+            {
+                // Only a call that is not done could still make one.
+                if self.has_open_call(rules) {
+                    miss = Miss::NotYet;
+                }
+                scope = Scope::Explicit(start);
+            }
             if self.is_visited(scope, range, place, uses_prelude, written) {
                 let key = Key { name: key.name, context };
                 // What is further outside is not used, so nobody has to say that it is private.
@@ -353,9 +381,9 @@ impl<W: World> Names<W> {
             }
             Scope::MacroUse => {
                 let is_sure = self.module(ModuleId::ROOT).open_calls == 0;
-                self.macro_use.get(&key.name).copied().ok_or(Next::Outside(Miss::unless(is_sure)))
+                self.table.of_name(key.name).macro_use.ok_or(Next::Outside(Miss::unless(is_sure)))
             }
-            Scope::Attributes => of(self.attributes.get(&key.name).copied()),
+            Scope::Attributes => of(self.table.of_name(key.name).attribute),
             Scope::CrateItems => {
                 let is_sure = self.module(ModuleId::ROOT).open_calls == 0;
                 let item = self.crates.get(&key).and_then(|known| known.item);
@@ -385,7 +413,7 @@ impl<W: World> Names<W> {
                     _ => Err(nothing),
                 }
             }
-            Scope::Primitives => of(self.primitives.get(&key.name).copied()),
+            Scope::Primitives => of(self.table.of_name(key.name).primitive),
         }
     }
 

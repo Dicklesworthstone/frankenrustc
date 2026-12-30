@@ -1,4 +1,4 @@
-//! What each name in each module stands for so far.
+//! What each name stands for so far: in each module, and in the whole crate.
 
 use super::{DeclId, ImportId, ModuleId, Name, Space};
 use crate::hygiene::Context;
@@ -34,7 +34,6 @@ impl Slot {
 pub(super) struct EntryId(pub u32);
 
 /// A name in a module.
-#[derive(Clone)]
 pub(super) struct Entry {
     pub slot: Slot,
     /// The entry before it with the same name, in any module.
@@ -58,16 +57,25 @@ impl Entry {
     }
 }
 
-/// What belongs to a name in all modules together.
+/// What the whole crate has for a name. One look at it settles most places where a lookup would search.
 #[derive(Clone, Copy, Default)]
-struct OfName {
+pub(super) struct OfName {
+    /// The last entry with this name in any module.
     last: Option<EntryId>,
     /// How many of the noted globs have brought the name, or do not have it.
-    brought: u32,
+    pub brought: u32,
+    /// Whether there is a `macro_rules!` with this name, and an attribute of a derive.
+    pub has_rules: bool,
+    pub has_helper: bool,
+    /// The macro that `#[macro_use] extern crate` brings.
+    pub macro_use: Option<DeclId>,
+    /// The attribute of the compiler.
+    pub attribute: Option<DeclId>,
+    pub primitive: Option<DeclId>,
 }
 
 /// The entries of all modules of the crate.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Table {
     pub entries: Vec<Entry>,
     /// Numbers of entries plus one, at the place that the hash says or behind it. 0 is free.
@@ -77,15 +85,11 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub fn brought(&self, name: Name) -> usize {
-        self.names.get(name.0 as usize).map_or(0, |of_name| of_name.brought as usize)
+    pub fn of_name(&self, name: Name) -> OfName {
+        self.names.get(name.0 as usize).copied().unwrap_or_default()
     }
 
-    pub fn set_brought(&mut self, name: Name, brought: usize) {
-        self.of_name(name).brought = brought as u32;
-    }
-
-    fn of_name(&mut self, name: Name) -> &mut OfName {
+    pub fn of_name_mut(&mut self, name: Name) -> &mut OfName {
         let at = name.0 as usize;
         if self.names.len() <= at {
             self.names.resize((at + 1).next_power_of_two(), OfName::default());
@@ -96,7 +100,7 @@ impl Table {
     /// Everything with this name in a module that no import can change now, in the order in which it came.
     pub fn certain_named(&self, module: ModuleId, name: Name) -> Vec<(DeclId, Key, Space)> {
         let mut all = Vec::new();
-        let mut next = self.names.get(name.0 as usize).and_then(|of_name| of_name.last);
+        let mut next = self.of_name(name).last;
         while let Some(id) = next {
             let entry = self.entry(id);
             if entry.slot.module == module
@@ -111,7 +115,8 @@ impl Table {
     }
 
     pub fn get(&self, slot: Slot) -> Option<EntryId> {
-        let mask = self.index.len().checked_sub(1)?;
+        self.of_name(slot.key.name).last?;
+        let mask = self.index.len() - 1;
         let mut at = slot.hash() as usize & mask;
         loop {
             let id = self.index[at].checked_sub(1)?;
@@ -136,7 +141,7 @@ impl Table {
             }
         }
         let id = EntryId(self.entries.len() as u32);
-        let before = self.of_name(slot.key.name).last.replace(id);
+        let before = self.of_name_mut(slot.key.name).last.replace(id);
         self.entries.push(Entry { slot, before, explicit: None, glob: None, singles: Vec::new() });
         self.enter(id);
         (id, true)

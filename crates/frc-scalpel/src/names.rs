@@ -251,7 +251,6 @@ enum ModuleKind {
 }
 
 /// Anything with names in it.
-#[derive(Clone)]
 struct Module {
     kind: ModuleKind,
     /// [`Def::ERROR`] for a block.
@@ -567,6 +566,8 @@ pub struct Names<W> {
     round: u32,
     paths: Vec<Ident>,
     rules: Vec<Rules>,
+    /// For each of them, the first one from there outwards that was a call when somebody last looked for one.
+    passed: Vec<RulesId>,
     /// By the number of the expansion.
     calls: Vec<Option<CallSite>>,
     /// The modules that the macros of this crate are defined in.
@@ -574,18 +575,16 @@ pub struct Names<W> {
     /// Those of them that are functions.
     procedural: HashSet<Def>,
     crates: HashMap<Key, CrateName>,
-    /// Macros that `#[macro_use] extern crate` brings.
-    macro_use: HashMap<Name, DeclId>,
     /// The module that `#[prelude_import]` names.
     prelude: Option<ModuleId>,
-    attributes: HashMap<Name, DeclId>,
     tools: HashMap<Key, DeclId>,
-    primitives: HashMap<Name, DeclId>,
     /// Stands for what could not be found.
     nothing: DeclId,
     /// The imports that are not done, and the others.
     open: Vec<ImportId>,
     done: Vec<ImportId>,
+    /// What [`Names::modules`] said before [`Names::finish`] put something in the place of an import that failed.
+    before_failure: Option<Vec<(Def, Vec<Named>)>>,
     /// The lookups that are running, to notice when one needs itself.
     running: Vec<Slot>,
     /// What [`Names::finish`] looks up again.
@@ -621,18 +620,17 @@ impl<W: World> Names<W> {
             round: 0,
             paths: Vec::new(),
             rules: vec![Rules::Nothing],
+            passed: vec![RulesId(0)],
             calls: Vec::new(),
             homes: HashMap::new(),
             procedural: HashSet::new(),
             crates: HashMap::new(),
-            macro_use: HashMap::new(),
             prelude: None,
-            attributes: HashMap::new(),
             tools: HashMap::new(),
-            primitives: HashMap::new(),
             nothing,
             open: Vec::new(),
             done: Vec::new(),
+            before_failure: None,
             running: Vec::new(),
             checks: calls::Checks::default(),
             may_change: false,
@@ -646,11 +644,11 @@ impl<W: World> Names<W> {
         names.known.insert(options.root, ModuleId::ROOT);
         for &name in options.primitives {
             let decl = names.of_language(Def { kind: DefKind::Primitive, number: name.0 });
-            names.primitives.insert(name, decl);
+            names.table.of_name_mut(name).primitive = Some(decl);
         }
         for &name in options.attributes {
             let decl = names.of_language(Def { kind: DefKind::Builtin, number: name.0 });
-            names.attributes.insert(name, decl);
+            names.table.of_name_mut(name).attribute = Some(decl);
         }
         for &tool in options.tools {
             let decl = names.of_language(Def { kind: DefKind::Tool, number: 0 });

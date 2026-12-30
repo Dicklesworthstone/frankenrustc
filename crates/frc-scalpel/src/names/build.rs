@@ -86,8 +86,14 @@ impl<W: World> Names<W> {
     /// A call among items or statements. What follows can use the `macro_rules!` that it makes.
     pub fn item_call(&mut self, place: &mut Place, expansion: Expansion) {
         self.call(place, expansion, true);
-        self.rules.push(Rules::Call(expansion));
-        place.rules = RulesId(self.rules.len() as u32 - 1);
+        place.rules = self.add_rules(Rules::Call(expansion));
+    }
+
+    fn add_rules(&mut self, rules: Rules) -> RulesId {
+        let id = RulesId(self.rules.len() as u32);
+        self.rules.push(rules);
+        self.passed.push(id);
+        id
     }
 
     /// The meaning of a visibility.
@@ -406,7 +412,7 @@ impl<W: World> Names<W> {
             for (decl, Key { name, .. }, _) in self.foreign_macros(module) {
                 let is_private = !self.can_see(self.vis(decl), place.module);
                 // Those that cannot be seen count only where nothing else has the name.
-                if !(is_private && self.macro_use.contains_key(&name)) {
+                if !(is_private && self.table.of_name(name).macro_use.is_some()) {
                     found.push((name, decl, is_private));
                 }
             }
@@ -424,7 +430,7 @@ impl<W: World> Names<W> {
                 number: 0,
             });
             let decl = self.import_decl(decl, import);
-            if self.macro_use.insert(name, decl).is_some() && !may_shadow {
+            if self.table.of_name_mut(name).macro_use.replace(decl).is_some() && !may_shadow {
                 self.fault(What::Crate, name);
             }
         }
@@ -453,8 +459,8 @@ impl<W: World> Names<W> {
         } else {
             self.check_reserved(name.name, def);
         }
-        self.rules.push(Rules::Macro { key, decl, before: place.rules });
-        place.rules = RulesId(self.rules.len() as u32 - 1);
+        self.table.of_name_mut(name.name).has_rules = true;
+        place.rules = self.add_rules(Rules::Macro { key, decl, before: place.rules });
     }
 
     /// `macro name`.

@@ -79,7 +79,6 @@ impl Children {
 }
 
 /// What a crate has seen of a module of another one.
-#[derive(Clone)]
 pub(super) struct Foreign {
     pub children: Arc<Children>,
     /// The declarations that were made of them so far.

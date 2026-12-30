@@ -117,6 +117,7 @@ impl<W: World> Names<W> {
                 let key = self.key(Ident { name, context: last.context });
                 let decl = self.of_language(Def { kind: DefKind::Helper, number: 0 });
                 self.decl_mut(decl).expansion = call;
+                self.table.of_name_mut(name).has_helper = true;
                 helpers.push((key, decl));
             }
         }

@@ -4,13 +4,20 @@
 use super::*;
 use crate::hygiene::{ExpansionData, Transparency};
 
-/// One other crate, `other`, with `pub fn far` and the macro `far_macro`.
+/// One other crate, `other`, with `pub fn far` and the modules `m0`, `m1` and `m2`.
 struct Other {
     words: Words,
+    /// What is in the modules.
+    inner: [Vec<Child>; 3],
 }
 
 const OTHER: Def = Def { kind: DefKind::Module, number: 1000 };
 const FAR: Def = Def { kind: DefKind::Item, number: 1001 };
+const INNER: [Def; 3] = [
+    Def { kind: DefKind::Module, number: 1010 },
+    Def { kind: DefKind::Module, number: 1011 },
+    Def { kind: DefKind::Module, number: 1012 },
+];
 
 impl World for Other {
     fn crate_named(&mut self, name: Name) -> Option<Def> {
@@ -21,14 +28,22 @@ impl World for Other {
         unreachable!("no crate has such a name")
     }
 
-    fn module(&mut self, _: Def, _: &mut Contexts) -> ForeignModule {
-        ForeignModule { parent: None, seen_in: None, expansion: Expansion::ROOT, context: Context::ROOT }
+    fn module(&mut self, module: Def, _: &mut Contexts) -> ForeignModule {
+        let parent = (module != OTHER).then_some(OTHER);
+        ForeignModule { parent, seen_in: None, expansion: Expansion::ROOT, context: Context::ROOT }
     }
 
-    fn children(&mut self, _: Def, contexts: &mut Contexts) -> Arc<Children> {
-        let name = Ident { name: self.words.add("far"), context: Context::ROOT };
-        let far = Child { name, space: Space::Values, def: FAR, seen_in: None, rival: None };
-        Arc::new(Children::new(vec![far], &contexts.hygiene))
+    fn children(&mut self, module: Def, contexts: &mut Contexts) -> Arc<Children> {
+        if let Some(at) = INNER.iter().position(|&inner| inner == module) {
+            return Arc::new(Children::new(self.inner[at].clone(), &contexts.hygiene));
+        }
+        let mut child = |name, space, def| {
+            let name = Ident { name: self.words.add(name), context: Context::ROOT };
+            Child { name, space, def, seen_in: None, rival: None }
+        };
+        let mut children = vec![child("far", Space::Values, FAR)];
+        children.extend(["m0", "m1", "m2"].into_iter().zip(INNER).map(|(name, def)| child(name, Space::Types, def)));
+        Arc::new(Children::new(children, &contexts.hygiene))
     }
 
     fn home_of(&mut self, _: Def) -> Def {
@@ -65,7 +80,7 @@ impl Crate {
             primitives: &[],
             imports_members: false,
         };
-        Crate { names: Names::new(Other { words }, &options), last: 0 }
+        Crate { names: Names::new(Other { words, inner: Default::default() }, &options), last: 0 }
     }
 
     fn ident(&mut self, name: &str) -> Ident {
@@ -297,6 +312,138 @@ fn some_macros_are_there_and_cannot_be_called() {
         let is_wrong = is_function || path.starts_with("tool");
         assert_eq!(all.faults().contains(&(What::Macro, "a".into())), is_wrong, "{path}");
     }
+}
+
+#[test]
+fn a_failed_import_brings_nothing_to_other_modules() {
+    // As in `imports/dummy-import-ice` of rustc's own tests: `use own::*; mod own { pub use super::a::*; pub use super::x; }`
+    // with `fn x` in `a` and `mod x` beside it. Each glob could give the import by name its function `x`, so that stays open.
+    let mut all = Crate::new();
+    let root = all.names.start(Expansion::ROOT);
+    let [a, _, own] = ["a", "x", "own"].map(|name| all.module(&root, name));
+    all.function(&a, "x", WrittenVis::Public);
+    all.import(&root, "self::own::*");
+    all.import(&own, "super::a::*");
+    all.import(&own, "super::x");
+    all.names.end(Expansion::ROOT, root);
+    all.names.resolve_imports();
+    let kinds = |all: &mut Crate, module| -> Vec<DefKind> {
+        all.meanings(module, "x").iter().map(|meaning| meaning.def.kind).collect()
+    };
+    assert_eq!(all.faults(), [(What::Unclear, "{{root}}".into())]);
+    assert_eq!(kinds(&mut all, &root), [DefKind::Module]);
+    assert_eq!(kinds(&mut all, &own), [DefKind::Module, DefKind::Item]);
+}
+
+/// Random numbers that are the same each time.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u32) -> u32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ (mixed >> 31)) % u64::from(end)) as u32
+    }
+}
+
+/// When somebody asks for the names that globs bring from the other crate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum When {
+    AtTheEnd,
+    AtOnce,
+    Sometimes,
+}
+
+/// What became of a random crate.
+#[derive(PartialEq, Eq, Debug)]
+struct Outcome {
+    modules: Vec<(Def, Vec<Named>)>,
+    faults: Vec<(What, u32)>,
+}
+
+/// Four modules, and a call in each that makes more items later. There are functions, imports by name and many globs, of the
+/// own modules and of those of the other crate. Also says how many entries there were before everything was asked for.
+fn random_crate(seed: u64, when: When) -> (Outcome, usize) {
+    let (mut random, mut asks) = (Random(seed), Random(!seed));
+    let mut all = Crate::new();
+    let names: Vec<Ident> = (0..6).map(|at| all.ident(&format!("n{at}"))).collect();
+    for (module, inner) in (0..).zip(&mut all.names.world.inner) {
+        for (number, &name) in (0..).zip(&names) {
+            if random.below(2) == 0 {
+                continue;
+            }
+            // Two modules can have the same function.
+            let of = if random.below(2) == 0 { 0 } else { 10 * (module + 1) };
+            let def = Def { kind: DefKind::Item, number: 1100 + of + number };
+            let seen_in = (random.below(6) == 0).then_some(OTHER);
+            let rival = (random.below(6) == 0).then_some((Def { number: 1200 + number, ..def }, None));
+            inner.push(Child { name, space: Space::Values, def, seen_in, rival });
+        }
+    }
+    let add = |all: &mut Crate, random: &mut Random, place: &Place| {
+        let from = ["crate::a", "crate::b", "crate::c", "crate::d", "other::m0", "other::m1", "other::m2"];
+        let (from, name) = (from[random.below(7) as usize], format!("n{}", random.below(6)));
+        match random.below(6) {
+            0 => drop(all.function(place, &name, WrittenVis::Public)),
+            1 => drop(all.function(place, &name, WrittenVis::Inherited)),
+            2 => drop(all.import(place, &format!("{from}::{name}"))),
+            _ => drop(all.import(place, &format!("{from}::*"))),
+        }
+    };
+    let ask = |all: &mut Crate, asks: &mut Random| match when {
+        When::AtTheEnd => {}
+        When::AtOnce => all.names.bring_all(),
+        When::Sometimes => names.iter().filter(|_| asks.below(3) == 0).for_each(|name| all.names.bring(name.name)),
+    };
+    let root = all.names.start(Expansion::ROOT);
+    let own = ["a", "b", "c", "d"].map(|name| all.module(&root, name));
+    let calls = own.map(|module| {
+        let data = ExpansionData { call: Context::ROOT, edition: Edition::E2021 };
+        let home = Home::Module(ModuleId::ROOT);
+        let origin = Origin { parent: Expansion::ROOT, how: Some(Use::Call), home, is_local_inside: false };
+        let call = all.names.contexts.add_expansion(data, origin);
+        all.names.call(&module, call, true);
+        call
+    });
+    for module in &own {
+        (0..random.below(3)).for_each(|_| add(&mut all, &mut random, module));
+    }
+    all.names.end(Expansion::ROOT, root);
+    all.names.resolve_imports();
+    ask(&mut all, &mut asks);
+    for call in calls {
+        let made = all.names.start(call);
+        (0..random.below(4)).for_each(|_| add(&mut all, &mut random, &made));
+        all.names.end(call, made);
+        all.names.resolve_imports();
+        ask(&mut all, &mut asks);
+    }
+    let entries = all.names.table.entries.len();
+    let mut modules = all.names.modules();
+    for (_, names) in &mut modules {
+        names.sort_by_key(|named| (named.key.name.0, named.space));
+    }
+    all.names.finish();
+    let mut faults: Vec<_> = all.names.faults.iter().map(|fault| (fault.what, fault.name.0)).collect();
+    faults.sort_unstable();
+    (Outcome { modules, faults }, entries)
+}
+
+/// `FRC_ROUNDS` sets how many crates there are, and `FRC_SEED` which one comes first.
+#[test]
+fn it_does_not_matter_when_a_glob_brings_a_name() {
+    let number = |name: &str, otherwise: u64| std::env::var(name).map_or(otherwise, |text| text.parse().unwrap());
+    let (first, crates) = (number("FRC_SEED", 1), number("FRC_ROUNDS", 2000));
+    let mut later = 0;
+    for seed in first..first + crates {
+        let [(end, few), (once, many), (sometimes, _)] =
+            [When::AtTheEnd, When::AtOnce, When::Sometimes].map(|when| random_crate(seed, when));
+        assert_eq!(end, once, "seed {seed}, at the end and at once");
+        assert_eq!(end, sometimes, "seed {seed}, at the end and sometimes");
+        later += u64::from(few < many);
+    }
+    assert!(later * 2 > crates, "only {later} crates left something for later");
 }
 
 #[test]
