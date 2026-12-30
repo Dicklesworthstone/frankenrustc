@@ -129,10 +129,17 @@ fn agree(theirs: &Result<Names, String>, ours: &Result<Names, String>) -> Option
     let problems = problems(errors);
     let (_, _, lines) = problems.iter().find(|(one, its, _)| *one == kind && its == name)?;
     if kind == "twice" {
-        // Both files.
+        // Both files. What we call `a.a(b.o)` is `b.o:(section) in archive a.a` there.
         for file in error.split_once(" in ")?.1.trim().split(" and in ") {
             let file = Path::new(file).file_name()?.to_string_lossy();
-            lines.contains(&*file).then_some(())?;
+            let is_there = match file.strip_suffix(')').and_then(|file| file.split_once('(')) {
+                Some((archive, member)) => {
+                    let (archive, member) = (format!("/{archive}"), format!(" {member}:("));
+                    lines.lines().any(|line| line.contains(&member) && line.ends_with(&archive))
+                }
+                None => lines.contains(&format!("/{file}:(")),
+            };
+            is_there.then_some(())?;
         }
     }
     Some(kind)
@@ -605,7 +612,7 @@ fn libraries_are_like_those_of_lld() {
     let wrong = format!("--version-script={}", wrong.display());
     let both: [(&Path, &[&str]); 2] = [(&lld, &gnu), (Path::new(OURS), &[])];
     for (program, first) in both {
-        let error = link(program, first, "wrong", &[&wrong]).unwrap_err();
+        let error = link(program, first, "refused", &[&wrong]).unwrap_err();
         assert!(error.contains("from_nobody"), "{}: {error}", program.display());
     }
 }

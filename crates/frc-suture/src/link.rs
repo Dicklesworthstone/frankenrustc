@@ -514,13 +514,15 @@ fn tables<'a>(places: &Places<'a>, imports: &BTreeSet<u32>, exports: &[u32], opt
         let Name { name, choice, is_weak, .. } = places.names.names[number as usize];
         let mut import = Imported { number, name, is_weak, kind: SymbolKind::Unknown, version: None };
         if let Choice::Library { file, symbol } = choice
-            && is_needed[file as usize]
             && let Some((library, _)) = library(file as usize)
         {
             let symbol = &library.symbols[symbol as usize];
             // Whether the library chooses the function when it is loaded is its own business.
             import.kind = if symbol.kind == SymbolKind::Indirect { SymbolKind::Function } else { symbol.kind };
-            import.version = symbol.version.map(|name| Version { library: name_of(file as usize), name });
+            // A library that is not loaded still tells what the name is, but no version of it can be asked for.
+            if is_needed[file as usize] {
+                import.version = symbol.version.map(|name| Version { library: name_of(file as usize), name });
+            }
         }
         import
     });
