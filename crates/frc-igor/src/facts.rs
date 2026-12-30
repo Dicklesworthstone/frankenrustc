@@ -546,7 +546,7 @@ impl Loader for Items<'_, '_> {
         Trait {
             members: self.members(of, None).into_iter().map(|(name, member)| (self.name(name), member)).collect(),
             supers: supers.filter_map(|clause| self.clause(clause, Aliases::Open)).collect(),
-            known: Known::ALL.iter().copied().find(|&one| known(tcx, one) == Some(of)),
+            known: None,
             is_auto: tcx.trait_is_auto(of),
             is_alias: tcx.trait_is_alias(of),
             is_marker: tcx.trait_def(of).is_marker,

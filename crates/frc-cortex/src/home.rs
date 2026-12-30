@@ -128,7 +128,6 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
         Trait {
             members: HashMap::default(),
             supers: facts.clauses.list.iter().filter_map(clause).collect(),
-            // Those are in `core`.
             known: None,
             is_auto: facts.is_auto,
             is_alias: false,

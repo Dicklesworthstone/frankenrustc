@@ -172,6 +172,7 @@ pub struct Trait {
     pub members: HashMap<Name, Member, Fast>,
     /// `Self: Super` for each supertrait, directly or not, and what is said about their associated types.
     pub supers: Vec<Clause>,
+    /// [`World`] fills this in, for the traits of every crate.
     pub known: Option<Known>,
     pub is_auto: bool,
     /// It holds if its clauses do, and has no implementations.
@@ -613,7 +614,10 @@ impl<L: Loader> World<L> {
     }
 
     pub fn a_trait(&self, of: Def) -> &Trait {
-        self.traits.get(of.0, || self.loader.a_trait(of))
+        self.traits.get(of.0, || {
+            let known = Known::ALL.iter().copied().find(|&one| self.is(of, one));
+            Trait { known, ..self.loader.a_trait(of) }
+        })
     }
 
     /// Whether one of a trait's clauses holds wherever a clause says that a type has the trait: it is that clause itself, or
