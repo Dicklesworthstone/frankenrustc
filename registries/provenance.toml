@@ -389,6 +389,55 @@ paths = ["compiler/rustc_span/src/lib.rs"]
 changes = "What happens to a byte-order mark and to line ends, from `normalize_src`. Adds zero bytes after the text."
 
 [[port]]
+file = "crates/frc-sinew/src/import.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/analyze.rs", "compiler/rustc_codegen_ssa/src/mir/block.rs", "compiler/rustc_codegen_ssa/src/mir/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/mod.rs", "compiler/rustc_codegen_ssa/src/mir/operand.rs", "compiler/rustc_codegen_ssa/src/mir/place.rs", "compiler/rustc_codegen_ssa/src/mir/rvalue.rs", "compiler/rustc_codegen_ssa/src/mir/statement.rs", "compiler/rustc_codegen_ssa/src/size_of_val.rs", "compiler/rustc_const_eval/src/util/check_validity_requirement.rs", "compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs"]
+changes = "What each construct of a final body means, for the files below `import/`, whose rows say more. Reads Igor's export and writes instructions of Sinew, not of LLVM."
+
+[[port]]
+file = "crates/frc-sinew/src/import/calls.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_ssa/src/mir/block.rs", "compiler/rustc_codegen_ssa/src/mir/mod.rs"]
+changes = "How arguments and results travel, what a call, a drop and a check do, and where they go when they unwind. A call does not end its block. Tail calls and most inline assembly are refused by name."
+
+[[port]]
+file = "crates/frc-sinew/src/import/flow.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs"]
+changes = "Which cleanups do nothing. Without recursion, and without changing the body."
+
+[[port]]
+file = "crates/frc-sinew/src/import/function.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_ssa/src/mir/mod.rs", "compiler/rustc_codegen_ssa/src/mir/operand.rs", "compiler/rustc_codegen_ssa/src/mir/place.rs", "compiler/rustc_codegen_ssa/src/mir/rvalue.rs", "compiler/rustc_codegen_ssa/src/mir/statement.rs", "compiler/rustc_codegen_ssa/src/size_of_val.rs"]
+changes = "Places, operands, constants, casts, arithmetic, aggregates, discriminants and the size of a value. Takes layouts from the export. Without variables for debuggers and without facts about aliases."
+
+[[port]]
+file = "crates/frc-sinew/src/import/intrinsics.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/intrinsic.rs", "compiler/rustc_const_eval/src/util/check_validity_requirement.rs"]
+changes = "What intrinsics mean, which of them are functions of the C library, and which types refuse to be zero or without a value. Intrinsics of LLVM itself are refused by name, except for the one behind `spin_loop`."
+
+[[port]]
+file = "crates/frc-sinew/src/import/locals.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_ssa/src/mir/analyze.rs"]
+changes = "Which locals become values and which need memory."
+
+[[port]]
+file = "crates/frc-sinew/src/import/vectors.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs"]
+changes = "What the intrinsics `simd_*` mean, from `generic_simd_intrinsic`. Without vectors whose size only the processor knows."
+
+[[port]]
 file = "crates/frc-sinew/src/interpret/memory.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
