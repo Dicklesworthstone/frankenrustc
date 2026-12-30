@@ -268,7 +268,8 @@ impl Verifier<'_> {
         require(!data.cleanup, Fault::WrongWay)?;
         self.passes(&self.signature)?;
         let last = self.signature.params.last();
-        require(!body.located || last == Some(&(Type::ADDRESS, Pass::Plain)), Fault::NotLocated)?;
+        let is_place = last == Some(&(Type::ADDRESS, Pass::Plain)); // ubs:ignore - the type of an argument, no secret
+        require(!body.located || is_place, Fault::NotLocated)?;
         require(params.eq(self.signature.params.iter().map(|(ty, _)| *ty)), Fault::Arguments)
     }
 
@@ -422,15 +423,7 @@ impl Verifier<'_> {
             require(places.knows(body, at, value), Fault::BeforeDefinition(value))?;
             require(value < at, Fault::Order)
         };
-        for (what, word) in inst.op.row().words.into_iter().zip(inst.words) {
-            match what {
-                Word::Value => known(Value(word))?,
-                Word::Maybe if word != NONE => known(Value(word))?,
-                Word::List => body.list(List(word)).try_for_each(known)?,
-                _ => {}
-            }
-        }
-        body.edges(inst).try_for_each(|edge| body.edge(edge).1.try_for_each(known))
+        body.operands(inst).try_for_each(known)
     }
 
     /// Whether a variable is behind an instruction, and there is something at its home.
@@ -834,7 +827,7 @@ impl Verifier<'_> {
             }
             Op::Return => {
                 let given = if a == NONE { Type::NOTHING } else { of(a) };
-                need(given == self.signature.result.0, "what the signature says")?;
+                need(given == self.signature.result.0, "what the signature says")?; // ubs:ignore - a type, no secret
                 none()
             }
 
@@ -870,10 +863,11 @@ impl Verifier<'_> {
         )?;
         let result = signature.result.0;
         if op.row().effect == Effect::Ends {
-            require(result == self.signature.result.0, Fault::WrongType("the result of the function itself"))?;
+            let is_own = result == self.signature.result.0; // ubs:ignore - a type, no secret
+            require(is_own, Fault::WrongType("the result of the function itself"))?;
             require(ty.is_nothing(), Fault::WrongType("no result"))
         } else {
-            require(ty == result, Fault::WrongType("the result of the signature"))
+            require(ty == result, Fault::WrongType("the result of the signature")) // ubs:ignore - a type, no secret
         }
     }
 

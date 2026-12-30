@@ -1,0 +1,1137 @@
+//! x86-64: the code of each operation, and of the way into a function and out of it.
+//!
+//! What a register holds above the size of a value means nothing. So additions and the like may work on 32 bits, and only
+//! what looks at the upper bits or at the flags has to be exact.
+
+use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Refused, Scale, Xmm};
+use frc_sinew::ops::{Effect, Flags, Op};
+use frc_sinew::{Block, Body, Convention, Edge, Inst, Link, NONE, Pass, Type, Value};
+
+use super::Links;
+use super::plan::{Base, Class, How, Plan, shape};
+use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit};
+use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip};
+
+const RAX: Register = 0;
+const RCX: Register = 1;
+const RDX: Register = 2;
+/// Never holds a piece: for constants that do not fit into an instruction, and to put something aside.
+const SPARE: Gpr = Gpr::R11;
+const SPARE_VECTOR: Register = 47;
+
+const ARGS: [Register; 6] = [7, 6, RDX, RCX, 8, 9];
+const FLOAT_ARGS: Register = 8;
+const PAGE: i64 = 4096;
+const FAR: Skip = Skip("an offset beyond 2 GiB");
+
+/// All registers but the stack pointer, the frame pointer and the spare ones.
+pub const ALL: Set = 0x7fff_0000_f7cf;
+
+fn gpr(register: Register) -> Gpr {
+    Gpr::ALL[usize::from(register)]
+}
+
+fn xmm(register: Register) -> Xmm {
+    Xmm::new(register - 32).expect("a register for vectors")
+}
+
+fn ok(done: std::result::Result<(), Refused>) -> Result {
+    done.map_err(|_| Skip("an operand that no instruction takes"))
+}
+
+/// When a comparison holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Test {
+    One(Cond),
+    /// Two conditions at once, as for floats that are equal.
+    Both(Cond, Cond),
+    Either(Cond, Cond),
+}
+
+impl Test {
+    fn not(self) -> Test {
+        match self {
+            Test::One(one) => Test::One(one.negated()),
+            Test::Both(one, other) => Test::Either(one.negated(), other.negated()),
+            Test::Either(one, other) => Test::Both(one.negated(), other.negated()),
+        }
+    }
+}
+
+/// The second operand of an instruction.
+#[derive(Clone, Copy, Debug)]
+enum Operand {
+    Register(Gpr),
+    Memory(Mem),
+    /// With its sign, from as many bits as the operation has.
+    Number(i32),
+}
+
+macro_rules! arithmetic {
+    ($($op:ident [$($r:ident)+] [$($m:ident)+] [$($i:ident)+] [$($short:ident)+];)+) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Two {
+            $($op,)+
+        }
+
+        /// `to = to op by`, on 1, 2, 4 or 8 bytes. It changes the flags.
+        fn two(c: &mut Code, op: Two, bytes: u8, to: Gpr, by: Operand) -> Result {
+            let size = bytes.trailing_zeros() as usize;
+            ok(match (op, by) {
+                $((Two::$op, Operand::Register(by)) => [$(isa::$r),+][size](c, to, by),
+                (Two::$op, Operand::Memory(by)) => [$(isa::$m),+][size](c, to, by),
+                (Two::$op, Operand::Number(by)) => {
+                    if size != 0 && i8::try_from(by).is_ok() {
+                        [$(isa::$short),+][size - 1](c, to, by.into())
+                    } else {
+                        [$(isa::$i),+][size](c, to, by.into())
+                    }
+                })+
+            })
+        }
+    };
+}
+
+arithmetic! {
+    Add [add_r8_r8 add_r16_r16 add_r32_r32 add_r64_r64] [add_r8_m8 add_r16_m16 add_r32_m32 add_r64_m64]
+        [add_r8_i8 add_r16_i16 add_r32_i32 add_r64_i32] [add_r16_i8 add_r32_i8 add_r64_i8];
+    Sub [sub_r8_r8 sub_r16_r16 sub_r32_r32 sub_r64_r64] [sub_r8_m8 sub_r16_m16 sub_r32_m32 sub_r64_m64]
+        [sub_r8_i8 sub_r16_i16 sub_r32_i32 sub_r64_i32] [sub_r16_i8 sub_r32_i8 sub_r64_i8];
+    AddCarry [adc_r8_r8 adc_r16_r16 adc_r32_r32 adc_r64_r64] [adc_r8_m8 adc_r16_m16 adc_r32_m32 adc_r64_m64]
+        [adc_r8_i8 adc_r16_i16 adc_r32_i32 adc_r64_i32] [adc_r16_i8 adc_r32_i8 adc_r64_i8];
+    SubBorrow [sbb_r8_r8 sbb_r16_r16 sbb_r32_r32 sbb_r64_r64] [sbb_r8_m8 sbb_r16_m16 sbb_r32_m32 sbb_r64_m64]
+        [sbb_r8_i8 sbb_r16_i16 sbb_r32_i32 sbb_r64_i32] [sbb_r16_i8 sbb_r32_i8 sbb_r64_i8];
+    And [and_r8_r8 and_r16_r16 and_r32_r32 and_r64_r64] [and_r8_m8 and_r16_m16 and_r32_m32 and_r64_m64]
+        [and_r8_i8 and_r16_i16 and_r32_i32 and_r64_i32] [and_r16_i8 and_r32_i8 and_r64_i8];
+    Or [or_r8_r8 or_r16_r16 or_r32_r32 or_r64_r64] [or_r8_m8 or_r16_m16 or_r32_m32 or_r64_m64]
+        [or_r8_i8 or_r16_i16 or_r32_i32 or_r64_i32] [or_r16_i8 or_r32_i8 or_r64_i8];
+    Xor [xor_r8_r8 xor_r16_r16 xor_r32_r32 xor_r64_r64] [xor_r8_m8 xor_r16_m16 xor_r32_m32 xor_r64_m64]
+        [xor_r8_i8 xor_r16_i16 xor_r32_i32 xor_r64_i32] [xor_r16_i8 xor_r32_i8 xor_r64_i8];
+    Compare [cmp_r8_r8 cmp_r16_r16 cmp_r32_r32 cmp_r64_r64] [cmp_r8_m8 cmp_r16_m16 cmp_r32_m32 cmp_r64_m64]
+        [cmp_r8_i8 cmp_r16_i16 cmp_r32_i32 cmp_r64_i32] [cmp_r16_i8 cmp_r32_i8 cmp_r64_i8];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shift {
+    Left,
+    Right,
+    RightSigned,
+}
+
+/// Shifts by what is in `cl`, or by a number that is less than the number of bits.
+fn shift(c: &mut Code, op: Shift, bytes: u8, to: Gpr, by: Option<u8>) -> Result {
+    let size = bytes.trailing_zeros() as usize;
+    ok(match (op, by) {
+        (_, Some(0)) => Ok(()),
+        (Shift::Left, None) => [isa::shl_r8_cl, isa::shl_r16_cl, isa::shl_r32_cl, isa::shl_r64_cl][size](c, to),
+        (Shift::Right, None) => [isa::shr_r8_cl, isa::shr_r16_cl, isa::shr_r32_cl, isa::shr_r64_cl][size](c, to),
+        (Shift::RightSigned, None) => [isa::sar_r8_cl, isa::sar_r16_cl, isa::sar_r32_cl, isa::sar_r64_cl][size](c, to),
+        (Shift::Left, Some(by)) => {
+            [isa::shl_r8_u5, isa::shl_r16_u5, isa::shl_r32_u5, isa::shl_r64_u6][size](c, to, by.into())
+        }
+        (Shift::Right, Some(by)) => {
+            [isa::shr_r8_u5, isa::shr_r16_u5, isa::shr_r32_u5, isa::shr_r64_u6][size](c, to, by.into())
+        }
+        (Shift::RightSigned, Some(by)) => {
+            [isa::sar_r8_u5, isa::sar_r16_u5, isa::sar_r32_u5, isa::sar_r64_u6][size](c, to, by.into())
+        }
+    })
+}
+
+/// Fills a register from the lower bytes of another one, with zeros or with the sign.
+fn extend(c: &mut Code, to: Gpr, from: Gpr, bytes: u8, signed: bool) -> Result {
+    ok(match (bytes, signed) {
+        (1, false) => isa::movzx_r32_r8(c, to, from),
+        (1, true) => isa::movsx_r64_r8(c, to, from),
+        (2, false) => isa::movzx_r32_r16(c, to, from),
+        (2, true) => isa::movsx_r64_r16(c, to, from),
+        (4, false) => isa::mov_r32_r32(c, to, from),
+        (4, true) => isa::movsxd_r64_r32(c, to, from),
+        _ => isa::mov_r64_r64(c, to, from),
+    })
+}
+
+/// Code that is written, but not yet put together.
+pub struct X64<'l> {
+    links: &'l dyn Links,
+    /// What runs, and what rarely does.
+    codes: [Code; 2],
+    cold: bool,
+    /// Where each label is. First come the blocks, then the way out, then all others.
+    labels: Vec<u32>,
+    /// Fields that wait for a label.
+    jumps: Vec<(u32, u32)>,
+    relocations: Vec<Relocation>,
+}
+
+/// Marks a place in the cold code.
+const COLD: u32 = 1 << 31;
+const UNBOUND: u32 = u32::MAX;
+
+impl<'l> X64<'l> {
+    pub fn new(links: &'l dyn Links, blocks: usize) -> X64<'l> {
+        X64 {
+            links,
+            codes: [Code::new(&[]), Code::new(&[])],
+            cold: false,
+            labels: vec![UNBOUND; blocks + 1],
+            jumps: Vec::new(),
+            relocations: Vec::new(),
+        }
+    }
+
+    fn code(&mut self) -> &mut Code {
+        &mut self.codes[usize::from(self.cold)]
+    }
+
+    fn here(&self) -> u32 {
+        self.codes[usize::from(self.cold)].bytes().len() as u32 | if self.cold { COLD } else { 0 }
+    }
+
+    /// The label behind the last block.
+    fn way_out(blocks: usize) -> u32 {
+        blocks as u32
+    }
+
+    fn label(&mut self) -> u32 {
+        self.labels.push(UNBOUND);
+        self.labels.len() as u32 - 1
+    }
+
+    fn bind(&mut self, label: u32) {
+        self.labels[label as usize] = self.here();
+    }
+
+    fn jump(&mut self, to: u32) -> Result {
+        ok(isa::jmp_rel32(self.code(), 0))?;
+        let at = self.here() - 4;
+        self.jumps.push((at, to));
+        Ok(())
+    }
+
+    fn jump_one(&mut self, cond: Cond, to: u32) -> Result {
+        ok(isa::jcc_rel32(self.code(), cond, 0))?;
+        let at = self.here() - 4;
+        self.jumps.push((at, to));
+        Ok(())
+    }
+
+    fn jump_if(&mut self, test: Test, to: u32) -> Result {
+        match test {
+            Test::One(cond) => self.jump_one(cond, to),
+            Test::Either(one, other) => {
+                self.jump_one(one, to)?;
+                self.jump_one(other, to)
+            }
+            Test::Both(one, other) => {
+                let over = self.label();
+                self.jump_one(one.negated(), over)?;
+                self.jump_one(other, to)?;
+                self.bind(over);
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes an instruction that takes an address. If the address is that of a link, the instruction has to end with it.
+    fn access(
+        &mut self,
+        at: Reached,
+        write: impl FnOnce(&mut Code, Mem) -> std::result::Result<(), Refused>,
+    ) -> Result {
+        let index = match at.index {
+            Some((index, 1)) => Some((gpr(index), Scale::One)),
+            Some((index, 2)) => Some((gpr(index), Scale::Two)),
+            Some((index, 4)) => Some((gpr(index), Scale::Four)),
+            Some((index, _)) => Some((gpr(index), Scale::Eight)),
+            None => None,
+        };
+        let base = match at.base {
+            Start::Register(base) => Some(gpr(base)),
+            Start::Frame => Some(Gpr::RBP),
+            Start::Nothing => None,
+            Start::Link(link) | Start::Table(link) => {
+                if index.is_some() {
+                    return Err(Skip("an address with more parts than an instruction takes"));
+                }
+                ok(write(self.code(), Mem::rip(0)))?;
+                let (to, _) = self.links.link(Link(link));
+                let is_table = matches!(at.base, Start::Table(_));
+                let kind = if is_table { RelocationKind::X64Table } else { RelocationKind::X64Relative };
+                let at_field = self.here() - 4;
+                self.relocations.push(Relocation { at: at_field, kind, to, addend: i64::from(at.offset) - 4 });
+                return Ok(());
+            }
+        };
+        let mem = match (base, index) {
+            (Some(base), None) => Mem::base(base, at.offset),
+            (Some(base), Some((index, scale))) => Mem::indexed(base, index, scale, at.offset),
+            (None, Some((index, scale))) => Mem::scaled(index, scale, at.offset),
+            (None, None) => Mem::absolute(at.offset),
+        };
+        ok(write(self.code(), mem))
+    }
+
+    /// Puts everything together. The way in and the way out are known only now, when all registers are chosen.
+    fn assemble(mut self, touched: Set, mut depth: u32, blocks: usize) -> Result<super::Code> {
+        let saved: Vec<(Gpr, i32)> = [3, 12, 13, 14, 15]
+            .into_iter()
+            .filter(|register| touched & bit(*register) != 0)
+            .map(|register| {
+                depth = depth.next_multiple_of(8) + 8;
+                (gpr(register), -(depth as i32))
+            })
+            .collect();
+        let size = depth.next_multiple_of(16);
+
+        let mut code = Code::with_capacity(&[], 64 + self.codes[0].bytes().len() + self.codes[1].bytes().len());
+        let c = &mut code;
+        ok(isa::push_r64(c, Gpr::RBP))?;
+        ok(isa::mov_r64_r64(c, Gpr::RBP, Gpr::RSP))?;
+        if i64::from(size) < PAGE {
+            if size != 0 {
+                ok(isa::sub_r64_i32(c, Gpr::RSP, size.into()))?;
+            }
+        } else {
+            // The guard page behind the stack only helps if each page is touched in turn.
+            ok(isa::lea_r64_mem(c, SPARE, Mem::base(Gpr::RSP, -((i64::from(size) & -PAGE) as i32))))?;
+            let again = c.bytes().len() as i64;
+            ok(isa::sub_r64_i32(c, Gpr::RSP, PAGE))?;
+            ok(isa::mov_m64_i32(c, Mem::base(Gpr::RSP, 0), 0))?;
+            ok(isa::cmp_r64_r64(c, Gpr::RSP, SPARE))?;
+            let back = again - (c.bytes().len() as i64 + 2);
+            ok(isa::jcc_rel8(c, Cond::NE, back))?;
+            ok(isa::sub_r64_i32(c, Gpr::RSP, i64::from(size) % PAGE))?;
+        }
+        for &(register, at) in &saved {
+            ok(isa::mov_m64_r64(c, Mem::base(Gpr::RBP, at), register))?;
+        }
+
+        self.cold = false;
+        self.bind(Self::way_out(blocks));
+        let c = &mut self.codes[0];
+        for &(register, at) in &saved {
+            ok(isa::mov_r64_m64(c, register, Mem::base(Gpr::RBP, at)))?;
+        }
+        ok(isa::mov_r64_r64(c, Gpr::RSP, Gpr::RBP))?;
+        ok(isa::pop_r64(c, Gpr::RBP))?;
+        ok(isa::ret(c))?;
+
+        let hot = code.bytes().len() as u32;
+        let cold = hot + self.codes[0].bytes().len() as u32;
+        let mut bytes = code.into_bytes();
+        for part in &self.codes {
+            bytes.extend_from_slice(part.bytes());
+        }
+        let place = |at: u32| if at & COLD != 0 { cold + (at & !COLD) } else { hot + at };
+        for &(at, label) in &self.jumps {
+            let to = self.labels[label as usize];
+            if to == UNBOUND {
+                return Err(Skip("a jump to a block without code"));
+            }
+            let at = place(at);
+            let distance = place(to) as i32 - (at as i32 + 4);
+            bytes[at as usize..][..4].copy_from_slice(&distance.to_le_bytes());
+        }
+        for relocation in &mut self.relocations {
+            relocation.at = place(relocation.at);
+        }
+        Ok(super::Code { bytes, relocations: self.relocations, frame: size })
+    }
+}
+
+impl Target for X64<'_> {
+    type Outcome = Test;
+
+    const SAVED: Set = 0xf008;
+
+    fn copy(&mut self, class: Class, to: Register, from: Register) -> Result {
+        if to == from {
+            return Ok(());
+        }
+        ok(match class {
+            Class::General => isa::mov_r64_r64(self.code(), gpr(to), gpr(from)),
+            Class::Vector => isa::movaps_x_x(self.code(), xmm(to), xmm(from)),
+        })
+    }
+
+    fn load(&mut self, class: Class, bytes: u8, to: Register, from: i32) -> Result {
+        let from = Mem::base(Gpr::RBP, from);
+        ok(match (class, bytes) {
+            (Class::General, _) => isa::mov_r64_m64(self.code(), gpr(to), from),
+            (_, 4) => isa::movss_x_m32(self.code(), xmm(to), from),
+            (_, 8) => isa::movsd_x_m64(self.code(), xmm(to), from),
+            _ => isa::movups_x_m128(self.code(), xmm(to), from),
+        })
+    }
+
+    fn store(&mut self, class: Class, bytes: u8, to: i32, from: Register) -> Result {
+        let to = Mem::base(Gpr::RBP, to);
+        ok(match (class, bytes) {
+            (Class::General, _) => isa::mov_m64_r64(self.code(), to, gpr(from)),
+            (_, 4) => isa::movss_m32_x(self.code(), to, xmm(from)),
+            (_, 8) => isa::movsd_m64_x(self.code(), to, xmm(from)),
+            _ => isa::movups_m128_x(self.code(), to, xmm(from)),
+        })
+    }
+
+    fn number(&mut self, class: Class, to: Register, number: u64) -> Result {
+        if class == Class::Vector {
+            if number == 0 {
+                return ok(isa::xorps_x_x(self.code(), xmm(to), xmm(to)));
+            }
+            self.number(Class::General, SPARE.number(), number)?;
+            return ok(isa::movq_x_r64(self.code(), xmm(to), SPARE));
+        }
+        // `xor` would be shorter for zero, but it changes the flags.
+        let signed = number as i64;
+        ok(if u32::try_from(number).is_ok() {
+            isa::mov_r32_u32(self.code(), gpr(to), signed)
+        } else if i32::try_from(signed).is_ok() {
+            isa::mov_r64_i32(self.code(), gpr(to), signed)
+        } else {
+            isa::movabs_r64_i64(self.code(), gpr(to), signed)
+        })
+    }
+
+    fn address(&mut self, to: Register, address: Reached) -> Result {
+        match address {
+            Reached { base: Start::Nothing, index: None, offset } => {
+                self.number(Class::General, to, i64::from(offset) as u64)
+            }
+            Reached { base: Start::Table(_), .. } => self.access(address, |c, at| isa::mov_r64_m64(c, gpr(to), at)),
+            Reached { base: Start::Register(base), index: None, offset: 0 } => self.copy(Class::General, to, base),
+            _ => self.access(address, |c, at| isa::lea_r64_mem(c, gpr(to), at)),
+        }
+    }
+
+    fn outcome(&mut self, to: Register, outcome: Test) -> Result {
+        let c = self.code();
+        let to = gpr(to);
+        match outcome {
+            Test::One(cond) => ok(isa::setcc_r8(c, cond, to)),
+            Test::Both(one, other) | Test::Either(one, other) => {
+                ok(isa::setcc_r8(c, one, to))?;
+                ok(isa::setcc_r8(c, other, SPARE))?;
+                let op = if matches!(outcome, Test::Both(..)) { Two::And } else { Two::Or };
+                two(c, op, 1, to, Operand::Register(SPARE))
+            }
+        }
+    }
+
+    fn spare(class: Class) -> Register {
+        match class {
+            Class::General => SPARE.number(),
+            Class::Vector => SPARE_VECTOR,
+        }
+    }
+}
+
+/// Where the pieces of arguments travel, and how many bytes of them on the stack.
+pub fn places(params: &[(Type, Pass)], first: impl Fn(u32) -> Place) -> Result<(Vec<Place>, u32)> {
+    let mut places = Vec::with_capacity(params.len());
+    let (mut ints, mut floats, mut stack) = (0, 0, 0_u32);
+    let count = |ty| {
+        let mut count = 0;
+        shape(ty, |class, _| count += usize::from(class == Class::General)).map(|()| count)
+    };
+    // Whether the argument before found registers for this one as well.
+    let mut together = None;
+    for (n, &(ty, pass)) in params.iter().enumerate() {
+        if let Pass::Stack { .. } = pass {
+            return Err(Skip("an argument that is a copy on the stack"));
+        }
+        let fits = match (together, params.get(n + 1)) {
+            (Some(fits), _) => fits,
+            (None, Some(next)) if pass == Pass::WithNext => ints + count(ty)? + count(next.0)? <= ARGS.len(),
+            _ => ints + count(ty)? <= ARGS.len(),
+        };
+        together = (pass == Pass::WithNext).then_some(fits);
+        if !fits && ty == Type::I128 {
+            stack = stack.next_multiple_of(16);
+        }
+        let mut pieces = Vec::new();
+        shape(ty, |class, bytes| pieces.push((class, bytes)))?;
+        for (class, bytes) in pieces {
+            let place = match class {
+                Class::General if fits => {
+                    ints += 1;
+                    Place::Register(ARGS[ints - 1])
+                }
+                Class::Vector if floats < FLOAT_ARGS => {
+                    floats += 1;
+                    Place::Register(32 + floats - 1)
+                }
+                _ => {
+                    let bytes = u32::from(bytes).max(8);
+                    stack = stack.next_multiple_of(bytes);
+                    stack += bytes;
+                    first(stack - bytes)
+                }
+            };
+            places.push(place);
+        }
+    }
+    Ok((places, stack))
+}
+
+/// The registers of a result.
+pub fn result_places(ty: Type) -> Result<Vec<Place>> {
+    let (mut ints, mut floats) = (0, 0);
+    let mut places = Vec::new();
+    shape(ty, |class, _| {
+        let count = if class == Class::General { &mut ints } else { &mut floats };
+        *count += 1;
+        places.push(Place::Register(match (class, *count) {
+            (Class::General, 1) => RAX,
+            (Class::General, _) => RDX,
+            (Class::Vector, count) => 31 + count,
+        }));
+    })?;
+    if ints > 2 || floats > 2 {
+        return Err(Skip("a result in more than two registers"));
+    }
+    Ok(places)
+}
+
+type Walk64<'b, 'l> = Walk<'b, X64<'l>>;
+
+/// Writes the code of a function.
+pub fn function(body: &Body, plan: &mut Plan, links: &dyn Links, allowed: Set) -> Result<super::Code> {
+    let signature = body.signature(body.signature.ok_or(Skip("a body without a signature"))?);
+    if signature.variadic.is_some() {
+        return Err(Skip("a definition with any number of arguments"));
+    }
+    // Callers in C may expect the address of the result as the result.
+    let has_result = signature.params.iter().any(|(_, pass)| *pass == Pass::Result); // ubs:ignore - no secret
+    if signature.convention == Convention::C && has_result {
+        return Err(Skip("a C function with its result in memory"));
+    }
+    plan.fill(body, |link| links.link(link).1 != Distance::Here, |inst| inst.op.row().effect == Effect::Calls)?;
+    let mut walk = Walk64::new(body, plan, X64::new(links, body.blocks.len()), allowed)?;
+    // The return address and the old frame pointer are between this frame and the arguments on the stack.
+    let (places, _) = places(&signature.params, |at| Place::Frame(16 + at as i32))?;
+    walk.arrive(&places)?;
+    let mut at = 0;
+    while let Some(inst) = body.insts.get(at as usize) {
+        let block = inst.block;
+        let data = body.blocks[block.index()];
+        if at != 0 {
+            walk.enter(block)?;
+        }
+        walk.target.cold = data.cleanup;
+        walk.target.bind(block.0);
+        for at in data.first..data.end {
+            walk.now = at;
+            let inst = &body.insts[at as usize];
+            walk.inst(inst, Value(at))?;
+            walk.finish();
+        }
+        at = data.end;
+    }
+    let (touched, depth) = (walk.touched, walk.frame.depth);
+    walk.target.assemble(touched, depth, body.blocks.len())
+}
+
+impl Walk64<'_, '_> {
+    /// The size of an integer in bytes. Those of 128 bits have two pieces and are not meant.
+    fn bytes(&self, value: u32) -> u8 {
+        self.body.inst(Value(value)).ty.bytes().unwrap_or(0) as u8
+    }
+
+    fn one(&self, value: u32) -> u32 {
+        self.plan.one(Value(value))
+    }
+
+    fn is_pair(&self, value: u32) -> bool {
+        self.plan.of(Value(value)).len() == 2
+    }
+
+    /// The number that a piece is, as an operand of this many bytes.
+    fn known(&self, piece: u32, bytes: u8) -> Option<i32> {
+        let How::Number(number) = self.piece(piece).how else { return None };
+        i32::try_from(match bytes {
+            1 => i64::from(number as i8),
+            2 => i64::from(number as i16),
+            4 => i64::from(number as i32),
+            _ => number as i64,
+        })
+        .ok()
+    }
+
+    /// A piece as the second operand.
+    fn operand(&mut self, piece: u32, bytes: u8) -> Result<Operand> {
+        if let Some(number) = self.known(piece, bytes) {
+            return Ok(Operand::Number(number));
+        }
+        match self.place(piece) {
+            // It is not worth a register if this is the last time.
+            Some(Place::Frame(at)) if self.ends(piece) => Ok(Operand::Memory(Mem::base(Gpr::RBP, at))),
+            _ => Ok(Operand::Register(gpr(self.need(piece)?))),
+        }
+    }
+
+    fn inst(&mut self, inst: &Inst, at: Value) -> Result {
+        let result = self.plan.of(at);
+        let is_free = match inst.op.row().effect {
+            Effect::Nothing | Effect::Guarded => true,
+            Effect::Reads => !inst.flags.has(Flags::VOLATILE),
+            _ => false,
+        };
+        // Nobody wants the result, or it is made where it is needed.
+        if is_free && result.iter().all(|piece| self.piece(*piece).uses == 0 || self.piece(*piece).how != How::Computed)
+        {
+            return Ok(());
+        }
+        let on_lanes = result.first().is_some_and(|piece| self.piece(*piece).class == Class::Vector);
+        // Only these look at the outcome of a comparison themselves. What follows may change the flags.
+        if !matches!(inst.op, Op::Branch | Op::Select | Op::Param | Op::Tuple | Op::Part) {
+            self.settle()?;
+        }
+        let [a, b, c, d] = inst.words;
+        match inst.op {
+            Op::Param => Ok(()),
+            // These have the pieces of their operands.
+            Op::Tuple | Op::Part | Op::Number | Op::Expose | Op::FromExposed | Op::Opaque => Ok(()),
+            Op::Live | Op::Dead | Op::Assume => Ok(()),
+
+            Op::Truncate
+            | Op::Extend
+            | Op::Add
+            | Op::Sub
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Mul
+            | Op::Neg
+            | Op::Not
+            | Op::Shl
+            | Op::Shr
+            | Op::AddOver
+            | Op::SubOver
+                if on_lanes =>
+            {
+                Err(Skip("an operation on lanes"))
+            }
+            Op::Truncate if inst.ty != Type::BOOL => Ok(()),
+            Op::Truncate => {
+                let to = gpr(self.renew(result[0], self.one(a))?);
+                two(self.target.code(), Two::And, 4, to, Operand::Number(1))
+            }
+            Op::Extend => self.extend(result, a, inst.flags.has(Flags::SIGNED)),
+            Op::Bits => self.bits(result, self.plan.of(Value(a))),
+
+            Op::Link => {
+                let to = self.define(result[0])?;
+                self.target.address(to, Reached { base: self.start(Link(a)), index: None, offset: 0 })?;
+                self.add_number(gpr(to), inst.long(1))
+            }
+            Op::Offset => {
+                let to = gpr(self.renew(result[0], self.one(a))?);
+                self.add_number(to, inst.long(1))
+            }
+            Op::Index => self.index(result[0], a, b, c, d as i32),
+            Op::Distance => self.arithmetic(result, a, b, Two::Sub, Two::SubBorrow, false),
+            Op::MaskAddress => self.arithmetic(result, a, b, Two::And, Two::And, true),
+            Op::Entry => self.load(result, a, i32::try_from(u64::from(b) * 8).map_err(|_| FAR)?),
+
+            Op::Add => self.arithmetic(result, a, b, Two::Add, Two::AddCarry, true),
+            Op::Sub => self.arithmetic(result, a, b, Two::Sub, Two::SubBorrow, false),
+            Op::And => self.arithmetic(result, a, b, Two::And, Two::And, true),
+            Op::Or => self.arithmetic(result, a, b, Two::Or, Two::Or, true),
+            Op::Xor => self.arithmetic(result, a, b, Two::Xor, Two::Xor, true),
+            Op::Mul => self.multiply(result, a, b),
+            Op::Neg => {
+                self.whole(a)?;
+                let to = gpr(self.renew(result[0], self.one(a))?);
+                ok(isa::neg_r64(self.target.code(), to))
+            }
+            Op::Not => {
+                for (&piece, &from) in result.iter().zip(self.plan.of(Value(a))) {
+                    let to = gpr(self.renew(piece, from)?);
+                    let code = self.target.code();
+                    // A `bool` stays 0 or 1.
+                    if inst.ty == Type::BOOL {
+                        two(code, Two::Xor, 4, to, Operand::Number(1))?;
+                    } else {
+                        ok(isa::not_r64(code, to))?;
+                    }
+                }
+                Ok(())
+            }
+            Op::Shl => self.shift(result, a, b, Shift::Left),
+            Op::Shr if inst.flags.has(Flags::SIGNED) => self.shift(result, a, b, Shift::RightSigned),
+            Op::Shr => self.shift(result, a, b, Shift::Right),
+            Op::AddOver => self.over(result, a, b, Two::Add, Two::AddCarry, inst.flags),
+            Op::SubOver => self.over(result, a, b, Two::Sub, Two::SubBorrow, inst.flags),
+
+            Op::Eq | Op::Ne | Op::Lt | Op::Le => self.compare(result[0], inst),
+            Op::Select => self.select(result, a, b, c),
+
+            Op::Load => self.load(result, a, b as i32),
+            Op::Store => self.store(a, b, d as i32),
+
+            Op::Jump => {
+                let (to, args) = self.edge(Edge(a));
+                self.prepare(&args)?;
+                let mut moves = self.way(to, &args)?;
+                self.go(&mut moves)?;
+                self.moves = moves;
+                self.jump_unless_next(to)?;
+                self.take_back();
+                Ok(())
+            }
+            Op::Branch => self.branch(a, Edge(b), Edge(c)),
+            Op::Switch => self.switch(inst),
+            Op::Return => self.give_back(a),
+            Op::Abort | Op::Unreachable => ok(isa::ud2(self.target.code())),
+            _ => Err(Skip(inst.op.row().name)),
+        }
+    }
+
+    /// For what has no code yet for two pieces.
+    fn whole(&self, value: u32) -> Result {
+        if self.is_pair(value) { Err(Skip("an operation on 128 bits")) } else { Ok(()) }
+    }
+
+    // ---------------------------------------------------------------- integers
+
+    fn extend(&mut self, result: &[u32], a: u32, signed: bool) -> Result {
+        let ty = self.body.inst(Value(a)).ty;
+        // A `bool` is 0 or 1 in 8 bits, so its sign changes nothing.
+        let (to, from) = self.follow(result[0], self.one(a))?;
+        let to = gpr(to);
+        extend(self.target.code(), to, gpr(from), ty.bytes().unwrap_or(0) as u8, signed)?;
+        if let Some(&upper) = result.get(1)
+            && self.piece(upper).uses > 0
+        {
+            if signed {
+                let sign = gpr(self.define(upper)?);
+                ok(isa::mov_r64_r64(self.target.code(), sign, to))?;
+                shift(self.target.code(), Shift::RightSigned, 8, sign, Some(63))?;
+            } else {
+                let zero = self.define(upper)?;
+                self.target.number(Class::General, zero, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// From a register for integers to one for floats, or back.
+    fn bits(&mut self, result: &[u32], from: &[u32]) -> Result {
+        let (&[piece], &[from]) = (result, from) else { return Err(Skip("the bits of more than one register")) };
+        let from = self.need(from)?;
+        let to = self.define(piece)?;
+        ok(match self.piece(piece).class {
+            Class::General => isa::movq_r64_x(self.target.code(), gpr(to), xmm(from)),
+            Class::Vector => isa::movq_x_r64(self.target.code(), xmm(to), gpr(from)),
+        })
+    }
+
+    fn start(&self, link: Link) -> Start {
+        if self.target.links.link(link).1 == Distance::Here { Start::Link(link.0) } else { Start::Table(link.0) }
+    }
+
+    fn add_number(&mut self, to: Gpr, number: i64) -> Result {
+        let by = match i32::try_from(number) {
+            Ok(0) => return Ok(()),
+            Ok(number) => Operand::Number(number),
+            Err(_) => {
+                self.target.number(Class::General, SPARE.number(), number as u64)?;
+                Operand::Register(SPARE)
+            }
+        };
+        two(self.target.code(), Two::Add, 8, to, by)
+    }
+
+    /// `base + index * times + offset`, if no address in an instruction can say that.
+    fn index(&mut self, result: u32, base: u32, index: u32, times: u32, offset: i32) -> Result {
+        let base = self.operand(self.one(base), 8)?;
+        let (to, from) = self.follow(result, self.one(index))?;
+        let (to, from) = (gpr(to), gpr(from));
+        let c = self.target.code();
+        match i32::try_from(times) {
+            Ok(times) => ok(isa::imul_r64_r64_i32(c, to, from, times.into()))?,
+            Err(_) => {
+                ok(isa::mov_r32_u32(c, SPARE, times.into()))?;
+                ok(isa::mov_r64_r64(c, to, from))?;
+                ok(isa::imul_r64_r64(c, to, SPARE))?;
+            }
+        }
+        two(c, Two::Add, 8, to, base)?;
+        self.add_number(to, offset.into())
+    }
+
+    /// Operations that work on two halves one after the other.
+    fn arithmetic(&mut self, result: &[u32], a: u32, b: u32, low: Two, high: Two, turns: bool) -> Result {
+        let (mut a, mut b) = (self.plan.of(Value(a)), self.plan.of(Value(b)));
+        // A number, or what is needed later, is better on the right.
+        if turns && a.len() == 1 && (self.known(a[0], 8).is_some() || !self.ends(a[0]) && self.ends(b[0])) {
+            (a, b) = (b, a);
+        }
+        let bytes = if self.piece(result[0]).bytes == 8 { 8 } else { 4 };
+        self.halves(result, a, b, bytes, low, high)
+    }
+
+    /// `result = a op b`, piece by piece. The flags are those of the last piece.
+    fn halves(&mut self, result: &[u32], a: &[u32], b: &[u32], bytes: u8, low: Two, high: Two) -> Result {
+        // Nothing may come between the halves that changes the flags, and what moves values does not.
+        for (n, ((&piece, &a), &b)) in result.iter().zip(a).zip(b).enumerate() {
+            let by = self.operand(b, bytes)?;
+            let to = gpr(self.renew(piece, a)?);
+            two(self.target.code(), if n == 0 { low } else { high }, bytes, to, by)?;
+            self.unlock();
+        }
+        Ok(())
+    }
+
+    fn multiply(&mut self, result: &[u32], a: u32, b: u32) -> Result {
+        self.whole(a)?;
+        let bytes = self.bytes(a);
+        let (mut a, mut b) = (self.one(a), self.one(b));
+        if self.known(a, bytes).is_some() || !self.ends(a) && self.ends(b) {
+            (a, b) = (b, a);
+        }
+        if let Some(by) = self.known(b, bytes) {
+            let (to, from) = self.follow(result[0], a)?;
+            let (to, from) = (gpr(to), gpr(from));
+            let c = self.target.code();
+            return ok(match (bytes, i8::try_from(by)) {
+                (8, Ok(by)) => isa::imul_r64_r64_i8(c, to, from, by.into()),
+                (8, _) => isa::imul_r64_r64_i32(c, to, from, by.into()),
+                (_, Ok(by)) => isa::imul_r32_r32_i8(c, to, from, by.into()),
+                (..) => isa::imul_r32_r32_i32(c, to, from, by.into()),
+            });
+        }
+        let by = gpr(self.need(b)?);
+        let to = gpr(self.renew(result[0], a)?);
+        let c = self.target.code();
+        ok(if bytes == 8 { isa::imul_r64_r64(c, to, by) } else { isa::imul_r32_r32(c, to, by) })
+    }
+
+    fn shift(&mut self, result: &[u32], a: u32, b: u32, op: Shift) -> Result {
+        self.whole(a)?;
+        let bytes = self.bytes(a);
+        let bits = u32::from(bytes) * 8;
+        let (from, by) = (self.one(a), self.one(b));
+        // To the left, what is lost lies above the value.
+        let width = if op == Shift::Left { bytes.max(4) } else { bytes };
+        if let How::Number(by) = self.piece(by).how {
+            let to = gpr(self.renew(result[0], from)?);
+            return shift(self.target.code(), op, width, to, Some((by as u32 % bits) as u8));
+        }
+        self.claim_with(RCX, by, by == from)?;
+        let to = gpr(self.renew(result[0], from)?);
+        if bytes < 4 {
+            // The processor takes the distance modulo 32 for these as well.
+            two(self.target.code(), Two::And, 4, Gpr::RCX, Operand::Number(bits as i32 - 1))?;
+        }
+        shift(self.target.code(), op, width, to, None)
+    }
+
+    /// The result, and whether it did not fit.
+    fn over(&mut self, result: &[u32], a: u32, b: u32, low: Two, high: Two, flags: Flags) -> Result {
+        let [value @ .., over] = result else { return Err(Skip("an operation without its results")) };
+        let bytes = self.piece(value[0]).bytes;
+        let (a, b) = (self.plan.of(Value(a)), self.plan.of(Value(b)));
+        self.halves(value, a, b, bytes, low, high)?;
+        self.flags = Some((*over, Test::One(if flags.has(Flags::SIGNED) { Cond::O } else { Cond::B })));
+        Ok(())
+    }
+
+    fn compare(&mut self, result: u32, inst: &Inst) -> Result {
+        let [a, b, ..] = inst.words;
+        let signed = inst.flags.has(Flags::SIGNED);
+        self.whole(a)?;
+        if !self.body.inst(Value(a)).ty.as_scalar().is_some_and(|of| !of.is_float()) {
+            return Err(Skip("a comparison of vectors"));
+        }
+        let bytes = self.bytes(a);
+        let (mut a, mut b) = (self.one(a), self.one(b));
+        let mut cond = match (inst.op, signed) {
+            (Op::Eq, _) => Cond::E,
+            (Op::Ne, _) => Cond::NE,
+            (Op::Lt, true) => Cond::L,
+            (Op::Lt, false) => Cond::B,
+            (_, true) => Cond::LE,
+            (_, false) => Cond::BE,
+        };
+        if self.known(a, bytes).is_some() && self.known(b, bytes).is_none() {
+            (a, b) = (b, a);
+            cond = match cond {
+                Cond::L => Cond::G,
+                Cond::B => Cond::A,
+                Cond::LE => Cond::GE,
+                Cond::BE => Cond::AE,
+                same => same,
+            };
+        }
+        let by = self.operand(b, bytes)?;
+        let of = gpr(self.need(a)?);
+        two(self.target.code(), Two::Compare, bytes, of, by)?;
+        self.flags = Some((result, Test::One(cond)));
+        Ok(())
+    }
+
+    /// Whether a `bool` holds, from the flags if its outcome is still there.
+    fn test(&mut self, value: u32) -> Result<Test> {
+        let piece = self.one(value);
+        if let Some((flag, test)) = self.flags
+            && flag == piece
+        {
+            // Whoever needs it later finds it in a register. Whether it holds is still in the flags.
+            if !self.ends(piece) && matches!(test, Test::One(_)) {
+                self.settle()?;
+            } else if !self.ends(piece) {
+                return self.test_register(piece);
+            }
+            self.flags = None;
+            return Ok(test);
+        }
+        self.test_register(piece)
+    }
+
+    /// A pending outcome stays in the flags only if it is this condition, and none of the other pieces is.
+    fn settle_unless(&mut self, whether: u32, mut others: impl Iterator<Item = u32>) -> Result {
+        match self.flags {
+            Some((flag, _)) if flag == self.one(whether) && others.all(|other| other != flag) => Ok(()),
+            _ => self.settle(),
+        }
+    }
+
+    fn test_register(&mut self, piece: u32) -> Result<Test> {
+        let register = gpr(self.need(piece)?);
+        ok(isa::test_r8_r8(self.target.code(), register, register))?;
+        Ok(Test::One(Cond::NE))
+    }
+
+    fn select(&mut self, result: &[u32], whether: u32, yes: u32, no: u32) -> Result {
+        let (yes, no) = (self.plan.of(Value(yes)), self.plan.of(Value(no)));
+        if self.body.inst(Value(whether)).ty != Type::BOOL {
+            return Err(Skip("a choice between lanes"));
+        }
+        let others = yes.iter().chain(no).copied();
+        self.settle_unless(whether, others)?;
+        // Whatever moves values leaves the flags alone, so the condition can come first.
+        let test = self.test(whether)?;
+        self.unlock();
+        // With two conditions, either of them has to decide alone.
+        let (test, yes, no) = if let Test::Both(..) = test { (test.not(), no, yes) } else { (test, yes, no) };
+        for ((&piece, &yes), &no) in result.iter().zip(yes).zip(no) {
+            if self.piece(piece).uses == 0 {
+                continue;
+            }
+            let from = self.need(yes)?;
+            let to = self.renew(piece, no)?;
+            if self.piece(piece).class == Class::Vector {
+                let over = self.target.label();
+                self.target.jump_if(test.not(), over)?;
+                self.target.copy(Class::Vector, to, from)?;
+                self.target.bind(over);
+                self.unlock();
+                continue;
+            }
+            let conds = match test {
+                Test::One(cond) => [Some(cond), None],
+                Test::Either(one, other) | Test::Both(one, other) => [Some(one), Some(other)],
+            };
+            for cond in conds.into_iter().flatten() {
+                ok(isa::cmovcc_r64_r64(self.target.code(), cond, gpr(to), gpr(from)))?;
+            }
+            self.unlock();
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- memory
+
+    fn load(&mut self, result: &[u32], a: u32, offset: i32) -> Result {
+        for (n, &piece) in (0..).zip(result) {
+            let at = self.reach(self.one(a), offset.checked_add(8 * n).ok_or(FAR)?)?;
+            let to = self.define(piece)?;
+            let the = self.piece(piece);
+            self.target.access(at, |c, at| match (the.class, the.bytes) {
+                (Class::General, 1) => isa::movzx_r32_m8(c, gpr(to), at),
+                (Class::General, 2) => isa::movzx_r32_m16(c, gpr(to), at),
+                (Class::General, 4) => isa::mov_r32_m32(c, gpr(to), at),
+                (Class::General, _) => isa::mov_r64_m64(c, gpr(to), at),
+                (_, 4) => isa::movss_x_m32(c, xmm(to), at),
+                (_, 8) => isa::movsd_x_m64(c, xmm(to), at),
+                _ => isa::movups_x_m128(c, xmm(to), at),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, a: u32, value: u32, offset: i32) -> Result {
+        let ty = self.body.inst(Value(value)).ty;
+        let bytes = if self.is_pair(value) { 8 } else { ty.bytes().unwrap_or(0) as u8 };
+        // An instruction with a number behind the distance to a link would need another distance.
+        let to_link = match self.piece(self.one(a)).how {
+            How::Address(n) => matches!(self.plan.addresses[n as usize].base, Base::Link(_)),
+            _ => false,
+        };
+        for (n, &piece) in (0..).zip(self.plan.of(Value(value))) {
+            let offset = offset.checked_add(8 * n).ok_or(FAR)?;
+            let number = self.known(piece, bytes).filter(|_| !to_link && self.piece(piece).class == Class::General);
+            if let Some(number) = number {
+                let at = self.reach(self.one(a), offset)?;
+                self.target.access(at, |c, at| match bytes {
+                    1 => isa::mov_m8_i8(c, at, number.into()),
+                    2 => isa::mov_m16_i16(c, at, number.into()),
+                    4 => isa::mov_m32_i32(c, at, number.into()),
+                    _ => isa::mov_m64_i32(c, at, number.into()),
+                })?;
+                self.unlock();
+                continue;
+            }
+            // The value first: if it is an address itself, making it can take three registers.
+            let from = self.need(piece)?;
+            let at = self.reach(self.one(a), offset)?;
+            self.target.access(at, |c, at| match (from < 32, bytes) {
+                (true, 1) => isa::mov_m8_r8(c, at, gpr(from)),
+                (true, 2) => isa::mov_m16_r16(c, at, gpr(from)),
+                (true, 4) => isa::mov_m32_r32(c, at, gpr(from)),
+                (true, _) => isa::mov_m64_r64(c, at, gpr(from)),
+                (false, 4) => isa::movss_m32_x(c, at, xmm(from)),
+                (false, 8) => isa::movsd_m64_x(c, at, xmm(from)),
+                (false, _) => isa::movups_m128_x(c, at, xmm(from)),
+            })?;
+            self.unlock();
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- where a block ends
+
+    /// The pieces that an edge hands on.
+    fn edge(&self, edge: Edge) -> (Block, Vec<u32>) {
+        let (to, args) = self.body.edge(edge);
+        (to, args.flat_map(|value| self.plan.of(value)).copied().collect())
+    }
+
+    fn way(&mut self, to: Block, args: &[u32]) -> Result<Vec<Move>> {
+        self.moves.clear();
+        self.lead(to, args, false)?;
+        Ok(std::mem::take(&mut self.moves))
+    }
+
+    /// Whether the code of this block comes right behind the instruction. In the cold code, moves for edges may stand
+    /// between them.
+    fn is_next(&self, block: Block) -> bool {
+        !self.target.cold && self.body.blocks[block.index()].first == self.now + 1
+    }
+
+    fn jump_unless_next(&mut self, to: Block) -> Result {
+        if self.is_next(to) { Ok(()) } else { self.target.jump(to.0) }
+    }
+
+    fn branch(&mut self, whether: u32, yes: Edge, no: Edge) -> Result {
+        let ((to_yes, yes), (to_no, no)) = (self.edge(yes), self.edge(no));
+        self.settle_unless(whether, yes.iter().chain(&no).copied())?;
+        self.prepare(&yes)?;
+        self.prepare(&no)?;
+        let test = self.test(whether)?;
+        let mut for_yes = self.way(to_yes, &yes)?;
+        let mut for_no = self.way(to_no, &no)?;
+        if for_yes.is_empty() && (!for_no.is_empty() || !self.is_next(to_yes)) {
+            self.target.jump_if(test, to_yes.0)?;
+            self.go(&mut for_no)?;
+            self.jump_unless_next(to_no)?;
+        } else if for_no.is_empty() {
+            self.target.jump_if(test.not(), to_no.0)?;
+            self.go(&mut for_yes)?;
+            self.jump_unless_next(to_yes)?;
+        } else {
+            let aside = self.target.label();
+            self.target.jump_if(test, aside)?;
+            self.go(&mut for_no)?;
+            self.jump_unless_next(to_no)?;
+            self.aside(aside, to_yes, &mut for_yes)?;
+        }
+        self.take_back();
+        Ok(())
+    }
+
+    /// Moves for an edge that begins at this label, away from the other code. Control does not run into them, because
+    /// everything before them has been written.
+    fn aside(&mut self, label: u32, to: Block, moves: &mut Vec<Move>) -> Result {
+        let before = std::mem::replace(&mut self.target.cold, true);
+        self.target.bind(label);
+        self.go(moves)?;
+        self.target.jump(to.0)?;
+        self.target.cold = before;
+        Ok(())
+    }
+
+    fn switch(&mut self, inst: &Inst) -> Result {
+        let [a, cases, other, _] = inst.words;
+        self.whole(a)?;
+        let bytes = self.bytes(a);
+        let (to_other, other) = self.edge(Edge(other));
+        let cases: Vec<_> = self.body.cases(frc_sinew::Cases(cases)).map(|(is, edge)| (is, self.edge(edge))).collect();
+        for (_, (_, args)) in &cases {
+            self.prepare(args)?;
+        }
+        self.prepare(&other)?;
+        let of = self.need(self.one(a))?;
+        let mut asides = Vec::new();
+        for (is, (to, args)) in &cases {
+            let is = match bytes {
+                1 => i64::from(*is as i8),
+                2 => i64::from(*is as i16),
+                4 => i64::from(*is as i32),
+                _ => *is as i64,
+            };
+            let by = match i32::try_from(is) {
+                Ok(is) => Operand::Number(is),
+                Err(_) => {
+                    self.target.number(Class::General, SPARE.number(), is as u64)?;
+                    Operand::Register(SPARE)
+                }
+            };
+            two(self.target.code(), Two::Compare, bytes, gpr(of), by)?;
+            let moves = self.way(*to, args)?;
+            if moves.is_empty() {
+                self.target.jump_one(Cond::E, to.0)?;
+            } else {
+                let aside = self.target.label();
+                self.target.jump_one(Cond::E, aside)?;
+                asides.push((aside, *to, moves));
+            }
+        }
+        let mut moves = self.way(to_other, &other)?;
+        self.go(&mut moves)?;
+        self.jump_unless_next(to_other)?;
+        for (label, to, mut moves) in asides {
+            self.aside(label, to, &mut moves)?;
+        }
+        self.take_back();
+        Ok(())
+    }
+
+    fn give_back(&mut self, value: u32) -> Result {
+        if value != NONE {
+            let value = Value(value);
+            let signature = self.body.signature(self.body.signature.expect("looked up for the arguments"));
+            let pieces = self.plan.of(value);
+            self.prepare(pieces)?;
+            self.moves.clear();
+            self.moves_to(pieces, &result_places(self.body.inst(value).ty)?)?;
+            let mut moves = std::mem::take(&mut self.moves);
+            self.go(&mut moves)?;
+            self.moves = moves;
+            let (ty, pass) = signature.result;
+            if let Pass::Zeros | Pass::Sign = pass {
+                extend(self.target.code(), Gpr::RAX, Gpr::RAX, ty.bytes().unwrap_or(8) as u8, pass == Pass::Sign)?;
+            }
+        }
+        // The way out stands behind the last block that is not a cleanup.
+        let next = self.body.insts.get(self.now as usize + 1);
+        if self.target.cold || next.is_some_and(|next| !self.body.blocks[next.block.index()].cleanup) {
+            self.target.jump(X64::way_out(self.body.blocks.len()))?;
+        }
+        self.take_back();
+        Ok(())
+    }
+}
