@@ -6,6 +6,7 @@
 //!
 //! An operation without code here stops the function with its name. Nothing is ever guessed.
 
+pub mod functions;
 mod plan;
 mod walk;
 mod x64;
@@ -13,6 +14,7 @@ mod x64;
 use frc_sinew::{Body, Link};
 
 use crate::machine::{Distance, Relocation, Result, Symbol};
+use crate::unwind::Saved;
 
 /// What the links of a body lead to.
 pub trait Links {
@@ -26,6 +28,10 @@ pub struct Code {
     pub relocations: Vec<Relocation>,
     /// How many bytes the function takes on the stack, without the return address and the frame pointer.
     pub frame: u32,
+    /// The registers of the caller that it uses, besides the frame pointer.
+    pub saved: Option<Saved>,
+    /// Where the code comes from, in the order of the code: from which byte on, and [`Inst::at`](frc_sinew::Inst::at).
+    pub places: Vec<(u32, u32)>,
 }
 
 /// Writes functions one after the other, and keeps the memory that it takes for the next one.

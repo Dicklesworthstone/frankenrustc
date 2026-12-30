@@ -6,8 +6,8 @@
 //!
 //! Functions that contain something without code here are left out as a whole and reported with the reason.
 //!
-//! [`sinew`] is the generator that will take its place. It starts from Sinew and keeps values in registers. No build uses
-//! it yet.
+//! [`sinew`] is the generator that will take its place. It starts from Sinew and keeps values in registers. Whoever asks
+//! for it gets its code for all functions that it can do, and that of the first one for the others.
 
 pub mod a64;
 pub mod convention;
@@ -24,12 +24,13 @@ pub mod x64;
 
 use a64::A64;
 use convention::{Convention, Rules};
-use debug::Debug;
+use debug::{Debug, Row};
 use frc_export::InstId;
 use lower::Buffers;
 use machine::{Distance, Machine, Relocation, Skip, Symbol};
 use object::{Extra, Target};
 use program::Program;
+use sinew::functions::{Functions, Why};
 use unwind::Frame;
 use x64::X64;
 
@@ -40,11 +41,41 @@ pub struct Text {
     /// Their places count from the start of `code`.
     pub relocations: Vec<Relocation>,
     pub functions: Vec<Function>,
+    /// How many of them come from [`sinew`].
+    pub by_sinew: usize,
+    /// What [`sinew`] was asked for and could not do.
+    pub declined: Vec<(InstId, Why)>,
+    /// Functions without any code.
     pub skipped: Vec<(InstId, Skip)>,
     /// What a panic finds in the functions that it does not just leave.
     pub tables: Vec<u8>,
     /// What debuggers read, if the build asks for it.
     pub debug: Option<Debug>,
+}
+
+impl Text {
+    /// Adds the code of a function, whose frame does not know yet where that is. What is between two functions is filled
+    /// with this byte.
+    fn add(
+        &mut self,
+        p: &Program<'_>,
+        mut one: Function,
+        code: &[u8],
+        relocations: &[Relocation],
+        rows: &[Row],
+        filler: u8,
+    ) {
+        let start = self.code.len().next_multiple_of(16);
+        self.code.resize(start, filler);
+        self.code.extend_from_slice(code);
+        let start = start as u32;
+        self.relocations.extend(relocations.iter().map(|one| Relocation { at: one.at + start, ..*one }));
+        (one.frame.start, one.frame.size) = (start, code.len() as u32);
+        if let Some(debug) = &mut self.debug {
+            debug.function(p, one.inst, &one.frame, rows);
+        }
+        self.functions.push(one);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,14 +132,21 @@ fn extra<M: Machine>(p: &Program<'_>, text: &Text, shared: bool, machine: &mut M
 }
 
 /// The object file with everything that this crate defines, except for the functions in [`Text::skipped`]. LLVM generates
-/// those if `may_share` says so for the text.
-pub fn object(p: &Program<'_>, may_share: impl Fn(&Text) -> bool) -> Result<(Text, Vec<u8>), String> {
-    fn with<M: Machine + Default>(
-        p: &Program<'_>,
+/// those if `may_share` says so for the text. [`sinew`] gets to try every function first if there is a `source`, which is
+/// the same crate as the importer sees it.
+pub fn object<'p>(
+    p: &'p Program<'p>,
+    source: Option<&frc_sinew::import::Program<'p>>,
+    may_share: impl Fn(&Text) -> bool,
+) -> Result<(Text, Vec<u8>), String> {
+    fn with<'p, M: Machine + Default>(
+        p: &'p Program<'p>,
+        source: Option<&frc_sinew::import::Program<'p>>,
         target: Target,
         may_share: impl Fn(&Text) -> bool,
     ) -> Result<(Text, Vec<u8>), String> {
-        let mut text = generate(p, &conventions::<M>(p), &mut M::default(), p.here());
+        let mut first = source.map(|source| Functions::new(p, source));
+        let mut text = generate(p, &conventions::<M>(p), &mut M::default(), first.as_mut(), p.here());
         let shared = may_share(&text);
         let extra = extra(p, &text, shared, &mut M::default()).map_err(|why| why.0)?;
         let object = object::write(p, target, &mut text, &extra, shared).map_err(|why| why.to_string())?;
@@ -116,8 +154,9 @@ pub fn object(p: &Program<'_>, may_share: impl Fn(&Text) -> bool) -> Result<(Tex
     }
     let triple = p.str(p.meta.target);
     match Target::of(triple) {
-        Some(target @ Target::X64) => with::<X64>(p, target, may_share),
-        Some(target @ Target::A64) => with::<A64>(p, target, may_share),
+        Some(target @ Target::X64) => with::<X64>(p, source, target, may_share),
+        Some(Target::A64) if source.is_some() => Err(format!("no code from Sinew for {triple}")),
+        Some(target @ Target::A64) => with::<A64>(p, None, target, may_share),
         None => Err(format!("no code for {triple}")),
     }
 }
@@ -127,31 +166,34 @@ fn added<M: Machine>(symbol: &str, machine: &M) -> Extra {
     Extra { symbol: symbol.to_string(), code, relocations, above: machine.above() }
 }
 
-/// Generates the code of the given instances.
+/// Generates the code of the given instances. `first` gets to try each of them before the generator for `M` does, and
+/// writes code for x86-64.
 pub fn generate<'p, M: Machine>(
     p: &'p Program<'p>,
     conventions: &'p [Convention],
     machine: &mut M,
+    mut first: Option<&mut Functions<'_, 'p>>,
     instances: impl IntoIterator<Item = InstId>,
 ) -> Text {
     let mut text = Text { debug: p.meta.debug.as_ref().map(|about| Debug::new(p, about)), ..Text::default() };
     let mut buffers = Buffers::default();
     for inst in instances {
+        if let Some(first) = &mut first {
+            match first.code(inst) {
+                Ok(code) => {
+                    let one = Function { inst, frame: Frame { saved: code.saved, ..Frame::default() } };
+                    text.add(p, one, &code.bytes, &code.relocations, &first.rows, M::FILLER);
+                    text.by_sinew += 1;
+                    continue;
+                }
+                Err(why) => text.declined.push((inst, why)),
+            }
+        }
         match lower::function(p, machine, conventions, &mut buffers, inst) {
             Ok(()) => {
-                let start = text.code.len().next_multiple_of(16);
-                text.code.resize(start, M::FILLER);
-                text.code.extend_from_slice(machine.code());
-                let start = start as u32;
-                let moved = machine.relocations().iter().map(|one| Relocation { at: one.at + start, ..*one });
-                text.relocations.extend(moved);
                 let table = buffers.table(&mut text.tables);
-                let size = machine.code().len() as u32;
-                let frame = Frame { start, size, above: machine.above(), table };
-                if let Some(debug) = &mut text.debug {
-                    debug.function(p, inst, &frame, &buffers.rows);
-                }
-                text.functions.push(Function { inst, frame });
+                let one = Function { inst, frame: Frame { above: machine.above(), table, ..Frame::default() } };
+                text.add(p, one, machine.code(), machine.relocations(), &buffers.rows, M::FILLER);
             }
             Err(why) => text.skipped.push((inst, why)),
         }

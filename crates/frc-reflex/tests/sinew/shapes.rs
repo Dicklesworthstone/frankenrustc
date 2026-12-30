@@ -110,6 +110,75 @@ pub fn large_frame(size: u32, step: u32) -> (Body, SignatureData) {
     (b.finish(), signature)
 }
 
+/// How an operation on memory is tried out.
+#[derive(Clone, Copy, Debug)]
+pub struct Bytes {
+    pub op: Op,
+    pub size: u32,
+    /// Whether the function knows the size, and does not get it as its argument.
+    pub is_known: bool,
+    pub to: u32,
+    /// For [`Op::Fill`] the byte.
+    pub from: u32,
+    /// A byte that is one more than what stands there otherwise.
+    pub changed: Option<u32>,
+}
+
+/// Copies, fills or compares bytes in a slot where each byte differs from its neighbours, but is the same as the one 251
+/// bytes further on. Gives back a number that depends on every byte of the slot, or on how the two compare.
+pub fn memory(Bytes { op, size, is_known, to, from, changed }: Bytes) -> (Body, SignatureData) {
+    let (mut b, signature, args) = begin(&[Type::I64]);
+    let room = size + if op == Op::Fill { to } else { to.max(from) } + 3;
+    b.slot(SlotData { ty: Type::NOTHING, size: room.into(), align: 16 });
+    let slot = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [0; 4]);
+    for at in 0..room {
+        let byte = at % 251 * 37 % 251 + 1 + u32::from(changed == Some(at));
+        let byte = b.number(Type::I8, byte.into());
+        b.push(Op::Store, Flags::align(1), Type::NOTHING, [slot.0, byte.0, 0, at]);
+    }
+    let size = if is_known { b.number(Type::I64, size.into()) } else { args[0] };
+    let to = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [0, to, 0, 0]);
+    let from = match op {
+        Op::Fill => b.number(Type::I8, from.into()),
+        _ => b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [0, from, 0, 0]),
+    };
+    let ty = if op == Op::CompareBytes { Type::I32 } else { Type::NOTHING };
+    let order = b.push(op, Flags::align(1), ty, [to.0, from.0, size.0, 0]);
+    let mut sum = args[0];
+    if op == Op::CompareBytes {
+        // Only the sign means something.
+        let zero = b.number(Type::I32, 0);
+        let order = b.two(Op::Compare, Flags::SIGNED, Type::I8, order, zero);
+        let order = b.one(Op::Extend, Flags::SIGNED, Type::I64, order);
+        sum = add(&mut b, sum, order);
+    }
+    for at in 0..room {
+        let byte = b.push(Op::Load, Flags::align(1), Type::I8, [slot.0, at, 0, NONE]);
+        let byte = b.one(Op::Extend, Flags::NONE, Type::I64, byte);
+        sum = add(&mut b, sum, byte);
+    }
+    b.give_back(Some(sum));
+    (b.finish(), signature)
+}
+
+/// Copies so many bytes from an argument to a slot or, if it `writes`, the other way, or fills those at the argument.
+pub fn memory_there(op: Op, size: u32, writes: bool) -> (Body, SignatureData) {
+    let (mut b, signature, args) = begin(&[Type::ADDRESS]);
+    b.slot(SlotData { ty: Type::NOTHING, size: size.into(), align: 1 });
+    let slot = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [0; 4]);
+    let zero = b.number(Type::I64, 0);
+    let count = b.number(Type::I64, size.into());
+    let byte = b.number(Type::I8, 0);
+    let (to, from) = match (op, writes) {
+        (Op::Fill, _) => (args[0], byte),
+        (_, true) => (args[0], slot),
+        _ => (slot, args[0]),
+    };
+    b.push(op, Flags::align(1), Type::NOTHING, [to.0, from.0, count.0, 0]);
+    b.give_back(Some(zero));
+    (b.finish(), signature)
+}
+
 /// Adds a value to a sum, so that the order matters.
 fn add(b: &mut Builder, sum: Value, value: Value) -> Value {
     let factor = b.number(Type::I64, FACTOR);

@@ -394,7 +394,7 @@ impl Writer<'_> {
         let int = self.random.one(&INTS);
         let any_int = self.random.one(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::I128]);
         let signed = self.random.one(&[Flags::NONE, Flags::SIGNED]);
-        match self.random.below(35) {
+        match self.random.below(38) {
             0..=2 => {
                 let (a, b) = (self.some(any_int), self.some(any_int));
                 let op = self.random.one(&[Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor]);
@@ -457,6 +457,18 @@ impl Writer<'_> {
                 let (a, b) = (self.some(int), self.some(float));
                 self.push(Op::Bits, Flags::NONE, float, [a.0, 0, 0, 0]);
                 self.push(Op::Bits, Flags::NONE, int, [b.0, 0, 0, 0]);
+                // An integer that becomes an address and an integer again. Nothing lies there.
+                let a = self.some(Type::I64);
+                let at = self.builder.push(Op::Bits, Flags::NONE, Type::ADDRESS, [a.0, 0, 0, 0]);
+                self.push(Op::Bits, Flags::NONE, Type::I64, [at.0, 0, 0, 0]);
+                // Where a slot lies means nothing, but the distance between two places in it does.
+                let slot = self.random.below(NUMBERS as usize) as u32;
+                let [a, b] = [(); 2].map(|()| {
+                    let offset = self.random.below(LAST as usize + 1) as u32;
+                    let at = self.address(slot, offset);
+                    self.builder.push(Op::Bits, Flags::NONE, Type::I64, [at.0, 0, 0, 0])
+                });
+                self.push(Op::Sub, Flags::NONE, Type::I64, [a.0, b.0, 0, 0]);
             }
             15 => {
                 let ty =
@@ -483,7 +495,43 @@ impl Writer<'_> {
             18 | 19 => self.further(),
             20..=25 => self.number_work(int, signed),
             26..=31 => self.float_work(int, signed),
-            _ => self.check(int, signed),
+            32..=34 => self.check(int, signed),
+            _ => self.memory(),
+        }
+    }
+
+    /// Copies, fills or compares bytes.
+    fn memory(&mut self) {
+        let op = self.random.one(&[Op::Copy, Op::Move, Op::Fill, Op::CompareBytes]);
+        let (to, from, most) = if op != Op::Copy && self.random.below(2) == 0 {
+            // Nobody knows whether these overlap. Behind each there is room for 16 bytes.
+            (self.some(Type::ADDRESS), self.some(Type::ADDRESS), self.random.below(17))
+        } else {
+            let most = self.random.below(ROOM as usize + 1);
+            let first = self.random.below(NUMBERS as usize) as u32;
+            let second = match op {
+                Op::Copy => (first + 1 + self.random.below(NUMBERS as usize - 1) as u32) % NUMBERS,
+                _ => self.random.below(NUMBERS as usize) as u32,
+            };
+            let [to, from] = [first, second].map(|slot| {
+                let offset = self.random.below(ROOM as usize - most + 1) as u32;
+                self.builder.push(Op::Slot, Flags::NONE, Type::ADDRESS, [slot, offset, 0, 0])
+            });
+            (to, from, most)
+        };
+        let mut size = self.builder.number(Type::I64, most as u128);
+        if self.random.below(3) == 0 {
+            // Not known before the function runs, and at most as many.
+            let any = self.some(Type::I64);
+            size = self.builder.push(Op::And, Flags::NONE, Type::I64, [any.0, size.0, 0, 0]);
+        }
+        let from = if op == Op::Fill { self.some(Type::I8) } else { from };
+        let ty = if op == Op::CompareBytes { Type::I32 } else { Type::NOTHING };
+        let order = self.builder.push(op, Flags::align(1), ty, [to.0, from.0, size.0, 0]);
+        if op == Op::CompareBytes {
+            // Only the sign means something.
+            let zero = self.builder.number(Type::I32, 0);
+            self.push(Op::Compare, Flags::SIGNED, Type::I8, [order.0, zero.0, 0, 0]);
         }
     }
 
@@ -589,6 +637,10 @@ impl Writer<'_> {
                 let (op, not) = self.random.one(&[(Op::Eq, Flags::NOT), (Op::Ne, Flags::NONE), (Op::Lt, Flags::NOT)]);
                 let order = if op == Op::Lt { signed } else { Flags::NONE };
                 let holds = self.push(op, order, Type::BOOL, [a.0, b.0, 0, 0]);
+                if self.random.below(3) == 0 {
+                    // Something else is compared last, and may be needed later.
+                    self.push(Op::Lt, order, Type::BOOL, [b.0, a.0, 0, 0]);
+                }
                 (Op::Check, not, Type::NOTHING, [holds, Value(0)])
             }
         };

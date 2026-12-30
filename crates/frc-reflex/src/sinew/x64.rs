@@ -12,10 +12,12 @@ use super::Links;
 use super::plan::{Base, Class, How, Piece, Plan, failure, hidden, shape};
 use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit};
 use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip, Symbol};
+use crate::unwind::Saved;
 
 mod calls;
 mod floats;
 mod ints;
+mod memory;
 
 const RAX: Register = 0;
 const RCX: Register = 1;
@@ -174,6 +176,10 @@ pub struct X64<'l> {
     relocations: Vec<Relocation>,
     /// How many bytes at the end of the frame belong to the arguments of callees.
     sent: u32,
+    /// Where the two codes come from, see [`super::Code::places`].
+    places: [Vec<(u32, u32)>; 2],
+    /// Where the last `return` comes from. All of them share the way out.
+    end: u32,
 }
 
 /// Marks a place in the cold code.
@@ -190,6 +196,22 @@ impl<'l> X64<'l> {
             jumps: Vec::new(),
             relocations: Vec::new(),
             sent: 0,
+            places: Default::default(),
+            end: 0,
+        }
+    }
+
+    /// Whatever is written from now on, here or apart from what runs, comes from this place in the source.
+    fn comes_from(&mut self, place: u32) {
+        for (places, code) in self.places.iter_mut().zip(&self.codes) {
+            let here = code.bytes().len() as u32;
+            // Some instructions need no code.
+            if places.last().is_some_and(|(at, _)| *at == here) {
+                places.pop();
+            }
+            if places.last().is_none_or(|(_, last)| *last != place) {
+                places.push((here, place));
+            }
         }
     }
 
@@ -327,8 +349,12 @@ impl<'l> X64<'l> {
         for &(register, at) in &saved {
             ok(isa::mov_m64_r64(c, Mem::base(Gpr::RBP, at), register))?;
         }
+        let registers = saved.iter().fold(0, |all, (register, _)| all | 1 << register.number());
+        let at = c.bytes().len() as u32;
+        let kept = saved.first().map(|(_, first)| Saved { registers, below: first.unsigned_abs(), at });
 
         self.cold = false;
+        self.comes_from(self.end);
         self.bind(Self::way_out(blocks));
         let c = &mut self.codes[0];
         for &(register, at) in &saved {
@@ -357,7 +383,11 @@ impl<'l> X64<'l> {
         for relocation in &mut self.relocations {
             relocation.at = place(relocation.at);
         }
-        Ok(super::Code { bytes, relocations: self.relocations, frame: size })
+        let mut places = vec![(0, 0)];
+        for (start, part) in [hot, cold].into_iter().zip(&self.places) {
+            places.extend(part.iter().map(|&(at, place)| (start + at, place)));
+        }
+        Ok(super::Code { bytes, relocations: self.relocations, frame: size, saved: kept, places })
     }
 }
 
@@ -451,8 +481,12 @@ impl Target for X64<'_> {
 type Walk64<'b, 'l> = Walk<'b, X64<'l>>;
 
 /// Whether the code of an instruction calls something that comes back.
-fn is_call(inst: &Inst) -> bool {
-    inst.op.row().effect == Effect::Calls || matches!(inst.op, Op::FloatRem | Op::MulAdd)
+fn is_call(body: &Body, inst: &Inst) -> bool {
+    match inst.op {
+        Op::FloatRem | Op::MulAdd => true,
+        Op::Copy | Op::Move | Op::Fill | Op::CompareBytes => memory::small(body, inst).is_none(),
+        op => op.row().effect == Effect::Calls,
+    }
 }
 
 /// Writes the code of a function.
@@ -465,7 +499,7 @@ pub fn function(body: &Body, plan: &mut Plan, links: &dyn Links, allowed: Set) -
         // Its callers count on more registers than those that are saved here.
         return Err(Skip("a definition that gives back nearly all registers"));
     }
-    plan.fill(body, |link| links.link(link).1 != Distance::Here, is_call)?;
+    plan.fill(body, |link| links.link(link).1 != Distance::Here, |inst| is_call(body, inst))?;
     let mut walk = Walk64::new(body, plan, X64::new(links, body.blocks.len()), allowed)?;
     // The return address and the old frame pointer are between this frame and the arguments on the stack.
     let (places, _) = calls::places(&signature.params, |at| 16 + at as i32)?;
@@ -482,6 +516,10 @@ pub fn function(body: &Body, plan: &mut Plan, links: &dyn Links, allowed: Set) -
         for at in data.first..data.end {
             walk.now = at;
             let inst = &body.insts[at as usize];
+            walk.target.comes_from(inst.at);
+            if inst.op == Op::Return {
+                walk.target.end = inst.at;
+            }
             walk.inst(inst, Value(at))?;
             walk.finish();
         }
@@ -655,6 +693,7 @@ impl Walk64<'_, '_> {
             Op::FloatToInt => self.float_to_int(result[0], inst.ty, a, signed, inst.flags.has(Flags::NO_WRAP)),
 
             Op::Check => {
+                self.settle_unless(a, std::iter::empty())?;
                 let test = self.test(a)?;
                 self.check(inst, if inst.flags.has(Flags::NOT) { test } else { test.not() }, &[])
             }
@@ -671,6 +710,9 @@ impl Walk64<'_, '_> {
 
             Op::Load => self.load(result, a, b as i32),
             Op::Store => self.store(a, b, d as i32),
+            Op::Copy | Op::Move => self.copy(inst),
+            Op::Fill => self.fill_memory(inst),
+            Op::CompareBytes => self.compare_memory(result, inst),
 
             Op::Jump => {
                 let (to, args) = self.edge(Edge(a));
@@ -719,8 +761,11 @@ impl Walk64<'_, '_> {
         Ok(())
     }
 
-    /// From a register for integers to one for floats, or back.
+    /// From a register for integers to one for floats, or back. Values in registers of one kind have the same pieces.
     fn bits(&mut self, result: &[u32], from: &[u32]) -> Result {
+        if result == from {
+            return Ok(());
+        }
         let (&[piece], &[from]) = (result, from) else { return Err(Skip("the bits of more than one register")) };
         let from = self.need(from)?;
         let to = self.define(piece)?;

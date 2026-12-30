@@ -66,7 +66,7 @@ pub fn table(sites: &[Site], pads: &[Pad], out: &mut Vec<u8>) {
 }
 
 /// A function as `.eh_frame` describes it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct Frame {
     /// Its place in the section with the code.
     pub start: u32,
@@ -75,6 +75,20 @@ pub struct Frame {
     pub above: u32,
     /// Where its table starts, if it has one.
     pub table: Option<u32>,
+    /// What it saves besides the frame pointer.
+    pub saved: Option<Saved>,
+}
+
+/// Registers of the caller that a function uses, and where it keeps what was in them. So far only on x86-64.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Saved {
+    /// Their numbers, as bits. DWARF has the same numbers for those that a function has to give back.
+    pub registers: u16,
+    /// How far below the frame pointer the one with the lowest number is, a multiple of 8. The others follow, each one 8
+    /// bytes further down.
+    pub below: u32,
+    /// The place in the function where all of them have been saved.
+    pub at: u32,
 }
 
 /// What a field of `.eh_frame` points to.
@@ -114,6 +128,9 @@ pub fn frames(target: Target, all: &[Frame]) -> (Vec<u8>, Vec<(u32, To, u32)>) {
             None => out.push(0),
         }
         prologue(target, frame.above, &mut out);
+        if let Some(saved) = frame.saved {
+            registers(saved, &mut out);
+        }
         close(start, &mut out);
     }
     (out, fields)
@@ -148,6 +165,9 @@ fn common(target: Target, tables: bool, out: &mut Vec<u8>, fields: &mut Vec<(u32
 }
 
 const ADVANCE: u8 = 0x40;
+/// The same with a distance of one byte, and of four.
+const ADVANCE_1: u8 = 0x02;
+const ADVANCE_4: u8 = 0x04;
 const SAVED: u8 = 0x80;
 const CFA: u8 = 0x0C;
 const CFA_REGISTER: u8 = 0x0D;
@@ -167,6 +187,25 @@ fn prologue(target: Target, above: u32, out: &mut Vec<u8>) {
             out.push(SAVED | 30);
             uleb(above / 8 - 1, out);
         }
+    }
+}
+
+/// Where the caller's registers are, behind the prologue for x86-64.
+fn registers(saved: Saved, out: &mut Vec<u8>) {
+    // The prologue ends 4 bytes behind the start of the function.
+    match saved.at - 4 {
+        distance @ ..0x40 => out.push(ADVANCE | distance as u8),
+        distance @ ..0x100 => out.extend([ADVANCE_1, distance as u8]),
+        distance => {
+            out.push(ADVANCE_4);
+            out.extend(distance.to_le_bytes());
+        }
+    }
+    // The caller's frame ends 16 bytes above the frame pointer.
+    let registers = (0..16).filter(|register| saved.registers & 1 << register != 0);
+    for (register, from_end) in registers.zip((16 + saved.below) / 8..) {
+        out.push(SAVED | register);
+        uleb(from_end, out);
     }
 }
 

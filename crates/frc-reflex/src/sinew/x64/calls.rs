@@ -153,6 +153,14 @@ impl Walk64<'_, '_> {
         self.results(result, ty)
     }
 
+    /// A function of the C library that works on memory.
+    pub(super) fn memory(&mut self, name: &'static str, args: [u32; 3], result: &[u32]) -> Result {
+        let sent = args.map(|value| Sent { piece: self.one(value), pass: Pass::Plain, bytes: 8 });
+        let places = [ARGS[0], ARGS[1], ARGS[2]].map(Place::Register);
+        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None)?;
+        self.results(result, if result.is_empty() { Type::NOTHING } else { Type::I32 })
+    }
+
     /// Brings the arguments to their places and calls. After that, only registers that a callee gives back still have
     /// what was in them.
     fn call_with(&mut self, callee: Callee, sent: &[Sent], places: &[Place], floats: Option<usize>) -> Result {
@@ -239,51 +247,23 @@ impl Walk64<'_, '_> {
     /// Copies what is at an address to the stack.
     fn send_copy(&mut self, Sent { piece, pass, .. }: Sent, to: i32) -> Result {
         let Pass::Stack { size, .. } = pass else { return Err(Skip("a copy without a size")) };
-        let start = gpr(self.need(piece)?);
-        let (from, to_part) = (|at: i32| Mem::base(start, at), |at: i32| Mem::base(Gpr::RSP, to + at));
-        let through = xmm(SPARE_VECTOR);
-        let whole = size & !15;
-        let c = self.target.code();
-        if whole > SMALL_COPY {
-            // From its end to its beginning.
-            ok(isa::mov_r32_u32(c, SPARE, whole.into()))?;
+        let start = self.need(piece)?;
+        let mut done = 0;
+        if size > SMALL_COPY {
+            // From the end of what 16 bytes divide to its beginning.
+            done = size & !15;
+            ok(isa::mov_r32_u32(self.target.code(), SPARE, done.into()))?;
             let again = self.target.label();
             self.target.bind(again);
-            let c = self.target.code();
-            ok(isa::movups_x_m128(c, through, Mem::indexed(start, SPARE, Scale::One, -16)))?;
+            let (c, through) = (self.target.code(), xmm(SPARE_VECTOR));
+            ok(isa::movups_x_m128(c, through, Mem::indexed(gpr(start), SPARE, Scale::One, -16)))?;
             ok(isa::movups_m128_x(c, Mem::indexed(Gpr::RSP, SPARE, Scale::One, to - 16), through))?;
             two(c, Two::Sub, 8, SPARE, Operand::Number(16))?;
             self.target.jump_one(Cond::NE, again)?;
-        } else {
-            for at in (0..whole as i32).step_by(16) {
-                ok(isa::movups_x_m128(c, through, from(at)))?;
-                ok(isa::movups_m128_x(c, to_part(at), through))?;
-            }
         }
         // Not a byte more than there is, since nobody knows what comes behind it.
-        let c = self.target.code();
-        let mut at = whole as i32;
-        let has = |bytes: u32| size & bytes != 0;
-        if has(8) {
-            ok(isa::mov_r64_m64(c, SPARE, from(at)))?;
-            ok(isa::mov_m64_r64(c, to_part(at), SPARE))?;
-            at += 8;
-        }
-        if has(4) {
-            ok(isa::mov_r32_m32(c, SPARE, from(at)))?;
-            ok(isa::mov_m32_r32(c, to_part(at), SPARE))?;
-            at += 4;
-        }
-        if has(2) {
-            ok(isa::movzx_r32_m16(c, SPARE, from(at)))?;
-            ok(isa::mov_m16_r16(c, to_part(at), SPARE))?;
-            at += 2;
-        }
-        if has(1) {
-            ok(isa::movzx_r32_m8(c, SPARE, from(at)))?;
-            ok(isa::mov_m8_r8(c, to_part(at), SPARE))?;
-        }
-        Ok(())
+        let part = |base, offset| Reached { base: Start::Register(base), index: None, offset };
+        self.copy_steps(part(Gpr::RSP.number(), to + done as i32), part(start, done as i32), size - done)
     }
 
     pub(super) fn give_back(&mut self, inst: &Inst) -> Result {

@@ -5,6 +5,8 @@
 //! frc-reflex skipped EXPORT...    what has no code yet, and how many functions are left out for it
 //! frc-reflex time EXPORT...       how long decoding and code generation take, how much code there is, and how the time
 //!                                 spreads over functions of different size
+//! frc-reflex sinew EXPORT...      which functions the generator that starts from Sinew leaves to the other one, and why,
+//!                                 and how long it takes
 //! ```
 
 use std::collections::BTreeMap;
@@ -16,8 +18,10 @@ use frc_reflex::a64::A64;
 use frc_reflex::machine::Machine;
 use frc_reflex::object::Target;
 use frc_reflex::program::{Callee, Program};
+use frc_reflex::sinew::functions::Functions;
 use frc_reflex::x64::X64;
 use frc_reflex::{Text, conventions, generate};
+use frc_sinew::import::{self, Import, Importer};
 
 type Outcome<T = ()> = Result<T, String>;
 
@@ -28,8 +32,9 @@ fn main() -> ExitCode {
         ["object", export, out] => write_object(export, out),
         ["skipped", ref files @ ..] if !files.is_empty() => skipped(files),
         ["time", ref files @ ..] if !files.is_empty() => time(files),
+        ["sinew", ref files @ ..] if !files.is_empty() => sinew(files),
         _ => {
-            eprintln!("usage: frc-reflex object EXPORT OUT | skipped EXPORT... | time EXPORT...");
+            eprintln!("usage: frc-reflex object EXPORT OUT | skipped EXPORT... | time EXPORT... | sinew EXPORT...");
             return ExitCode::from(2);
         }
     };
@@ -56,7 +61,7 @@ fn target(p: &Program<'_>) -> Outcome<Target> {
 }
 
 fn all<M: Machine + Default>(p: &Program<'_>) -> Text {
-    generate(p, &conventions::<M>(p), &mut M::default(), p.here())
+    generate(p, &conventions::<M>(p), &mut M::default(), None, p.here())
 }
 
 fn text_of(p: &Program<'_>) -> Outcome<Text> {
@@ -71,7 +76,7 @@ fn each<M: Machine + Default>(p: &Program<'_>) -> Vec<(Duration, u32, InstId)> {
     let (conventions, mut machine) = (conventions::<M>(p), M::default());
     let mut one = |inst| {
         let start = Instant::now();
-        let text = generate(p, &conventions, &mut machine, [inst]);
+        let text = generate(p, &conventions, &mut machine, None, [inst]);
         (start.elapsed(), text.functions.first().map(|function| function.frame.size))
     };
     let times = p.here().filter_map(|inst| {
@@ -108,7 +113,7 @@ fn spread(mut times: Vec<(Duration, u32, String)>) {
 fn write_object(file: &str, out: &str) -> Outcome {
     let bytes = read(file)?;
     let p = open(file, &bytes)?;
-    let (text, object) = frc_reflex::object(&p, |_| false).map_err(|e| format!("{file}: {e}"))?;
+    let (text, object) = frc_reflex::object(&p, None, |_| false).map_err(|e| format!("{file}: {e}"))?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why.0);
@@ -147,6 +152,52 @@ fn skipped(files: &[&str]) -> Outcome {
     for (name, count) in unknown {
         println!("{count:8} {name}");
     }
+    Ok(())
+}
+
+fn sinew(files: &[&str]) -> Outcome {
+    let mut why: BTreeMap<String, u32> = BTreeMap::new();
+    let (mut all, mut done, mut code) = (0, 0, 0);
+    let (mut importing, mut everything) = (Duration::ZERO, Duration::ZERO);
+    for file in files {
+        let bytes = read(file)?;
+        let p = open(file, &bytes)?;
+        if target(&p)? != Target::X64 {
+            return Err(format!("{file}: no code from Sinew for {}", p.str(p.meta.target)));
+        }
+        let source = import::Program::new(p.export).map_err(|e| format!("{file}: {e}"))?;
+        let here: Vec<InstId> = p.here().collect();
+        let mut best = [Duration::MAX; 2];
+        for round in 0..3 {
+            let (mut importer, mut old) = (Importer::new(&source), Import::default());
+            let start = Instant::now();
+            for inst in &here {
+                old = importer.import(*inst, old).unwrap_or_default();
+            }
+            best[0] = best[0].min(start.elapsed());
+
+            let mut functions = Functions::new(&p, &source);
+            let start = Instant::now();
+            let made: Vec<_> = here.iter().map(|inst| functions.code(*inst).map(|code| code.bytes.len())).collect();
+            best[1] = best[1].min(start.elapsed());
+            if round == 0 {
+                all += made.len();
+                done += made.iter().filter(|one| one.is_ok()).count();
+                code += made.iter().flatten().sum::<usize>();
+                made.into_iter().filter_map(Result::err).for_each(|reason| *why.entry(reason.into()).or_default() += 1);
+            }
+        }
+        importing += best[0];
+        everything += best[1];
+    }
+    println!("{done} of {all} functions have code, {code} bytes");
+    let mut why: Vec<_> = why.into_iter().collect();
+    why.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for (reason, count) in why {
+        println!("{count:8} {reason}");
+    }
+    let each = |time: Duration| time.as_nanos() as f64 / all.max(1) as f64;
+    println!("{:.0} ns per function, {:.0} ns of them for the import", each(everything), each(importing));
     Ok(())
 }
 

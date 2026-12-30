@@ -443,7 +443,8 @@ pub fn write<'p>(
         let start = data.len().next_multiple_of(16);
         data.resize(start, 0);
         data.extend_from_slice(&one.code);
-        frames.push(Frame { start: start as u32, size: one.code.len() as u32, above: one.above, table: None });
+        let (start, size) = (start as u32, one.code.len() as u32);
+        frames.push(Frame { start, size, above: one.above, table: None, saved: None });
         w.names.push(Name {
             name: one.symbol.clone(),
             at: Some((code, start as u64)),

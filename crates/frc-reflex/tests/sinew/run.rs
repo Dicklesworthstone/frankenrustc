@@ -472,7 +472,21 @@ fn stand_in() -> Written<Vec<u8>> {
 
 /// Functions of the C library, exactly. The remainder comes from the old floating-point unit, which has an instruction for
 /// it: it is repeated until it says that it is done. The others are one instruction that not every x86-64 has.
-const RUNTIME: [(&str, &[u8]); 4] = [
+///
+/// Those for memory use the repeated instructions for strings. `memcpy` goes forwards whatever overlaps, unlike `memmove`.
+const RUNTIME: [(&str, &[u8]); 8] = [
+    ("memcpy", b"\x48\x89\xd1\xf3\xa4"),
+    (
+        "memmove",
+        b"\x48\x89\xd1\x49\x89\xf8\x49\x29\xf0\x49\x39\xc8\x73\x10\x48\x8d\x74\x0e\xff\x48\x8d\x7c\x0f\xff\
+          \xfd\xf3\xa4\xfc\xeb\x02\xf3\xa4",
+    ),
+    ("memset", b"\x89\xf0\x48\x89\xd1\xf3\xaa"),
+    (
+        "memcmp",
+        b"\x31\xc0\x48\x89\xd1\x48\x85\xc9\x74\x0e\xf3\xa6\x74\x0a\
+          \x0f\xb6\x47\xff\x0f\xb6\x4e\xff\x29\xc8",
+    ),
     (
         "fmodf",
         b"\xf3\x0f\x11\x4c\x24\xf8\xd9\x44\x24\xf8\xf3\x0f\x11\x44\x24\xf8\xd9\x44\x24\xf8\
@@ -487,10 +501,15 @@ const RUNTIME: [(&str, &[u8]); 4] = [
     ("fma", b"\xc4\xe2\xf1\xa9\xc2"),
 ];
 
-fn runtime(work: &[u8]) -> Written<Vec<u8>> {
+fn runtime(name: &str, work: &[u8]) -> Written<Vec<u8>> {
     let mut code = Code::new(&[]);
     let all = [Gpr::RAX, Gpr::RCX, Gpr::RDX, Gpr::RSI, Gpr::RDI, Gpr::R8, Gpr::R9, Gpr::R10];
-    wreck(&mut code, &all, 1..16)?;
+    // What the result does not need.
+    match name {
+        "memcmp" => wreck(&mut code, &all[1..], 0..16)?,
+        _ if name.starts_with("mem") => wreck(&mut code, &all, 0..16)?,
+        _ => wreck(&mut code, &all, 1..16)?,
+    }
     isa::ret(&mut code)?;
     Ok([work, code.bytes()].concat())
 }
@@ -546,7 +565,7 @@ fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
     assert_eq!(image.put(&driver), DRIVER_AT);
     let panics = DRIVER_AT + panics as u64;
     let stand_in = image.put(&stand_in().expect(code));
-    let library = RUNTIME.map(|(name, work)| (name, image.put(&runtime(work).expect(code))));
+    let library = RUNTIME.map(|(name, work)| (name, image.put(&runtime(name, work).expect(code))));
     let starts: Vec<Vec<u64>> =
         units.iter().map(|unit| unit.codes.iter().map(|code| image.put(&code.bytes)).collect()).collect();
     for (unit, starts) in units.iter().zip(&starts) {

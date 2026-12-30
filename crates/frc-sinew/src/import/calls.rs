@@ -179,7 +179,8 @@ impl<'f> Function<'_, 'f, '_> {
 
     /// The signature of a call, and the type of its result.
     fn signature(&mut self, id: AbiId) -> Result<(Signature, Type)> {
-        if let Some((_, signature, result)) = self.w.signatures.iter().find(|(known, ..)| *known == id) {
+        let known = self.w.signatures.iter().find(|(known, ..)| *known == id); // ubs:ignore - types, no secrets
+        if let Some((_, signature, result)) = known {
             return Ok((*signature, *result));
         }
         let mut data = self.w.described.take().unwrap_or_else(empty);
@@ -557,6 +558,8 @@ impl<'f> Function<'_, 'f, '_> {
         let TerminatorKind::Call { func, args, result, to, unwind, fn_span, link, .. } = &end.kind else {
             unreachable!("asked only for calls")
         };
+        // In a chain of methods on several lines, each call belongs to the line with its name.
+        self.at(*fn_span, end.scope);
         let into = self.destination(result)?;
         let callee = match self.s.link(*link) {
             // Drops a value of a type that has nothing to drop.

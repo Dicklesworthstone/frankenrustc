@@ -92,6 +92,7 @@ mod for_real {
 
     use frc_sinew::interpret::memory::{Kind as MemoryKind, Numbers, Piece};
     use frc_sinew::interpret::{End, Machine, Stop, World};
+    use frc_sinew::ops::Op;
 
     use super::support::{Random, seeds};
     use super::*;
@@ -591,6 +592,58 @@ mod for_real {
             codes.into_iter().zip(&calleds).map(|(code, called)| Unit { codes: vec![code], called }).collect();
         match run("no-byte-too-many", &units, &runs, Stack::Large, Duration::from_secs(20)) {
             Ok(left) => assert!(left.iter().map(|left| left.sum).eq(sums), "another call"),
+            Err((left, end)) => panic!("after {} calls: {end:?}", left.len()), // ubs:ignore - a test fails here
+        }
+    }
+
+    /// Whether the size is known or not, whether the bytes overlap or not, and no byte beside them changes.
+    #[test]
+    fn operations_on_memory_take_their_bytes_and_no_others() {
+        let mut all = Vec::new();
+        for size in (0..=136).chain([200, 257]) {
+            let mut add = |op, to, from, changed| {
+                for is_known in [true, false] {
+                    all.push(shapes::Bytes { op, size, is_known, to, from, changed });
+                }
+            };
+            add(Op::Copy, 1, size + 3, None);
+            add(Op::Copy, size + 2, 1, None);
+            add(Op::Move, 1, 4, None);
+            add(Op::Move, 4, 1, None);
+            add(Op::Fill, 1, 0, None);
+            add(Op::Fill, 1, 0xa5, None);
+            add(Op::CompareBytes, 1, 252, None);
+            // Behind the last byte, at it, and at the first one, which is more or less than the other.
+            add(Op::CompareBytes, 1, 252, Some(252 + size));
+            add(Op::CompareBytes, 1, 252, Some(251 + size));
+            add(Op::CompareBytes, 1, 252, Some(1));
+        }
+        let case = |one: &shapes::Bytes| {
+            Case::alone(format!("{one:?}"), shapes::memory(*one), vec![vec![u128::from(one.size)]])
+        };
+        for (n, some) in all.chunks(700).enumerate() {
+            compare_all(&format!("memory-{n}"), &some.iter().map(case).collect::<Vec<_>>());
+        }
+    }
+
+    /// Nobody may touch what lies behind these bytes.
+    #[test]
+    fn operations_on_memory_do_not_touch_what_lies_behind() {
+        let mut generator = Generator::default();
+        let (mut codes, mut runs) = (Vec::new(), Vec::new());
+        for size in (1..=136).chain([200, 257]) {
+            for (op, writes) in
+                [(Op::Copy, false), (Op::Copy, true), (Op::Move, false), (Op::Move, true), (Op::Fill, true)]
+            {
+                let (body, signature) = shapes::memory_there(op, size, writes);
+                runs.push(Run::new(codes.len(), &signature, &[u128::from(GUARD_AT) - u128::from(size)], || 0));
+                codes.push(code(&mut generator, &body, &[]));
+            }
+        }
+        let count = runs.len();
+        let units: Vec<_> = codes.into_iter().map(|code| Unit { codes: vec![code], called: &[] }).collect();
+        match run("memory-behind", &units, &runs, Stack::Large, Duration::from_secs(20)) {
+            Ok(left) => assert_eq!(left.len(), count),
             Err((left, end)) => panic!("after {} calls: {end:?}", left.len()), // ubs:ignore - a test fails here
         }
     }

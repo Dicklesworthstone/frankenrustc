@@ -17,12 +17,10 @@ frc-custody = { path = "../frc-custody" }
 frc-export = { path = "../frc-export" }
 frc-reflex = { path = "../frc-reflex" }
 frc-scalpel = { path = "../frc-scalpel" }
+frc-sinew = { path = "../frc-sinew" }
 frc-spark = { path = "../frc-spark" }
 # The clock that only runs while a thread does. std has none.
 rustix = { version = "1.1.7", default-features = false, features = ["std", "time"] }
-
-[dev-dependencies]
-frc-sinew = { path = "../frc-sinew" }
 
 [package.metadata.rust-analyzer]
 rustc_private = true

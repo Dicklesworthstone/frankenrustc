@@ -166,7 +166,7 @@ impl<'f> Function<'_, 'f, '_> {
     }
 
     /// Notes where the instructions from here on come from.
-    fn at(&mut self, span: SpanId, scope: x::Scope) {
+    pub fn at(&mut self, span: SpanId, scope: x::Scope) {
         if self.places.last() != Some(&(span, scope)) {
             self.places.push((span, scope));
         }
