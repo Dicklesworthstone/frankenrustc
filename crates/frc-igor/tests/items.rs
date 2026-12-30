@@ -98,6 +98,14 @@ fn an_item_that_needs_itself_is_left_out() {
     assert_eq!(refused, all.map(|name| format!("wrong::{name}")));
 }
 
+#[test]
+fn lifetime_bounds_without_an_end_are_refused() {
+    let run = run("growing", "growing", &[("FRC_IGOR_ITEMS_FIRST", "1")]);
+    assert!(run.messages.contains("overflow computing implied lifetime bounds"), "{}", run.messages);
+    let refused = names(&run.checks.others, "checks: refused, lifetime bounds without an end");
+    assert_eq!(refused, ["Even", "List", "Odd"].map(|name| format!("wrong::{name}")));
+}
+
 /// Cortex once ran out of stack here.
 #[test]
 fn a_clause_about_its_own_associated_type_comes_to_an_end() {

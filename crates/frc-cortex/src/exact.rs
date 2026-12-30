@@ -505,6 +505,8 @@ pub struct Exact<'a, 's, A> {
     supers: Facts<Said>,
     /// What the fields of a type of this crate need, see [`infer_outlives`].
     inferred: HashMap<Def, Vec<Limit>, Fast>,
+    /// The types whose fields need more and more, such as `T: 'a`, `T::Next: 'a`, `<T::Next as Has>::Next: 'a`.
+    pub(crate) endless: Vec<Def>,
     /// The types of all fields of a type.
     fields: Facts<Vec<Term>>,
     /// How the types of this crate use their parameters.
@@ -527,6 +529,7 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
             said: Facts::new(),
             supers: Facts::new(),
             inferred: HashMap::default(),
+            endless: Vec::new(),
             fields: Facts::new(),
             uses: OnceCell::new(),
             uses_abroad: Facts::new(),
@@ -544,22 +547,30 @@ impl<'a, 's, A: Abroad + Loader> Exact<'a, 's, A> {
         let is_adt = |kind: &ItemKind| matches!(kind, ItemKind::Adt { .. });
         let all: Vec<_> = self.written.items.iter().filter(|item| is_adt(&item.kind)).map(|item| item.def).collect();
         let all: Vec<_> = all.into_iter().filter(|&def| has_lifetime(def)).collect();
-        loop {
-            let mut is_done = true;
+        // rustc gives up after `recursion_limit` rounds too.
+        for _ in 0..=self.plain.depth / 2 + 1 {
+            self.endless.clear();
             for &def in &all {
                 let mut needed = Vec::new();
                 self.fields(def).iter().for_each(|&field| self.needs(field, &mut needed));
                 let known = self.inferred.entry(def).or_default();
+                let count = known.len();
                 for one in needed {
                     if !known.contains(&one) {
                         known.push(one);
-                        is_done = false;
                     }
                 }
+                if known.len() > count {
+                    self.endless.push(def);
+                }
             }
-            if is_done {
+            if self.endless.is_empty() {
                 return;
             }
+        }
+        // They are refused, and nobody has to work with these lists.
+        for def in &self.endless {
+            self.inferred.remove(def);
         }
     }
 

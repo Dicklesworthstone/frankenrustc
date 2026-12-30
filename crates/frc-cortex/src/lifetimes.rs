@@ -374,6 +374,9 @@ impl<'w, 's, A: Abroad + Loader> Lifetimes<'w, 's, A> {
                 self.split(&known.pointer, Role::Assumed, spots);
             }
             ItemKind::Adt { .. } => {
+                if self.infer.world.loader.endless.contains(&item.def) {
+                    return Err(Stop::Mismatch("lifetime bounds without an end"));
+                }
                 let fields = outline.fields(item.def).ok_or(NO_OUTLINE)?;
                 for &part in &fields.list {
                     let regions = fields.regions(part);
