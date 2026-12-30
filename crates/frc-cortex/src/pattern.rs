@@ -4,11 +4,23 @@
 
 use frc_base::Term;
 
-use crate::check::{Checker, Expected};
+use crate::check::{Checker, Expected, has_each_once};
 use crate::facts::Loader;
 use crate::infer::{Checks, Stop};
+use crate::settle::Need;
 use crate::tree::{Binding, Body, End, Literal, Pat, PatId, Path};
 use crate::types::Kind;
+
+/// Where a pattern stands, as far as that matters for what it may be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Behind a `let` without `else`. It has to fit every value.
+    Let,
+    /// Before the `=` of an assignment such as `(a, b) = both;`. The same holds there, and it does not look through
+    /// references.
+    Assignment,
+    Other,
+}
 
 /// How names are bound that do not say it: by value, or by reference if the pattern looked through one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +41,7 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
         match &body.tree.pats[id.index()] {
             Pat::Bind { mode: Binding::Ref | Binding::RefMut, .. } => true,
             Pat::Bind { inner: Some(inner), .. } | Pat::Ref(inner, _) => self.binds_by_ref(body, *inner),
-            Pat::Fields(_, all) => all.iter().any(|&(_, id)| self.binds_by_ref(body, id)),
+            Pat::Fields { fields, .. } => fields.iter().any(|&(_, id)| self.binds_by_ref(body, id)),
             Pat::Tuple { parts, .. } | Pat::Or(parts) => any(parts),
             Pat::Slice { before, middle, after } => {
                 any(before) || middle.flatten().is_some_and(|id| self.binds_by_ref(body, id)) || any(after)
@@ -38,16 +50,25 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
         }
     }
 
+    /// The type of a literal in a pattern, perhaps with a minus sign.
+    fn signed(&mut self, literal: Literal, is_negative: bool) -> Checks<Term> {
+        let ty = self.literal(literal, Expected::Nothing)?;
+        if is_negative {
+            self.need(Need::Signed(ty));
+        }
+        Ok(ty)
+    }
+
     fn pat(&mut self, body: &'w Body, id: PatId, expected: Term, mode: Mode) -> Checks<()> {
         let pat = &body.tree.pats[id.index()];
         let looks_through = match pat {
-            Pat::Fields(..) | Pat::Tuple { .. } | Pat::Range(_) | Pat::Slice { .. } | Pat::Never => true,
+            Pat::Fields { .. } | Pat::Tuple { .. } | Pat::Range(_) | Pat::Slice { .. } | Pat::Never => true,
             Pat::Path(path) => matches!(path, Path::Unit(_)),
-            Pat::Literal(literal) => !matches!(literal, Literal::Str | Literal::Bytes(_) | Literal::CStr),
+            Pat::Literal(literal, _) => !matches!(literal, Literal::Str | Literal::Bytes(_) | Literal::CStr),
             Pat::Wild | Pat::Bind { .. } | Pat::Ref(..) | Pat::Or(_) => false,
         };
         let (mut expected, mut mode) = (expected, mode);
-        if looks_through {
+        if looks_through && self.place != Place::Assignment {
             expected = self.infer.known(expected)?;
             while self.infer.types.kind(expected) == Kind::Ref {
                 let mutable = self.infer.types.data(expected) == 1 && mode != Mode::Ref { mutable: false };
@@ -70,6 +91,7 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
                     (Binding::MoveMut, _) | (Binding::Move, Mode::Move) => None,
                 };
                 let ty = by_ref.map_or(expected, |mutable| self.infer.types.reference(expected, mutable));
+                self.need_size(ty);
                 match self.locals[local.index()] {
                     Some(known) => self.infer.unify(known, ty)?,
                     None => self.locals[local.index()] = Some(ty),
@@ -79,8 +101,17 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
                 }
                 Ok(ty)
             }
-            Pat::Fields(shape, fields) => {
+            Pat::Fields { shape, fields, is_open } => {
                 let (ty, types) = self.shape(*shape, |this, ty| this.infer.unify(expected, ty))?;
+                let facts = self.infer.world.adt(self.infer.types.def(ty));
+                let is_fine = if facts.is_union {
+                    fields.len() == 1 && !is_open
+                } else {
+                    has_each_once(fields, types.len(), *is_open)
+                };
+                if !is_fine || !is_open && facts.variants[shape.variant as usize].may_grow {
+                    return Err(Stop::Mismatch("not each field once"));
+                }
                 for &(n, field) in fields {
                     self.pat(body, field, types[n as usize], mode)?;
                 }
@@ -88,6 +119,9 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
             }
             Pat::Path(path) => {
                 let (ty, _) = self.path(body, path)?;
+                if self.infer.kind(ty) == Kind::FnDef {
+                    return Err(Stop::Mismatch("a function as a pattern"));
+                }
                 self.infer.unify(expected, ty)?;
                 Ok(ty)
             }
@@ -127,8 +161,8 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
                 self.pat(body, *inner, self.infer.types.arg(ty, 0), Mode::Move)?;
                 Ok(ty)
             }
-            Pat::Literal(literal) => {
-                let mut ty = self.literal(*literal, Expected::Nothing)?;
+            Pat::Literal(literal, is_negative) => {
+                let mut ty = self.signed(*literal, *is_negative)?;
                 if let Literal::Bytes(_) = literal {
                     let expected = self.infer.demand(expected)?;
                     if self.infer.types.kind(expected) == Kind::Ref {
@@ -145,16 +179,21 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
             Pat::Range(ends) => {
                 for end in ends.iter().flatten() {
                     let ty = match *end {
-                        End::Literal(literal) => self.literal(literal, Expected::Nothing)?,
+                        End::Literal(literal, is_negative) => self.signed(literal, is_negative)?,
                         End::Path(ref path) => self.path(body, path)?.0,
                     };
                     self.infer.unify(expected, ty)?;
                 }
-                self.infer.demand(expected)
+                let ty = self.infer.demand(expected)?;
+                let kind = self.infer.types.kind(ty);
+                if !kind.is_integral() && !kind.is_float() && kind != Kind::Char {
+                    return Err(Stop::Mismatch("a range of something that is no number"));
+                }
+                Ok(ty)
             }
             Pat::Slice { before, middle, after } => {
                 let known = self.infer.known(expected)?;
-                if self.infer.types.kind(known) == Kind::Var && middle.is_none() {
+                if self.infer.types.kind(known) == Kind::Var && middle.is_none() && self.place != Place::Other {
                     // `let [a, b] = all.try_into()?;` can only be about an array.
                     let element = self.infer.variable();
                     let count = self.infer.types.length(before.len());
@@ -176,9 +215,12 @@ impl<'w, L: Loader> Checker<'w, '_, L> {
                     if middle.is_none() {
                         let named = self.infer.types.length(named);
                         self.infer.unify(count, named)?;
-                    } else if let Some(Some(_)) = middle {
+                    } else {
                         let known = self.infer.types.known_length(count);
-                        let left = known.ok_or(Stop::Unsupported("the rest of an array of unknown length"))?;
+                        let left = known.ok_or(match self.infer.types.kind(count) {
+                            Kind::Param => Stop::Mismatch("the rest of an array of unknown length"),
+                            _ => Stop::Unsupported("the rest of an array whose length is computed"),
+                        })?;
                         let left = left.checked_sub(named).ok_or(Stop::Mismatch("more elements than the array has"))?;
                         let left = self.infer.types.length(left);
                         rest = self.infer.types.make(Kind::Array, 0, &[element, left]);

@@ -79,6 +79,9 @@ pub fn compare<'tcx, 's>(
         for Types { def, converted, captures, all } in &bodies {
             let environment = if is_wrong { &[][..] } else { &converted.body.environment };
             nature.enter(environment, &converted.body.modules);
+            if !is_wrong {
+                nature.enter_last_resort(&converted.body.last_resort);
+            }
             for (closure, types) in captures {
                 nature.capture(*closure, types.clone());
             }

@@ -8,9 +8,10 @@ use frc_base::{Interner, Term};
 
 use crate::collect::{Abroad, Fact, Outline};
 use crate::facts::{
-    Adt, Bounds, Clause, DynShape, Fast, Field, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait,
-    TypeHead, Variant,
+    Adt, Bounds, Clause, DynRules, DynShape, Fast, Field, Generics, Impl, Impls, Loader, Lookup, Member, Signature,
+    Skips, Trait, TypeHead, Variant,
 };
+use crate::infer::Checks;
 use crate::types::{Def, Kind, Name, Types};
 use crate::written::{AdtSort, Item, ItemKind, MemberKind, Place, Written};
 
@@ -18,11 +19,11 @@ use crate::written::{AdtSort, Item, ItemKind, MemberKind, Place, Written};
 ///
 /// What was not collected is also asked abroad, so that an item without an outline here does not spoil others.
 pub struct Home<'a, 's, A> {
-    outline: &'a Outline<A>,
-    written: &'a Written,
+    pub(crate) outline: &'a Outline<A>,
+    pub(crate) written: &'a Written,
     /// The implementations in this crate, by their trait.
     impls: HashMap<Def, Vec<Def>, Fast>,
-    types: RefCell<Types<'s>>,
+    pub(crate) types: RefCell<Types<'s>>,
 }
 
 impl<'a, 's, A: Abroad + Loader> Home<'a, 's, A> {
@@ -91,7 +92,10 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
         let types = self.types.borrow();
         let mut inputs = types.args(pointer);
         let output = inputs.pop().expect("a signature has an output");
-        Signature { inputs, output, pointer, is_variadic: types.data(pointer) & 2 != 0 }
+        let has_size = |&&ty: &&Term| is_sized_by_kind(types.kind(ty));
+        let unsized_parts = inputs.iter().chain([&output]).filter(|ty| !has_size(ty)).copied().collect();
+        let is_variadic = types.data(pointer) & 2 != 0;
+        Signature { inputs, output, pointer, is_variadic, unsized_parts, needs_features: false, is_intrinsic: false }
     }
 
     fn type_of(&self, item: Def) -> Term {
@@ -107,7 +111,7 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
         let last = fields.list.last().filter(|_| sort == AdtSort::Struct);
         let fields = fields.list.iter().map(|part| Field { name: Name(0), ty: part.term, visible_in: None });
         Adt {
-            variants: vec![Variant { fields: fields.collect() }],
+            variants: vec![Variant { fields: fields.collect(), may_grow: false }],
             is_enum: sort == AdtSort::Enum,
             is_union: sort == AdtSort::Union,
             may_grow: false,
@@ -117,6 +121,7 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
             is_fundamental: false,
             sized_if: last.and_then(|last| self.sized_if(adt, last.term)),
             discriminant,
+            is_number: false,
         }
     }
 
@@ -134,6 +139,8 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
             is_marker: false,
             is_fundamental: false,
             has_rules: false,
+            is_builtin: false,
+            skips: Skips::default(),
         }
     }
 
@@ -194,6 +201,18 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
 
     fn shape(&self, dynamic: u32) -> DynShape {
         self.outline.abroad.shape(dynamic)
+    }
+
+    fn const_types(&self, item: Def) -> Vec<Term> {
+        let of = |fact: &Fact| if let Fact::ConstType(_, ty) = *fact { Some(ty) } else { None };
+        match self.outline.clauses(item) {
+            Some(own) => own.list.iter().filter_map(of).collect(),
+            None => self.outline.abroad.const_types(item),
+        }
+    }
+
+    fn dyn_rules(&self, of: Def) -> Checks<DynRules> {
+        self.rules_for_dyn(of)
     }
 
     fn is_local(&self, item: Def) -> bool {

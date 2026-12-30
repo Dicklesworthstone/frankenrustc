@@ -6,19 +6,21 @@ use std::collections::HashMap;
 
 use frc_base::{Interner, Term, Terms};
 use frc_cortex::facts::{
-    Adt, Bounds, Clause, DynShape, Fast, Field, Generics, Impl, Impls, Known, Loader, Lookup, Member, MemberKind,
-    ParamKind, Signature, Trait, TypeHead, Variant,
+    Adt, Bounds, Clause, DynRules, DynShape, Fast, Field, Generics, Impl, Impls, Known, Loader, Lookup, Member,
+    MemberKind, ParamKind, Signature, Skips, Trait, TypeHead, Variant,
 };
+use frc_cortex::infer::Checks;
 use frc_cortex::types::{Def, Kind, Name, OTHER_VALUES, Types};
 use rustc_abi::ExternAbi;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_hir::Safety;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::stability::EvalResult;
-use rustc_middle::ty::elaborate::elaborate;
+use rustc_middle::ty::elaborate::{elaborate, supertrait_def_ids};
 use rustc_middle::ty::fast_reject::SimplifiedType;
-use rustc_middle::ty::{self, CallerBoundsIterator, Ty, TyCtxt, TypeVisitableExt, Upcast};
+use rustc_middle::ty::{self, CallerBoundsIterator, SizedTraitKind, Ty, TyCtxt, TypeVisitableExt, Upcast};
 use rustc_span::{DUMMY_SP, Symbol};
 
 /// Hands out the numbers that the checker knows items by, and converts types.
@@ -157,6 +159,7 @@ pub fn known(tcx: TyCtxt<'_>, one: Known) -> Option<DefId> {
         Known::LegacyReceiver => item(LangItem::LegacyReceiver),
         Known::ManuallyDrop => item(LangItem::ManuallyDrop),
         Known::Freeze => item(LangItem::Freeze),
+        Known::From => item(LangItem::From),
     }
 }
 
@@ -367,9 +370,19 @@ impl<'tcx, 's> Items<'tcx, 's> {
     /// Everything that is known to hold inside of an item. Clauses without parameters are left out, because the impl that
     /// makes them true says more. Derive macros write such clauses.
     pub fn environment(&self, item: DefId) -> Vec<Clause> {
+        self.in_scope(item, true)
+    }
+
+    /// The clauses that [`Self::environment`] leaves out.
+    pub fn last_resort(&self, item: DefId) -> Vec<Clause> {
+        self.in_scope(item, false)
+    }
+
+    fn in_scope(&self, item: DefId, with_params: bool) -> Vec<Clause> {
         let clauses = self.tcx.param_env(item).caller_bounds().all_clauses(self.tcx);
-        let clauses = clauses.iter().map(|clause| clause.skip_binder()).filter(|clause| clause.has_param());
-        clauses.filter_map(|clause| self.clause_kind(clause, Aliases::Rigid)).collect()
+        let clauses = clauses.iter().map(|clause| clause.skip_binder());
+        let wanted = clauses.filter(|clause| clause.has_param() == with_params);
+        wanted.filter_map(|clause| self.clause_kind(clause, Aliases::Rigid)).collect()
     }
 
     /// The implementations of a trait, without those that are not wanted.
@@ -414,6 +427,25 @@ impl<'tcx, 's> Items<'tcx, 's> {
             found.push((name, member));
         }
         found
+    }
+
+    /// The type that an impl takes over from its trait. It is nearly always the hidden one of a method that is declared as
+    /// `-> impl Trait` and has a body there. The parameters of the type itself come after those of the impl.
+    fn default_type(&self, header: ty::TraitRef<'tcx>, of: DefId, item: DefId) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let from = tcx.trait_def(header.def_id).ancestors(tcx, of).ok()?.leaf_def(tcx, item)?;
+        if !from.defining_node.is_from_trait() || !from.is_final() {
+            return None;
+        }
+        let (declared, params) = (header.args.len() as u32, tcx.generics_of(of).count() as u32);
+        let args = ty::GenericArgs::for_item(tcx, item, |param, _| match header.args.get(param.index as usize) {
+            Some(given) => given,
+            None => {
+                let index = param.index - declared + params;
+                tcx.mk_param_from_def(&ty::GenericParamDef { index, ..param.clone() })
+            }
+        });
+        Some(tcx.type_of(item).instantiate(tcx, args).skip_norm_wip())
     }
 
     /// For messages.
@@ -499,11 +531,26 @@ impl Loader for Items<'_, '_> {
         let signature = self.tcx.fn_sig(self.def_id(function)).instantiate_identity().skip_norm_wip().skip_binder();
         let all: Vec<_> = signature.inputs_and_output.iter().map(|ty| self.ty(ty, Aliases::Open)).collect();
         let (&output, inputs) = all.split_last().expect("a signature has an output");
+        let tcx = self.tcx;
+        let def = self.def_id(function);
+        let is_intrinsic = tcx.intrinsic(def).is_some();
+        let has_body = match tcx.def_kind(def) {
+            DefKind::Ctor(..) => false,
+            _ if tcx.is_foreign_item(def) || is_intrinsic => false,
+            _ => tcx.trait_of_assoc(def).is_none() || tcx.defaultness(def).has_value(),
+        };
+        let parts = signature.inputs_and_output.iter().zip(&all);
+        let unsized_parts = parts
+            .filter(|(ty, _)| !has_body && !ty.has_trivial_sizedness(tcx, SizedTraitKind::Sized))
+            .map(|(_, &part)| part);
         Signature {
             inputs: inputs.to_vec(),
             output,
             pointer: self.make(Kind::FnPtr, sort(signature.abi(), signature.c_variadic(), signature.safety()), &all),
             is_variadic: signature.c_variadic(),
+            unsized_parts: unsized_parts.collect(),
+            needs_features: !tcx.codegen_fn_attrs(def).target_features.is_empty(),
+            is_intrinsic,
         }
     }
 
@@ -525,7 +572,10 @@ impl Loader for Items<'_, '_> {
             variants: adt
                 .variants()
                 .iter()
-                .map(|of| Variant { fields: of.fields.iter().map(field).collect() })
+                .map(|of| Variant {
+                    fields: of.fields.iter().map(field).collect(),
+                    may_grow: of.field_list_has_applicable_non_exhaustive(),
+                })
                 .collect(),
             is_enum: adt.is_enum(),
             is_union: adt.is_union(),
@@ -534,6 +584,10 @@ impl Loader for Items<'_, '_> {
             is_phantom: adt.is_phantom_data(),
             is_fundamental: adt.is_fundamental(),
             discriminant: self.ty(itself.discriminant_ty(tcx), Aliases::Open),
+            is_number: adt.is_enum()
+                && adt.is_payloadfree()
+                && !adt.has_dtor(tcx)
+                && !adt.variants().iter().any(ty::VariantDef::field_list_has_applicable_non_exhaustive),
             sized_if: constraint.map(|ty| self.ty(ty.instantiate_identity().skip_norm_wip(), Aliases::Open)),
         }
     }
@@ -543,15 +597,24 @@ impl Loader for Items<'_, '_> {
         let of = self.def_id(of);
         let itself: ty::Clause<'_> = ty::TraitRef::identity(tcx, of).upcast(tcx);
         let supers = elaborate(tcx, [itself]).skip(1);
+        let facts = tcx.trait_def(of);
+        let is_builtin = facts.deny_explicit_impl
+            || tcx.async_fn_trait_kind_from_def_id(of).is_some()
+            || tcx.is_lang_item(of, LangItem::TrivialClone);
         Trait {
             members: self.members(of, None).into_iter().map(|(name, member)| (self.name(name), member)).collect(),
             supers: supers.filter_map(|clause| self.clause(clause, Aliases::Open)).collect(),
             known: None,
             is_auto: tcx.trait_is_auto(of),
             is_alias: tcx.trait_is_alias(of),
-            is_marker: tcx.trait_def(of).is_marker,
-            is_fundamental: tcx.trait_def(of).is_fundamental,
+            is_marker: facts.is_marker,
+            is_fundamental: facts.is_fundamental,
             has_rules: has_rules(tcx, of),
+            is_builtin,
+            skips: Skips {
+                arrays: facts.skip_array_during_method_dispatch,
+                boxed_slices: facts.skip_boxed_slice_during_method_dispatch,
+            },
         }
     }
 
@@ -564,11 +627,23 @@ impl Loader for Items<'_, '_> {
             let ty = tcx.type_of(item.def_id).instantiate_identity().skip_norm_wip();
             Some((self.def(item.trait_item_def_id()?), self.ty(ty, Aliases::Open)))
         });
+        let mut types: HashMap<_, _, Fast> = types.collect();
+        if let Some(header) = trait_ref {
+            let declared = tcx.associated_items(header.def_id).in_definition_order().filter(|item| item.is_type());
+            for item in declared.filter(|item| item.defaultness(tcx).has_value()) {
+                let one = self.def(item.def_id);
+                if !types.contains_key(&one)
+                    && let Some(ty) = self.default_type(header, of, item.def_id)
+                {
+                    types.insert(one, self.ty(ty, Aliases::Open));
+                }
+            }
+        }
         Impl {
             trait_ref: trait_ref.map(|of| self.trait_ref(of, Aliases::Open)),
             self_type: self.ty(tcx.type_of(of).instantiate_identity().skip_norm_wip(), Aliases::Open),
             is_negative: trait_ref.is_some() && tcx.impl_polarity(of) == ty::ImplPolarity::Negative,
-            types: types.collect(),
+            types,
         }
     }
 
@@ -684,6 +759,29 @@ impl Loader for Items<'_, '_> {
 
     fn shape(&self, dynamic: u32) -> DynShape {
         self.numbers.borrow().shapes[dynamic as usize].clone()
+    }
+
+    fn const_types(&self, item: Def) -> Vec<Term> {
+        let own = &self.tcx.generics_of(self.def_id(item)).own_params;
+        let own = own.iter().filter(|param| matches!(param.kind, ty::GenericParamDefKind::Const { .. }));
+        own.map(|param| {
+            let ty = self.tcx.type_of(param.def_id).instantiate_identity().skip_norm_wip();
+            self.ty(ty, Aliases::Open)
+        })
+        .collect()
+    }
+
+    fn dyn_rules(&self, of: Def) -> Checks<DynRules> {
+        let tcx = self.tcx;
+        let of = self.def_id(of);
+        let all = supertrait_def_ids(tcx, of).flat_map(|of| tcx.associated_items(of).in_definition_order());
+        let types = all.filter(|item| {
+            item.is_type()
+                && !tcx.generics_require_sized_self(item.def_id)
+                && tcx.generics_of(item.def_id).own_params.is_empty()
+        });
+        let types = types.map(|item| self.def(item.def_id)).collect();
+        Ok(DynRules { is_allowed: tcx.is_dyn_compatible(of), types })
     }
 
     fn is_local(&self, item: Def) -> bool {

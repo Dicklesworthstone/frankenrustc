@@ -7,14 +7,15 @@
 //! lifetimes, for the few places where these matter. Spike K10 measures all of this.
 //!
 //! [`check::Checker`] takes a body as a [`tree::Body`], in which names are resolved, and asks [`facts::World`] for
-//! everything it has to know about items. It reports no errors to users yet, and does not look at lifetimes, at what a
-//! closure captures, or at whether a type is well formed. Spike K7 measures what it costs and compares its types with
-//! those of rustc (plan §26.3). [`nature::Nature`] then says about these types what building the body asks.
+//! everything it has to know about items. It reports no errors to users yet, and does not look at lifetimes or at what a
+//! closure captures. Spike K7 measures what it costs and compares its types with those of rustc (plan §26.3).
+//! [`nature::Nature`] then says about these types what building the body asks.
 
 pub mod check;
 mod coerce;
 mod coherence;
 pub mod collect;
+mod dynamic;
 pub mod exact;
 pub mod facts;
 pub mod home;
@@ -23,9 +24,11 @@ mod lifetimes;
 mod method;
 pub mod nature;
 mod pattern;
+mod settle;
 mod solve;
 pub mod tree;
 pub mod types;
 pub mod variance;
+mod well;
 pub mod wellformed;
 pub mod written;

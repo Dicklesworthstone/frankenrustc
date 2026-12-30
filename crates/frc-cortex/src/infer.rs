@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use frc_base::{Flags, Interner, Term};
 
 use crate::exact::Demands;
-use crate::facts::{Clause, Fast, Limit, Loader, World};
+use crate::facts::{Clause, Fast, Known, Limit, Loader, World};
 use crate::solve::{Answer, Assumed, Kept, verdict};
 use crate::types::{ALIAS, Def, Kind, Types};
+use crate::well::Fine;
 
 /// Why a body was not checked to its end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,6 +67,11 @@ pub(crate) struct Infer<'w, 's, L> {
     pub types: Types<'s>,
     /// The clauses in scope of the body.
     pub environment: &'w [Clause],
+    /// Those that count only if nothing else answers. See [`crate::tree::Body::last_resort`].
+    pub last_resort: &'w [Clause],
+    /// The item that is checked, for the types of its parameters.
+    pub within: Option<Def>,
+    pub fine: Fine,
     variables: Vec<Variable>,
     /// Variables that got a value since the first open mark.
     changes: Vec<u32>,
@@ -102,6 +108,8 @@ pub(crate) struct Infer<'w, 's, L> {
     pub unequal: Option<[Term; 2]>,
     /// How many choices between implementations are open around the current one.
     pub choices: u32,
+    /// The closures of this body that mention variables from outside. They cannot become function pointers.
+    pub capturing: Vec<Def>,
     /// What closures hold, for whoever asks after the types of the body are found.
     pub captures: HashMap<Def, Vec<Term>, Fast>,
     /// Whether terms have their lifetimes, see [`crate::exact`]. This never changes either.
@@ -120,6 +128,9 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             world,
             types: Types::new(terms),
             environment: &[],
+            last_resort: &[],
+            within: None,
+            fine: Default::default(),
             variables: Vec::new(),
             changes: Vec::new(),
             marks: 0,
@@ -139,6 +150,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             refused: Vec::new(),
             unequal: None,
             choices: 0,
+            capturing: Vec::new(),
             captures: HashMap::default(),
             is_exact: false,
             limits: Vec::new(),
@@ -151,6 +163,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
     pub fn next_body(&mut self, environment: &'w [Clause]) {
         self.types.terms.next_body();
         self.environment = environment;
+        self.last_resort = &[];
         self.variables.clear();
         self.changes.clear();
         self.marks = 0;
@@ -159,6 +172,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.diverging.clear();
         self.answers[1].clear();
         self.projections[1].clear();
+        self.fine[1].clear();
         self.is_special = environment.iter().any(|&clause| {
             let (Clause::Trait(about) | Clause::Projection(about, _)) = clause;
             // Goals are kept without their lifetimes, so parameters that are lifetimes do not count.
@@ -174,6 +188,8 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         self.steps = 0;
         self.choices = 0;
         self.unequal = None;
+        self.refused.clear();
+        self.capturing.clear();
     }
 
     fn has_type_param(&self, term: Term) -> bool {
@@ -536,6 +552,10 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
                 self.unify(ty, self.types.common.never)?;
             }
         }
+        for float in self.short_floats() {
+            let short = self.types.leaf(Kind::Float, 4);
+            self.unify(float, short)?;
+        }
         for n in 0..self.variables.len() {
             let Variable { value: None, kind, term } = self.variables[n] else { continue };
             match kind {
@@ -545,6 +565,21 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             }
         }
         self.select()
+    }
+
+    /// Numbers of which nothing is known but that `f32: From<_>` has to hold for them. They become `f32`.
+    fn short_floats(&self) -> Vec<Term> {
+        let Some(from) = self.world.known(Known::From) else { return vec![] };
+        let about = self.pending().filter_map(|goal| match goal {
+            Goal::Clause(Clause::Trait(of)) if self.types.def(of) == from => Some(of),
+            _ => None,
+        });
+        let asked = about.filter_map(|of| {
+            let (me, other) = (self.shallow(self.types.arg(of, 0)), self.shallow(self.types.arg(of, 1)));
+            let is_short = self.types.kind(me) == Kind::Float && self.types.data(me) == 4;
+            (is_short && self.types.kind(other) == Kind::FloatVar).then_some(other)
+        });
+        asked.collect()
     }
 
     /// A written type, with a variable for each hole.
@@ -618,7 +653,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
         Ok(value)
     }
 
-    fn normalize_args(&mut self, term: Term) -> Checks<Term> {
+    pub(crate) fn normalize_args(&mut self, term: Term) -> Checks<Term> {
         let view = self.types.view(term);
         let (kind, data) = (Kind::of(&view), view.data());
         let mut args = self.types.args(term);

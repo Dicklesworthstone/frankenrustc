@@ -5,7 +5,7 @@
 
 use frc_base::Term;
 
-use crate::facts::{Clause, Known, Loader, Lookup, Member, MemberKind, ParamKind};
+use crate::facts::{Clause, Known, Loader, Lookup, Member, MemberKind, ParamKind, Skips};
 use crate::infer::{Checks, Infer, Stop};
 use crate::solve::{Answer, Fit};
 use crate::types::{Def, Kind, Name};
@@ -56,6 +56,7 @@ pub(crate) struct Callee {
     /// Without the receiver.
     pub inputs: Vec<Term>,
     pub output: Term,
+    pub is_variadic: bool,
 }
 
 /// A name that is searched, and who asks.
@@ -64,6 +65,7 @@ pub(crate) struct Search<'a> {
     pub name: Name,
     pub lookup: Lookup,
     pub modules: &'a [Def],
+    pub skips: Skips,
 }
 
 impl Search<'_> {
@@ -158,7 +160,7 @@ impl<L: Loader> Infer<'_, '_, L> {
                     };
                     let Some(on) = *way else { continue };
                     for candidates in [&inherent, &in_traits] {
-                        let found = self.consider(on, candidates, true, with_unstable, &mut skipped)?;
+                        let found = self.consider(on, candidates, Some(search.skips), with_unstable, &mut skipped)?;
                         if let Some(candidate) = found {
                             return Ok(Pick { candidate, on });
                         }
@@ -182,7 +184,7 @@ impl<L: Loader> Infer<'_, '_, L> {
                 break;
             }
             for candidates in [&inherent, &in_traits] {
-                if let Some(candidate) = self.consider(on, candidates, false, with_unstable, &mut skipped)? {
+                if let Some(candidate) = self.consider(on, candidates, None, with_unstable, &mut skipped)? {
                     return Ok(Pick { candidate, on });
                 }
             }
@@ -256,17 +258,18 @@ impl<L: Loader> Infer<'_, '_, L> {
         Ok(())
     }
 
+    /// The candidate that applies. For a method call, `skips` says what it does not find.
     fn consider(
         &mut self,
         on: Term,
         candidates: &[Candidate],
-        methods: bool,
+        skips: Option<Skips>,
         with_unstable: bool,
         skipped: &mut bool,
     ) -> Checks<Option<Candidate>> {
         let mut applicable: Vec<Candidate> = Vec::new();
         for &candidate in candidates {
-            if self.applies(on, candidate, methods)? {
+            if !self.is_hidden(on, candidate, skips) && self.applies(on, candidate, skips.is_some())? {
                 applicable.push(candidate);
             }
         }
@@ -285,6 +288,20 @@ impl<L: Loader> Infer<'_, '_, L> {
             [] => Ok(None),
             [one] => Ok(Some(one)),
             _ => Err(Stop::Mismatch("several items apply")),
+        }
+    }
+
+    /// Whether a method call of an older edition passes over a trait for this type, as in `[1, 2].into_iter()`.
+    fn is_hidden(&self, on: Term, candidate: Candidate, skips: Option<Skips>) -> bool {
+        let Some(skips) = skips.filter(|&skips| skips != Skips::default()) else { return false };
+        let How::Trait = candidate.how else { return false };
+        let marks = self.world.a_trait(candidate.member.of).skips;
+        match self.types.kind(on) {
+            Kind::Array => skips.arrays && marks.arrays,
+            Kind::Adt if skips.boxed_slices && marks.boxed_slices => {
+                self.world.adt(self.types.def(on)).is_box && self.kind(self.types.arg(on, 0)) == Kind::Slice
+            }
+            _ => false,
         }
     }
 
@@ -382,6 +399,7 @@ impl<L: Loader> Infer<'_, '_, L> {
         let signature = self.world.signature(def);
         let inputs = signature.inputs[1..].iter().map(|&input| self.instance(input, args)).collect::<Checks<_>>()?;
         let output = self.instance(signature.output, args)?;
-        Ok(Callee { item: self.types.make(Kind::FnDef, def.0, args), inputs, output })
+        let item = self.types.make(Kind::FnDef, def.0, args);
+        Ok(Callee { item, inputs, output, is_variadic: signature.is_variadic })
     }
 }

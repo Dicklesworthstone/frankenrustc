@@ -50,7 +50,8 @@ def report_types(crates, reasons, examples):
     print(f"{len(crates)} crates, {bodies} bodies, {compared} with the same types = {100 * compared / max(bodies, 1):.2f}%, "
           f"{sum(c.exprs for c in crates)} expressions, {sum(c.types for c in crates)} types")
     ours, theirs, whole = ([sum(getattr(c, side)[n] for c in crates) for n in (0, 1)] for side in ("ours", "theirs", "whole"))
-    if compared:
+    # With FRC_IGOR_TRIES=0 nothing was measured.
+    if all(ours):
         for n, caches in enumerate(("empty", "full")):
             print(f"{caches} caches, us per body: Cortex {ours[n] / compared / 1e3:.1f}, rustc {theirs[n] / compared / 1e3:.1f}, "
                   f"ratio {theirs[n] / ours[n]:.1f}; rustc for all bodies {whole[n] / bodies / 1e3:.1f}")

@@ -19,6 +19,9 @@ struct Run {
 fn run(program: &str, folder: &str, with: &[(&str, &str)]) -> Run {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("items-{folder}"));
     std::fs::create_dir_all(&out).unwrap();
+    // The folder stays from one run to the next, and an old answer must not count.
+    let file = out.join(program).with_extension("items");
+    std::fs::write(&file, "").unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "items");
     igor.envs(with.iter().copied());
@@ -26,9 +29,8 @@ fn run(program: &str, folder: &str, with: &[(&str, &str)]) -> Run {
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
     let messages = String::from_utf8_lossy(&done.stderr).into_owned();
 
-    let mut files = std::fs::read_dir(&out).unwrap().map(|file| file.unwrap().path());
-    let file = files.find(|path| path.extension().is_some_and(|ending| ending == "items"));
-    let text = std::fs::read_to_string(file.unwrap_or_else(|| panic!("Igor wrote nothing: {messages}"))).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.is_empty(), "Igor wrote nothing: {messages}");
     let step = |name: &str| {
         let head = format!("Cortex: {name}\t");
         let ours: Vec<_> = text.lines().filter_map(|line| line.strip_prefix(&head)).collect();

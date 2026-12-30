@@ -126,6 +126,8 @@ impl<'tcx> Facts<'tcx> {
 #[derive(Clone, Copy)]
 struct Surroundings<'tcx> {
     environment: &'tcx [Clause],
+    /// The clauses that count only if nothing else answers.
+    last_resort: &'tcx [Clause],
     /// The module of the body and those around it.
     modules: &'tcx [Def],
     /// The item that the body belongs to, together with the closures in it.
@@ -140,7 +142,8 @@ pub struct Table<'tcx> {
     surroundings: Option<Surroundings<'tcx>>,
     /// Cortex has heard of the body.
     is_introduced: bool,
-    environments: FxHashMap<ty::ParamEnv<'tcx>, &'tcx [Clause]>,
+    /// What holds in a body, and what counts only as a last resort.
+    environments: FxHashMap<ty::ParamEnv<'tcx>, [&'tcx [Clause]; 2]>,
     modules: FxHashMap<LocalModId, &'tcx [Def]>,
     /// What the closures of an item hold.
     captures: FxHashMap<DefId, FxIndexMap<Def, Vec<Term>>>,
@@ -397,18 +400,18 @@ impl<'tcx> Table<'tcx> {
         }
         self.prepared = self.types.len();
         let (tcx, items) = (self.tcx, self.items);
-        let environment = self.environments.entry(tcx.param_env(def)).or_insert_with(|| {
-            let environment = items.environment(def.to_def_id());
-            Box::leak(environment.into_boxed_slice())
+        let clauses = *self.environments.entry(tcx.param_env(def)).or_insert_with(|| {
+            let (environment, last_resort) = (items.environment(def.to_def_id()), items.last_resort(def.to_def_id()));
+            [environment, last_resort].map(|clauses| &*Box::leak(clauses.into_boxed_slice()))
         });
         let module = tcx.parent_module_from_def_id(def);
         let modules = self.modules.entry(module).or_insert_with(|| {
             let modules = std::iter::successors(Some(module.to_def_id()), |&of| tcx.opt_parent(of));
             Box::leak(modules.map(|of| items.def(of)).collect())
         });
-        let environment = if self.is_deaf { &[][..] } else { *environment };
+        let [environment, last_resort] = if self.is_deaf { [&[][..]; 2] } else { clauses };
         let root = tcx.typeck_root_def_id(def.to_def_id());
-        self.surroundings = Some(Surroundings { environment, modules, root });
+        self.surroundings = Some(Surroundings { environment, last_resort, modules, root });
     }
 
     /// The next questions are about another body, for which everything is prepared.
@@ -428,8 +431,9 @@ impl<'tcx> Table<'tcx> {
 
     /// Tells Cortex which body the next questions are about. Most bodies have none that is not answered already.
     fn introduce(&mut self) {
-        let Surroundings { environment, modules, root } = self.surroundings.expect("the body is prepared");
+        let Surroundings { environment, last_resort, modules, root } = self.surroundings.expect("the body is prepared");
         self.nature.enter(environment, modules);
+        self.nature.enter_last_resort(last_resort);
         for (closure, types) in self.captures.get(&root).into_iter().flatten() {
             self.nature.capture(*closure, types.clone());
         }

@@ -6,19 +6,19 @@
 use std::cell::Cell;
 
 use frc_base::Term;
-use frc_cortex::facts::Lookup;
+use frc_cortex::facts::{Lookup, Skips};
 use frc_cortex::tree::{
     Arm, Binary, Binding, Block, BlockId, Body, Closure, ClosureKind, End, Expr, ExprId, Literal, Local, Named, Pat,
     PatId, Path, Shape, Statement, Target, Tree, Unary,
 };
-use frc_cortex::types::Kind;
+use frc_cortex::types::{Kind, Name};
 use rustc_ast::{BinOpKind, BindingMode, BorrowKind, ByRef, LitFloatType, LitIntType, LitKind, UnOp};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::{CtorKind, CtorOf, DefKind, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, ExprKind, HirId, PatKind, QPath, TyKind};
-use rustc_middle::ty::{self, TyCtxt};
-use rustc_span::{Symbol, kw};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
+use rustc_span::{Ident, Symbol, kw};
 
 use crate::facts::{Aliases, Items, sort};
 
@@ -85,8 +85,20 @@ pub fn convert<'tcx>(items: &Items<'tcx, '_>, def: LocalDefId) -> Converts<Conve
     }
     let defines = tcx.opaque_types_defined_by(def).iter().map(|of| items.def(of.to_def_id())).collect();
     let Convert { tree, exprs, pats, .. } = convert;
-    let environment = items.environment(def.to_def_id());
-    Ok(Converted { body: Body { tree, modules, environment, defines, params, output, value }, exprs, pats })
+    let body = Body {
+        tree,
+        modules,
+        environment: items.environment(def.to_def_id()),
+        last_resort: items.last_resort(def.to_def_id()),
+        defines,
+        params,
+        output,
+        value,
+        item: items.def(def.to_def_id()),
+        is_function: tcx.def_kind(def).is_fn_like(),
+        has_unsized_params: tcx.features().unsized_fn_params(),
+    };
+    Ok(Converted { body, exprs, pats })
 }
 
 impl<'tcx> Convert<'_, 'tcx, '_> {
@@ -140,6 +152,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                     self.hole()
                 } else {
                     let ty::Array(_, count) = self.typeck.node_type(expr.hir_id).kind() else { return Err("array") };
+                    count.error_reported().map_err(|_| "a length that rustc rejects")?;
                     self.items.constant(count)
                 };
                 Expr::Repeat(self.expr(value)?, count)
@@ -152,6 +165,10 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 args: self.written_args(segment)?,
                 inputs: self.all(inputs)?,
                 lookup: self.lookup(segment.ident.name, [expr.hir_id, segment.hir_id]),
+                skips: Skips {
+                    arrays: !segment.ident.span.at_least_rust_2021(),
+                    boxed_slices: !segment.ident.span.at_least_rust_2024(),
+                },
             },
             ExprKind::Binary(operator, one, two) => {
                 Expr::Binary(binary(operator.node), self.expr(one)?, self.expr(two)?)
@@ -197,19 +214,21 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 Expr::Block(self.block(block)?, target)
             }
             ExprKind::Field(on, name) => {
-                let number = name.name.as_str().parse().unwrap_or(u32::MAX);
-                Expr::Field(self.expr(on)?, self.items.name(name.name), number)
+                let on = self.expr(on)?;
+                let (name, number) = self.field_name(name);
+                Expr::Field(on, name, number)
             }
             ExprKind::Index(on, at, _) => Expr::Index(self.expr(on)?, self.expr(at)?),
             ExprKind::Struct(path, fields, tail) => {
                 let (shape, variant) = self.shape(path, expr.hir_id)?;
                 let mut all = Vec::with_capacity(fields.len());
                 for field in fields {
-                    all.push((field_number(variant, field.ident.name)?, self.expr(field.expr)?));
+                    all.push((self.field_number(variant, field.ident)?, self.expr(field.expr)?));
                 }
                 let base = match tail {
                     hir::StructTailExpr::Base(base) => Some(self.expr(base)?),
-                    _ => None,
+                    hir::StructTailExpr::None => None,
+                    _ => return Err("fields by default"),
                 };
                 Expr::Struct { shape, fields: all, base }
             }
@@ -217,7 +236,15 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 let target = self.target(to.target_id.map_err(|_| "break without a target")?);
                 Expr::Break(target, self.maybe(value)?)
             }
-            ExprKind::Continue(_) => Expr::Continue,
+            ExprKind::Continue(to) => {
+                let target = to.target_id.map_err(|_| "continue without a loop")?;
+                let is_loop =
+                    matches!(self.tcx.hir_node(target), hir::Node::Expr(of) if matches!(of.kind, ExprKind::Loop(..)));
+                if !is_loop {
+                    return Err("continue without a loop");
+                }
+                Expr::Continue
+            }
             ExprKind::Ret(value) => Expr::Return(self.maybe(value)?),
             ExprKind::DropTemps(value) => Expr::Group(self.expr(value)?),
             ExprKind::Closure(closure) => {
@@ -239,11 +266,16 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                     hir::FnRetTy::Return(ty) => self.written(ty)?,
                 };
                 let def = self.items.def(closure.def_id.to_def_id());
-                Expr::Closure(Box::new(Closure { def, kind, params, output, value: self.expr(body.value)? }))
+                let is_capturing = self.tcx.upvars_mentioned(closure.def_id).is_some_and(|all| !all.is_empty());
+                let value = self.expr(body.value)?;
+                Expr::Closure(Box::new(Closure { def, kind, params, output, value, is_capturing }))
             }
-            ExprKind::ConstBlock(ref block) => Expr::Group(self.expr(self.tcx.hir_body(block.body).value)?),
+            ExprKind::ConstBlock(ref block) => Expr::Const(self.expr(self.tcx.hir_body(block.body).value)?),
             ExprKind::InlineAsm(_) => return Err("inline assembly"),
-            ExprKind::OffsetOf(of, _) => Expr::OffsetOf(self.written(of)?),
+            ExprKind::OffsetOf(of, way) => {
+                let way = way.iter().map(|&name| self.field_name(name)).collect();
+                Expr::OffsetOf(self.written(of)?, way)
+            }
             ExprKind::Yield(value, _) => Expr::Yield(self.expr(value)?),
             _ => return Err("another expression"),
         })
@@ -279,7 +311,8 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                     let value = self.maybe(of.init)?;
                     let pat = self.pat(of.pat)?;
                     let otherwise = of.els.map(|block| self.block(block)).transpose()?;
-                    Statement::Let { pat, ty, value, otherwise }
+                    let is_assignment = matches!(of.source, hir::LocalSource::AssignDesugar);
+                    Statement::Let { pat, ty, value, otherwise, is_assignment }
                 }
                 hir::StmtKind::Item(_) => continue,
                 hir::StmtKind::Expr(value) => Statement::Unit(self.expr(value)?),
@@ -308,34 +341,37 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 };
                 Pat::Bind { local: self.local(id), mode, inner: inner.map(|inner| self.pat(inner)).transpose()? }
             }
-            PatKind::Struct(ref path, fields, _) => {
+            PatKind::Struct(ref path, fields, rest) => {
                 let (shape, variant) = self.shape(path, pat.hir_id)?;
                 let mut all = Vec::with_capacity(fields.len());
                 for field in fields {
-                    all.push((field_number(variant, field.ident.name)?, self.pat(field.pat)?));
+                    all.push((self.field_number(variant, field.ident)?, self.pat(field.pat)?));
                 }
-                Pat::Fields(shape, all)
+                Pat::Fields { shape, fields: all, is_open: rest.is_some() }
             }
             PatKind::TupleStruct(ref path, parts, gap) => {
                 let (shape, variant) = self.shape(path, pat.hir_id)?;
                 let skipped = variant.fields.len().checked_sub(parts.len()).ok_or("wrong number of fields")?;
-                let gap = gap.as_opt_usize().unwrap_or(parts.len());
+                let gap = gap.as_opt_usize();
                 let parts = self.pats(parts)?.into_iter().enumerate();
-                let at = |n| if n >= gap { n + skipped } else { n };
-                Pat::Fields(shape, parts.map(|(n, part)| (at(n) as u32, part)).collect())
+                let at = |n| if gap.is_some_and(|gap| n >= gap) { n + skipped } else { n };
+                let fields = parts.map(|(n, part)| (at(n) as u32, part)).collect();
+                Pat::Fields { shape, fields, is_open: gap.is_some() }
             }
             PatKind::Tuple(parts, gap) => Pat::Tuple { parts: self.pats(parts)?, gap: gap.as_opt_usize() },
             PatKind::Or(all) => Pat::Or(self.pats(all)?),
             PatKind::Ref(inner, hir::Pinnedness::Not, mutability) => Pat::Ref(self.pat(inner)?, mutability.is_mut()),
             PatKind::Expr(of) => match &of.kind {
-                hir::PatExprKind::Lit { lit, .. } => Pat::Literal(self.literal(&lit.node)?),
+                hir::PatExprKind::Lit { lit, negated } => Pat::Literal(self.literal(&lit.node)?, *negated),
                 hir::PatExprKind::Path(path) => Pat::Path(self.path(path, of.hir_id)?),
             },
             PatKind::Range(from, to, _) => {
                 let mut ends = [None, None];
                 for (end, of) in ends.iter_mut().zip([from, to]) {
                     *end = match of.map(|of| (&of.kind, of.hir_id)) {
-                        Some((hir::PatExprKind::Lit { lit, .. }, _)) => Some(End::Literal(self.literal(&lit.node)?)),
+                        Some((hir::PatExprKind::Lit { lit, negated }, _)) => {
+                            Some(End::Literal(self.literal(&lit.node)?, *negated))
+                        }
                         Some((hir::PatExprKind::Path(path), id)) => Some(End::Path(self.path(path, id)?)),
                         None => None,
                     };
@@ -441,6 +477,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
     fn written(&self, ty: &'tcx hir::Ty<'tcx>) -> Converts<Term> {
         if !self.has_hole(ty) {
             let known = self.typeck.node_type_opt(ty.hir_id).ok_or("a type without a record")?;
+            known.error_reported().map_err(|_| "a type that rustc rejects")?;
             return Ok(self.items.ty(known, Aliases::Rigid));
         }
         let make = |kind, data: bool, args: &[Term]| self.items.with_types(|types| types.make(kind, data.into(), args));
@@ -453,6 +490,7 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
                 } else {
                     let known = self.typeck.node_type_opt(ty.hir_id).map(|ty| ty.kind());
                     let Some(ty::Array(_, count)) = known else { return Err("an array without a record") };
+                    count.error_reported().map_err(|_| "a length that rustc rejects")?;
                     self.items.constant(count)
                 };
                 make(Kind::Array, false, &[self.written(of)?, count])
@@ -678,10 +716,18 @@ impl<'tcx> Convert<'_, 'tcx, '_> {
             _ => Err("another path"),
         }
     }
-}
 
-fn field_number(variant: &ty::VariantDef, name: Symbol) -> Converts<u32> {
-    variant.fields.iter().position(|field| field.name == name).map(|n| n as u32).ok_or("no such field")
+    /// The name of a field, and its number if it is one of a tuple.
+    fn field_name(&self, name: Ident) -> (Name, u32) {
+        (self.items.name(name.name), name.name.as_str().parse().unwrap_or(u32::MAX))
+    }
+
+    /// Two fields may have the same name if a macro has written one of them.
+    fn field_number(&self, variant: &ty::VariantDef, name: Ident) -> Converts<u32> {
+        let tcx = self.tcx;
+        let is_it = |field: &ty::FieldDef| tcx.hygienic_eq(name, field.ident(tcx), variant.def_id);
+        variant.fields.iter().position(is_it).map(|n| n as u32).ok_or("no such field")
+    }
 }
 
 fn binary(operator: BinOpKind) -> Binary {

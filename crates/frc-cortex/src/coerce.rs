@@ -2,11 +2,12 @@
 //!
 //! What is tried, and in which order, follows `rustc_hir_typeck/src/coercion.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
-use frc_base::Term;
+use frc_base::{Flags, Term};
 
 use crate::check::Checker;
-use crate::facts::{Clause, Known, Loader};
+use crate::facts::{Clause, DynShape, Known, Loader};
 use crate::infer::{Checks, Goal, Infer, Stop};
+use crate::solve::{Answer, verdict};
 use crate::tree::ExprId;
 use crate::types::{Def, Kind};
 
@@ -35,8 +36,7 @@ fn may_become(from: u32, to: u32) -> bool {
 impl<L: Loader> Checker<'_, '_, L> {
     /// Adds the value of an expression.
     pub(crate) fn merge(&mut self, all: &mut Merge, expr: ExprId, ty: Term) -> Checks<()> {
-        let merged = if !all.exprs.is_empty() {
-            let merged = all.merged.expect("there was a value before");
+        let merged = if let (Some(merged), [_, ..]) = (all.merged, &all.exprs[..]) {
             self.common(&all.exprs, merged, expr, ty)?
         } else if let Some(expected) = all.expected {
             self.coerce(expr, ty, expected)?
@@ -51,8 +51,10 @@ impl<L: Loader> Checker<'_, '_, L> {
     /// Adds `()` without an expression, such as that of a missing `else`.
     pub(crate) fn merge_unit(&mut self, all: &mut Merge) -> Checks<()> {
         let unit = self.infer.types.common.unit;
-        if let Some(merged) = all.merged.or(all.expected) {
-            self.infer.unify(merged, unit)?;
+        match all.merged.or(all.expected) {
+            Some(before) => self.infer.unify(before, unit)?,
+            // This decides what the next one may be, as in `break; .. break 3`.
+            None => all.expected = Some(unit),
         }
         all.merged = Some(unit);
         Ok(())
@@ -98,6 +100,9 @@ impl<L: Loader> Checker<'_, '_, L> {
         if let (Kind::FnDef | Kind::Closure, Kind::FnDef | Kind::Closure) = kinds {
             if kinds.0 == kinds.1 && self.infer.attempt(|infer| infer.unify(before, ty)).is_ok() {
                 return Ok(before);
+            }
+            if !self.infer.has_pointer(before) || !self.infer.has_pointer(ty) {
+                return Err(MISMATCH);
             }
             let (mut one, mut two) = (self.infer.as_pointer(before)?, self.infer.as_pointer(ty)?);
             let (sort, other) = (self.infer.types.data(one), self.infer.types.data(two));
@@ -157,8 +162,10 @@ impl<L: Loader> Infer<'_, '_, L> {
             self.register(Goal::Equal(to, both));
             return Ok(both);
         }
-        if self.attempt(|infer| infer.unsize(from, to)).is_ok() {
-            return Ok(to);
+        match self.attempt(|infer| infer.unsize(from, to)) {
+            Ok(()) => return Ok(to),
+            Err(Stop::Mismatch(_)) => {}
+            Err(stop) => return Err(stop),
         }
         match (kind, to_kind) {
             (Kind::Ref | Kind::Ptr, Kind::Ptr) => {
@@ -182,8 +189,13 @@ impl<L: Loader> Infer<'_, '_, L> {
             (Kind::FnDef | Kind::Closure | Kind::FnPtr, Kind::FnPtr) => {
                 let pointer = self.as_pointer(from)?;
                 let (sort, to_sort) = (self.types.data(pointer), self.types.data(to));
-                if !may_become(sort, to_sort) {
+                if !may_become(sort, to_sort) || !self.has_pointer(from) {
                     return Err(MISMATCH);
+                }
+                if kind == Kind::FnDef && to_sort & 1 == 0 && self.world.signature(self.types.def(from)).needs_features
+                {
+                    // Code that has these features itself may do this.
+                    return Err(Stop::Unsupported("a pointer to a function that needs features"));
                 }
                 let args = self.types.args(pointer);
                 let pointer = self.types.make(Kind::FnPtr, to_sort, &args);
@@ -201,6 +213,15 @@ impl<L: Loader> Infer<'_, '_, L> {
 
     fn check_mutability(&self, from: Term, to: Term) -> Checks<()> {
         if self.types.data(from) < self.types.data(to) { Err(MISMATCH) } else { Ok(()) }
+    }
+
+    /// Whether a function or closure can become a function pointer.
+    fn has_pointer(&self, ty: Term) -> bool {
+        match self.types.kind(ty) {
+            Kind::FnDef => !self.world.signature(self.types.def(ty)).is_intrinsic,
+            Kind::Closure => !self.capturing.contains(&self.types.def(ty)),
+            _ => true,
+        }
     }
 
     /// The function pointer that a function, closure or function pointer can become.
@@ -260,6 +281,19 @@ impl<L: Loader> Infer<'_, '_, L> {
         }
     }
 
+    /// The answer to the goal `from: Unsize<to>`.
+    pub(crate) fn may_unsize(&mut self, from: Term, to: Term) -> Checks<Answer> {
+        let (from, to) = (self.shallow(from), self.shallow(to));
+        let kinds = (self.types.kind(from), self.types.kind(to));
+        if let (Kind::Var, _) | (_, Kind::Var) = kinds {
+            return Ok(Answer::Maybe);
+        }
+        if from == to && kinds.0 == Kind::Dyn {
+            return Ok(Answer::Yes);
+        }
+        verdict(self.attempt(|infer| infer.unsize_target(from, to)))
+    }
+
     /// `from: Unsize<to>`
     fn unsize_target(&mut self, from: Term, to: Term) -> Checks<()> {
         let (from, to) = (self.shallow(from), self.shallow(to));
@@ -271,6 +305,20 @@ impl<L: Loader> Infer<'_, '_, L> {
             (Kind::Dyn, Kind::Dyn) => self.upcast(from, to),
             (_, Kind::Dyn) => {
                 let shape = self.world.shape(self.types.data(to));
+                if let Some(principal) = shape.principal
+                    && !self.world.dyn_rules(principal)?.is_allowed
+                {
+                    return Err(MISMATCH);
+                }
+                if !self.is_plainly_sized(from)
+                    && let Some(sized) = self.world.known(Known::Sized)
+                {
+                    let goal = self.types.make(Kind::Trait, sized.0, &[from]);
+                    if !self.types.has(goal, Flags::INFER) && self.prove(goal)? == Answer::No {
+                        return Err(MISMATCH);
+                    }
+                    self.register(Goal::Clause(Clause::Trait(goal)));
+                }
                 let mut parts = self.types.args(to);
                 let types = parts.split_off(shape.args);
                 parts.insert(0, from);
@@ -290,11 +338,23 @@ impl<L: Loader> Infer<'_, '_, L> {
             }
             (Kind::Adt, Kind::Adt) if self.types.def(from) == self.types.def(to) => {
                 let facts = self.world.adt(self.types.def(from));
-                let last = facts.variants.first().and_then(|variant| variant.fields.last());
-                let (false, Some(_), Some(last)) = (facts.is_enum, facts.sized_if, last) else { return Err(MISMATCH) };
+                let fields = facts.variants.first().and_then(|variant| variant.fields.split_last());
+                let (false, Some(_), Some((last, before))) = (facts.is_enum, facts.sized_if, fields) else {
+                    return Err(MISMATCH);
+                };
+                // Only parameters that no other field mentions may change.
+                let (mut open, mut fixed) = (Vec::new(), Vec::new());
+                self.params_in(last.ty, &mut open);
+                before.iter().for_each(|field| self.params_in(field.ty, &mut fixed));
+                open.retain(|param| !fixed.contains(param));
+                if open.is_empty() {
+                    return Err(MISMATCH);
+                }
                 let (args, others) = (self.types.args(from), self.types.args(to));
                 let mut changed = args.clone();
-                self.exchange(last.ty, &mut changed, &others);
+                for param in open {
+                    changed[param as usize] = others[param as usize];
+                }
                 let changed = self.types.make(Kind::Adt, self.types.data(from), &changed);
                 self.unify(changed, to)?;
                 let (one, two) = (self.instance(last.ty, &args)?, self.instance(last.ty, &others)?);
@@ -315,17 +375,17 @@ impl<L: Loader> Infer<'_, '_, L> {
         })
     }
 
-    /// Takes the arguments that a type mentions from `others`.
-    fn exchange(&self, ty: Term, args: &mut [Term], others: &[Term]) {
+    /// The numbers of the parameters that a type mentions.
+    fn params_in(&self, ty: Term, found: &mut Vec<u32>) {
         let view = self.types.view(ty);
         if Kind::of(&view) == Kind::Param {
-            args[view.data() as usize] = others[view.data() as usize];
+            found.push(view.data());
         }
-        view.args().for_each(|arg| self.exchange(arg, args, others));
+        view.args().for_each(|arg| self.params_in(arg, found));
     }
 
     /// An associated type of `me`, for the trait of a `dyn` type or one of its supertraits.
-    fn object_type(&mut self, principal: Def, of: Def, me: Term, principal_args: &[Term]) -> Checks<Term> {
+    pub(crate) fn object_type(&mut self, principal: Def, of: Def, me: Term, principal_args: &[Term]) -> Checks<Term> {
         let world = self.world;
         let parent = world.generics(of).parent.expect("an associated type belongs to a trait");
         if parent == principal {
@@ -363,29 +423,40 @@ impl<L: Loader> Infer<'_, '_, L> {
             } else {
                 let mut above = None;
                 for &clause in &world.a_trait(mine).supers {
-                    if let Clause::Trait(of) = clause
-                        && self.types.def(of) == principal
+                    let Clause::Trait(of) = clause else { continue };
+                    if self.types.def(of) != principal {
+                        continue;
+                    }
+                    let of = self.instance(of, &args)?;
+                    if self.probe(|this| this.unify(of, goal).is_ok())
+                        && above.replace(of).is_some_and(|other| other != of)
                     {
-                        let of = self.instance(of, &args)?;
-                        if above.replace(of).is_some_and(|other| other != of) {
-                            return Err(Stop::Unsupported("a trait object with a supertrait twice"));
-                        }
+                        return Err(Stop::Unknown("which supertrait of a trait object"));
                     }
                 }
                 self.unify(above.ok_or(MISMATCH)?, goal)?;
             }
             for (n, of) in wanted.types.iter().enumerate() {
-                let given = shape.types.iter().position(|given| given == of);
-                if let Some(at) = given {
-                    let (one, two) = (self.types.arg(from, shape.args + at), self.types.arg(to, wanted.args + n));
-                    self.unify(one, two)?;
+                let asked = self.types.arg(to, wanted.args + n);
+                let mut given = None;
+                for (at, _) in shape.types.iter().enumerate().filter(|(_, given)| *given == of) {
+                    let one = self.types.arg(from, shape.args + at);
+                    if self.probe(|this| this.unify(one, asked).is_ok()) && given.replace(one).is_some() {
+                        return Err(Stop::Unknown("which associated type of a trait object"));
+                    }
                 }
+                self.unify(given.ok_or(MISMATCH)?, asked)?;
             }
         }
-        if wanted.autos.iter().all(|of| shape.autos.contains(of)) || shape.principal.is_some() {
-            Ok(())
-        } else {
-            Err(MISMATCH)
-        }
+        if self.has_autos(shape, wanted) { Ok(()) } else { Err(MISMATCH) }
+    }
+
+    /// Whether the first trait object has all auto traits of the second one. Its trait may imply some of them.
+    pub(crate) fn has_autos(&self, shape: &DynShape, wanted: &DynShape) -> bool {
+        let is_implied = |auto: Def| {
+            let is_it = |clause: &Clause| matches!(*clause, Clause::Trait(of) if self.types.def(of) == auto);
+            shape.principal.is_some_and(|principal| self.world.a_trait(principal).supers.iter().any(is_it))
+        };
+        wanted.autos.iter().all(|&auto| shape.autos.contains(&auto) || is_implied(auto))
     }
 }

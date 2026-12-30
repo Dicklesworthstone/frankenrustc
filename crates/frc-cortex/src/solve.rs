@@ -180,9 +180,18 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
     /// Whether a cycle holds that goes back to this active goal.
     fn may_close(&self, at: usize) -> bool {
         self.active[at..].iter().filter(|&&step| self.types.kind(step) == Kind::Trait).all(|&step| {
-            let facts = self.world.a_trait(self.types.def(step));
-            facts.is_auto || facts.known == Some(Known::Sized)
+            let of = self.types.def(step);
+            self.world.a_trait(of).is_auto || self.world.is_about_size(of)
         })
+    }
+
+    /// Whether an associated type that is being answered already is answered once more: if the cycle holds, its value is
+    /// the one it will have. An example is `struct Node { next: AtomicPtr<Node> }`, where the size of the field depends on
+    /// an associated type, and the implementation with this type wants `Node: Sized`. rustc instead repeats the first
+    /// answer until it stays the same. What came up since the last time is active now, so this ends.
+    fn may_repeat(&self, alias: Term) -> bool {
+        let mut since = self.active.iter().rev().take_while(|&&step| step != alias);
+        since.any(|&step| self.types.kind(step) == Kind::Trait)
     }
 
     /// Uses a goal that was answered inside a cycle which is still open. Answering it again would lead back to the same
@@ -294,6 +303,16 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
     }
 
     fn candidates(&mut self, goal: Term) -> Checks<Answer> {
+        let answer = self.usual_candidates(goal)?;
+        if answer == Answer::No
+            && let Some(answer) = self.by_clauses(self.last_resort, None, goal)?
+        {
+            return Ok(answer);
+        }
+        Ok(answer)
+    }
+
+    fn usual_candidates(&mut self, goal: Term) -> Checks<Answer> {
         let world = self.world;
         let of = self.types.def(goal);
         let facts = world.a_trait(of);
@@ -302,13 +321,18 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
         if self.in_coherence && (kind == Kind::Opaque || !self.is_knowable(goal)) {
             return Ok(Answer::Maybe);
         }
-        // Clauses come before the structure of a type: `where (A, B): Clone` holds whatever `A` is.
-        if kind == Kind::Tuple
-            && let Some(answer) = self.by_clauses(self.environment, None, goal)?
-        {
+        // Clauses come before the structure of a type: `where (A, B): Clone` holds whatever `A` is, and `where Self: Sized`
+        // whatever the last field of `Self` is.
+        let has_structure = match kind {
+            Kind::Tuple => true,
+            Kind::Adt => world.is_about_size(of) && world.adt(self.types.def(me)).sized_if.is_some(),
+            _ => false,
+        };
+        if has_structure && let Some(answer) = self.by_clauses(self.environment, None, goal)? {
             return Ok(answer);
         }
         let builtin = match facts.known {
+            Some(Known::Unsize) => Some(self.may_unsize(me, self.types.arg(goal, 1))?),
             Some(known) => self.builtin(known, of, me, kind)?,
             None => None,
         };
@@ -353,13 +377,22 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
                     let inside = self.unbind(me);
                     let mut args = self.principal_args(inside, shape.args);
                     args[0] = me;
+                    let itself = self.types.make(Kind::Trait, principal.0, &args);
+                    let asks = |arg| self.types.has(arg, Flags::INFER);
+                    if itself != goal && self.types.view(goal).args().skip(1).any(asks) && self.has_impl(goal, me)? {
+                        // Both may say what the variables are.
+                        return Ok(Answer::Maybe);
+                    }
                     let answer = if principal == of {
-                        let itself = self.types.make(Kind::Trait, of.0, &args);
                         self.by_clauses(&[Clause::Trait(itself)], None, goal)?
                     } else {
                         self.by_clauses(&world.a_trait(principal).supers, Some(&args), goal)?
                     };
                     if let Some(answer) = answer {
+                        // The checks of items, which know lifetimes, do not ask for this yet.
+                        if answer == Answer::Yes && !self.is_exact && !self.in_coherence {
+                            self.require_of_dyn(me, goal)?;
+                        }
                         return Ok(answer);
                     }
                 }
@@ -367,8 +400,17 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
             Kind::Coroutine if facts.known == Some(Known::Future) => return Ok(Answer::Yes),
             Kind::FnDef | Kind::FnPtr | Kind::Closure => {
                 if let Some(Known::Fn | Known::FnMut | Known::FnOnce) = facts.known
-                    && let Some((inputs, _)) = self.callable(me)?
+                    && let Some((inputs, output)) = self.callable(me)?
                 {
+                    if !self.is_free(me) {
+                        return Ok(Answer::No);
+                    }
+                    if let Some(sized) = world.known(Known::Sized)
+                        && !self.is_plainly_sized(output)
+                    {
+                        let sized = self.types.make(Kind::Trait, sized.0, &[output]);
+                        self.register(Goal::Clause(Clause::Trait(sized)));
+                    }
                     let asked = self.types.arg(goal, 1);
                     return Ok(self.equal(asked, inputs));
                 }
@@ -379,11 +421,60 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
             return self.auto(goal, of, me, kind);
         }
         match self.choose(goal, of, me, kind)? {
+            Choice::None if facts.is_builtin && facts.known.is_none() => {
+                Err(Stop::Unsupported("a trait that only the compiler implements"))
+            }
             Choice::None => Ok(Answer::No),
             Choice::Many => Ok(Answer::Maybe),
             Choice::One(found) if world.implementation(found).is_negative => Ok(Answer::No),
             Choice::One(found) => verdict(self.apply(found, goal)),
         }
+    }
+
+    /// A `dyn` type has its trait only if the types that it gives are what the trait says about its associated types.
+    fn require_of_dyn(&mut self, me: Term, goal: Term) -> Checks<()> {
+        let world = self.world;
+        let of = self.types.def(goal);
+        let mut args = self.types.args(goal);
+        args[0] = me;
+        for &clause in &world.a_trait(of).supers {
+            if let Clause::Projection(..) = clause {
+                let clause = self.clause(clause, &args)?;
+                self.register(Goal::Clause(clause));
+            }
+        }
+        for &one in &world.dyn_rules(of)?.types {
+            let alias = self.object_type(of, one, me, &args)?;
+            let given = self.normalize(alias)?;
+            let its_args = self.types.args(alias);
+            let itself = self.types.make(Kind::Rigid, one.0, &its_args);
+            if given == itself {
+                continue;
+            }
+            for &bound in world.bounds(one).all() {
+                let bound = self.bound_of(bound, &its_args, itself, given)?;
+                self.register(Goal::Clause(bound));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the declaration of an associated or opaque type says, about another type in its place.
+    pub(crate) fn bound_of(&mut self, bound: Clause, args: &[Term], itself: Term, other: Term) -> Checks<Clause> {
+        let mut about = |term| {
+            let term = self.types.instantiate(term, args);
+            self.types.exchange(term, itself, other)
+        };
+        Ok(match bound {
+            Clause::Trait(of) => {
+                let of = about(of);
+                Clause::Trait(self.normalize(of)?)
+            }
+            Clause::Projection(alias, value) => {
+                let (alias, value) = (about(alias), about(value));
+                Clause::Projection(self.normalize_args(alias)?, self.normalize(value)?)
+            }
+        })
     }
 
     fn equal(&mut self, a: Term, b: Term) -> Answer {
@@ -486,7 +577,7 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
         let yes = Ok(Some(Answer::Yes));
         let no = Ok(Some(Answer::No));
         match known {
-            // Only `extern` types have no size at all.
+            // Only `extern` types have no size at all. For a type that is not known yet, `Infer::well_named` asks again.
             Known::MetaSized if kind == Foreign => return no,
             Known::MetaSized if kind == Adt => {
                 if let Some(last) = self.world.adt(self.types.def(me)).sized_if {
@@ -619,6 +710,23 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
         Ok(Answer::Yes)
     }
 
+    /// Whether anyone may call a function in any way, so that it has the `Fn` traits: it is safe, not variadic, and needs
+    /// no special features of the target.
+    fn is_free(&self, ty: Term) -> bool {
+        let pointer = match self.types.kind(ty) {
+            Kind::FnDef => {
+                let signature = self.world.signature(self.types.def(ty));
+                if signature.needs_features {
+                    return false;
+                }
+                signature.pointer
+            }
+            Kind::Closure => return true,
+            _ => ty,
+        };
+        self.types.data(pointer) & 3 == 0
+    }
+
     /// The inputs of something that can be called, as a tuple, and its output.
     pub fn callable(&mut self, ty: Term) -> Checks<Option<(Term, Term)>> {
         let pointer = match self.types.kind(ty) {
@@ -635,6 +743,21 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
         let mut inputs = self.types.args(pointer);
         let output = inputs.pop().expect("a function pointer has an output");
         Ok(Some((self.types.tuple(&inputs), output)))
+    }
+
+    /// Whether a `dyn` type may have a trait of its own also from an `impl`, such as `impl<T: ?Sized> Trait for T`.
+    fn has_impl(&mut self, goal: Term, me: Term) -> Checks<bool> {
+        let of = self.types.def(goal);
+        let found = match self.choose(goal, of, me, Kind::Dyn)? {
+            Choice::None => return Ok(false),
+            Choice::Many => return Ok(true),
+            Choice::One(found) => found,
+        };
+        let answer = self.probe(|this| match verdict(this.apply(found, goal))? {
+            Answer::Yes => this.finish(),
+            answer => Ok(answer),
+        });
+        Ok(answer? != Answer::No)
     }
 
     /// Finds the implementations for the goal.
@@ -823,7 +946,9 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
             self.recall_demands(cache, alias);
             return Ok(Some(known));
         }
-        if self.cycle(alias).is_some() {
+        if let Some(answer) = self.cycle(alias)
+            && (answer != Answer::Yes || !self.may_repeat(alias))
+        {
             return Ok(None);
         }
         let Some(level) = self.descend(alias) else { return Ok(None) };
@@ -920,6 +1045,10 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
                 if let Some(at) = shape.types.iter().position(|&given| given == of) {
                     if shape.types.get(at + 1) == Some(&of) {
                         return Err(Stop::Unsupported("a trait object with the types of a supertrait twice"));
+                    }
+                    if self.has_impl(goal, me)? {
+                        // It may have another value there.
+                        return Ok(None);
                     }
                     let inside = self.unbind(me);
                     if shape.principal == Some(parent) {
@@ -1052,8 +1181,8 @@ mod tests {
 
     use super::*;
     use crate::facts::{
-        Adt, Bounds, DynShape, Fast, Field, Generics, Impl, Impls, Lookup, Member, Signature, Trait, TypeHead, Variant,
-        World,
+        Adt, Bounds, DynRules, DynShape, Fast, Field, Generics, Impl, Impls, Lookup, Member, Signature, Skips, Trait,
+        TypeHead, Variant, World,
     };
     use crate::types::{Name, Types};
 
@@ -1097,7 +1226,7 @@ mod tests {
             let fields = &self.structs[(adt.0 - STRUCTS) as usize];
             let fields = fields.iter().map(|&ty| Field { name: Name(0), ty, visible_in: None }).collect();
             Adt {
-                variants: vec![Variant { fields }],
+                variants: vec![Variant { fields, may_grow: false }],
                 is_enum: false,
                 is_union: false,
                 may_grow: false,
@@ -1106,6 +1235,7 @@ mod tests {
                 is_fundamental: false,
                 sized_if: None,
                 discriminant: self.unit,
+                is_number: false,
             }
         }
 
@@ -1119,6 +1249,8 @@ mod tests {
                 is_marker: false,
                 is_fundamental: false,
                 has_rules: false,
+                is_builtin: false,
+                skips: Skips::default(),
             }
         }
 
@@ -1162,6 +1294,14 @@ mod tests {
 
         fn shape(&self, _: u32) -> DynShape {
             unreachable!("there are no trait objects")
+        }
+
+        fn dyn_rules(&self, _: Def) -> Checks<DynRules> {
+            unreachable!("there are no trait objects")
+        }
+
+        fn const_types(&self, _: Def) -> Vec<Term> {
+            unreachable!("no parameter is a constant")
         }
     }
 
@@ -1291,6 +1431,33 @@ mod tests {
             }
             infer.next_body(&[]);
             assert_eq!(infer.project(out), Err(Stop::Mismatch("a goal does not hold")), "{goal_first}");
+        }
+    }
+
+    /// Like `struct Node { next: AtomicPtr<Node> }`. Nothing decides a type that is only said to be itself.
+    #[test]
+    fn a_type_has_a_value_in_a_cycle_that_holds() {
+        // struct A(<A as Plain>::Out); impl Plain for A where A: Auto { type Out = (); } or { type Out = Self::Out; }
+        let terms = Terms::new(None);
+        let types = &mut Types::new(Interner::new(&terms));
+        let a = types.leaf(Kind::Adt, STRUCTS);
+        let out = types.make(Kind::Alias, OUT.0, &[a]);
+        let [auto_a, plain_a] = [AUTO, PLAIN].map(|of| holds(types, a, of));
+        let unit = types.common.unit;
+        for (value, known, answer) in [(unit, Some(unit), Answer::Yes), (out, None, Answer::Maybe)] {
+            let small = Small::new(types, vec![vec![out]]).with(types, plain_a, &[auto_a], Some(value));
+            let world = World::new(small, LIMIT, |_, _| None);
+            for goal_first in [true, false] {
+                let mut infer = Infer::new(&world, Interner::new(&terms));
+                for is_goal in [goal_first, !goal_first] {
+                    infer.next_body(&[]);
+                    if is_goal {
+                        assert_eq!(infer.prove(auto_a), Ok(answer), "{goal_first}");
+                    } else {
+                        assert_eq!(infer.project(out), Ok(known), "{goal_first}");
+                    }
+                }
+            }
         }
     }
 

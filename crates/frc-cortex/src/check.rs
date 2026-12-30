@@ -10,14 +10,16 @@
 use frc_base::{Flags, Interner, Term};
 
 use crate::coerce::Merge;
-use crate::facts::{Clause, Known, Loader, World};
+use crate::facts::{Clause, Known, Loader, Skips, World};
 use crate::infer::{Checks, Goal, Infer, Stop};
 use crate::method::Search;
+use crate::pattern::Place;
+use crate::settle::Need;
 use crate::tree::{
-    Arm, Binary, Block, BlockId, Body, Closure, ClosureKind, Expr, ExprId, Literal, Named, Path, Shape, Statement,
+    Arm, Binary, Block, BlockId, Body, Closure, ClosureKind, Expr, ExprId, Literal, Named, Pat, Path, Shape, Statement,
     Target, Unary,
 };
-use crate::types::{Def, Kind, Types};
+use crate::types::{Def, Kind, Name, Types};
 
 /// What the place of an expression says about its type.
 #[derive(Clone, Copy)]
@@ -73,11 +75,19 @@ pub struct Checker<'w, 's, L> {
     resumes: Option<Term>,
     /// The opaque types that this body defines, each with the type behind it.
     hidden: Vec<(Def, Term)>,
-    casts: Vec<(ExprId, Term, Term)>,
+    pub(crate) casts: Vec<(ExprId, Term, Term)>,
+    /// The values of `[value; count]`, with type and count.
+    pub(crate) repeats: Vec<(ExprId, Term, Term)>,
+    /// What is checked when all types are known, and the expression that asks for it.
+    pub(crate) needs: Vec<(ExprId, Need)>,
     /// Whether the code after this place is never reached.
     diverges: bool,
+    /// Whether there is a function to `return` from.
+    may_return: bool,
+    /// Where the pattern stands that is being checked.
+    pub(crate) place: Place,
     /// The expression that is being checked, for messages.
-    at: ExprId,
+    pub(crate) at: ExprId,
 }
 
 impl<'w, 's, L: Loader> Checker<'w, 's, L> {
@@ -91,7 +101,11 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             resumes: None,
             hidden: Vec::new(),
             casts: Vec::new(),
+            repeats: Vec::new(),
+            needs: Vec::new(),
             diverges: false,
+            may_return: false,
+            place: Place::Other,
             at: ExprId(0),
         }
     }
@@ -99,6 +113,9 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
     /// The types of the body, or why it stopped and at which expression.
     pub fn check(&mut self, body: &'w Body) -> Result<&Output, (Stop, ExprId)> {
         self.infer.next_body(&body.environment);
+        self.infer.within = Some(body.item);
+        self.infer.last_resort = &body.last_resort;
+        self.infer.is_special |= !body.last_resort.is_empty();
         let tree = &body.tree;
         for (types, count) in [
             (&mut self.out.exprs, tree.exprs.len()),
@@ -113,9 +130,12 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         self.frames.clear();
         self.frames.resize_with(tree.targets as usize, || None);
         self.casts.clear();
+        self.repeats.clear();
+        self.needs.clear();
         self.hidden.clear();
         self.resumes = None;
         self.diverges = false;
+        self.place = Place::Other;
         self.at = body.value;
         match self.all(body) {
             Ok(()) => Ok(&self.out),
@@ -164,38 +184,11 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
     fn all(&mut self, body: &'w Body) -> Checks<()> {
         let output = self.infer.normalize(body.output)?;
         let output = self.reveal(body, output)?;
+        self.may_return = body.is_function;
         self.body(body, &body.params, output, body.value)?;
+        self.settle_repeats()?;
         self.infer.fall_back()?;
-        for (expr, from, to) in std::mem::take(&mut self.casts) {
-            self.at = expr;
-            // Many casts are coercions, and only those change the type of the operand.
-            let from = self.infer.known(from)?;
-            if self.coerce(expr, from, to).is_ok() {
-                continue;
-            }
-            match self.infer.types.kind(from) {
-                Kind::FnDef => {
-                    let pointer = self.infer.as_pointer(from)?;
-                    self.coerce(expr, from, pointer)?;
-                }
-                // A reference to an array may become a pointer to its first element.
-                Kind::Ref => {
-                    let array = self.infer.known(self.infer.types.arg(from, 0))?;
-                    let to = self.infer.known(to)?;
-                    if self.infer.types.kind(array) == Kind::Array && self.infer.types.kind(to) == Kind::Ptr {
-                        let is_mutable = self.infer.types.data(from);
-                        let pointer = self.infer.types.make(Kind::Ptr, is_mutable, &[array]);
-                        self.coerce(expr, from, pointer)?;
-                        self.infer.unify(self.infer.types.arg(array, 0), self.infer.types.arg(to, 0))?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.infer.select()?;
-        if self.infer.pending().next().is_some() {
-            return Err(Stop::Unknown("goals stay open"));
-        }
+        self.settle()?;
         for types in [&mut self.out.exprs, &mut self.out.adjusted, &mut self.out.pats] {
             for ty in types.iter_mut().flatten() {
                 *ty = self.infer.uncovered(*ty, &self.hidden);
@@ -205,10 +198,25 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
         }
         for (expr, item) in &mut self.out.items {
+            self.at = *expr;
             *item = self.infer.uncovered(*item, &self.hidden);
             if self.infer.types.has(*item, Flags::INFER) {
-                self.at = *expr;
                 return Err(Stop::Unknown("a generic argument stays open"));
+            }
+            if let Expr::Method { .. } = body.tree.exprs[expr.index()] {
+                self.infer.well(*item)?;
+            } else {
+                // A function is looked at with the types below, and this may be a constant.
+                let args = self.infer.types.args(*item);
+                self.infer.well_named(self.infer.types.def(*item), &args)?;
+            }
+        }
+        for (ty, expr) in self.out.exprs.iter().zip(0..) {
+            if let Some(ty) = *ty
+                && self.infer.types.kind(ty) == Kind::FnDef
+            {
+                self.at = ExprId(expr);
+                self.infer.well(ty)?;
             }
         }
         Ok(())
@@ -233,7 +241,8 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     Clause::Projection(alias, value) => {
                         let value = self.about(value, &args, ty, hidden);
                         let value = self.infer.normalize(value)?;
-                        Clause::Projection(self.about(alias, &args, ty, hidden), self.reveal(body, value)?)
+                        let alias = self.about(alias, &args, ty, hidden);
+                        Clause::Projection(self.infer.normalize_args(alias)?, self.reveal(body, value)?)
                     }
                 };
                 self.infer.register(Goal::Clause(bound));
@@ -266,8 +275,13 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         let diverges = std::mem::replace(&mut self.diverges, false);
         for &(pat, ty) in params {
             let ty = self.infer.normalize(ty)?;
+            let before = self.needs.len();
             self.parameter(body, pat, ty)?;
+            if body.has_unsized_params && matches!(body.tree.pats[pat.index()], Pat::Bind { inner: None, .. }) {
+                self.needs.truncate(before);
+            }
         }
+        self.need_size(output);
         self.result(body, value)?;
         let returns = std::mem::replace(&mut self.returns, returns);
         let actual = self.merged(returns);
@@ -346,6 +360,15 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                         self.coerce_to_any(*value, ty)?
                     }
                 };
+                self.need_size(element);
+                let is_constant = match &body.tree.exprs[value.index()] {
+                    Expr::Const(_) | Expr::Path(Path::Value(_)) => true,
+                    Expr::Path(Path::Member { .. }) => self.infer.kind(element) != Kind::FnDef,
+                    _ => false,
+                };
+                if !is_constant {
+                    self.repeats.push((*value, element, count));
+                }
                 Ok(self.infer.types.make(Kind::Array, 0, &[element, count]))
             }
             Expr::Tuple(all) => {
@@ -371,20 +394,22 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                         }
                     });
                 }
+                types.iter().for_each(|&ty| self.need_size(ty));
                 Ok(self.infer.types.tuple(&types))
             }
             Expr::Call(callee, inputs) => self.call(body, *callee, inputs, expected),
-            Expr::Method { on, name, args, inputs, lookup } => {
+            Expr::Method { on, name, args, inputs, lookup, skips } => {
                 let receiver = self.expr(body, *on, Expected::Nothing)?;
                 let receiver = self.infer.demand(receiver)?;
-                let search = Search { name: *name, lookup: *lookup, modules: &body.modules };
+                let search = Search { name: *name, lookup: *lookup, modules: &body.modules, skips: *skips };
                 let pick = self.infer.method(receiver, search)?;
                 self.out.adjusted[on.index()] = Some(pick.on);
                 let written = args.iter().map(|&arg| self.infer.written(arg)).collect::<Checks<Vec<_>>>()?;
                 let (def, args) = self.infer.confirm(&pick, &written, true)?;
+                self.may_name(def)?;
                 let callee = self.infer.callee(def, &args)?;
                 self.out.items.push((id, callee.item));
-                self.arguments(body, &callee.inputs, callee.output, inputs, false, expected)?;
+                self.arguments(body, &callee.inputs, callee.output, inputs, callee.is_variadic, expected)?;
                 Ok(callee.output)
             }
             Expr::Binary(Binary::And | Binary::Or, one, two) => {
@@ -400,7 +425,11 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 Ok(common.unit)
             }
             Expr::Assign(to, value) => {
+                if !is_place(body, *to) {
+                    return Err(Stop::Mismatch("not a place"));
+                }
                 let ty = self.expr(body, *to, Expected::Nothing)?;
+                self.need_size(ty);
                 self.coerced(body, *value, ty)?;
                 Ok(common.unit)
             }
@@ -423,6 +452,9 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     (Known::Not, Known::NotOutput)
                 } else {
                     if kind.is_integral() || kind.is_float() {
+                        if let Kind::Uint | Kind::IntVar = kind {
+                            self.need(Need::Signed(ty));
+                        }
                         return Ok(ty);
                     }
                     (Known::Neg, Known::NegOutput)
@@ -430,7 +462,8 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 self.overloaded(&[ty], of, Some(output))
             }
             Expr::Cast(value, to) => {
-                let to = self.infer.written(*to)?;
+                let to = self.written(*to)?;
+                self.need_size(to);
                 let from = self.expr(body, *value, Expected::Cast(to))?;
                 self.casts.push((*value, from, to));
                 Ok(to)
@@ -448,14 +481,16 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     _ => Expected::Nothing,
                 };
                 let ty = self.expr(body, *on, hint)?;
-                Ok(if let Expr::Borrow(..) = body.tree.exprs[id.index()] {
-                    self.infer.types.reference(ty, *mutable)
-                } else {
-                    self.infer.types.pointer(ty, *mutable)
-                })
+                if let Expr::Borrow(..) = body.tree.exprs[id.index()] {
+                    return Ok(self.infer.types.reference(ty, *mutable));
+                }
+                if !self.is_lasting(body, *on) {
+                    return Err(Stop::Mismatch("a pointer to a value that is gone"));
+                }
+                Ok(self.infer.types.pointer(ty, *mutable))
             }
             Expr::Let(pat, value, ty) => {
-                self.declare(body, *pat, *ty, Some(*value))?;
+                self.declare(body, *pat, *ty, Some(*value), Place::Other)?;
                 Ok(common.bool)
             }
             Expr::If(condition, then, otherwise) => {
@@ -493,23 +528,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 let mut ty = self.infer.demand(ty)?;
                 let start = ty;
                 loop {
-                    let found = match self.infer.types.kind(ty) {
-                        Kind::Tuple => self.infer.types.view(ty).arg(*number as usize),
-                        Kind::Adt => {
-                            let facts = self.infer.world.adt(self.infer.types.def(ty));
-                            let fields = if facts.is_enum { &[][..] } else { &facts.variants[0].fields };
-                            let visible = |module: Def| body.modules.contains(&module);
-                            match fields.iter().find(|field| field.name == *name) {
-                                Some(field) if field.visible_in.is_none_or(visible) => {
-                                    let args = self.infer.types.args(ty);
-                                    Some(self.infer.instance(field.ty, &args)?)
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(found) = found {
+                    if let Some(found) = self.field(body, ty, *name, *number)? {
                         if ty != start {
                             self.out.adjusted[on.index()] = Some(ty);
                         }
@@ -535,11 +554,21 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     let clauses = self.infer.world.clauses(self.infer.types.def(ty));
                     self.infer.register_clauses(clauses, &args)?;
                 }
+                self.need_size(ty);
                 for &(n, value) in fields {
                     self.coerced(body, value, types[n as usize])?;
                 }
                 if let Some(base) = *base {
                     self.has_type(body, base, ty)?;
+                }
+                let facts = self.infer.world.adt(self.infer.types.def(ty));
+                let is_fine = if facts.is_union {
+                    fields.len() == 1 && base.is_none()
+                } else {
+                    has_each_once(fields, types.len(), base.is_some()) && !(base.is_some() && facts.is_enum)
+                };
+                if !is_fine || facts.variants[shape.variant as usize].may_grow {
+                    return Err(Stop::Mismatch("not each field once"));
                 }
                 Ok(ty)
             }
@@ -554,11 +583,11 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     None => None,
                 };
                 let mut frame = self.frames[at].take().ok_or(Stop::Mismatch("break without a target"))?;
-                if let Some(all) = &mut frame.value {
-                    match ty {
-                        Some((value, ty)) => self.merge(all, value, ty)?,
-                        None => self.merge_unit(all)?,
-                    }
+                match (&mut frame.value, ty) {
+                    (Some(all), Some((value, ty))) => self.merge(all, value, ty)?,
+                    (Some(all), None) => self.merge_unit(all)?,
+                    (None, Some(_)) => return Err(Stop::Mismatch("a value for a loop that has none")),
+                    (None, None) => {}
                 }
                 frame.is_left |= !self.diverges;
                 self.frames[at] = Some(frame);
@@ -566,6 +595,9 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
             Expr::Continue => Ok(common.never),
             Expr::Return(value) => {
+                if !self.may_return {
+                    return Err(Stop::Mismatch("return outside of a function"));
+                }
                 match *value {
                     Some(value) => self.result(body, value)?,
                     None => {
@@ -577,15 +609,52 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 Ok(common.never)
             }
             Expr::Group(value) => self.expr(body, *value, expected),
+            Expr::Const(value) => {
+                let may_return = std::mem::replace(&mut self.may_return, false);
+                let resumes = self.resumes.take();
+                let ty = self.expr(body, *value, expected)?;
+                self.need_size(ty);
+                (self.may_return, self.resumes) = (may_return, resumes);
+                Ok(ty)
+            }
             Expr::Closure(closure) => self.closure(body, closure, expected),
-            Expr::OffsetOf(of) => {
-                self.infer.written(*of)?;
+            Expr::OffsetOf(of, way) => {
+                let mut ty = self.written(*of)?;
+                for &(name, number) in way {
+                    ty = self.infer.demand(ty)?;
+                    if self.infer.types.kind(ty) == Kind::Adt && self.infer.world.adt(self.infer.types.def(ty)).is_enum
+                    {
+                        return Err(Stop::Unsupported("offset_of! for an enum"));
+                    }
+                    ty = self.field(body, ty, name, number)?.ok_or(Stop::Mismatch("no such field"))?;
+                    self.need_size(ty);
+                }
                 Ok(common.usize)
             }
             Expr::Yield(value) => {
                 self.coerced(body, *value, common.unit)?;
                 self.resumes.ok_or(Stop::Mismatch("yield outside of a coroutine"))
             }
+        }
+    }
+
+    /// The type of a field that a struct, union or tuple itself has and that this body may use.
+    fn field(&mut self, body: &Body, ty: Term, name: Name, number: u32) -> Checks<Option<Term>> {
+        match self.infer.types.kind(ty) {
+            Kind::Tuple => Ok(self.infer.types.view(ty).arg(number as usize)),
+            Kind::Adt => {
+                let facts = self.infer.world.adt(self.infer.types.def(ty));
+                let fields = if facts.is_enum { &[][..] } else { &facts.variants[0].fields };
+                let visible = |module: Def| body.modules.contains(&module);
+                match fields.iter().find(|field| field.name == name) {
+                    Some(field) if field.visible_in.is_none_or(visible) => {
+                        let args = self.infer.types.args(ty);
+                        self.infer.instance(field.ty, &args).map(Some)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -630,23 +699,25 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 Ok((self.locals[local.index()].ok_or(Stop::Mismatch("a variable without a type"))?, None))
             }
             Path::Function(Named { def, args }) => {
+                self.may_name(*def)?;
                 let args = args.iter().map(|&arg| self.infer.written(arg)).collect::<Checks<Vec<_>>>()?;
                 self.infer.register_clauses(world.clauses(*def), &args)?;
                 Ok((self.infer.types.make(Kind::FnDef, def.0, &args), None))
             }
             Path::Value(Named { def, args }) => {
-                let args = args.iter().map(|&arg| self.infer.written(arg)).collect::<Checks<Vec<_>>>()?;
+                let args = args.iter().map(|&arg| self.written(arg)).collect::<Checks<Vec<_>>>()?;
                 self.infer.register_clauses(world.clauses(*def), &args)?;
                 Ok((self.infer.instance(world.type_of(*def), &args)?, None))
             }
             Path::Static(def) => Ok((self.infer.normalize(world.type_of(*def))?, None)),
-            Path::Param(ty) | Path::Unit(ty) => Ok((self.infer.written(*ty)?, None)),
+            Path::Param(ty) | Path::Unit(ty) => Ok((self.written(*ty)?, None)),
             Path::Member { of, name, args, lookup } => {
-                let ty = self.infer.written(*of)?;
-                let search = Search { name: *name, lookup: *lookup, modules: &body.modules };
+                let ty = self.written(*of)?;
+                let search = Search { name: *name, lookup: *lookup, modules: &body.modules, skips: Skips::default() };
                 let pick = self.infer.member(ty, search)?;
                 let written = args.iter().map(|&arg| self.infer.written(arg)).collect::<Checks<Vec<_>>>()?;
                 let (def, args) = self.infer.confirm(&pick, &written, false)?;
+                self.may_name(def)?;
                 let item = self.infer.types.make(Kind::FnDef, def.0, &args);
                 Ok(if pick.is_function() {
                     (item, Some(item))
@@ -654,6 +725,26 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     (self.infer.instance(world.type_of(def), &args)?, Some(item))
                 })
             }
+        }
+    }
+
+    /// Only the compiler calls `Drop::drop`.
+    fn may_name(&self, function: Def) -> Checks<()> {
+        let world = self.infer.world;
+        let parent = world.generics(function).parent;
+        if parent.is_some() && parent == world.known(Known::Drop) {
+            return Err(Stop::Mismatch("a call of `Drop::drop`"));
+        }
+        Ok(())
+    }
+
+    /// Whether a place is still there after the expression around it. Those behind a pointer are.
+    fn is_lasting(&self, body: &Body, id: ExprId) -> bool {
+        match body.tree.exprs[id.index()] {
+            Expr::Field(on, ..) | Expr::Index(on, _) => {
+                self.out.adjusted[on.index()].is_some() || self.is_lasting(body, on)
+            }
+            _ => is_place(body, id),
         }
     }
 
@@ -683,6 +774,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
         }
         let element = if all.is_empty() { self.infer.variable() } else { self.merged(merge) };
+        self.need_size(element);
         let count = self.infer.types.length(all.len());
         Ok(self.infer.types.make(Kind::Array, 0, &[element, count]))
     }
@@ -774,8 +866,13 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         for statement in &block.statements {
             let before = std::mem::replace(&mut self.diverges, false);
             match *statement {
-                Statement::Let { pat, ty, value, otherwise } => {
-                    self.declare(body, pat, ty, value)?;
+                Statement::Let { pat, ty, value, otherwise, is_assignment } => {
+                    let place = match otherwise {
+                        _ if is_assignment => Place::Assignment,
+                        None => Place::Let,
+                        Some(_) => Place::Other,
+                    };
+                    self.declare(body, pat, ty, value, place)?;
                     if let Some(otherwise) = otherwise {
                         let diverges = self.diverges;
                         let ty = self.block(body, otherwise, None, Expected::Nothing)?;
@@ -799,8 +896,9 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         pat: crate::tree::PatId,
         ty: Option<Term>,
         value: Option<ExprId>,
+        place: Place,
     ) -> Checks<()> {
-        let written = ty.map(|ty| self.infer.written(ty)).transpose()?;
+        let written = ty.map(|ty| self.written(ty)).transpose()?;
         let ty = match (written, value) {
             (Some(ty), Some(value)) if self.binds_by_ref(body, pat) => {
                 let found = self.expr(body, value, Expected::Nothing)?;
@@ -816,9 +914,19 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 let found = self.expr(body, value, Expected::Nothing)?;
                 if self.binds_by_ref(body, pat) { found } else { self.coerce_to_any(value, found)? }
             }
-            (None, None) => self.infer.variable(),
+            (None, None) => {
+                let ty = self.infer.variable();
+                // Nothing that is written or computed has this type.
+                if !matches!(body.tree.pats[pat.index()], Pat::Bind { inner: None, .. } | Pat::Wild) {
+                    self.need(Need::WellFormed(ty));
+                }
+                ty
+            }
         };
-        self.parameter(body, pat, ty)
+        self.place = place;
+        self.parameter(body, pat, ty)?;
+        self.place = Place::Other;
+        Ok(())
     }
 
     fn matched(&mut self, body: &'w Body, on: ExprId, arms: &[Arm], expected: Expected) -> Checks<Term> {
@@ -857,7 +965,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         shape: Shape,
         settle: impl FnOnce(&mut Self, Term) -> Checks<()>,
     ) -> Checks<(Term, Vec<Term>)> {
-        let ty = self.infer.written(shape.ty)?;
+        let ty = self.written(shape.ty)?;
         settle(self, ty)?;
         if self.infer.types.kind(ty) != Kind::Adt {
             return Err(Stop::Mismatch("not a struct"));
@@ -882,7 +990,8 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                     let is_variadic = match kind {
                         Kind::FnDef => self.infer.world.signature(self.infer.types.def(ty)).is_variadic,
                         // The second bit of the sort.
-                        _ => self.infer.types.data(ty) & 2 != 0,
+                        Kind::FnPtr => self.infer.types.data(ty) & 2 != 0,
+                        _ => false,
                     };
                     let pointer = self.infer.as_pointer(ty)?;
                     let mut formal = self.infer.types.args(pointer);
@@ -949,7 +1058,7 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             Some(expected) => self.expected_inputs(expected, output, formal)?,
             None => None,
         };
-        let is_closure = |input: ExprId| matches!(body.tree.exprs[input.index()], Expr::Closure(_));
+        let is_closure = |input: ExprId| matches!(&body.tree.exprs[input.index()], Expr::Closure(closure) if closure.kind == ClosureKind::Closure);
         // Closures come last, when the other arguments have said what they can about their parameters.
         for closures in [false, true] {
             if closures {
@@ -969,7 +1078,18 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
         }
         for &input in &inputs[formal.len()..] {
-            self.expr(body, input, Expected::Nothing)?;
+            let ty = self.expr(body, input, Expected::Nothing)?;
+            let ty = self.infer.demand(ty)?;
+            let bytes = self.infer.types.data(ty);
+            let is_passed = match self.infer.types.kind(ty) {
+                Kind::Int | Kind::Uint => !matches!(bytes, 1 | 2),
+                Kind::Float => bytes != 4,
+                Kind::Bool | Kind::FnDef => false,
+                _ => true,
+            };
+            if !is_passed {
+                return Err(Stop::Mismatch("a value that a variadic function cannot get"));
+            }
         }
         Ok(())
     }
@@ -1046,6 +1166,9 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
         is_assignment: bool,
         overload: impl FnOnce(&mut Self, Term, Term) -> Checks<Term>,
     ) -> Checks<(Term, bool)> {
+        if is_assignment && !is_place(body, one) {
+            return Err(Stop::Mismatch("not a place"));
+        }
         let ty = self.expr(body, one, Expected::Nothing)?;
         let ty = if is_assignment { ty } else { self.coerce_to_any(one, ty)? };
         let ty = self.infer.known(ty)?;
@@ -1082,6 +1205,13 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             both(Kind::is_integral) || both(Kind::is_float) || is_bitwise && both(|kind| kind == Kind::Bool)
         };
         if is_builtin {
+            // There is an `impl` for `1 + &2`, and none for `1 == &2`.
+            if is_comparison
+                && found != right
+                && let Some(call) = overload.take()
+            {
+                result = Some(call(self, ty, found)?);
+            }
             if !operator.is_shift() {
                 self.infer.unify(left, right)?;
             }
@@ -1138,14 +1268,21 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
                 }
                 return Ok(self.infer.types.arg(ty, 0));
             }
-            let goal = self.infer.types.make(Kind::Trait, of.0, &[ty, index]);
+            // The index may be coerced to what the implementation asks for, and only these change then.
+            let may_change =
+                matches!(self.infer.types.kind(index), Kind::Ref | Kind::FnDef | Kind::Closure | Kind::Never);
+            let asked = if may_change { self.infer.variable() } else { index };
+            let goal = self.infer.types.make(Kind::Trait, of.0, &[ty, asked]);
             if self.infer.may_hold(goal)? {
                 if ty != start {
                     self.out.adjusted[on.index()] = Some(ty);
                 }
                 self.infer.register(Goal::Clause(Clause::Trait(goal)));
-                let alias = self.infer.types.make(Kind::Alias, output.0, &[ty, index]);
+                let alias = self.infer.types.make(Kind::Alias, output.0, &[ty, asked]);
                 let output = self.infer.normalize(alias)?;
+                if may_change {
+                    self.coerce(at, index, asked)?;
+                }
                 self.infer.select()?;
                 return Ok(output);
             }
@@ -1164,8 +1301,8 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
             _ => None,
         };
-        let mut inputs = closure.params.iter().map(|&(_, ty)| self.infer.written(ty)).collect::<Checks<Vec<_>>>()?;
-        let mut output = self.infer.written(closure.output)?;
+        let mut inputs = closure.params.iter().map(|&(_, ty)| self.written(ty)).collect::<Checks<Vec<_>>>()?;
+        let mut output = self.written(closure.output)?;
         if let Some(expected) = expected
             && expected.len() == inputs.len() + 1
         {
@@ -1193,10 +1330,19 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             }
             self.infer.types.make(Kind::Coroutine, closure.def.0, &[output])
         };
+        if closure.is_capturing {
+            self.infer.capturing.push(closure.def);
+        }
+        for &ty in &inputs {
+            self.need_size(ty);
+            // It may come from what is expected, and not from what is written.
+            self.need_well(ty);
+        }
+        let may_return = std::mem::replace(&mut self.may_return, true);
         let resumes = std::mem::replace(&mut self.resumes, inputs.first().copied());
         let params: Vec<_> = closure.params.iter().zip(inputs).map(|(&(pat, _), ty)| (pat, ty)).collect();
         self.body(body, &params, output, closure.value)?;
-        self.resumes = resumes;
+        (self.resumes, self.may_return) = (resumes, may_return);
         Ok(ty)
     }
 
@@ -1294,6 +1440,20 @@ fn is_place(body: &Body, id: ExprId) -> bool {
         &body.tree.exprs[id.index()],
         Expr::Path(Path::Local(_) | Path::Static(_)) | Expr::Unary(Unary::Deref, _) | Expr::Field(..) | Expr::Index(..)
     )
+}
+
+/// Whether all fields are there and none of them twice. If the list is open, some may be missing.
+pub(crate) fn has_each_once<T>(fields: &[(u32, T)], count: usize, is_open: bool) -> bool {
+    if !is_open && fields.len() != count {
+        return false;
+    }
+    // Most are in the order of the declaration.
+    if fields.windows(2).all(|two| two[0].0 < two[1].0) {
+        return true;
+    }
+    let mut numbers: Vec<_> = fields.iter().map(|&(n, _)| n).collect();
+    numbers.sort_unstable();
+    numbers.windows(2).all(|two| two[0] < two[1])
 }
 
 impl Binary {

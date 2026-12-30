@@ -129,6 +129,13 @@ paths = ["compiler/rustc_hir_analysis/src/collect.rs", "compiler/rustc_hir_analy
 changes = "What a written type, clause or lifetime means, and which clauses nobody has to write. Works on our own input and types, keeps lifetimes in a list next to each type, and has no messages."
 
 [[port]]
+file = "crates/frc-cortex/src/dynamic.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs"]
+changes = "Which traits may have a `dyn` type, and which associated types it has to name. The same rules on our own items and types, without the reasons that messages need."
+
+[[port]]
 file = "crates/frc-cortex/src/exact.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -185,6 +192,13 @@ paths = ["compiler/rustc_hir_typeck/src/pat.rs"]
 changes = "How patterns look through references, and what types their parts have. Works on our own tree, without messages."
 
 [[port]]
+file = "crates/frc-cortex/src/settle.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_hir_typeck/src/cast.rs", "compiler/rustc_hir_typeck/src/expr.rs", "compiler/rustc_hir_typeck/src/fn_ctxt/checks.rs", "compiler/rustc_hir_typeck/src/gather_locals.rs"]
+changes = "Which casts there are, and what has to be `Sized`, `Copy`, signed or well formed at the end of a body. Works on our own types, without lints and messages."
+
+[[port]]
 file = "crates/frc-cortex/src/solve.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -197,6 +211,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_hir_analysis/src/variance/constraints.rs"]
 changes = "How a type depends on its parameters. The same rules, found by going over the types of a crate until nothing changes, without a list of constraints."
+
+[[port]]
+file = "crates/frc-cortex/src/well.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_trait_selection/src/traits/wf.rs"]
+changes = "What has to hold for a type to be well formed. Works on our own types without lifetimes, remembers what holds, and also asks for what mentions the lifetimes of a `for<'a>`."
 
 [[port]]
 file = "crates/frc-cortex/src/wellformed.rs"

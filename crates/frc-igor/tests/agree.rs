@@ -1532,10 +1532,12 @@ fn types(program: &'static str, name: &str, igor: Command) -> (usize, usize, Vec
     let edition = if program == "older" { "2021" } else { "2024" };
     let case = Case { program, edition, phases: "types", ..DEFAULT };
     let out = scratch(&format!("types/{name}"));
+    // The folder stays from one run to the next. An old answer must not count, and an empty file has no first line.
+    let file = out.join(Path::new(program).file_name().unwrap()).with_extension("types");
+    std::fs::write(&file, "").unwrap();
     let output = compile(igor, &case, &["--emit=metadata".into(), format!("--out-dir={}", out.display())]);
     assert!(output.status.success(), "{program}: {}", String::from_utf8_lossy(&output.stderr));
-    let file = Path::new(program).file_name().unwrap();
-    let text = std::fs::read_to_string(out.join(file).with_extension("types")).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
     let mut lines = text.lines();
     let counts: Vec<_> = lines.next().unwrap().split('\t').map(|column| column.split(' ').next().unwrap()).collect();
     // The one question about types that Cortex leaves to rustc.

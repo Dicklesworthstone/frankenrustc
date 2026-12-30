@@ -30,6 +30,7 @@
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
 //!   workers.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
+//! - `FRC_IGOR_TRIES`: how often `types` measures each body. The default is 5, and 0 only compares.
 //! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
 //!   before the comparison, which has to notice it. With `written`, places where the same type is written share an entry.
 //!   With `arm` or `guard`, Custody does not see the last arm of a `match` or its guards as it checks patterns. With
@@ -316,7 +317,8 @@ impl rustc_driver::Callbacks for Igor {
         Compilation::Continue
     }
 
-    /// This early because the analysis computes constants, which consumes their bodies.
+    /// This early because the analysis computes constants, which consumes their bodies. It also ends the program if the crate
+    /// has errors.
     fn after_expansion<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         if let Some(path) = self.path.as_ref().filter(|_| phases().names) {
             let since_root = self.root_parsed.expect("the first file is parsed before the others").elapsed();
@@ -325,6 +327,10 @@ impl rustc_driver::Callbacks for Igor {
         if let Some(path) = self.path.as_ref().filter(|_| phases().items) {
             let text = with_no_trimmed_paths!(items::text(tcx, &self.crate_name));
             write(&path.with_extension("items"), text.as_bytes());
+        }
+        if let Some(path) = self.path.as_ref().filter(|_| phases().types) {
+            let text = with_no_trimmed_paths!(types::text(tcx, &self.crate_name));
+            write(&path.with_extension("types"), text.as_bytes());
         }
         if let Some(path) = self.path.as_ref().filter(|_| phases().built) {
             let text = with_no_trimmed_paths!(bodies::text(tcx, &self.crate_name));
@@ -342,13 +348,6 @@ impl rustc_driver::Callbacks for Igor {
     fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         if self.path.is_some() && phases().goals {
             goals::check_again(tcx);
-        }
-        if let Some(path) = &self.path
-            && phases().types
-            && tcx.dcx().has_errors().is_none()
-        {
-            let text = with_no_trimmed_paths!(types::text(tcx, &self.crate_name));
-            write(&path.with_extension("types"), text.as_bytes());
         }
         if let Some(path) = &self.path
             && phases().bodies()

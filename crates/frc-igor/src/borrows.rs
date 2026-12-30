@@ -109,10 +109,11 @@ pub fn texts(tcx: TyCtxt<'_>, crate_name: &str, provider: Provider) -> [String; 
     let mut reasons: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
     let mut total = Same::default();
     let mut functions = [0_u64; 2];
-    // rustc lowers and computes a constant inside of a type together with the type, before it checks any body.
+    // rustc lowers and computes a constant inside of a type together with the type, before it checks any body. And it
+    // crashes if it is asked for the body of an intrinsic that has none that means anything.
     let is_function = |def: LocalDefId| {
         let is_child = tcx.is_typeck_child(def.to_def_id());
-        !is_child && tcx.def_kind(def) != DefKind::AnonConst
+        !is_child && tcx.def_kind(def) != DefKind::AnonConst && !tcx.is_intrinsic_that_must_be_overridden(def)
     };
     let mut builder = std::env::var_os("FRC_IGOR_OWN_BODIES").is_some().then(|| Builder::new(tcx));
     if let Some(builder) = &mut builder {

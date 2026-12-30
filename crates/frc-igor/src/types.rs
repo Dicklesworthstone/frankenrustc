@@ -1,9 +1,9 @@
 //! Checks all bodies of a crate with Cortex's checker as well, and compares every type with rustc's. This is spike K7
-//! (plan §26.3).
+//! (plan §26.3). In a crate with errors, it compares which bodies are right.
 //!
 //! The clock covers rustc's type checking and Cortex's of the same bodies, each with everything loaded that it asks for.
-//! rustc does more in that time: it looks at what closures capture, at whether types are well formed, at lints, and it
-//! converts the types that are written in the body. Neither side checks borrows here.
+//! rustc does more in that time: it looks at what closures capture and at lints, and it converts the types that are
+//! written in the body. Neither side checks borrows here.
 //!
 //! With `FRC_IGOR_REPLAY=6`, Cortex also checks the bodies six times on Spark's compute lane, with each of [`WORKERS`]. See
 //! [`replay`] for what that adds to the file. Its workers take all cores, so use `cargo -j 1` and a quiet machine.
@@ -23,15 +23,16 @@ use asupersync::types::Budget;
 use frc_base::{Flags, Interner, Term, Terms};
 use frc_cortex::check::{Checker, Output};
 use frc_cortex::facts::{
-    Adt, Bounds, Clause, DynShape, Fast, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait, TypeHead,
-    World,
+    Adt, Bounds, Clause, DynRules, DynShape, Fast, Generics, Impl, Impls, Loader, Lookup, Member, Signature, Trait,
+    TypeHead, World,
 };
-use frc_cortex::infer::Stop;
+use frc_cortex::infer::{Checks, Stop};
 use frc_cortex::tree::{Body, Expr, ExprId, Unary};
 use frc_cortex::types::{Def, Kind, Name, Types};
 use frc_spark::{Config, Topology, Worker, par_map, session};
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_hir::HirId;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty::adjustment::{Adjust, AutoBorrow};
 use rustc_middle::ty::{self, TyCtxt};
@@ -45,11 +46,16 @@ use crate::tree::{Converted, convert};
 const WORKERS: [usize; 4] = [1, 8, 36, 64];
 
 /// How often each side checks a body with each kind of cache. The shortest time counts. More tries find a shorter one on a
-/// busy machine, so both sides have the same number.
-const TRIES: usize = 5;
+/// busy machine, so both sides have the same number. `FRC_IGOR_TRIES=0` leaves the times out: they take most of a run.
+fn tries() -> usize {
+    std::env::var("FRC_IGOR_TRIES").map_or(5, |tries| tries.parse().expect("FRC_IGOR_TRIES is a number of tries"))
+}
 
 /// After how many bodies the run in reverse order starts again with empty caches, as each worker of a team does.
 const FRESH_AFTER: usize = 500;
+
+/// The reason for a body that rustc rejects and Cortex does not.
+const ACCEPTED: &str = "accepted, and not by rustc";
 
 /// A guess at the nanoseconds for an expression. It tells the lane when bodies are worth sharing, and nothing else.
 const EXPR_COST: u32 = 400;
@@ -92,12 +98,17 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
 
     let mut left_out: FxIndexMap<String, Vec<String>> = FxIndexMap::default();
     let mut leave_out = |why: String, example: String| left_out.entry(why).or_default().push(example);
+    let is_rejected = |def| tcx.typeck(def).tainted_by_errors.is_some();
+    // A constant such as the length of an array has a type only once rustc has checked the item or the body around it.
+    let _ = tcx.ensure_result().check_type_wf(());
+    let owners = tcx.hir_body_owners().filter(|&def| !tcx.is_typeck_child(def.to_def_id()));
+    let (inner, mut all): (Vec<_>, Vec<_>) = owners.partition(|&def| tcx.def_kind(def) == DefKind::AnonConst);
+    all.extend(inner);
     let mut bodies = Vec::new();
-    let mut all = Vec::new();
-    for def in tcx.hir_body_owners().filter(|&def| !tcx.is_typeck_child(def.to_def_id())) {
-        all.push(def);
+    for &def in &all {
         match convert(items, def) {
             Ok(converted) => bodies.push((def, converted)),
+            Err(why) if is_rejected(def) => leave_out(format!("rejected, not converted: {why}"), tcx.def_path_str(def)),
             Err(why) => leave_out(format!("not converted: {why}"), tcx.def_path_str(def)),
         }
     }
@@ -116,7 +127,13 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
             };
             let failed: Vec<_> = first.failed(stop).iter().map(|&term| items.show(first.types(), term)).collect();
             let what = format!("{}: {}", tcx.def_path_str(*def), failed.join(" || "));
+            let kind = if is_rejected(*def) { format!("rejected, {kind}") } else { kind };
             leave_out(kind, format!("{what} at {}", place(converted.exprs[at.index()])));
+            continue;
+        }
+        if is_rejected(*def) {
+            let span = tcx.sess.source_map().span_to_diagnostic_string(tcx.hir_body_owned_by(*def).value.span);
+            leave_out(ACCEPTED.into(), format!("{} at {span}", tcx.def_path_str(*def)));
             continue;
         }
         let mut comparison = Comparison { items, typeck: tcx.typeck(*def), converted, compared: 0, wrong: None };
@@ -128,6 +145,12 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         }
     }
     drop(first);
+    if tcx.dcx().has_errors().is_some() {
+        // How long something takes is asked for correct programs only.
+        let mut out = format!("{crate_name}\t{} bodies\t{} the same\n", all.len(), right.len());
+        write_reasons(&mut out, &left_out);
+        return out;
+    }
     let shown = Types::new(Interner::new(&terms));
 
     // What a body gets must not depend on the bodies before it.
@@ -141,7 +164,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     }
 
     let mut shortest = vec![[u64::MAX; 2]; right.len()];
-    for _ in 0..TRIES {
+    for _ in 0..tries() {
         let mut checker = checker(&world, &terms, wrong("first"));
         for pass in 0..2 {
             for ((_, body, _), shortest) in right.iter().zip(&mut shortest) {
@@ -152,10 +175,13 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         }
     }
     let ours = sums(&shortest);
-    let theirs = time_rustc(tcx, &right.iter().map(|(def, _, _)| *def).collect::<Vec<_>>());
-    let whole = time_rustc(tcx, &all);
+    let is_right: FxHashSet<_> = right.iter().map(|(def, _, _)| *def).collect();
+    let (theirs, whole) = {
+        let whole = time_rustc(tcx, &all);
+        let compared = all.iter().zip(&whole).filter(|(def, _)| is_right.contains(def)).map(|(_, times)| *times);
+        (sums(&compared.collect::<Vec<_>>()), sums(&whole))
+    };
     let asked = {
-        let is_right: FxHashSet<_> = right.iter().map(|(def, _, _)| *def).collect();
         let bodies = bodies.iter().filter(|(def, _)| is_right.contains(def)).map(|(def, body)| (*def, body));
         nature::compare(&world, &terms, &bodies.collect::<Vec<_>>(), wrong("nature"), &mut leave_out)
     };
@@ -183,23 +209,28 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
             leave_out("another type in the replay".into(), change.text(tcx, &items, &shown, defs[n]));
         }
     }
+    write_reasons(&mut out, &left_out);
+    out
+}
+
+fn write_reasons(out: &mut String, left_out: &FxIndexMap<String, Vec<String>>) {
     for (why, examples) in left_out {
         for (n, example) in examples.iter().enumerate().take(20) {
             let count = if n == 0 { examples.len() } else { 0 };
             let _ = writeln!(out, "{count}\t{why}\t{}", example.replace(['\t', '\n'], " "));
         }
     }
-    out
 }
 
+/// Zero if nothing was measured.
 fn sums(shortest: &[[u64; 2]]) -> [u64; 2] {
-    [0, 1].map(|pass| shortest.iter().map(|body| body[pass]).sum())
+    [0, 1].map(|pass| shortest.iter().map(|body| body[pass]).filter(|&time| time < u64::MAX).sum())
 }
 
-/// Nanoseconds that rustc takes for these bodies: starting with an empty cache of the solver, and with a full one.
-fn time_rustc(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> [u64; 2] {
+/// Nanoseconds that rustc takes for each of these bodies: starting with an empty cache of the solver, and with a full one.
+fn time_rustc(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> Vec<[u64; 2]> {
     let mut shortest = vec![[u64::MAX; 2]; bodies.len()];
-    for _ in 0..TRIES {
+    for _ in 0..tries() {
         tcx.with_global_cache(std::mem::take);
         for pass in 0..2 {
             for (def, shortest) in bodies.iter().zip(&mut shortest) {
@@ -209,7 +240,7 @@ fn time_rustc(tcx: TyCtxt<'_>, bodies: &[LocalDefId]) -> [u64; 2] {
             }
         }
     }
-    sums(&shortest)
+    shortest
 }
 
 /// How many kilobytes Cortex and rustc add to this process while they check these bodies and keep the results. Cortex
@@ -506,6 +537,14 @@ impl Loader for Remote {
 
     fn shape(&self, of: u32) -> DynShape {
         self.ask(move |items| items.shape(of))
+    }
+
+    fn const_types(&self, of: Def) -> Vec<Term> {
+        self.ask(move |items| items.const_types(of))
+    }
+
+    fn dyn_rules(&self, of: Def) -> Checks<DynRules> {
+        self.ask(move |items| items.dyn_rules(of))
     }
 
     fn is_local(&self, of: Def) -> bool {

@@ -1,9 +1,14 @@
 //! rustc accepts all of this, and every loan has to end where rustc's does. See `../borrows.rs`.
-#![allow(dead_code)]
+#![feature(intrinsics)]
+#![allow(dead_code, internal_features)]
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+
+/// This has no body, and rustc crashes if it is asked for one. `core` has hundreds of these.
+#[rustc_intrinsic]
+pub fn black_box<T>(dummy: T) -> T;
 
 pub fn longest<'a>(one: &'a str, two: &'a str) -> &'a str {
     if one.len() > two.len() { one } else { two }

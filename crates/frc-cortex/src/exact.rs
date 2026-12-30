@@ -16,8 +16,8 @@ use frc_base::{Flags, Interner, Term};
 
 use crate::collect::{Abroad, Clauses, Fact, OUTSIDE, Outline, Part, Region, Whole};
 use crate::facts::{
-    Adt, Bounds, Clause, DynShape, Facts, Fast, Field, Generics, Impl, Impls, Limit, Loader, Lookup, Member, ParamKind,
-    Signature, Trait, TypeHead, Variant, World,
+    Adt, Bounds, Clause, DynRules, DynShape, Facts, Fast, Field, Generics, Impl, Impls, Limit, Loader, Lookup, Member,
+    ParamKind, Signature, Trait, TypeHead, Variant, World,
 };
 use crate::home::{Home, each};
 use crate::infer::{Checks, Infer, Stop};
@@ -781,7 +781,16 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
         let pointer = exact(types, known.pointer.term, &known.pointer.regions, Outside::Named);
         let mut inputs = types.args(pointer);
         let output = inputs.pop().expect("a signature has an output");
-        Signature { inputs, output, pointer, is_variadic: types.data(pointer) & 2 != 0 }
+        // What follows the pointer is for bodies only.
+        Signature {
+            inputs,
+            output,
+            pointer,
+            is_variadic: types.data(pointer) & 2 != 0,
+            unsized_parts: Vec::new(),
+            needs_features: false,
+            is_intrinsic: false,
+        }
     }
 
     fn type_of(&self, item: Def) -> Term {
@@ -799,6 +808,7 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
             sized_if: plain.sized_if.and_then(|_| fields.last().copied()),
             variants: vec![Variant {
                 fields: fields.iter().map(|&ty| Field { name: Name(0), ty, visible_in: None }).collect(),
+                may_grow: false,
             }],
             ..*plain
         }
@@ -855,6 +865,14 @@ impl<A: Abroad + Loader> Loader for Exact<'_, '_, A> {
 
     fn in_scope(&self, lookup: Lookup) -> Vec<Member> {
         self.plain.loader.in_scope(lookup)
+    }
+
+    fn const_types(&self, item: Def) -> Vec<Term> {
+        self.plain.loader.const_types(item)
+    }
+
+    fn dyn_rules(&self, of: Def) -> Checks<DynRules> {
+        self.plain.loader.dyn_rules(of)
     }
 
     fn bounds(&self, item: Def) -> Bounds {

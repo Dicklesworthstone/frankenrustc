@@ -12,11 +12,11 @@ use frc_cortex::collect::{
 };
 use frc_cortex::exact::Exact;
 use frc_cortex::facts::{
-    Adt, Bounds, Clause, DynShape, Fast, Generics, Impl, Impls, Known, Loader, Lookup, Member, ParamKind, Signature,
-    Trait, TypeHead, World,
+    Adt, Bounds, Clause, DynRules, DynShape, Fast, Generics, Impl, Impls, Known, Loader, Lookup, Member, ParamKind,
+    Signature, Trait, TypeHead, World,
 };
 use frc_cortex::home::Home;
-use frc_cortex::infer::Stop;
+use frc_cortex::infer::{Checks, Stop};
 use frc_cortex::types::{Def, Name, Types};
 use frc_cortex::variance::Use;
 use frc_cortex::wellformed::Checker;
@@ -172,6 +172,14 @@ impl Loader for Elsewhere<'_, '_, '_> {
 
     fn shape(&self, dynamic: u32) -> DynShape {
         self.items.shape(dynamic)
+    }
+
+    fn const_types(&self, item: Def) -> Vec<Term> {
+        self.clocked(|| self.items.const_types(item))
+    }
+
+    fn dyn_rules(&self, of: Def) -> Checks<DynRules> {
+        self.clocked(|| self.items.dyn_rules(of))
     }
 
     fn is_local(&self, item: Def) -> bool {

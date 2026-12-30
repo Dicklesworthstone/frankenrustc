@@ -5,7 +5,7 @@
 
 use frc_base::Term;
 
-use crate::facts::{Clause, Lookup};
+use crate::facts::{Clause, Lookup, Skips};
 use crate::types::{Def, Name};
 
 macro_rules! numbers {
@@ -49,12 +49,21 @@ pub struct Body {
     pub modules: Vec<Def>,
     /// Everything that the clauses in scope imply, including `Self: Trait` inside of a trait.
     pub environment: Vec<Clause>,
+    /// Clauses in scope that mention no parameter. They count only if nothing else answers, because the implementation that
+    /// makes one true says more.
+    pub last_resort: Vec<Clause>,
     /// Opaque types that this body defines.
     pub defines: Vec<Def>,
     pub params: Vec<(PatId, Term)>,
     /// The return type, or the type of the constant.
     pub output: Term,
     pub value: ExprId,
+    /// The function or constant that the body belongs to.
+    pub item: Def,
+    /// Otherwise it is the value of a constant, and `return` has no meaning.
+    pub is_function: bool,
+    /// Whether the crate has the feature that lets parameters be without a size.
+    pub has_unsized_params: bool,
 }
 
 /// An item that a path names, with the arguments that are written or left out. Those of outer items come first.
@@ -149,6 +158,8 @@ pub enum Expr {
         args: Vec<Term>,
         inputs: Vec<ExprId>,
         lookup: Lookup,
+        /// Whether the edition of the call is so old that traits with this mark are not found.
+        skips: Skips,
     },
     Binary(Binary, ExprId, ExprId),
     AssignOp(Binary, ExprId, ExprId),
@@ -187,9 +198,11 @@ pub enum Expr {
     Return(Option<ExprId>),
     /// An expression that only ends the life of temporaries.
     Group(ExprId),
+    /// `const { .. }`
+    Const(ExprId),
     Closure(Box<Closure>),
-    /// `offset_of!` for a field of this type.
-    OffsetOf(Term),
+    /// `offset_of!` for a type, and the way to the field. The numbers count for tuples.
+    OffsetOf(Term, Vec<(Name, u32)>),
     /// `yield ()`, a part of `.await`.
     Yield(ExprId),
 }
@@ -210,6 +223,8 @@ pub struct Closure {
     pub params: Vec<(PatId, Term)>,
     pub output: Term,
     pub value: ExprId,
+    /// Whether it mentions a variable from outside.
+    pub is_capturing: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,6 +241,8 @@ pub enum Statement {
         ty: Option<Term>,
         value: Option<ExprId>,
         otherwise: Option<BlockId>,
+        /// It is the first part of an assignment such as `(a, b) = both;`.
+        is_assignment: bool,
     },
     /// Without a semicolon behind it.
     Unit(ExprId),
@@ -252,7 +269,8 @@ pub enum Binding {
 /// One end of a range pattern.
 #[derive(Clone, Debug)]
 pub enum End {
-    Literal(Literal),
+    /// Whether there is a minus sign before it.
+    Literal(Literal, bool),
     Path(Path),
 }
 
@@ -266,8 +284,12 @@ pub enum Pat {
         mode: Binding,
         inner: Option<PatId>,
     },
-    /// Fields by number.
-    Fields(Shape, Vec<(u32, PatId)>),
+    /// Fields by number, and whether there is `..` for the others.
+    Fields {
+        shape: Shape,
+        fields: Vec<(u32, PatId)>,
+        is_open: bool,
+    },
     Path(Path),
     /// The gap is the place of `..`.
     Tuple {
@@ -275,7 +297,8 @@ pub enum Pat {
         gap: Option<usize>,
     },
     Ref(PatId, bool),
-    Literal(Literal),
+    /// Whether there is a minus sign before it.
+    Literal(Literal, bool),
     /// Both ends.
     Range([Option<End>; 2]),
     /// What is between: nothing, `..`, or a pattern for the rest.

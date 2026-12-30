@@ -143,6 +143,13 @@ impl<'w, 's, L: Loader> Nature<'w, 's, L> {
         }
     }
 
+    /// The clauses of the body that mention no parameter. They count only if nothing else answers.
+    pub fn enter_last_resort(&mut self, clauses: &'w [Clause]) {
+        self.infer.last_resort = clauses;
+        self.infer.is_special |= !clauses.is_empty();
+        self.says_copy |= !clauses.is_empty();
+    }
+
     /// What a closure of the body holds. Without that, questions about it have no answer.
     pub fn capture(&mut self, closure: Def, types: Vec<Term>) {
         self.infer.captures.insert(closure, types);

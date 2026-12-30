@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use frc_base::{Flags, Term};
 
 use crate::collect::is_identity;
+use crate::infer::Checks;
 use crate::types::{ALIAS, Def, Kind, LOOSE, Name, Types};
 
 /// Where facts come from. The terms in them mention the generic parameters of the item by number.
@@ -34,6 +35,9 @@ pub trait Loader {
     /// What an associated or opaque type is declared to be, about the type with the generic parameters of the item.
     fn bounds(&self, item: Def) -> Bounds;
     fn shape(&self, dynamic: u32) -> DynShape;
+    /// The types of the generic parameters that are constants, without those of the item around it.
+    fn const_types(&self, item: Def) -> Vec<Term>;
+    fn dyn_rules(&self, of: Def) -> Checks<DynRules>;
     /// Whether an item belongs to the crate that is checked. For a wrong "no", more is left to rustc.
     fn is_local(&self, item: Def) -> bool;
     /// What has to hold for lifetimes where the item is used, with that of the item around it. Without lifetimes in the
@@ -134,6 +138,12 @@ pub struct Signature {
     /// The same as a function pointer.
     pub pointer: Term,
     pub is_variadic: bool,
+    /// Those of the inputs and the output that may be without a size. If the function has a body, that is checked there.
+    pub unsized_parts: Vec<Term>,
+    /// Only code with the same features of the target may call it freely, so it has none of the `Fn` traits.
+    pub needs_features: bool,
+    /// The compiler replaces calls of it, so there is no pointer to it.
+    pub is_intrinsic: bool,
 }
 
 #[derive(Debug)]
@@ -151,11 +161,15 @@ pub struct Adt {
     pub sized_if: Option<Term>,
     /// The type of its discriminant.
     pub discriminant: Term,
+    /// It is an enum whose values can be cast to numbers.
+    pub is_number: bool,
 }
 
 #[derive(Debug)]
 pub struct Variant {
     pub fields: Vec<Field>,
+    /// Another crate may add fields to it.
+    pub may_grow: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +197,17 @@ pub struct Trait {
     pub is_fundamental: bool,
     /// Who may implement it, or how, follows rules that Cortex does not have.
     pub has_rules: bool,
+    /// The compiler itself answers for some types. Unless the trait is one of [`Known`], Cortex cannot.
+    pub is_builtin: bool,
+    /// Method calls of older editions do not find it for some types.
+    pub skips: Skips,
+}
+
+/// Types for which `x.name()` does not find a trait, because they did not have it in the edition of the call.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Skips {
+    pub arrays: bool,
+    pub boxed_slices: bool,
 }
 
 /// Something in an impl or a trait that a path or a method call may name.
@@ -360,6 +385,15 @@ pub struct DynShape {
     pub autos: Vec<Def>,
 }
 
+/// What a trait says about its `dyn` types.
+#[derive(Debug)]
+pub struct DynRules {
+    /// Whether there may be one.
+    pub is_allowed: bool,
+    /// The associated types that it has to give.
+    pub types: Vec<Def>,
+}
+
 macro_rules! known {
     ($($name:ident,)*) => {
         /// Items with rules of their own.
@@ -379,6 +413,7 @@ known! {
     MulOutput, DivOutput, RemOutput, BitXorOutput, BitAndOutput, BitOrOutput, ShlOutput, ShrOutput, AddAssign, SubAssign,
     MulAssign, DivAssign, RemAssign, BitXorAssign, BitAndAssign, BitOrAssign, ShlAssign, ShrAssign, PartialEq, PartialOrd,
     Neg, NegOutput, Not, NotOutput, CStr, Future, FutureOutput, DynMetadata, LegacyReceiver, ManuallyDrop, Freeze,
+    From,
 }
 
 /// Hashes small keys that nobody chose to collide.
@@ -517,6 +552,8 @@ pub struct World<L> {
     in_scope: Facts<Vec<Member>>,
     bounds: Facts<Bounds>,
     shapes: Facts<DynShape>,
+    const_types: Facts<Vec<Term>>,
+    dyn_rules: Facts<Checks<DynRules>>,
     limits: Facts<Vec<Limit>>,
     promises: Facts<Vec<Limit>>,
     /// What holds inside of items, as [`World::keep`] got it, and how many of these lists there are.
@@ -543,6 +580,8 @@ impl<L: Loader> World<L> {
             in_scope: Facts::new(),
             bounds: Facts::new(),
             shapes: Facts::new(),
+            const_types: Facts::new(),
+            dyn_rules: Facts::new(),
             limits: Facts::new(),
             promises: Facts::new(),
             lists: Facts::new(),
@@ -568,6 +607,8 @@ impl<L: Loader> World<L> {
             in_scope: self.in_scope,
             bounds: self.bounds,
             shapes: self.shapes,
+            const_types: self.const_types,
+            dyn_rules: self.dyn_rules,
             limits: self.limits,
             promises: self.promises,
             lists: self.lists,
@@ -658,6 +699,14 @@ impl<L: Loader> World<L> {
 
     pub fn shape(&self, dynamic: u32) -> &DynShape {
         self.shapes.get(dynamic, || self.loader.shape(dynamic))
+    }
+
+    pub fn const_types(&self, item: Def) -> &[Term] {
+        self.const_types.get(item.0, || self.loader.const_types(item))
+    }
+
+    pub fn dyn_rules(&self, of: Def) -> Checks<&DynRules> {
+        self.dyn_rules.get(of.0, || self.loader.dyn_rules(of)).as_ref().map_err(|&stop| stop)
     }
 
     pub fn limits(&self, item: Def) -> &[Limit] {
