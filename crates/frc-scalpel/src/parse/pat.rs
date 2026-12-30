@@ -1,0 +1,300 @@
+//! Patterns. After `rustc_parse/src/parser/pat.rs` at 6f5af70d5 (MIT or Apache-2.0).
+
+use super::path::Style;
+use super::{Gate, Parsed, Parser};
+use crate::token::{Kind, Word};
+use crate::tree::{CLOSED, DOTS, HIGH, LOW, MUT, NodeKind, PIN, REF, REF_MUT, REST, SHORT};
+
+impl Parser<'_> {
+    /// A pattern with `|` between alternatives.
+    pub(super) fn pattern(&mut self) -> Parsed {
+        let start = self.here();
+        let at = self.at;
+        let has_first = self.eat(Kind::Or);
+        self.simple_pattern()?;
+        if !has_first && self.kind != Kind::Or {
+            return Ok(());
+        }
+        while self.eat(Kind::Or) {
+            self.simple_pattern()?;
+        }
+        self.wrap(start, NodeKind::OrPat, at, 0);
+        Ok(())
+    }
+
+    /// The same, and maybe `if` behind it, which is not stable.
+    pub(super) fn guarded_pattern(&mut self) -> Parsed {
+        let start = self.here();
+        let at = self.at;
+        self.pattern()?;
+        if self.word() == Word::If {
+            self.gate(Gate::GuardPatterns);
+            self.bump();
+            self.expr()?;
+            self.wrap(start, NodeKind::GuardPat, at, 0);
+        }
+        Ok(())
+    }
+
+    /// A pattern without `|`, unless that is in brackets.
+    pub(super) fn simple_pattern(&mut self) -> Parsed {
+        self.enter()?;
+        let start = self.here();
+        let at = self.at;
+        match self.kind {
+            Kind::Ident | Kind::RawIdent => self.pattern_of_words(start)?,
+            Kind::And | Kind::AndAnd => {
+                let node = self.open(NodeKind::RefPat, at);
+                let half = self.half();
+                self.eat_sign(Kind::And);
+                let how = self.pin_and_mut();
+                self.flag(node, half | how);
+                let inside = self.here();
+                self.simple_pattern()?;
+                // `&0..=9` could mean two things.
+                if self.kind_of(inside) == NodeKind::RangePat && !self.tree.nodes[inside].has(DOTS) {
+                    return self.fail();
+                }
+                self.close(node);
+            }
+            Kind::OpenParen => {
+                let node = self.open(NodeKind::TuplePat, at);
+                let (count, comma) = self.list(Kind::OpenParen, Self::guarded_pattern)?;
+                if count == 1 && !comma && self.kind_of(node + 1) != NodeKind::RestPat {
+                    self.tree.nodes[node].kind = NodeKind::ParenPat;
+                }
+                self.close(node);
+            }
+            Kind::OpenBracket => {
+                let node = self.open(NodeKind::SlicePat, at);
+                self.list(Kind::OpenBracket, Self::guarded_pattern)?;
+                self.close(node);
+            }
+            Kind::DotDot if !self.starts_range_end(1) => {
+                self.bump();
+                self.leaf(NodeKind::RestPat, at, 0);
+            }
+            Kind::DotDot | Kind::DotDotEq => {
+                let node = self.open(NodeKind::RangePat, at);
+                self.flag(node, if self.kind == Kind::DotDotEq { HIGH | CLOSED } else { HIGH });
+                self.bump();
+                self.range_end()?;
+                self.close(node);
+            }
+            Kind::Bang => {
+                self.gate(Gate::NeverPatterns);
+                self.bump();
+                self.leaf(NodeKind::NeverPat, at, 0);
+            }
+            Kind::Lt | Kind::Shl | Kind::PathSep => self.pattern_with_path(start)?,
+            Kind::Minus => {
+                self.literal_with_sign()?;
+                self.range_behind(start)?;
+            }
+            kind if kind.is_literal() => {
+                self.literal_with_sign()?;
+                self.range_behind(start)?;
+            }
+            Kind::ForcedKeyword => return self.unknown(),
+            _ => return self.fail(),
+        }
+        self.leave();
+        Ok(())
+    }
+
+    fn pattern_of_words(&mut self, start: usize) -> Parsed {
+        let at = self.at;
+        match self.word() {
+            Word::Underscore => {
+                self.bump();
+                self.leaf(NodeKind::WildPat, at, 0);
+                Ok(())
+            }
+            Word::True | Word::False => {
+                self.literal_with_sign()?;
+                self.range_behind(start)
+            }
+            Word::Mut | Word::Ref => {
+                let how = self.binding_mode();
+                if how & MUT != 0 && !self.names_itself() {
+                    return self.fail();
+                }
+                self.binding(how)
+            }
+            _ if self.names_itself() => self.binding(0),
+            _ => self.pattern_with_path(start),
+        }
+    }
+
+    /// `mut`, `ref`, `ref mut` and what else can stand before a name.
+    fn binding_mode(&mut self) -> u16 {
+        let at = self.at;
+        let mut how = if self.eat_word(Word::Mut) { MUT } else { 0 };
+        if self.eat_word(Word::Ref) {
+            if how != 0 {
+                self.tree.gates.push((Gate::MutRef, at));
+            }
+            let inside = self.pin_and_mut();
+            how |= REF | (inside & PIN);
+            if inside & MUT != 0 {
+                how |= REF_MUT;
+            }
+        }
+        how
+    }
+
+    /// Whether the next token is a name, and nothing that follows makes something else of it.
+    fn names_itself(&self) -> bool {
+        self.at_name()
+            && !matches!(
+                self.ahead(1).kind,
+                Kind::OpenParen
+                    | Kind::OpenBrace
+                    | Kind::DotDotDot
+                    | Kind::DotDotEq
+                    | Kind::DotDot
+                    | Kind::PathSep
+                    | Kind::Bang
+            )
+    }
+
+    /// `name` or `name @ pattern`.
+    fn binding(&mut self, how: u16) -> Parsed {
+        let node = self.open(NodeKind::IdentPat, self.at);
+        self.flag(node, how);
+        self.name()?;
+        if self.eat(Kind::At) {
+            self.simple_pattern()?;
+            self.close(node);
+        }
+        if self.kind == Kind::OpenParen { self.fail() } else { Ok(()) }
+    }
+
+    /// A pattern that starts with a path, which can also be a constant.
+    fn pattern_with_path(&mut self, start: usize) -> Parsed {
+        let at = self.at;
+        if !self.at_path() {
+            return self.fail();
+        }
+        self.any_path(Style::Expr)?;
+        let is_qualified = self.kind_of(start) == NodeKind::QPath;
+        match self.kind {
+            Kind::Bang if !is_qualified => {
+                self.wrap(start, NodeKind::MacroCall, self.at, 0);
+                self.bump();
+                self.group()?;
+                self.close(start);
+            }
+            Kind::OpenBrace => {
+                if is_qualified {
+                    self.gate(Gate::MoreQualifiedPaths);
+                }
+                self.wrap(start, NodeKind::StructPat, at, 0);
+                self.field_patterns(start)?;
+                self.close(start);
+            }
+            Kind::OpenParen => {
+                if is_qualified {
+                    self.gate(Gate::MoreQualifiedPaths);
+                }
+                self.wrap(start, NodeKind::TupleStructPat, at, 0);
+                self.list(Kind::OpenParen, Self::guarded_pattern)?;
+                self.close(start);
+            }
+            _ => self.range_behind(start)?,
+        }
+        Ok(())
+    }
+
+    /// `{ a, ref b, c: pattern, .. }`.
+    fn field_patterns(&mut self, node: usize) -> Parsed {
+        self.expect(Kind::OpenBrace)?;
+        loop {
+            if self.eat(Kind::CloseBrace) {
+                return Ok(());
+            }
+            if self.eat(Kind::DotDot) {
+                self.flag(node, REST);
+                return self.expect(Kind::CloseBrace);
+            }
+            let start = self.here();
+            self.outer_attributes()?;
+            let field = self.open(NodeKind::FieldPat, self.at);
+            if self.ahead(1).kind == Kind::Colon {
+                self.field_name()?;
+                self.bump();
+                self.guarded_pattern()?;
+            } else {
+                let how = self.binding_mode();
+                self.flag(field, how | SHORT);
+                self.tree.nodes[field].token = self.at;
+                self.name()?;
+            }
+            self.close(field);
+            self.adopt(start, field);
+            if !self.eat(Kind::Comma) {
+                return self.expect(Kind::CloseBrace);
+            }
+        }
+    }
+
+    /// The name of a field, or its number.
+    pub(super) fn field_name(&mut self) -> Parsed<u32> {
+        let token = self.tokens.list[self.at as usize];
+        if token.kind != Kind::Int {
+            return self.name();
+        }
+        if token.suffix() != 0 {
+            return self.fail();
+        }
+        self.bump();
+        Ok(self.at - 1)
+    }
+
+    /// `1`, `-1`, `"a"` or `true`.
+    pub(super) fn literal_with_sign(&mut self) -> Parsed {
+        let at = self.at;
+        let is_negative = self.eat(Kind::Minus);
+        if is_negative {
+            self.tree.nodes.push(crate::tree::Node { kind: NodeKind::Neg, count: 0, flags: 0, token: at, size: 2 });
+        }
+        if !self.kind.is_literal() && !matches!(self.word(), Word::True | Word::False) {
+            return self.fail();
+        }
+        self.leaf(NodeKind::Literal, self.at, 0);
+        self.bump();
+        Ok(())
+    }
+
+    /// Makes a range of the literal or path at `start` if `..` or the like follows.
+    fn range_behind(&mut self, start: usize) -> Parsed {
+        let flags = match self.kind {
+            Kind::DotDot => LOW,
+            Kind::DotDotEq => LOW | CLOSED,
+            Kind::DotDotDot => LOW | CLOSED | DOTS,
+            _ => return Ok(()),
+        };
+        self.wrap(start, NodeKind::RangePat, self.at, flags);
+        self.bump();
+        if self.starts_range_end(0) {
+            self.flag(start, HIGH);
+            self.range_end()?;
+            self.close(start);
+        } else if flags & CLOSED != 0 {
+            return self.fail();
+        }
+        Ok(())
+    }
+
+    fn starts_range_end(&self, distance: u32) -> bool {
+        let token = self.ahead(distance);
+        token.kind == Kind::Minus
+            || token.kind.is_literal()
+            || matches!(token.word(), Word::True | Word::False)
+            || self.starts_path(token)
+    }
+
+    fn range_end(&mut self) -> Parsed {
+        if self.at_path() { self.any_path(Style::Expr) } else { self.literal_with_sign() }
+    }
+}

@@ -1,7 +1,6 @@
 //! Compares Scalpel with rustc's lexer and parser: every token, and every item without its body.
 //!
-//! The tests that need files are ignored unless they are asked for. They read `FRC_SOURCES`: either a folder, and then
-//! every `.rs` file below it counts, or a list of files, in which a line `# name` starts a crate.
+//! The tests that need files are ignored unless they are asked for. `support/files.rs` says what `FRC_SOURCES` can be.
 //!
 //! ```text
 //! FRC_SOURCES=… cargo test --release --test names -- --include-ignored --nocapture
@@ -16,25 +15,27 @@ extern crate rustc_parse;
 extern crate rustc_session;
 extern crate rustc_span;
 
+#[path = "support/files.rs"]
+mod files;
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use files::{EDITIONS, accepts, edition_of, for_each, session, sources, with_rustc};
 use frc_scalpel::item::{self, ItemKind, Items, NONE};
 use frc_scalpel::lex::{self, Edition};
+use frc_scalpel::parse::{self, Tree};
 use frc_scalpel::text::Text;
 use frc_scalpel::token::{Kind, Tokens, What};
 use rustc_ast::ast;
 use rustc_ast::token::{self, CommentKind, IdentKind, LitKind, TokenKind};
 use rustc_ast::tokenstream::{Spacing, TokenStream, TokenTree};
-use rustc_errors::DiagCtxt;
-use rustc_errors::emitter::SilentEmitter;
 use rustc_parse::lexer::{StripTokens, nfc_normalize};
 use rustc_session::parse::ParseSess;
 use rustc_span::fatal_error::catch_fatal_errors;
-use rustc_span::source_map::{FilePathMapping, SourceMap};
 use rustc_span::{FileName, Span};
 
 /// A token as rustc has it, in our terms.
@@ -64,19 +65,6 @@ struct SeenItem {
     /// What opens the body and where. rustc does not say where the fields of a struct start.
     body: Option<(Kind, Option<u32>)>,
     next: u32,
-}
-
-// `ParseSess` wants an `Arc`, also in a compiler with one thread.
-#[allow(clippy::arc_with_non_send_sync)]
-fn session() -> ParseSess {
-    let map = Arc::new(SourceMap::new(FilePathMapping::empty()));
-    ParseSess::with_dcx(DiagCtxt::new(Box::new(SilentEmitter)), map)
-}
-
-/// Whether rustc has nothing against the text so far. Names such as `😀` it reports only when it has expanded the crate
-/// (see `early_lint_checks` in `rustc_interface/src/passes.rs`), but the lexer notes them.
-fn accepts(session: &ParseSess) -> bool {
-    session.dcx().has_errors().is_none() && session.bad_unicode_identifiers.borrow().is_empty()
 }
 
 fn place(span: Span) -> (u32, u32) {
@@ -450,19 +438,6 @@ fn compare(source: &str, edition: Edition) -> Result<Verdict, String> {
     Ok(Verdict::Same)
 }
 
-const EDITIONS: [(Edition, rustc_span::edition::Edition); 4] = [
-    (Edition::E2015, rustc_span::edition::Edition::Edition2015),
-    (Edition::E2018, rustc_span::edition::Edition::Edition2018),
-    (Edition::E2021, rustc_span::edition::Edition::Edition2021),
-    (Edition::E2024, rustc_span::edition::Edition::Edition2024),
-];
-
-/// Runs `body` as rustc in this edition.
-fn with_rustc<R>(edition: Edition, body: impl FnOnce() -> R) -> R {
-    let (_, theirs) = EDITIONS[edition as usize];
-    rustc_span::create_session_globals_then(theirs, &[], None, body)
-}
-
 #[test]
 fn small_texts_are_read_as_rustc_reads_them() {
     let texts = [
@@ -588,102 +563,23 @@ fn random_texts_are_read_as_rustc_reads_them() {
     }
 }
 
-/// A crate of `FRC_SOURCES`, or everything in a folder.
-struct Sources {
-    name: String,
-    files: Vec<PathBuf>,
-}
-
-fn sources() -> Vec<Sources> {
-    let from = PathBuf::from(std::env::var_os("FRC_SOURCES").expect("FRC_SOURCES names a folder or a list of files"));
-    if from.is_dir() {
-        let (mut files, mut folders) = (Vec::new(), vec![from.clone()]);
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(&folder).unwrap() {
-                let entry = entry.unwrap();
-                let kind = entry.file_type().unwrap();
-                if kind.is_dir() {
-                    folders.push(entry.path());
-                } else if kind.is_file() && entry.path().extension().is_some_and(|extension| extension == "rs") {
-                    files.push(entry.path());
-                }
-            }
-        }
-        files.sort();
-        return vec![Sources { name: from.display().to_string(), files }];
-    }
-    let mut crates: Vec<Sources> = Vec::new();
-    for line in std::fs::read_to_string(&from).unwrap().lines() {
-        match line.strip_prefix("# ") {
-            Some(name) => crates.push(Sources { name: name.to_owned(), files: Vec::new() }),
-            None => crates.last_mut().expect("a line with # comes first").files.push(line.into()),
-        }
-    }
-    crates
-}
-
-/// The edition in the nearest manifest, or in the header of one of rustc's own tests.
-fn edition_of(file: &Path, source: &str) -> Edition {
-    let from_text = |text: &str| match text.get(..4) {
-        Some("2015") => Some(Edition::E2015),
-        Some("2018") => Some(Edition::E2018),
-        Some("2021") => Some(Edition::E2021),
-        Some("2024") => Some(Edition::E2024),
-        _ => None,
-    };
-    if let Some(edition) =
-        source.lines().find_map(|line| line.trim_start().strip_prefix("//@")?.trim_start().strip_prefix("edition"))
-    {
-        // `//@ edition: 2021`, or a range such as `2015..2021` or `2021..`, of which rustc's tests take the start.
-        return from_text(edition.trim_start_matches([':', ' ', '='])).unwrap_or(Edition::E2015);
-    }
-    for folder in file.ancestors().skip(1) {
-        let Ok(manifest) = std::fs::read_to_string(folder.join("Cargo.toml")) else { continue };
-        let line = manifest.lines().find(|line| line.trim_start().starts_with("edition"));
-        match line {
-            // The workspace has it, further out.
-            Some(line) if line.contains("workspace") => continue,
-            Some(line) => {
-                return line.split('"').nth(1).and_then(from_text).unwrap_or(Edition::E2015);
-            }
-            None if manifest.contains("[package]") => return Edition::E2015,
-            None => {}
-        }
-    }
-    Edition::E2015
-}
-
 #[test]
 #[ignore = "needs FRC_SOURCES"]
 fn files_are_read_as_rustc_reads_them() {
-    let files: Vec<PathBuf> = sources().into_iter().flat_map(|sources| sources.files).collect();
-    let (next, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let files: Vec<PathBuf> = sources().into_iter().flat_map(|(_, files)| files).collect();
+    let bytes = AtomicUsize::new(0);
     let verdicts: Mutex<BTreeMap<Verdict, Vec<PathBuf>>> = Mutex::default();
     let wrong: Mutex<Vec<String>> = Mutex::default();
-    let threads = std::env::var("FRC_THREADS").ok().and_then(|threads| threads.parse().ok()).unwrap_or(8);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            // rustc's parser recurses, and its own threads have 8 MB.
-            let work = || {
-                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Ok(source) = std::fs::read_to_string(file) else {
-                        verdicts
-                            .lock()
-                            .unwrap()
-                            .entry(Verdict::Deferred("a file that cannot be read"))
-                            .or_default()
-                            .push(file.clone());
-                        continue;
-                    };
-                    bytes.fetch_add(source.len(), Ordering::Relaxed);
-                    let edition = edition_of(file, &source);
-                    match with_rustc(edition, || compare(&source, edition)) {
-                        Ok(verdict) => verdicts.lock().unwrap().entry(verdict).or_default().push(file.clone()),
-                        Err(why) => wrong.lock().unwrap().push(format!("{} {edition:?}: {why}", file.display())),
-                    }
-                }
-            };
-            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, work).unwrap();
+    for_each(&files, |file| {
+        let found = |verdict| verdicts.lock().unwrap().entry(verdict).or_default().push(file.clone());
+        let Ok(source) = std::fs::read_to_string(file) else {
+            return found(Verdict::Deferred("a file that cannot be read"));
+        };
+        bytes.fetch_add(source.len(), Ordering::Relaxed);
+        let edition = edition_of(file, &source);
+        match with_rustc(edition, || compare(&source, edition)) {
+            Ok(verdict) => found(verdict),
+            Err(why) => wrong.lock().unwrap().push(format!("{} {edition:?}: {why}", file.display())),
         }
     });
     let (verdicts, mut wrong) = (verdicts.into_inner().unwrap(), wrong.into_inner().unwrap());
@@ -708,8 +604,9 @@ fn files_are_read_as_rustc_reads_them() {
 #[ignore = "needs FRC_SOURCES, and measures"]
 fn cost_next_to_rustc() {
     const ROUNDS: usize = 7;
-    let steps = ["read text", "our tokens", "our items", "rustc's tokens", "rustc's items"];
-    let mut total = [Duration::ZERO; 5];
+    let steps =
+        ["read text", "our tokens", "our items", "our outlines", "our trees", "rustc's tokens", "rustc's trees"];
+    let mut total = [Duration::ZERO; 7];
     let (mut bytes, mut tokens, mut items, mut crates) = (0, 0, 0, 0);
     println!(
         "{:30} {:>9} {:>9} {:>7}  {}",
@@ -722,14 +619,14 @@ fn cost_next_to_rustc() {
     let sources = sources();
     std::thread::scope(|scope| {
         let work = || {
-            for Sources { name, files } in &sources {
+            for (name, files) in &sources {
                 let texts: Vec<(Vec<u8>, String, Edition)> = files
                     .iter()
                     .filter_map(|file| std::fs::read_to_string(file).ok().map(|text| (file, text)))
                     .map(|(file, text)| (text.clone().into_bytes(), text.clone(), edition_of(file, &text)))
                     .collect();
                 let Some(&(_, _, edition)) = texts.first() else { continue };
-                let mut fastest = [Duration::MAX; 5];
+                let mut fastest = [Duration::MAX; 7];
                 let mut sizes = (0, 0, 0);
                 with_rustc(edition, || {
                     for _ in 0..ROUNDS {
@@ -742,6 +639,15 @@ fn cost_next_to_rustc() {
                         let found: Vec<Items> =
                             read.iter().zip(&lexed).map(|(text, tokens)| item::items(text, tokens)).collect();
                         let after_items = Instant::now();
+                        let trees = |bodies| -> Vec<Tree> {
+                            let both = read.iter().zip(&lexed);
+                            both.filter_map(|(text, tokens)| parse::file(text, tokens, edition, bodies).ok()).collect()
+                        };
+                        let outlines = trees(false);
+                        let after_outlines = Instant::now();
+                        let trees = trees(true);
+                        let after_trees = Instant::now();
+                        std::hint::black_box((&outlines, &trees));
                         sizes = (
                             read.iter().map(Text::len).sum::<usize>(),
                             lexed.iter().map(|tokens| tokens.list.len()).sum::<usize>(),
@@ -780,6 +686,8 @@ fn cost_next_to_rustc() {
                             after_read - start,
                             after_lexing - after_read,
                             after_items - after_lexing,
+                            after_outlines - after_items,
+                            after_trees - after_outlines,
                             after_theirs - before_theirs,
                             after_parser - before_parser,
                         ];
@@ -804,8 +712,11 @@ fn cost_next_to_rustc() {
     for (step, seconds) in steps.iter().zip(seconds) {
         println!("{step:15} {:10.3} ms {:8.0} MB/s", seconds * 1e3, bytes as f64 / 1e6 / seconds);
     }
-    let ours: f64 = seconds[..3].iter().sum();
-    println!("rustc's lexer takes {:.1} times as long as our lexer", seconds[3] / (seconds[0] + seconds[1]));
-    println!("rustc's parser takes {:.1} times as long as our tokens and items", seconds[4] / ours);
+    let [text, lexer, items, outlines, trees, their_lexer, their_parser] = seconds;
+    let ours = text + lexer;
+    println!("rustc's lexer takes {:.1} times as long as our lexer", their_lexer / ours);
+    for (what, seconds) in [("items", items), ("outlines", outlines), ("trees", trees)] {
+        println!("rustc's parser takes {:.1} times as long as our tokens and {what}", their_parser / (ours + seconds));
+    }
     assert!(crates > 0 && ours > 0.0);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "frc-scalpel"
-description = "Reads source text: tokens, and the items of a file without their bodies"
+description = "Reads source text: tokens, the items of a file without their bodies, and its whole syntax tree"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true

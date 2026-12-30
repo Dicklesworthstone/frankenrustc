@@ -410,6 +410,48 @@ paths = ["src/lib.rs"]
 changes = "Which escapes are allowed in which literal. Only says whether they are right, and makes no text."
 
 [[port]]
+file = "crates/frc-scalpel/src/parse.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_parse/src/parser/mod.rs"]
+changes = "Which tokens can be split, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
+
+[[port]]
+file = "crates/frc-scalpel/src/parse/expr.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast/src/classify.rs", "compiler/rustc_parse/src/parser/expr.rs", "compiler/rustc_parse/src/parser/stmt.rs"]
+changes = "The order of decisions in expressions and statements, and which expressions end a statement. Writes a flat tree, and stops where rustc tries to go on after an error."
+
+[[port]]
+file = "crates/frc-scalpel/src/parse/item.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_parse/src/parser/attr.rs", "compiler/rustc_parse/src/parser/function.rs", "compiler/rustc_parse/src/parser/item.rs"]
+changes = "The order of decisions in items, attributes and parameters. Writes a flat tree, can leave bodies for later, and stops where rustc tries to go on after an error."
+
+[[port]]
+file = "crates/frc-scalpel/src/parse/pat.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_parse/src/parser/pat.rs"]
+changes = "The order of decisions in patterns. Writes a flat tree, and stops where rustc tries to go on after an error."
+
+[[port]]
+file = "crates/frc-scalpel/src/parse/path.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_parse/src/parser/generics.rs", "compiler/rustc_parse/src/parser/path.rs"]
+changes = "The order of decisions in paths, their arguments and the generics of items. Writes a flat tree, and stops where rustc tries to go on after an error."
+
+[[port]]
+file = "crates/frc-scalpel/src/parse/ty.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_parse/src/parser/ty.rs"]
+changes = "The order of decisions in types and bounds. Writes a flat tree, and stops where rustc tries to go on after an error."
+
+[[port]]
 file = "crates/frc-scalpel/src/text.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"

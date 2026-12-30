@@ -152,13 +152,14 @@ macro_rules! words {
 
 // Words of up to eight bytes only: the lexer compares them as one number.
 words! {
-    Underscore "_", As "as", Async "async", Auto "auto", Await "await", Break "break", Const "const", Continue "continue",
-    Crate "crate", Default "default", Do "do", Dyn "dyn", Else "else", Enum "enum", Extern "extern", False "false",
-    Final "final", Fn "fn", For "for", Gen "gen", If "if", Impl "impl", In "in", Let "let", Loop "loop", Macro "macro",
-    Match "match", Mod "mod", Move "move", Mut "mut", Pub "pub", Raw "raw", Ref "ref", Return "return", Reuse "reuse",
-    Safe "safe", SelfLower "self", SelfUpper "Self", Static "static", Struct "struct", Super "super", Trait "trait",
-    True "true", Try "try", Type "type", Union "union", Unsafe "unsafe", Use "use", Where "where", While "while",
-    Yield "yield",
+    Underscore "_", Abstract "abstract", As "as", Async "async", Auto "auto", Await "await", Become "become", Box "box",
+    Break "break", Const "const", Continue "continue", Crate "crate", Default "default", Do "do", Dyn "dyn", Else "else",
+    Enum "enum", Extern "extern", False "false", Final "final", Fn "fn", For "for", Gen "gen", If "if", Impl "impl",
+    In "in", Let "let", Loop "loop", Macro "macro", Match "match", Mod "mod", Move "move", Mut "mut", Override "override",
+    Priv "priv", Pub "pub", Raw "raw", Ref "ref", Return "return", Reuse "reuse", Safe "safe", SelfLower "self",
+    SelfUpper "Self", Static "static", Struct "struct", Super "super", Trait "trait", True "true", Try "try",
+    Type "type", Typeof "typeof", Union "union", Unsafe "unsafe", Unsized "unsized", Use "use", Virtual "virtual",
+    Where "where", While "while", Yield "yield",
 }
 
 /// One token. Where it stands is in [`Tokens::starts`].

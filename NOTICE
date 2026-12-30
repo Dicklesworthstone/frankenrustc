@@ -346,6 +346,47 @@ crates/frc-scalpel/src/lex.rs
     Where a token ends, what editions change, which literals are wrong, and which signs belong
     together. One pass in place of three, eight bytes at a time, with hashes in place of symbols.
 
+crates/frc-scalpel/src/parse.rs
+    from compiler/rustc_parse/src/parser/mod.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which tokens can be split, and which syntax is noted as unstable. Works on an array of tokens
+    with partners for the brackets, and makes no error messages.
+
+crates/frc-scalpel/src/parse/expr.rs
+    from compiler/rustc_ast/src/classify.rs
+    from compiler/rustc_parse/src/parser/expr.rs
+    from compiler/rustc_parse/src/parser/stmt.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    The order of decisions in expressions and statements, and which expressions end a statement.
+    Writes a flat tree, and stops where rustc tries to go on after an error.
+
+crates/frc-scalpel/src/parse/item.rs
+    from compiler/rustc_parse/src/parser/attr.rs
+    from compiler/rustc_parse/src/parser/function.rs
+    from compiler/rustc_parse/src/parser/item.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    The order of decisions in items, attributes and parameters. Writes a flat tree, can leave bodies
+    for later, and stops where rustc tries to go on after an error.
+
+crates/frc-scalpel/src/parse/pat.rs
+    from compiler/rustc_parse/src/parser/pat.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    The order of decisions in patterns. Writes a flat tree, and stops where rustc tries to go on
+    after an error.
+
+crates/frc-scalpel/src/parse/path.rs
+    from compiler/rustc_parse/src/parser/generics.rs
+    from compiler/rustc_parse/src/parser/path.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    The order of decisions in paths, their arguments and the generics of items. Writes a flat tree,
+    and stops where rustc tries to go on after an error.
+
+crates/frc-scalpel/src/parse/ty.rs
+    from compiler/rustc_parse/src/parser/ty.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    The order of decisions in types and bounds. Writes a flat tree, and stops where rustc tries to
+    go on after an error.
+
 crates/frc-scalpel/src/text.rs
     from compiler/rustc_span/src/lib.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
