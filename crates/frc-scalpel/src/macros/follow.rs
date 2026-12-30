@@ -65,7 +65,8 @@ fn firsts(parts: &[Part]) -> Firsts {
                 }
                 return Firsts { all, can_be_empty: false };
             }
-            Part::Crate(_) | Part::Used(_) | Part::Special { .. } => First::Crate,
+            // Left sides have none of the last three.
+            Part::Crate(_) | Part::Used(_) | Part::Run(..) | Part::Special { .. } => First::Crate,
         });
         return Firsts { all, can_be_empty: false };
     }

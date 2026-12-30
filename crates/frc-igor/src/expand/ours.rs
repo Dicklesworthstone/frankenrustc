@@ -29,7 +29,7 @@ pub struct Ours {
     expander: Expander,
     contexts: FxHashMap<SyntaxContext, Context>,
     expansions: FxHashMap<ExpnId, Expansion>,
-    /// How often each call is measured. The shortest time counts, for both sides.
+    /// How often each call and each definition is measured. The shortest time counts, for both sides.
     pub tries: u32,
     wrong: Option<Wrong>,
 }
@@ -260,15 +260,19 @@ impl Writer<'_> {
     }
 }
 
+pub fn tries() -> u32 {
+    let tries = std::env::var("FRC_IGOR_TRIES");
+    tries.map_or(3, |tries| tries.parse().expect("FRC_IGOR_TRIES is a number of tries")).max(1)
+}
+
 impl Ours {
     pub fn new(crate_edition: Edition) -> Ours {
-        let tries = std::env::var("FRC_IGOR_TRIES");
         Ours {
             output: Output::new(edition(crate_edition)),
             expander: Expander::default(),
             contexts: FxHashMap::default(),
             expansions: FxHashMap::default(),
-            tries: tries.map_or(3, |tries| tries.parse().expect("FRC_IGOR_TRIES is a number of tries")).max(1),
+            tries: tries(),
             wrong: std::env::var("FRC_IGOR_WRONG_MACROS").ok().map(|wrong| {
                 let known = match wrong.as_str() {
                     "edition" => Some(Wrong::Edition),
@@ -336,19 +340,23 @@ impl Ours {
         let how = if is_wrong(Wrong::Hygiene) { Transparency::Transparent } else { how };
         let files = [(0, &written.text)];
         let len = written.tokens.len();
-        let start = Instant::now();
-        let rules = define(
-            Definition {
-                tokens: written.tokens.view(0..len, Sources { files: &files, made: "" }),
-                from: 0,
-                to: len as u32 - 1,
-                edition: macro_edition,
-                is_macro_rules: definition.macro_rules,
-                transparency: transparency(how),
-            },
-            &self.output.hygiene,
-        );
-        let spent = start.elapsed();
+        let read = || {
+            let start = Instant::now();
+            let rules = define(
+                Definition {
+                    tokens: written.tokens.view(0..len, Sources { files: &files, made: "" }),
+                    from: 0,
+                    to: len as u32 - 1,
+                    edition: macro_edition,
+                    is_macro_rules: definition.macro_rules,
+                    transparency: transparency(how),
+                },
+                &self.output.hygiene,
+            );
+            (rules, start.elapsed())
+        };
+        let (rules, first) = read();
+        let spent = (1..self.tries).fold(first, |spent, _| spent.min(read().1));
         match rules {
             Ok(rules) => Ok((OurMacro { written, rules }, spent)),
             Err(stop) if stop.why == Why::Token => Err(None),

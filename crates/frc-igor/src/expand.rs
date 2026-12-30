@@ -319,22 +319,26 @@ impl Finder<'_, '_> {
     fn compare(&self, name: Symbol, span: Span, local: &Local) {
         let sess = self.tcx.sess;
         let errors = sess.dcx().err_count();
-        let start = Instant::now();
-        let made = rustc_expand::compile_declarative_macro(
-            sess,
-            self.tcx.features(),
-            &local.definition,
-            Ident::new(name, DUMMY_SP),
-            &[],
-            span,
-            // Without a node, rustc takes it for a macro of another crate, and leaves most checks out.
-            ast::CRATE_NODE_ID,
-            sess.edition(),
-        );
-        let spent = start.elapsed();
+        let read = || {
+            let start = Instant::now();
+            let made = rustc_expand::compile_declarative_macro(
+                sess,
+                self.tcx.features(),
+                &local.definition,
+                Ident::new(name, DUMMY_SP),
+                &[],
+                span,
+                // Without a node, rustc takes it for a macro of another crate, and leaves most checks out.
+                ast::CRATE_NODE_ID,
+                sess.edition(),
+            );
+            (made, start.elapsed())
+        };
+        let (made, first) = read();
         // Some errors do not keep rustc from using the macro.
         let is_right = matches!(made.kind, SyntaxExtensionKind::MacroRules(_)) && sess.dcx().err_count() == errors;
-        let theirs = is_right.then_some(spent);
+        // It says the same error only once, so a wrong definition is read only once.
+        let theirs = is_right.then(|| (1..ours::tries()).fold(first, |spent, _| spent.min(read().1)));
         with_seen(|seen| seen.define_and_compare(sess, name, &local.definition, sess.edition(), local.how, theirs));
     }
 }
@@ -386,26 +390,32 @@ impl Watcher<'_, '_, '_> {
                 LoadedMacro::ProcMacro(_) => return Err("no rules"),
             }
         };
-        let start = Instant::now();
-        let capture = rustc_expand::compile_declarative_macro(
-            self.tcx.sess,
-            self.tcx.features(),
-            &capturing(&definition),
-            name,
-            &attributes,
-            original.span,
-            ast::DUMMY_NODE_ID,
-            original.edition,
-        );
-        let spent = start.elapsed();
+        let capturing = capturing(&definition);
+        let read = |definition| {
+            let start = Instant::now();
+            let made = rustc_expand::compile_declarative_macro(
+                self.tcx.sess,
+                self.tcx.features(),
+                definition,
+                name,
+                &attributes,
+                original.span,
+                ast::DUMMY_NODE_ID,
+                original.edition,
+            );
+            (made, start.elapsed())
+        };
+        let (capture, _) = read(&capturing);
         let SyntaxExtensionKind::MacroRules(_) = capture.kind else { return Err("not taken again") };
+        let is_known = def.is_local();
+        let spent = (0..if is_known { 0 } else { ours::tries() }).map(|_| read(&definition).1).min();
         let (sess, edition) = (self.tcx.sess, original.edition);
         let ours = with_seen(|seen| {
-            if def.is_local() {
+            if is_known {
                 // It was compared when it was found.
                 seen.define(sess, &definition, edition, how).ok().map(|(made, _)| made)
             } else {
-                seen.define_and_compare(sess, name.name, &definition, edition, how, Some(spent))
+                seen.define_and_compare(sess, name.name, &definition, edition, how, spent)
             }
         });
         #[expect(clippy::arc_with_non_send_sync, reason = "rustc wants an `Arc` here, and expands on one thread")]

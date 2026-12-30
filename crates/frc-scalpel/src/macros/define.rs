@@ -1,11 +1,14 @@
 //! Reads the definition of a macro. After `rustc_expand/src/mbe/macro_rules.rs`, `rustc_expand/src/mbe/quoted.rs`,
 //! `rustc_expand/src/mbe/macro_check.rs` and `rustc_expand/src/mbe/metavar_expr.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
-use super::{Macro, Number, Often, Op, Piece, Rule, Step, Takes, Variable, bare, follow, mark_of};
+use super::{Macro, Number, Often, Op, Passed, Piece, Rule, Step, Takes, Variable, Way, bare, follow, mark_of};
 use crate::hygiene::{Context, Hygiene, Transparency};
 use crate::lex::Edition;
 use crate::parse::{DEEPEST, Gate, Parsed, Stop, Why, is_in_paths, is_reserved};
 use crate::token::{Fragment, Kind, Mark, Spacing, Stream, Token, View, Word};
+
+/// If more ways than this lead away from a step, they are not listed. Two or three are common.
+const MOST_WAYS: usize = 16;
 
 /// Where a macro is defined.
 #[derive(Clone, Copy)]
@@ -29,6 +32,9 @@ pub fn define(definition: Definition, hygiene: &Hygiene) -> Parsed<Macro> {
         gates: Vec::new(),
         rules: Vec::new(),
         steps: Vec::new(),
+        ways_of: Vec::new(),
+        ways: Vec::new(),
+        passed: Vec::new(),
         ops: Vec::new(),
         template: Stream::default(),
         is_plain: true,
@@ -39,7 +45,8 @@ pub fn define(definition: Definition, hygiene: &Hygiene) -> Parsed<Macro> {
         texts: String::new(),
     };
     let tokens = definition.tokens;
-    let mut reader = Reader { definition, tokens, hygiene, rules, names: Vec::new(), first_op: 0, depth: 0 };
+    let mut reader =
+        Reader { definition, tokens, hygiene, rules, names: Vec::new(), first_op: 0, depth: 0, special: None };
     reader.rules()?;
     let marks = &reader.rules.template.marks;
     reader.rules.is_plain = marks.iter().all(|mark| mark.context() == marks[0].context());
@@ -49,6 +56,8 @@ pub fn define(definition: Definition, hygiene: &Hygiene) -> Parsed<Macro> {
 /// A piece of a definition. Tokens are given by their number in the text of the definition.
 pub(super) enum Part {
     Token(u32),
+    /// Tokens of a right side that only stand for themselves, from the first up to the second. Brackets are in pairs.
+    Run(u32, u32),
     /// `$crate`, by its `$`.
     Crate(u32),
     Group {
@@ -95,7 +104,7 @@ impl Part {
     /// The names of variables that decide how often the repetition around this is made.
     fn names(&self, each: &mut impl FnMut(u32)) {
         match self {
-            Part::Token(_) | Part::Crate(_) | Part::Declared { .. } => {}
+            Part::Token(_) | Part::Run(..) | Part::Crate(_) | Part::Declared { .. } => {}
             Part::Group { inner, .. } | Part::Repeat { inner, .. } => inner.iter().for_each(|part| part.names(each)),
             Part::Used(dollar) => each(dollar + 1),
             Part::Special { what, .. } => match what {
@@ -125,6 +134,8 @@ pub(super) struct Reader<'d> {
     /// The first operation of this rule.
     first_op: usize,
     depth: u32,
+    /// The next `$` or `k#name`, as far as right sides have been read.
+    special: Option<u32>,
 }
 
 impl Reader<'_> {
@@ -213,6 +224,14 @@ impl Reader<'_> {
         }
         let mut parts = Vec::new();
         while at < end {
+            if side == Side::Right {
+                let behind = self.behind_run(at, end);
+                if behind > at {
+                    parts.push(Part::Run(at, behind));
+                    at = behind;
+                    continue;
+                }
+            }
             let token = self.token(at);
             if token.is_open() {
                 let (inner, behind) = self.group(at, side)?;
@@ -230,6 +249,32 @@ impl Reader<'_> {
         }
         self.depth -= 1;
         Ok(parts)
+    }
+
+    /// Where the [`Part::Run`] ends that starts at this token of a right side. It goes on to the next `$`, or to the
+    /// outermost bracket around that. Calls come in the order of the tokens.
+    fn behind_run(&mut self, at: u32, end: u32) -> u32 {
+        let special = match self.special {
+            Some(special) if special >= at => special,
+            _ => {
+                let rest = &self.tokens.list[at as usize..self.definition.to as usize];
+                let is_special = |token: &Token| matches!(token.kind, Kind::Dollar | Kind::ForcedKeyword);
+                at + rest.iter().position(is_special).unwrap_or(rest.len()) as u32
+            }
+        };
+        self.special = Some(special);
+        if special >= end {
+            return end;
+        }
+        let mut behind = at;
+        while behind < special {
+            let next = if self.token(behind).is_open() { self.tokens.partner(behind) + 1 } else { behind + 1 };
+            if next > special {
+                break;
+            }
+            behind = next;
+        }
+        behind
     }
 
     /// What starts with a `$` that is not the last token between its brackets.
@@ -404,13 +449,166 @@ impl Reader<'_> {
         self.rules.steps.push(Step::End);
         self.first_op = first_op as usize;
         self.right(right, 0, first_variable)?;
+        self.ways(first_step as usize);
+        self.wholes(first_step as usize, first_variable as usize);
+        let steps = &self.rules.steps[first_step as usize..];
+        let is_straight = |step: &Step| matches!(step, Step::Token { .. } | Step::Variable { .. });
+        let straight = steps.iter().take_while(|step| is_straight(step)).count();
+        let shared = self.rules.rules.last().map_or(0, |last| {
+            let theirs = &self.rules.steps[last.left as usize..][..last.straight as usize];
+            theirs.iter().zip(&steps[..straight]).take_while(|(one, other)| self.is_same_step(**one, **other)).count()
+        });
+        let shared_variables = steps[..shared].iter().filter(|step| matches!(step, Step::Variable { .. })).count();
+        let first = match steps[0] {
+            // Documentation reads like a raw string.
+            Step::Token { token, .. } if token.kind != Kind::RawStr && token.kind != Kind::DocStr => Some(token.kind),
+            Step::End => Some(Kind::Eof),
+            _ => None,
+        };
         self.rules.rules.push(Rule {
             left: first_step,
             right: first_op..self.rules.ops.len() as u32,
             variables: first_variable..self.rules.variables.len() as u32,
             repeats,
+            first,
+            straight: straight as u32,
+            shared: shared as u32,
+            shared_variables: shared_variables as u32,
         });
         Ok(())
+    }
+
+    /// Whether two tokens or variables of left sides take the same.
+    fn is_same_step(&self, one: Step, other: Step) -> bool {
+        match (one, other) {
+            (Step::Variable { takes: one, .. }, Step::Variable { takes: other, .. }) => one == other,
+            (Step::Token { token: one, text: from }, Step::Token { token: other, text: other_from }) => {
+                let text = |from: u32, token: Token| &self.rules.texts[from as usize..][..token.len() as usize];
+                let is_known = one.has_name() && ![Word::None, Word::Unicode].contains(&one.word());
+                let has_text = one.has_name() || one.kind.is_literal();
+                one.kind == other.kind
+                    && (!has_text || one.detail == other.detail)
+                    && (!has_text || is_known || text(from, one) == text(other_from, other))
+            }
+            _ => false,
+        }
+    }
+
+    /// Finds for each step of a rule that needs no token the ways to those that need one.
+    fn ways(&mut self, first_step: usize) {
+        let mut passed = Vec::new();
+        for step in first_step..self.rules.steps.len() {
+            let (from, from_passed) = (self.rules.ways.len(), self.rules.passed.len());
+            let needs_token = matches!(self.rules.steps[step], Step::Token { .. } | Step::Variable { .. } | Step::End);
+            if !needs_token && !self.follow(step as u32, &mut passed, from) {
+                self.rules.ways.truncate(from);
+                self.rules.passed.truncate(from_passed);
+            }
+            self.rules.ways_of.push((from as u32, self.rules.ways.len() as u32));
+        }
+    }
+
+    /// Adds the ways that go on at this step. If there are too many, it returns `false`.
+    fn follow(&mut self, step: u32, passed: &mut Vec<Passed>, from: usize) -> bool {
+        // The second limit also ends repetitions that take nothing, if there were any.
+        if self.rules.ways.len() - from >= MOST_WAYS || passed.len() > 2 * MOST_WAYS {
+            return false;
+        }
+        let before = passed.len();
+        let is_done = match self.rules.steps[step as usize] {
+            Step::Start { repeat, often, behind, .. } => {
+                passed.push(Passed::Start(repeat));
+                let is_done = often == Often::Some || self.follow(behind, passed, from);
+                passed.push(Passed::Round(repeat));
+                is_done && self.follow(step + 1, passed, from)
+            }
+            Step::Again { repeat, often, first } => {
+                let is_done = self.follow(step + 1, passed, from);
+                passed.push(Passed::Round(repeat));
+                is_done && (often == Often::Maybe || self.follow(first, passed, from))
+            }
+            Step::AfterSeparator { repeat, first } => {
+                passed.push(Passed::Round(repeat));
+                self.follow(first, passed, from)
+            }
+            own => {
+                let start = self.rules.passed.len() as u32;
+                self.rules.passed.extend_from_slice(passed);
+                self.rules.ways.push(Way { step, passed: (start, self.rules.passed.len() as u32) });
+                !matches!(own, Step::Separator { .. }) || self.follow(step + 2, passed, from)
+            }
+        };
+        passed.truncate(before);
+        is_done
+    }
+
+    /// Marks the repetitions of a rule that can be taken as a whole, see [`Step::Start`].
+    fn wholes(&mut self, first_step: usize, first_variable: usize) {
+        let Macro { steps, ops, lengths, pieces, variables, .. } = &mut self.rules;
+        let ops = &ops[self.first_op..];
+        let variables = &variables[first_variable..];
+        let steps = &mut steps[first_step..];
+        // The variable, if this is the start of `$($x:tt)*` before a bracket that closes.
+        let whole = |steps: &[Step], at: usize| {
+            let Step::Start { behind, .. } = steps[at] else { return None };
+            let (Step::Variable { variable, takes: Takes::Tree }, Step::Again { often, .. }) =
+                (steps[at + 1], steps[at + 2])
+            else {
+                return None;
+            };
+            let is_last = match steps[behind as usize - first_step] {
+                Step::Token { token, .. } => token.kind.is_close(),
+                step => matches!(step, Step::End),
+            };
+            (is_last && often != Often::Maybe).then_some(usize::from(variable))
+        };
+        if !(0..steps.len()).any(|at| whole(steps, at).is_some()) {
+            return;
+        }
+        // Variables that the right side needs piece by piece.
+        let mut is_split = vec![false; variables.len()];
+        // The one of `$($x)*`, if that starts here.
+        let alone = |at: usize| match ops.get(at..at + 3)? {
+            [Op::Repeat { variables, .. }, Op::Put { variable, .. }, Op::Next { separator: None, .. }] => {
+                (lengths[variables.start as usize..variables.end as usize] == [*variable]).then_some(*variable)
+            }
+            _ => None,
+        };
+        let mut depth = 0;
+        for (at, op) in ops.iter().enumerate() {
+            match op {
+                Op::Repeat { variables: names, .. } => {
+                    for &name in &lengths[names.start as usize..names.end as usize] {
+                        // For repetitions further out, it only matters how often those are made.
+                        let is_last = variables[usize::from(name)].chain.len() == depth + 1;
+                        is_split[usize::from(name)] |= is_last && alone(at).is_none();
+                    }
+                    depth += 1;
+                }
+                Op::Put { variable, .. } => {
+                    is_split[usize::from(*variable)] |= at == 0 || alone(at - 1) != Some(*variable);
+                }
+                Op::Next { first, .. } => {
+                    let start = &ops[*first as usize - 1 - self.first_op];
+                    depth -= usize::from(matches!(start, Op::Repeat { .. }));
+                }
+                Op::Number { what: Number::Count { variable, .. }, .. } => is_split[usize::from(*variable)] = true,
+                Op::Concat { pieces: range, .. } => {
+                    for piece in &pieces[range.start as usize..range.end as usize] {
+                        if let Piece::Variable(variable) = piece {
+                            is_split[usize::from(*variable)] = true;
+                        }
+                    }
+                }
+                Op::Copy { .. } | Op::Open(_) | Op::Close(_) | Op::Name { .. } | Op::Number { .. } | Op::Wrong => {}
+            }
+        }
+        for at in 0..steps.len() {
+            let is_so = whole(steps, at).is_some_and(|variable| !is_split[variable]);
+            if let Step::Start { is_whole, .. } = &mut steps[at] {
+                *is_whole = is_so;
+            }
+        }
     }
 
     /// Two spellings can be the same name if one of them has letters outside of ASCII. This says `Unknown` then.
@@ -492,7 +690,7 @@ impl Reader<'_> {
                         self.rules.steps.push(Step::Again { repeat, often: *often, first });
                     }
                     let behind = self.rules.steps.len() as u32;
-                    self.rules.steps[start] = Step::Start { repeat, often: *often, behind };
+                    self.rules.steps[start] = Step::Start { repeat, often: *often, behind, is_whole: false };
                 }
                 Part::Declared { name, takes } => {
                     // The same name twice is an error.
@@ -510,7 +708,7 @@ impl Reader<'_> {
                     self.rules.variables.push(Variable { takes: *takes, chain });
                     self.rules.steps.push(Step::Variable { variable: variable as u16, takes: *takes });
                 }
-                Part::Used(at) | Part::Special { brace: at, .. } => return self.wrong(*at),
+                Part::Used(at) | Part::Run(at, _) | Part::Special { brace: at, .. } => return self.wrong(*at),
             }
         }
         Ok(())
@@ -538,6 +736,21 @@ impl Reader<'_> {
     fn right(&mut self, parts: &[Part], depth: u32, first_variable: u32) -> Parsed {
         for part in parts {
             match part {
+                Part::Run(from, to) => {
+                    let range = *from as usize..*to as usize;
+                    let start = self.rules.template.len() as u32;
+                    self.rules.template.list.extend_from_slice(&self.tokens.list[range.clone()]);
+                    self.rules.template.starts.extend_from_slice(&self.tokens.starts[range]);
+                    for at in *from..*to {
+                        // As for the tokens and groups below.
+                        let token = self.token(at);
+                        let is_bracket = token.is_open() || token.is_close() && token.kind != Kind::CloseBracket;
+                        let mark = self.mark(at).with_edition(self.rules.edition);
+                        let mark = if is_bracket { mark } else { mark.with_spacing(Spacing::Alone) };
+                        self.rules.template.marks.push(mark);
+                    }
+                    self.copy(start, start + to - from);
+                }
                 Part::Token(at) => {
                     let mark = self.mark(*at).with_spacing(Spacing::Alone);
                     self.add_and_copy(self.token(*at), self.tokens.starts[*at as usize], mark);

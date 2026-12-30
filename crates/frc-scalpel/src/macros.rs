@@ -52,7 +52,10 @@ enum Step {
     /// The next token has to be this one. Its text, if it matters, starts here in [`Macro::texts`].
     Token { token: Token, text: u32 },
     /// `$(`. It can be left out unless the sign is `+`, and then goes on at `behind`.
-    Start { repeat: u16, often: Often, behind: u32 },
+    ///
+    /// If it `is_whole`, it is `$($x:tt)*` before a bracket that closes, and the right side has nothing but `$($x)*` for
+    /// it. Then all trees up to that bracket can be taken as one round with one `$x`.
+    Start { repeat: u16, often: Often, behind: u32, is_whole: bool },
     /// The end of a repetition without a separator. It starts again at `first` unless the sign is `?`.
     Again { repeat: u16, often: Often, first: u32 },
     /// The end of a repetition with a separator. The next step belongs to it, and is skipped if this one ends it.
@@ -63,6 +66,22 @@ enum Step {
     Variable { variable: u16, takes: Takes },
     /// The end of the left side.
     End,
+}
+
+/// What happens between two steps that need a token.
+#[derive(Clone, Copy, Debug)]
+enum Passed {
+    /// A repetition starts, maybe without a round.
+    Start(u16),
+    Round(u16),
+}
+
+/// A way from a step that needs no token to one that needs one, or is the end.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    step: u32,
+    /// A range of [`Macro::passed`].
+    passed: (u32, u32),
 }
 
 /// One step of a right side. Tokens are given by their number in [`Macro::template`].
@@ -136,6 +155,14 @@ struct Rule {
     right: Range<u32>,
     variables: Range<u32>,
     repeats: u16,
+    /// The kind that the first token of a call must have, if there is only one.
+    first: Option<Kind>,
+    /// How many steps there are before the first repetition or the end.
+    straight: u32,
+    /// How many of these take the same as those of the rule before, and how many variables are among them. If that rule
+    /// has failed, this one can go on behind them, or it fails as well.
+    shared: u32,
+    shared_variables: u32,
 }
 
 /// A `$x` that a left side declares.
@@ -155,6 +182,11 @@ pub struct Macro {
     pub gates: Vec<(Gate, u32)>,
     rules: Vec<Rule>,
     steps: Vec<Step>,
+    /// For each step that needs no token a range of `ways`, with all of them. It is empty for the others, and if there are
+    /// too many.
+    ways_of: Vec<(u32, u32)>,
+    ways: Vec<Way>,
+    passed: Vec<Passed>,
     ops: Vec<Op>,
     /// The tokens of the right sides. All marks but those of separators have the edition of this macro already.
     template: Stream,
@@ -190,6 +222,8 @@ pub enum Miss {
     Fragment { rule: u32, token: u32 },
     /// The rule fits, but its right side makes no sense for these tokens, as with two repetitions of different length.
     Right { rule: u32 },
+    /// A repetition in `$($($x:vis),*)*` takes nothing again and again. rustc never ends here, so do not ask it.
+    Endless { rule: u32, token: u32 },
     /// Something that only rustc knows how to take.
     Unknown,
 }
@@ -244,6 +278,12 @@ pub struct Expander {
     /// Unstable syntax in the fragments of the last call, and the byte where it stands.
     pub gates: Vec<(Gate, u32)>,
     threads: matcher::Threads,
+    /// Only for tests: always tries all rules from the start and all ways at once, as rustc does.
+    only_threads: bool,
+    /// The tokens where the straight steps of the last rule start, as far as it fits, and the one behind them.
+    places: Vec<u32>,
+    /// The last token where a `$x` took nothing, and how often that was so.
+    empty: (u32, u32),
     found: matcher::Found,
     loops: Vec<(u32, u32)>,
     /// Where the brackets are that are still open in the result.

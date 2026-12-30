@@ -60,6 +60,9 @@ pub struct ExpansionData {
 pub struct Hygiene {
     contexts: Vec<ContextData>,
     expansions: Vec<ExpansionData>,
+    /// For each expansion the first context that ends with it, or the root if there is none. Most calls need no other.
+    firsts: Vec<Context>,
+    /// All other contexts.
     known: HashMap<(Context, Expansion, Transparency), Context>,
 }
 
@@ -73,11 +76,12 @@ impl Hygiene {
             opaque_and_semiopaque: Context::ROOT,
         };
         let expansions = vec![ExpansionData { call: Context::ROOT, edition }];
-        Hygiene { contexts: vec![root], expansions, known: HashMap::new() }
+        Hygiene { contexts: vec![root], expansions, firsts: vec![Context::ROOT], known: HashMap::new() }
     }
 
     pub fn add_expansion(&mut self, data: ExpansionData) -> Expansion {
         self.expansions.push(data);
+        self.firsts.push(Context::ROOT);
         Expansion(self.expansions.len() as u32 - 1)
     }
 
@@ -139,11 +143,17 @@ impl Hygiene {
     /// The context with one more call, without asking where that call stands.
     pub fn add(&mut self, parent: Context, expansion: Expansion, transparency: Transparency) -> Context {
         let key = (parent, expansion, transparency);
-        if let Some(&context) = self.known.get(&key) {
-            return context;
-        }
         let context = Context(self.contexts.len() as u32);
-        self.known.insert(key, context);
+        let first = self.firsts[expansion.0 as usize];
+        if first == Context::ROOT {
+            self.firsts[expansion.0 as usize] = context;
+        } else if self.without_last(first) == Some(key) {
+            return first;
+        } else if let Some(&known) = self.known.get(&key) {
+            return known;
+        } else {
+            self.known.insert(key, context);
+        }
         let ContextData { opaque, opaque_and_semiopaque, .. } = *self.data(parent);
         self.contexts.push(ContextData { parent, expansion, transparency, opaque, opaque_and_semiopaque });
         if transparency == Transparency::Opaque {

@@ -176,6 +176,12 @@ impl Expander {
 
     #[inline]
     fn copy(&mut self, rules: &Macro, from: usize, to: usize, expansion: Expansion, output: &mut Output) {
+        // Most of the time it is a single token.
+        if to == from + 1 {
+            let mark = self.mark(rules, from as u32, expansion, output);
+            output.tokens.push(rules.template.list[from], rules.template.starts[from], mark);
+            return;
+        }
         let marks = &rules.template.marks[from..to];
         output.tokens.list.extend_from_slice(&rules.template.list[from..to]);
         output.tokens.starts.extend_from_slice(&rules.template.starts[from..to]);
@@ -267,6 +273,11 @@ impl Expander {
     #[inline]
     fn put_tokens(&self, from: u32, to: u32, output: &mut Output) {
         let range = from as usize..to as usize;
+        if to == from + 1 {
+            let from = range.start;
+            output.tokens.push(self.input.list[from], self.input.starts[from], self.input.marks[from]);
+            return;
+        }
         output.tokens.list.extend_from_slice(&self.input.list[range.clone()]);
         output.tokens.starts.extend_from_slice(&self.input.starts[range.clone()]);
         output.tokens.marks.extend_from_slice(&self.input.marks[range]);

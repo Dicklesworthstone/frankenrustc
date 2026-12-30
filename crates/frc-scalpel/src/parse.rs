@@ -145,9 +145,12 @@ pub(crate) struct End {
 /// Finds the end of what `$x` takes, which starts at this token. The tree is only of use for this, and its memory for the
 /// next one. After `parse_nonterminal` in `rustc_parse/src/parser/nonterminal.rs` at 6f5af70d5 (MIT or Apache-2.0).
 pub(crate) fn part(tokens: View, at: u32, fragment: Fragment, memory: &mut Tree) -> Parsed<End> {
-    let mut tree = std::mem::take(memory);
-    tree.nodes.clear();
-    tree.gates.clear();
+    memory.nodes.clear();
+    memory.gates.clear();
+    if let Some(flags) = flags_of_one(tokens.list, at, fragment) {
+        return Ok(End { at: at + 1, rest: None, flags });
+    }
+    let tree = std::mem::take(memory);
     // Each token has its own edition here.
     let mut parser = Parser::new(tokens, Edition::E2024, at, tree);
     parser.recovers = false;
@@ -155,6 +158,26 @@ pub(crate) fn part(tokens: View, at: u32, fragment: Fragment, memory: &mut Tree)
     let end = End { at: parser.at, rest: parser.split.then_some(parser.kind), flags: parser.flags_of(fragment) };
     *memory = parser.tree;
     result.map(|()| end)
+}
+
+/// Many parts are one token. If it is a name that no rule speaks of or a literal, and the next one can only end the part,
+/// this is what [`Parser::flags_of`] says of it.
+#[inline]
+fn flags_of_one(list: &[Token], at: u32, fragment: Fragment) -> Option<u8> {
+    use crate::token::{IS_LITERAL, IS_PATH, IS_STRING};
+    let [token, next, ..] = list[at as usize..] else { return None };
+    let ends = matches!(next.kind, Kind::Comma | Kind::Semi | Kind::FatArrow | Kind::CloseGroup | Kind::Eof);
+    if !ends && !next.kind.is_close() {
+        return None;
+    }
+    let is_name = token.kind == Kind::Ident && token.word() == Word::None;
+    let is_literal = token.kind.is_literal() && token.suffix() == 0;
+    match fragment {
+        Fragment::Expr | Fragment::Expr2021 | Fragment::ExprInferred if is_literal => Some(IS_LITERAL | IS_STRING),
+        Fragment::Expr | Fragment::Expr2021 | Fragment::ExprInferred if is_name => Some(0),
+        Fragment::Ty if is_name => Some(IS_PATH),
+        _ => None,
+    }
 }
 
 const PIN: u32 = hash_of("pin");

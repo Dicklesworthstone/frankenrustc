@@ -1,16 +1,18 @@
 //! Finds the rule that takes a call, and what its variables stand for. After `rustc_expand/src/mbe/macro_parser.rs`,
 //! `rustc_parse/src/parser/nonterminal.rs` and `rustc_ast/src/tokenstream.rs` at 6f5af70d5 (MIT or Apache-2.0).
 //!
-//! A left side is tried in all ways at once, one token after the other. There is no way back: if a `$x` can start at a token,
-//! nothing else may be possible there, and if it does not end well, the call is an error.
+//! rustc tries a left side in all ways at once, one token after the other. There is no way back: if a `$x` can start at a
+//! token, nothing else may be possible there, and if it does not end well, the call is an error. Nearly always the next token
+//! leaves only one way, and as long as that is so, [`Expander::fits`] follows that one alone. When a token leaves more, as the
+//! comma in `$($x:expr),* $(,)?` does, [`Expander::threads`] does what rustc does, until there is one again.
 
-use super::{Call, Expander, Macro, Miss, Often, Rule, Step, Takes, mark_of};
+use super::{Call, Expander, Macro, Miss, Often, Passed, Rule, Step, Takes, mark_of};
 use crate::hygiene::Context;
 use crate::parse::{self, Why, begins_expr, begins_type};
 use crate::token::{Fragment, IS_LITERAL, Kind, MADE, Mark, Sources, Spacing, Stream, Token, Word};
 use crate::tree::NodeKind;
 
-/// Steps without a token in between. No left side that a person wrote comes near to it.
+/// Steps, or variables that take nothing, without a token in between. No left side that a person wrote comes near to it.
 const MOST_STEPS: u32 = 1 << 16;
 
 /// Copies the tokens of a call. Documentation becomes the attribute that it stands for.
@@ -100,9 +102,7 @@ struct Thread {
 
 #[derive(Clone, Copy)]
 enum What {
-    /// A repetition starts, maybe without a round.
-    Start(u16),
-    Round(u16),
+    Pass(Passed),
     Bind(u16, Binding),
 }
 
@@ -138,17 +138,54 @@ pub(super) struct Found {
     rounds: Vec<Vec<u32>>,
     /// For each variable, what it stands for in each round of the repetition around it.
     bindings: Vec<Vec<Binding>>,
+    /// The rounds of each repetition so far.
     totals: Vec<u32>,
+    /// How many repetitions and variables the last rule has, and whether anything was found for them.
+    sizes: (usize, usize),
+    is_used: bool,
 }
 
 impl Found {
-    fn clear(&mut self, repeats: usize, variables: usize) {
-        self.rounds.iter_mut().take(repeats).for_each(Vec::clear);
-        self.rounds.resize_with(self.rounds.len().max(repeats), Vec::new);
-        self.bindings.iter_mut().take(variables).for_each(Vec::clear);
-        self.bindings.resize_with(self.bindings.len().max(variables), Vec::new);
-        self.totals.clear();
-        self.totals.resize(repeats, 0);
+    /// Forgets everything but the first variables that the next rule shares with the last one. Most rules fail at their
+    /// first token, and then there is nothing to forget.
+    fn start(&mut self, repeats: usize, variables: usize, shared: usize) {
+        if self.is_used {
+            self.rounds[..self.sizes.0].iter_mut().for_each(Vec::clear);
+            self.totals[..self.sizes.0].fill(0);
+            self.bindings[shared..self.sizes.1].iter_mut().for_each(Vec::clear);
+            self.is_used = shared > 0;
+        }
+        self.sizes = (repeats, variables);
+        if self.rounds.len() < repeats {
+            self.rounds.resize_with(repeats, Vec::new);
+            self.totals.resize(repeats, 0);
+        }
+        if self.bindings.len() < variables {
+            self.bindings.resize_with(variables, Vec::new);
+        }
+    }
+
+    #[inline]
+    fn pass(&mut self, passed: Passed) {
+        self.is_used = true;
+        match passed {
+            Passed::Start(repeat) => self.rounds[usize::from(repeat)].push(self.totals[usize::from(repeat)]),
+            Passed::Round(repeat) => self.totals[usize::from(repeat)] += 1,
+        }
+    }
+
+    #[inline]
+    fn bind(&mut self, variable: u16, binding: Binding) {
+        self.is_used = true;
+        self.bindings[usize::from(variable)].push(binding);
+    }
+
+    /// The rule fits.
+    fn end(&mut self) {
+        self.is_used |= self.sizes.0 > 0;
+        for (rounds, &total) in self.rounds[..self.sizes.0].iter_mut().zip(&self.totals) {
+            rounds.push(total);
+        }
     }
 
     /// Which start of the next repetition of a chain belongs to these rounds, or which binding if there is none.
@@ -201,49 +238,146 @@ impl Found {
 impl Expander {
     /// The first rule that takes the tokens.
     pub(super) fn find(&mut self, rules: &Macro, sources: Sources) -> Result<u32, Miss> {
+        let first = self.input.list[0].kind;
+        self.places.clear();
+        self.places.push(0);
         for (number, rule) in rules.rules.iter().enumerate() {
+            let mut shared = rule.shared as usize;
+            if self.only_threads {
+                shared = 0;
+            } else if self.places.len() <= shared {
+                // The step where the last rule failed is also one of this rule.
+                continue;
+            } else if rule.first.is_some_and(|kind| kind != first) {
+                self.places.truncate(1);
+                continue;
+            }
+            // With tokens cut in two, it starts anew. That is rare.
+            if !self.cut.is_empty() {
+                shared = 0;
+            }
             for (at, token, start) in self.cut.drain(..).rev() {
                 self.input.list[at as usize] = token;
                 self.input.starts[at as usize] = start;
             }
-            if let Some(last) = self.fits(rules, rule, number as u32, sources)? {
-                self.collect(rule, last);
+            self.places.truncate(shared + 1);
+            let shared_variables = if shared == 0 { 0 } else { rule.shared_variables as usize };
+            self.found.start(usize::from(rule.repeats), rule.variables.len(), shared_variables);
+            if self.fits(rules, rule, number as u32, sources)? {
+                self.found.end();
                 return Ok(number as u32);
             }
         }
         Err(Miss::NoRule)
     }
 
-    /// Follows the thread that came to the end.
-    fn collect(&mut self, rule: &Rule, mut last: u32) {
-        let Threads { events, path, .. } = &mut self.threads;
-        path.clear();
-        while last != NONE {
-            path.push(last);
-            last = events[last as usize].before;
-        }
-        self.found.clear(usize::from(rule.repeats), rule.variables.len());
-        let Found { rounds, bindings, totals } = &mut self.found;
-        for &event in path.iter().rev() {
-            match events[event as usize].what {
-                What::Start(repeat) => rounds[usize::from(repeat)].push(totals[usize::from(repeat)]),
-                What::Round(repeat) => totals[usize::from(repeat)] += 1,
-                What::Bind(variable, binding) => bindings[usize::from(variable)].push(binding),
+    /// Tries one rule, from the last of the `places` on. If it fits, `found` has what the variables stand for.
+    fn fits(&mut self, rules: &Macro, rule: &Rule, number: u32, sources: Sources) -> Result<bool, Miss> {
+        self.empty = (0, 0);
+        let mut step = rule.left + self.places.len() as u32 - 1;
+        let mut at = self.places[self.places.len() - 1];
+        while step < rule.left + rule.straight && !self.only_threads {
+            if !accepts(&self.input, rules, step, at, sources)? {
+                return Ok(false);
             }
+            at = self.take(rules, step, at, number, sources)?;
+            self.places.push(at);
+            step += 1;
         }
-        for (rounds, &total) in rounds.iter_mut().zip(totals.iter()) {
-            rounds.push(total);
+        loop {
+            match rules.steps[step as usize] {
+                Step::End => return Ok(self.input.list[at as usize].kind == Kind::Eof),
+                _ if self.only_threads => {
+                    let Some(next) = self.threads(rules, step, at, number, sources)? else { return Ok(false) };
+                    (step, at) = next;
+                    continue;
+                }
+                Step::Start { repeat, often, behind, is_whole: true } => {
+                    let from = at;
+                    at = self.end_of_trees(at, matches!(rules.steps[behind as usize], Step::End));
+                    if from == at && often == Often::Some {
+                        return Ok(false);
+                    }
+                    self.found.pass(Passed::Start(repeat));
+                    if let Step::Variable { variable, .. } = rules.steps[step as usize + 1]
+                        && from < at
+                    {
+                        self.found.pass(Passed::Round(repeat));
+                        self.found.bind(variable, Binding { from, to: at, flags: 0, half: None });
+                    }
+                    step = behind;
+                    continue;
+                }
+                Step::Token { .. } | Step::Variable { .. } => {
+                    if !accepts(&self.input, rules, step, at, sources)? {
+                        return Ok(false);
+                    }
+                }
+                Step::Start { .. } | Step::Again { .. } | Step::Separator { .. } | Step::AfterSeparator { .. } => {
+                    let (from, to) = rules.ways_of[step as usize];
+                    let mut fitting = None;
+                    let mut is_single = from < to;
+                    for way in &rules.ways[from as usize..to as usize] {
+                        if accepts(&self.input, rules, way.step, at, sources)? {
+                            is_single &= fitting.replace(way).is_none();
+                        }
+                    }
+                    if !is_single {
+                        let Some(next) = self.threads(rules, step, at, number, sources)? else { return Ok(false) };
+                        (step, at) = next;
+                        continue;
+                    }
+                    let Some(way) = fitting else { return Ok(false) };
+                    for &passed in &rules.passed[way.passed.0 as usize..way.passed.1 as usize] {
+                        self.found.pass(passed);
+                    }
+                    step = way.step;
+                }
+            }
+            if matches!(rules.steps[step as usize], Step::End) {
+                return Ok(true);
+            }
+            at = self.take(rules, step, at, number, sources)?;
+            step += 1;
         }
     }
 
-    /// Tries one rule. If it fits, this is the last event.
-    fn fits(&mut self, rules: &Macro, rule: &Rule, number: u32, sources: Sources) -> Result<Option<u32>, Miss> {
+    /// Takes what this step accepts, and returns the next token.
+    #[inline]
+    fn take(&mut self, rules: &Macro, step: u32, at: u32, number: u32, sources: Sources) -> Result<u32, Miss> {
+        let Step::Variable { variable, takes } = rules.steps[step as usize] else { return Ok(at + 1) };
+        let binding = self.bind(takes, at, number, sources)?;
+        self.found.bind(variable, binding);
+        Ok(binding.to)
+    }
+
+    /// The first token from here on that closes a bracket around it, or the end of the call if there is none.
+    fn end_of_trees(&self, mut at: u32, is_last: bool) -> u32 {
+        if is_last {
+            return self.input.len() as u32 - 1;
+        }
+        loop {
+            let token = self.input.list[at as usize];
+            if token.is_close() || token.kind == Kind::Eof {
+                return at;
+            }
+            at += if token.is_open() { token.payload + 1 } else { 1 };
+        }
+    }
+
+    /// Goes on from this step in all ways at once until only one is left that fits. Returns its next step and token.
+    fn threads(
+        &mut self,
+        rules: &Macro,
+        step: u32,
+        mut at: u32,
+        number: u32,
+        sources: Sources,
+    ) -> Result<Option<(u32, u32)>, Miss> {
         self.threads.now.clear();
         self.threads.events.clear();
-        self.threads.now.push(Thread { step: rule.left, last: NONE });
-        let mut at = 0u32;
+        self.threads.now.push(Thread { step, last: NONE });
         loop {
-            let (token, mark) = (self.input.list[at as usize], self.input.marks[at as usize]);
             let threads = &mut self.threads;
             threads.next.clear();
             // A thread that needs a fragment here, or is at the end.
@@ -255,69 +389,85 @@ impl Expander {
                     return Err(Miss::Unknown);
                 }
                 let Thread { step, last } = thread;
-                let text = |from: u32, token: Token| &rules.texts[from as usize..][..token.len() as usize];
-                let is_same = |own: Token, from: u32| {
-                    let theirs = || sources.text(self.input.starts[at as usize] as usize..end_of(&self.input, at));
-                    is_same(own, || text(from, own), token, theirs)
-                };
                 match rules.steps[step as usize] {
-                    Step::Token { token: own, text } => {
-                        if is_same(own, text)? {
-                            threads.next.push(Thread { step: step + 1, last });
-                        }
-                    }
-                    Step::Start { repeat, often, behind } => {
-                        let started = threads.event(last, What::Start(repeat));
+                    Step::Start { repeat, often, behind, .. } => {
+                        let started = threads.event(last, What::Pass(Passed::Start(repeat)));
                         if often != Often::Some {
                             threads.now.push(Thread { step: behind, last: started });
                         }
-                        let last = threads.event(started, What::Round(repeat));
+                        let last = threads.event(started, What::Pass(Passed::Round(repeat)));
                         threads.now.push(Thread { step: step + 1, last });
                     }
                     Step::Again { repeat, often, first } => {
                         threads.now.push(Thread { step: step + 1, last });
                         if often != Often::Maybe {
-                            let last = threads.event(last, What::Round(repeat));
+                            let last = threads.event(last, What::Pass(Passed::Round(repeat)));
                             threads.now.push(Thread { step: first, last });
                         }
                     }
-                    Step::Separator { token: own, text } => {
-                        threads.now.push(Thread { step: step + 2, last });
-                        if is_same(own, text)? {
-                            threads.next.push(Thread { step: step + 1, last });
-                        }
-                    }
                     Step::AfterSeparator { repeat, first } => {
-                        let last = threads.event(last, What::Round(repeat));
+                        let last = threads.event(last, What::Pass(Passed::Round(repeat)));
                         threads.now.push(Thread { step: first, last });
                     }
-                    Step::Variable { takes, .. } if !may_begin(takes, token, mark) => {}
-                    Step::End if token.kind != Kind::Eof => {}
-                    Step::Variable { .. } | Step::End => {
-                        if waiting.replace(thread).is_some() {
+                    own => {
+                        if matches!(own, Step::Separator { .. }) {
+                            threads.now.push(Thread { step: step + 2, last });
+                        }
+                        if !accepts(&self.input, rules, step, at, sources)? {
+                            continue;
+                        }
+                        if !matches!(own, Step::Variable { .. } | Step::End) {
+                            threads.next.push(Thread { step: step + 1, last });
+                        } else if waiting.replace(thread).is_some() {
                             return Err(Miss::Ambiguous { rule: number, token: at });
                         }
                     }
                 }
             }
-            let Some(Thread { step, last }) = waiting else {
-                if threads.next.is_empty() {
-                    return Ok(None);
+            let thread = match waiting {
+                Some(_) if !threads.next.is_empty() => {
+                    return Err(Miss::Ambiguous { rule: number, token: at });
                 }
-                std::mem::swap(&mut threads.now, &mut threads.next);
-                at += 1;
+                Some(Thread { step, last }) => match rules.steps[step as usize] {
+                    Step::Variable { variable, takes } => {
+                        let binding = self.bind(takes, at, number, sources)?;
+                        at = binding.to;
+                        Thread { step: step + 1, last: self.threads.event(last, What::Bind(variable, binding)) }
+                    }
+                    _ => Thread { step, last },
+                },
+                None => {
+                    std::mem::swap(&mut threads.now, &mut threads.next);
+                    at += 1;
+                    match threads.now[..] {
+                        [] => return Ok(None),
+                        [one] if !self.only_threads => one,
+                        _ => continue,
+                    }
+                }
+            };
+            if self.only_threads && !matches!(rules.steps[thread.step as usize], Step::End) {
+                self.threads.now.push(thread);
                 continue;
-            };
-            if !threads.next.is_empty() {
-                return Err(Miss::Ambiguous { rule: number, token: at });
             }
-            let Step::Variable { variable, takes } = rules.steps[step as usize] else {
-                return Ok(Some(last));
-            };
-            let binding = self.bind(takes, at, number, sources)?;
-            at = binding.to;
-            let last = self.threads.event(last, What::Bind(variable, binding));
-            self.threads.now.push(Thread { step: step + 1, last });
+            self.follow(thread.last);
+            return Ok(Some((thread.step, at)));
+        }
+    }
+
+    /// Writes down what the thread with this last event has found.
+    fn follow(&mut self, mut last: u32) {
+        let Threads { events, path, .. } = &mut self.threads;
+        path.clear();
+        while last != NONE {
+            path.push(last);
+            last = events[last as usize].before;
+        }
+        for &event in path.iter().rev() {
+            match events[event as usize].what {
+                What::Pass(passed) => self.found.pass(passed),
+                What::Bind(variable, binding) => self.found.bind(variable, binding),
+            }
         }
     }
 
@@ -335,6 +485,14 @@ impl Expander {
         })?;
         if fragment == Fragment::Stmt && token.kind == Kind::Pound && self.is_doubled(at, end.at) {
             return Err(Miss::Unknown);
+        }
+        if end.at == at && end.rest.is_none() {
+            // Only a visibility can take nothing.
+            let count = if self.empty.0 == at { self.empty.1 + 1 } else { 1 };
+            self.empty = (at, count);
+            if count > MOST_STEPS {
+                return Err(Miss::Endless { rule, token: at });
+            }
         }
         self.gates.extend(self.tree.gates.iter().map(|&(gate, token)| (gate, self.input.starts[token as usize])));
         let mut binding = Binding { from: at, to: end.at, flags: end.flags, half: None };
@@ -375,6 +533,25 @@ fn half_of(whole: Kind, rest: Kind) -> Option<(Kind, u16)> {
 
 fn end_of(tokens: &Stream, at: u32) -> usize {
     (tokens.starts[at as usize] + tokens.list[at as usize].len()) as usize
+}
+
+/// Whether a step can take this token, or start with it. It has to be a step that needs one.
+#[inline]
+fn accepts(input: &Stream, rules: &Macro, step: u32, at: u32, sources: Sources) -> Result<bool, Miss> {
+    let token = input.list[at as usize];
+    match rules.steps[step as usize] {
+        Step::Token { token: own, text } | Step::Separator { token: own, text } => {
+            let own_text = || &rules.texts[text as usize..][..own.len() as usize];
+            let their_text = || sources.text(input.starts[at as usize] as usize..end_of(input, at));
+            is_same(own, own_text, token, their_text)
+        }
+        Step::Variable { takes, .. } => Ok(may_begin(takes, token, input.marks[at as usize])),
+        Step::End => Ok(token.kind == Kind::Eof),
+        Step::Start { .. } | Step::Again { .. } | Step::AfterSeparator { .. } => {
+            debug_assert!(false, "this step needs no token");
+            Ok(false)
+        }
+    }
 }
 
 /// Whether a token of a call is the one that the macro wants. Hygiene does not matter, and that a name came as `$x` neither.
