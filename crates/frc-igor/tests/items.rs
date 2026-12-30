@@ -83,7 +83,7 @@ fn names(others: &[String], why: &str) -> Vec<String> {
 fn a_type_inside_of_itself_is_refused() {
     let run = run("endless", "endless", &[("FRC_IGOR_ITEMS_FIRST", "1")]);
     assert!(run.messages.contains("E0072"), "{}", run.messages);
-    let all = ["Around", "Direct", "Either", "Empty", "First", "Growing", "List", "Second", "Through"];
+    let all = ["Around", "Direct", "Either", "Empty", "First", "Growing", "Late", "List", "Second", "Through"];
     let refused = names(&run.checks.others, "checks: refused, a type inside of itself");
     assert_eq!(refused, all.map(|name| format!("wrong::{name}")));
 }

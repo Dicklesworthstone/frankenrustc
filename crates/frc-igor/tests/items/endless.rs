@@ -44,6 +44,11 @@ mod wrong {
     pub struct Around {
         a: Direct,
     }
+
+    /// An entry of another crate has the key as its second parameter, behind a lifetime, and holds it as it is.
+    pub struct Late<'a> {
+        a: std::collections::hash_map::Entry<'a, Late<'a>, u8>,
+    }
 }
 
 mod right {
@@ -66,6 +71,11 @@ mod right {
     pub struct Nowhere {
         a: Second<Nowhere, u8>,
         b: Second<Box<Nowhere>, Second<u8, u16>>,
+    }
+
+    /// The value of an entry is behind a reference.
+    pub struct Late<'a> {
+        a: std::collections::hash_map::Entry<'a, u8, Late<'a>>,
     }
 
     pub struct Growing<T> {
