@@ -469,9 +469,11 @@ impl Observer for Resolve<'_> {
 impl Resolve<'_> {
     /// Measures Scalpel alone. The same things must come out each time.
     fn replay(&self) {
-        for _ in 0..tries() {
-            let Replayed { spent, modules, imports, faults } = self.names.replay();
-            let is_same = modules == self.modules && imports == self.imports && faults == self.names.faults;
+        for at in 0..tries() {
+            let Replayed { spent, modules, imports, faults } = self.names.replay(at == 0);
+            let is_same = modules.is_none_or(|modules| modules == self.modules)
+                && imports == self.imports
+                && faults == self.names.faults;
             with_seen(|seen| {
                 if !is_same {
                     seen.find("another result in a replay", "", String::new());

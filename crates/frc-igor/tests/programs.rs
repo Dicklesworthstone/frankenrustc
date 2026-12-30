@@ -9,6 +9,7 @@
 //! `FRC_CORPUS=... cargo test --release --test programs units_of_a_project -- --ignored --nocapture`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::ExitStatusExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -53,7 +54,8 @@ static BUILT: LazyLock<Built> = LazyLock::new(|| {
     // Igor exists only on this machine.
     std::fs::write(home.join(".rch/config.toml"), "[general]\nforce_local = true\n").unwrap();
     let mut manifest = String::from("[package]\nname = \"programs\"\nedition = \"2024\"\n\n[workspace]\n");
-    for name in ["data", "ends", "floats", "ints", "maps", "packed", "panics", "places", "shared", "threads"] {
+    for name in ["atomics", "data", "ends", "floats", "ints", "maps", "packed", "panics", "places", "shared", "threads"]
+    {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run").join(name).with_extension("rs");
         manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = {path:?}\n");
     }
@@ -114,13 +116,22 @@ fn comparable(text: &[u8]) -> String {
         if frame.is_some_and(|line| line.starts_with("at ") || line.starts_with(|first: char| first.is_ascii_digit())) {
             continue;
         }
-        let number = line.starts_with("thread '").then(|| line.split_once("' (")).flatten();
-        match number.and_then(|(name, rest)| Some((name, rest.split_once(')')?.1))) {
-            Some((name, rest)) => out += &format!("{name}'{rest}"),
-            None => out += line,
-        }
+        out += &without_threads(line);
     }
     out
+}
+
+/// Some programs print what another process has written, so the number of a thread can be anywhere in a line.
+fn without_threads(mut line: &str) -> String {
+    let mut out = String::new();
+    while let Some((before, rest)) = line.split_once("thread '") {
+        let number = rest.split_once("' (").and_then(|(name, rest)| Some((name, rest.split_once(')')?)));
+        let number = number.filter(|(_, (number, _))| number.bytes().all(|byte| byte.is_ascii_digit()));
+        let (name, rest) = number.map_or(("", rest), |(name, (_, rest))| (&rest[..=name.len()], rest));
+        out.extend([before, "thread '", name]);
+        line = rest;
+    }
+    out + line
 }
 
 /// What the comparison of the two ways to run a program says.
@@ -244,9 +255,15 @@ fn floats() {
     same("floats", &[]);
 }
 
+/// By far the longest of these programs, so all types at the same time.
 #[test]
 fn integers() {
-    same("ints", &[]);
+    let types = ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "usize", "isize", "u128", "i128"];
+    std::thread::scope(|scope| {
+        for part in types.into_iter().chain(["others"]) {
+            scope.spawn(move || same("ints", &[part]));
+        }
+    });
 }
 
 #[test]
@@ -294,6 +311,12 @@ fn threads() {
     }
 }
 
+/// Every atomic operation on every size, by several threads.
+#[test]
+fn atomics() {
+    same("atomics", &["20"]);
+}
+
 /// Run by themselves these may do anything, or never end, so there is nothing to compare with.
 #[test]
 fn mistakes_with_threads() {
@@ -326,7 +349,7 @@ fn what_is_missing_is_refused() {
 // ------------------------------------------------------------------------------------------- the programs of rustc
 
 /// Programs that depend on something that Rust leaves open. Two correct runs of them can differ.
-const OPEN: [(&str, &str); 9] = [
+const OPEN: [(&str, &str); 10] = [
     ("allocator/xcrate-use2.rs", "it counts allocations, and an optimizer may leave out those that nobody needs"),
     ("binop/binops.rs", "it prints an address"),
     ("cast/cast-region-to-uint.rs", "it prints an address"),
@@ -334,6 +357,7 @@ const OPEN: [(&str, &str); 9] = [
     ("collections/hashmap/hashmap-debug-format.rs", "it prints a map, whose order is random"),
     ("lto/thin-lto-inlines.rs", "it reads the machine code of functions"),
     ("mir/mir_raw_fat_ptr.rs", "it asks whether two equal constants have the same address"),
+    ("simd/target-feature-mixup.rs", "it asks whether code for another processor crashes, and that may do without"),
     ("statics/const_generics.rs", "it asks whether two equal constants have the same address"),
     // `std` calls it as a function of C, so this is undefined behaviour, and the interpreter says so.
     ("std/linux-getrandom-fallback.rs", "it defines `getrandom` as a function of Rust"),
@@ -487,6 +511,9 @@ fn whole<T>(
     let ask =
         |file: &Path| wished(&wishes(&String::from_utf8_lossy(&std::fs::read(file).unwrap()), revision), revision);
     let mut program = ask(file)?;
+    // As Cargo does it. Libraries that are optimized together with the program later come from LLVM.
+    let has_lto = program.flags.iter().any(|flag| flag.contains("lto"));
+    let more = &[more, &[format!("-Cembed-bitcode={}", if has_lto { "yes" } else { "no" })]].concat()[..];
     let mut all = Vec::new();
     for other in &program.others {
         let (name, other) = other.split_once('=').map_or((None, &other[..]), |(name, other)| (Some(name), other));
@@ -535,15 +562,20 @@ fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<
 fn check_code(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<Verdict, String> {
     // Both have the same name, because some programs print it.
     let binary = folder.join(PROGRAM);
+    let has_tests = Cell::new(false);
     let ran = || {
         // The system would spend a second on each core file.
         let mut program = Command::new("prlimit"); // ubs:ignore - runs what was built above
         program.args(["--core=1", "timeout", "-s", "KILL", "20"]).arg(&binary).env_clear().current_dir(folder);
+        // At the same time they would finish in any order.
+        program.args(has_tests.get().then_some("--test-threads=1"));
         let done = program.output().unwrap();
         ([done.status.code(), done.status.signal()], written(&done.stdout, &done.stderr, order(file)))
     };
     let rustc = std::env::var_os("RUSTC").unwrap_or("rustc".into()); // ubs:ignore - Cargo's own variable
     whole(file, revision, more, folder, |file, flags, output| {
+        // The program is the last one.
+        has_tests.set(flags.iter().any(|flag| flag == "--test"));
         compile(Command::new(&rustc), file, flags, output, folder)
     })?;
     let theirs = ran();
@@ -555,7 +587,8 @@ fn check_code(file: &Path, revision: &str, more: &[String], folder: &Path) -> Re
 
     let messages = whole(file, revision, more, folder, |file, flags, output| {
         let mut igor = Command::new(IGOR);
-        igor.env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", std::env::var("FRC_GENERATOR").unwrap_or("sinew".into()));
+        igor.env("FRC_IGOR_TIME", "1")
+            .env("FRC_IGOR_CODEGEN", std::env::var("FRC_GENERATOR").unwrap_or("sinew".into()));
         compile(igor, file, flags, output, folder)
     });
     let messages = match messages {

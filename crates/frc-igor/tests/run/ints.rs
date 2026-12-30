@@ -1,4 +1,5 @@
-//! Every integer type with every operation, on values near the limits.
+//! Every integer type with every operation, on values near the limits. The argument is the name of a type, `others` for
+//! what comes after them, or 0 for everything.
 
 use std::fmt::Debug;
 use std::hint::black_box;
@@ -40,11 +41,15 @@ macro_rules! unary {
     }};
 }
 
+fn is_wanted(part: &str) -> bool {
+    std::env::args().nth(1).is_none_or(|only| only == "0" || only == part)
+}
+
 macro_rules! all {
     ($($t:ty)*) => { $(
         let near: [$t; 10] =
             [0, 1, 2, 7, 100, <$t>::MAX, <$t>::MAX - 1, <$t>::MIN, <$t>::MIN + 1, <$t>::MAX / 3];
-        for a in near {
+        for a in near.into_iter().filter(|_| is_wanted(stringify!($t))) {
             unary!($t, a);
             for b in near {
                 binary!($t, a, b);
@@ -70,6 +75,9 @@ fn many(a: u8, b: i16, c: u32, d: i64, e: u128, f: i8, g: u64, h: bool, i: char,
 
 fn main() {
     all!(u8 i8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
+    if !is_wanted("others") {
+        return;
+    }
     constants!(u8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
     println!("{}", many(1, -2, 3, -4, 5 << 90, -6, 7, true, 'ß', -9));
     let c = black_box('é');

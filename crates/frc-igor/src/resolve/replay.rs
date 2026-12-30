@@ -331,8 +331,9 @@ impl<'tcx> Told<'tcx> {
         self.names.finish();
     }
 
-    /// Says everything again. Ask after [`Told::finish`].
-    pub fn replay(&self) -> Replayed {
+    /// Says everything again, and asks at the end for the modules if they are wanted. Ask after [`Told::finish`] and
+    /// `modules`.
+    pub fn replay(&self, with_modules: bool) -> Replayed {
         let mut spent = [Duration::ZERO; 4];
         let mut start = Instant::now();
         let mut now = Part::Walk as usize;
@@ -353,8 +354,12 @@ impl<'tcx> Told<'tcx> {
         let start = Instant::now();
         names.finish();
         spent[3] = start.elapsed();
-        let (imports, modules) = (names.imports().collect(), names.modules());
-        assert_eq!(names.world.next, steps.len(), "it asked about other crates only as often as before");
+        let imports = names.imports().collect();
+        let modules = with_modules.then(|| {
+            let modules = names.modules();
+            assert_eq!(names.world.next, steps.len(), "it asked about other crates only as often as before");
+            modules
+        });
         Replayed { spent, modules, imports, faults: std::mem::take(&mut names.faults) }
     }
 }
@@ -362,7 +367,7 @@ impl<'tcx> Told<'tcx> {
 /// What came out, and what the three [`Part`]s and `finish` took.
 pub struct Replayed {
     pub spent: [Duration; 4],
-    pub modules: Vec<(Def, Vec<Named>)>,
+    pub modules: Option<Vec<(Def, Vec<Named>)>>,
     pub imports: Vec<(u32, [Option<Def>; 3])>,
     pub faults: Vec<Fault>,
 }

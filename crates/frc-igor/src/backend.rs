@@ -113,6 +113,11 @@ fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
     let is_usual = |kind: &OutputType| matches!(kind, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo);
     let is_shared = |kind: &CrateType| matches!(kind, CrateType::Dylib | CrateType::Cdylib | CrateType::Sdylib);
     let is_near = matches!(session.code_model(), None | Some(CodeModel::Small));
+    // Whoever optimizes a program with this library later wants more than machine code. Cargo asks for it only then, and
+    // rustc always, see `need_bitcode_in_object` in `compiler/rustc_codegen_ssa/src/back/write.rs`.
+    let has_bitcode = stable.embed_bitcode
+        && tcx.crate_types().contains(&CrateType::Rlib)
+        && options.output_types.contains_key(&OutputType::Exe);
     let reasons = [
         // Other libraries may replace what such a library exports, so it needs other addresses.
         (tcx.crate_types().iter().any(is_shared), "a shared library"),
@@ -120,6 +125,7 @@ fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
         (session.dwarf_version() != 4, "another version of DWARF"),
         (options.optimize != OptLevel::No, "optimization"),
         (session.lto() != Lto::No, "optimization between crates"),
+        (has_bitcode, "what other crates need for optimization"),
         (target.os != Os::Linux || target.env != Env::Gnu, "another target"),
         (!options.output_types.keys().all(is_usual), "other outputs than a library or program"),
         (options.cg.instrument_coverage != InstrumentCoverage::No, "coverage"),
@@ -147,7 +153,19 @@ fn beyond_reflex(tcx: TyCtxt<'_>) -> Option<&'static str> {
         (!stable.passes.is_empty() || !unstable.llvm_plugins.is_empty(), "passes of LLVM"),
         (!stable.llvm_args.is_empty(), "options of LLVM"),
     ];
-    reasons.iter().find(|(applies, _)| *applies).map(|(_, why)| *why)
+    let why = reasons.iter().find(|(applies, _)| *applies).map(|(_, why)| *why);
+    why.or_else(|| has_second_names(tcx).then_some("an item that other crates know by a second name"))
+}
+
+/// Whether this crate says what an item of another one is (`#[eii]`). rustc then also gives it the symbol of that item.
+fn has_second_names(tcx: TyCtxt<'_>) -> bool {
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let has_one = |item: &MonoItem<'_>| match item {
+        MonoItem::Fn(instance) => tcx.codegen_instance_attrs(instance.def).foreign_item_symbol_alias.is_some(),
+        MonoItem::Static(def) => tcx.codegen_fn_attrs(*def).foreign_item_symbol_alias.is_some(),
+        MonoItem::GlobalAsm(_) => false,
+    };
+    units.iter().any(|unit| unit.items().keys().any(has_one))
 }
 
 fn has_asm(tcx: TyCtxt<'_>) -> bool {
@@ -175,6 +193,10 @@ fn code(tcx: TyCtxt<'_>) -> Result<Made, String> {
     let runtime = Phases { runtime: true, ..Phases::default() };
     let export = with_no_trimmed_paths!(crate::export(tcx, runtime));
     let program = Export::open(&export).and_then(Program::new).map_err(|fault| fault.to_string())?;
+    // rustc makes a variable for such an item, with the address of what the other library has under that name, or zero.
+    if program.statics.values().any(|one| one.memory.is_none() && one.linkage.is_some()) {
+        return Err("an item of another library with a linkage of its own".into());
+    }
     let by_sinew = std::env::var_os("FRC_IGOR_CODEGEN").is_some_and(|value| value == "sinew");
     let source =
         by_sinew.then(|| import::Program::new(program.export)).transpose().map_err(|fault| fault.to_string())?;

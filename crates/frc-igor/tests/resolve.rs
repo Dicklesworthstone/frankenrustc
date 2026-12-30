@@ -37,6 +37,8 @@ fn run(program: &str, edition: u32, wrong: Option<&str>) -> Run {
     for line in lines {
         match line.split_once('\t') {
             Some((class, what)) => findings.entry(class.to_owned()).or_default().push(what.to_owned()),
+            // How much Scalpel read of other crates, which depends on what these have.
+            None if line.starts_with("opened ") => {}
             None => shown.push(line.to_owned()),
         }
     }

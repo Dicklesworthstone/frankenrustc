@@ -1808,6 +1808,7 @@ fn run_the_same(runner: Runner) {
     std::thread::scope(|scope| {
         // The last number says how many functions LLVM generates at least.
         let programs = [
+            ("atomics", 0, 0),
             ("data", 0, 0),
             ("floats", 0, 0),
             ("ints", 0, 0),
@@ -1860,7 +1861,7 @@ fn run_the_same(runner: Runner) {
 fn a_shared_library_finds_what_lies_elsewhere() {
     // LLVM makes the code of shared libraries, but not that of other crates in them.
     let library = |mut compiler: Command, folder: &str| {
-        compiler.arg("--crate-type=rlib");
+        compiler.args(["--crate-type=rlib", "-Cembed-bitcode=no"]);
         let (path, messages) = built(compiler, HERE, "library", "unwind", folder);
         let mut shell = plain_rustc();
         shell.args(["--crate-type=cdylib", "--extern"]);
@@ -1897,6 +1898,62 @@ fn llvm_makes_the_code_that_reflex_cannot() {
     let (program, messages) = built(igor, HERE, "ends", "unwind", "llvm");
     assert!(messages.contains("igor: ends llvm because of optimization"), "{messages}");
     assert_eq!(outcome(HERE, &program, &["17".into()]).0, [Some(3), None]);
+
+    let wholes = [
+        ("weak", "an item of another library with a linkage of its own"),
+        ("replaceable", "an item that other crates know by a second name"),
+    ];
+    for (name, why) in wholes {
+        let theirs = outcome(HERE, &built(plain_rustc(), HERE, name, "unwind", "rustc-unwind").0, &[]);
+        assert_eq!((theirs.0, theirs.1.lines().count()), ([Some(0), None], 1), "{theirs:?}");
+        for by in generators(HERE) {
+            let mut igor = igor_program();
+            igor.env("FRC_IGOR_CODEGEN", by);
+            let (ours, messages) = built(igor, HERE, name, "unwind", &format!("reflex-{by}-unwind"));
+            assert!(messages.contains(&format!("igor: {name} llvm because of {why}\n")), "{messages}");
+            assert_eq!(outcome(HERE, &ours, &[]), theirs, "{name} {by}");
+        }
+    }
+}
+
+/// Each side of a call has to know where the other one puts things. Here two compilers make them, and both crates call
+/// functions of the other one.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn values_pass_between_the_code_of_two_compilers() {
+    let compiler = |by: &str| {
+        let mut igor = igor_program();
+        igor.env("FRC_IGOR_CODEGEN", by);
+        if by == "rustc" { plain_rustc() } else { igor }
+    };
+    let printed = |[library, program]: [&str; 2]| {
+        let folder = format!("{library}-{program}-unwind");
+        let mut first = compiler(library);
+        first.args(["--crate-type=rlib", "-Cembed-bitcode=no"]);
+        let (path, about_library) = built(first, HERE, "passing", "unwind", &folder);
+        let mut second = compiler(program);
+        second.arg(format!("--extern=passing={}", path.with_file_name("libpassing.rlib").display()));
+        let (path, about_program) = built(second, HERE, "passes", "unwind", &folder);
+        for (by, name, messages) in [(library, "passing", about_library), (program, "passes", about_program)] {
+            assert!(by == "rustc" || messages.contains(&format!("igor: {name} reflex ")), "{messages}");
+        }
+        outcome(HERE, &path, &[])
+    };
+    let theirs = printed(["rustc"; 2]);
+    assert_eq!((theirs.0, theirs.1.lines().next()), ([Some(0), None], Some("misplaced: [0, 0, 0]")), "{theirs:?}");
+    assert!(theirs.1.lines().count() > 250, "{theirs:?}");
+    let mut wrong = Vec::new();
+    for by in generators(HERE) {
+        for pair in [[by, "rustc"], ["rustc", by]] {
+            let ours = printed(pair);
+            let same = ours.1.lines().zip(theirs.1.lines()).take_while(|(ours, theirs)| ours == theirs).count();
+            if ours != theirs {
+                let next = |of: &str| of.lines().nth(same).map(str::to_string);
+                wrong.push((pair, ours.0, next(&ours.1), next(&theirs.1)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Reflex knows nothing of these options. Whoever asks for one, often for protection, has to get it.
@@ -1906,7 +1963,7 @@ fn llvm_makes_the_code_for_options_that_reflex_does_not_know() {
     let library = |option: Option<&str>| {
         let mut igor = igor_program();
         igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0");
-        igor.envs([("FRC_IGOR_CODEGEN", "1"), ("FRC_IGOR_TIME", "1")]).args(option);
+        igor.envs([("FRC_IGOR_CODEGEN", "1"), ("FRC_IGOR_TIME", "1")]).arg("-Cembed-bitcode=no").args(option);
         let name = option.unwrap_or("none").replace(['=', '/', ' '], "-");
         let out = scratch("options").join(name);
         std::fs::create_dir_all(&out).unwrap();
@@ -1927,6 +1984,7 @@ fn llvm_makes_the_code_for_options_that_reflex_does_not_know() {
         ("-Ccode-model=large", "another code model"),
         ("-Cpasses=mem2reg", "passes of LLVM"),
         ("-Cllvm-args=-enable-misched", "options of LLVM"),
+        ("-Cembed-bitcode=yes", "what other crates need for optimization"),
     ];
     std::thread::scope(|scope| {
         scope.spawn(|| assert!(library(None).contains("igor: maps reflex ")));
