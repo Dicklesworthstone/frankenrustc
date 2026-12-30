@@ -19,9 +19,15 @@ pub const WAITS: u32 = 103;
 pub const SLEEPS: u32 = 104;
 /// Ends the program with code 3.
 pub const EXITS: u32 = 105;
+/// Ends the program because a panic must not go on.
+pub const ENDS: u32 = 106;
 /// The first of the functions whose signatures are in [`Few::called`]. They note what they get, with the bytes of copies
 /// on the stack in place of their addresses, and give back [`ANSWERS`].
 pub const CALLED: u32 = 1000;
+/// The first of the same functions once more. These panic instead of coming back if [`Few::throws`] says so.
+pub const THROWS: u32 = 2000;
+/// And once more. These always panic.
+pub const ALWAYS: u32 = 3000;
 /// Two integers and two floats, for results as in registers. Their lowest bytes make a `bool`, and none is a NaN.
 pub const ANSWERS: [u64; 4] =
     [0x8123_4567_89ab_cd01, 0x7edc_ba98_f654_3200, 0x4009_21fb_c049_0fdb, 0xc005_bf0a_402d_f854];
@@ -37,6 +43,13 @@ pub const EMPTY: u32 = 202;
 /// The address of function 1, the number 5, and the address of [`FIXED`].
 pub const TABLE: u32 = 203;
 
+/// Which of the signatures in [`Few::called`] a function has, and whether it panics: 0 for never, 1 for sometimes and 2 for
+/// always.
+pub fn known(function: u32) -> Option<(usize, u64)> {
+    let n = function.checked_sub(CALLED)?;
+    Some(((n % 1000) as usize, u64::from(n / 1000)))
+}
+
 /// Bodies call each other by their places in the list.
 #[derive(Default)]
 pub struct Few {
@@ -45,6 +58,9 @@ pub struct Few {
     pub noted: Vec<(u32, Vec<Piece>)>,
     /// The signatures of the functions from [`CALLED`] on.
     pub called: Vec<SignatureData>,
+    /// For each call of these functions, from the highest bit on, whether it panics if it can. After 64 of them it starts
+    /// again.
+    pub throws: u64,
     /// What to call when a panic must not go on.
     pub last: Option<u32>,
     /// What each thread calls at its end, with a number. The last one comes first.
@@ -128,9 +144,10 @@ impl World for Few {
                 if self.time < until { Ok(Outcome::Waits) } else { returns(zeros(result)) }
             }
             EXITS => Err(Stop::Exited(3)),
+            ENDS => Err(Stop::Aborted),
             _ => {
-                let signature = function.checked_sub(CALLED).and_then(|n| self.called.get(n as usize));
-                let signature = signature.ok_or(Stop::Unknown(format!("function {function}").into()))?;
+                let found = known(function).and_then(|(n, panics)| Some((self.called.get(n)?, panics)));
+                let (signature, panics) = found.ok_or(Stop::Unknown(format!("function {function}").into()))?;
                 let mut seen = Vec::new();
                 for ((_, pass), arg) in signature.params.iter().zip(args) {
                     let Pass::Stack { size, .. } = *pass else {
@@ -144,6 +161,10 @@ impl World for Few {
                     }
                 }
                 self.noted.push((function, seen));
+                self.throws = self.throws.rotate_left(1);
+                if panics + (self.throws & 1) >= 2 {
+                    return Ok(Outcome::Ends(End::Unwound(Piece::number(EXCEPTION))));
+                }
                 returns(answers(result))
             }
         }

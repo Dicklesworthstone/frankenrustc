@@ -448,7 +448,21 @@ impl Function<'_, '_, '_> {
             }
             "catch_unwind" => {
                 let (run, data, caught) = (arg(0)?, arg(1)?, arg(2)?);
-                Held::One(self.b.push(Op::Catch, none, Type::BOOL, [run.0, data.0, caught.0, 0]))
+                Held::One(if self.p.unwinds() {
+                    self.b.push(Op::Catch, none, Type::BOOL, [run.0, data.0, caught.0, 0])
+                } else {
+                    // There is nothing to catch, so this is a call like any other.
+                    let signature = self.b.signature(&SignatureData {
+                        convention: Convention::Rust,
+                        variadic: None,
+                        result: (Type::NOTHING, Pass::Plain),
+                        params: vec![(Type::ADDRESS, Pass::Plain)],
+                    });
+                    let list = self.b.list(&[data]);
+                    let words = [run.0, list.0, signature.0, NONE];
+                    self.b.push(Op::CallAddress, Flags::NEVER, Type::NOTHING, words);
+                    self.b.number(Type::BOOL, 0)
+                })
             }
             "prefetch_read_data" => self.prefetch(inst, arg(0)?, 0)?,
             "prefetch_write_data" => self.prefetch(inst, arg(0)?, 1)?,
