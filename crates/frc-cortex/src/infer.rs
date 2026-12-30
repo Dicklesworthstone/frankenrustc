@@ -96,6 +96,8 @@ pub(crate) struct Infer<'w, 's, L> {
     pub relied_on: usize,
     /// How deep goals were nested since then. It is above the limit if something was cut off.
     pub deepest: usize,
+    /// How many associated types with variables are being looked up, each because of the one before.
+    pub nested: usize,
     /// Goals that hold if active goals hold which are not answered yet.
     pub assumed: Assumed,
     /// How many goals this body has tried, to stop before it takes forever.
@@ -144,6 +146,7 @@ impl<'w, 's, L: Loader> Infer<'w, 's, L> {
             active: Vec::new(),
             relied_on: usize::MAX,
             deepest: 0,
+            nested: 0,
             assumed: Assumed::default(),
             steps: 0,
             bound: 0,

@@ -122,6 +122,7 @@ impl<A: Abroad + Loader> Loader for Home<'_, '_, A> {
             sized_if: last.and_then(|last| self.sized_if(adt, last.term)),
             discriminant,
             is_number: false,
+            inside: None,
         }
     }
 

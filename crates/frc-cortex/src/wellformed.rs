@@ -4,11 +4,13 @@
 //!
 //! What has to hold follows rustc at 6f5af70d5 (MIT or Apache-2.0): `rustc_hir_analysis/src/check/wfcheck.rs`,
 //! `rustc_hir_analysis/src/check/check.rs`, `rustc_hir_analysis/src/check/compare_impl_item.rs`,
-//! `rustc_hir_analysis/src/impl_wf_check.rs`, `rustc_trait_selection/src/traits/wf.rs` and
-//! `rustc_trait_selection/src/traits/dyn_compatibility.rs`.
+//! `rustc_hir_analysis/src/impl_wf_check.rs`, `rustc_trait_selection/src/traits/wf.rs`,
+//! `rustc_trait_selection/src/traits/dyn_compatibility.rs` and `rustc_ty_utils/src/representability.rs`.
 //!
 //! An item is accepted, or rustc decides about it. rustc leaves out what mentions the lifetimes of a `for<'a>`, and this
 //! does not, so it may ask for more.
+
+use std::collections::HashMap;
 
 use frc_base::{Flags, Interner, Term, Terms};
 
@@ -16,7 +18,7 @@ use crate::coherence::Coherence;
 use crate::collect::{Abroad, Fact, Outline, Part, Region, Whole, is_identity};
 use crate::dynamic::is_type_of;
 use crate::exact::Exact;
-use crate::facts::{Clause, Known, Loader, ParamKind, World};
+use crate::facts::{Clause, Fast, Known, Loader, ParamKind, World};
 use crate::home::{Home, add_with_supers, clause, each};
 use crate::infer::{Checks, Infer, Stop};
 use crate::lifetimes::Lifetimes;
@@ -34,9 +36,12 @@ pub struct Checker<'w, 's, A> {
     environments: Vec<Option<&'w [Clause]>>,
     /// Where the types of the constants come from that its types mention.
     constants: Option<ItemId>,
+    /// For structs, enums and unions of this crate, see [`crate::facts::Adt::inside`].
+    inside: HashMap<Def, Checks<u64>, Fast>,
 }
 
 pub(crate) const NO_OUTLINE: Stop = Stop::Unsupported("an item without an outline");
+const MANY_PARAMS: Stop = Stop::Unsupported("a type with more than 64 parameters");
 
 impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
     /// The outlines of all items are there already. `exact` has the same facts as `world`, with lifetimes.
@@ -55,6 +60,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
             outline,
             environments: vec![None; written.items.len()],
             constants: None,
+            inside: HashMap::default(),
         }
     }
 
@@ -179,6 +185,7 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 self.clauses(id)
             }
             ItemKind::Adt { sort, is_packed, is_transparent, .. } => {
+                self.inside(item.def)?;
                 let fields = outline.fields(item.def).ok_or(NO_OUTLINE)?;
                 let has_size = |field: &&Part| !self.is_nothing(field.term);
                 if is_transparent && (sort == AdtSort::Enum || fields.list.iter().filter(has_size).count() > 1) {
@@ -260,6 +267,44 @@ impl<'w, 's, A: Abroad + Loader> Checker<'w, 's, A> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// The parameters whose values lie inside of a value of this type, which must not have itself inside. E0072.
+    fn inside(&mut self, adt: Def) -> Checks<u64> {
+        if self.written.find(adt).is_none() {
+            return self.infer.world.adt(adt).inside.ok_or(MANY_PARAMS);
+        }
+        if let Some(&known) = self.inside.get(&adt) {
+            return known;
+        }
+        // Whoever asks before there is an answer is one of its fields.
+        self.inside.insert(adt, Err(Stop::Mismatch("a type inside of itself")));
+        // Without an outline, rustc gets the type and so the whole crate.
+        let mut fields = self.outline.fields(adt).into_iter().flat_map(|fields| &fields.list);
+        let result = fields.try_fold(0, |all, one| Ok(all | self.held(one.term)?));
+        self.inside.insert(adt, result);
+        result
+    }
+
+    /// The same for a type that is written in a field. An associated type is not looked at, whatever it turns out to be.
+    fn held(&mut self, ty: Term) -> Checks<u64> {
+        let types = &self.infer.types;
+        match types.kind(ty) {
+            Kind::Param => 1u64.checked_shl(types.data(ty)).ok_or(MANY_PARAMS),
+            // Its length does not matter to rustc.
+            Kind::Array => self.held(types.arg(ty, 0)),
+            Kind::Tuple => types.args(ty).into_iter().try_fold(0, |all, part| Ok(all | self.held(part)?)),
+            Kind::Adt => {
+                let (mut left, mut all) = (self.inside(types.def(ty))?, 0);
+                while left != 0 {
+                    let arg = self.infer.types.arg(ty, left.trailing_zeros() as usize);
+                    all |= self.held(arg)?;
+                    left &= left - 1;
+                }
+                Ok(all)
+            }
+            _ => Ok(0),
         }
     }
 

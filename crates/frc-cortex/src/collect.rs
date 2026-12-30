@@ -1441,6 +1441,14 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 let (top, middle) = (self.now.args.len(), self.now.at());
                 self.now.push(itself, middle);
                 self.own_args(def, args, top)?;
+                // rustc also reads what the bound says about associated types. It is an error if that needs the bound.
+                let end = self.now.at();
+                for constraint in &written.constraints[args.constraints] {
+                    if let Says::Is(ty) = constraint.says {
+                        self.ty(ty, self.default_in(constraint, args))?;
+                        self.now.regions.truncate(end as usize);
+                    }
+                }
                 let item = self.found(def, top, middle, name)?;
                 if let Some(known) = known {
                     // Several bounds may lead to it, if it is the same one.

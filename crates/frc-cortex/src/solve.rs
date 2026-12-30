@@ -928,7 +928,14 @@ impl<'w, L: Loader> Infer<'w, '_, L> {
     pub fn project(&mut self, alias: Term) -> Checks<Option<Term>> {
         let alias = self.resolve(alias);
         if self.types.has(alias, Flags::INFER) {
-            return self.project_open(alias);
+            // An implementation whose clauses mention the type itself would never end. The other path sees such a cycle.
+            if self.nested > self.world.depth {
+                return Err(Stop::Unsupported("associated types that are nested too deeply"));
+            }
+            self.nested += 1;
+            let known = self.project_open(alias);
+            self.nested -= 1;
+            return known;
         }
         if self.is_exact {
             let put = |types: &mut Types<'_>, known: Option<Term>, table: &[Term]| {
@@ -1236,6 +1243,7 @@ mod tests {
                 sized_if: None,
                 discriminant: self.unit,
                 is_number: false,
+                inside: None,
             }
         }
 

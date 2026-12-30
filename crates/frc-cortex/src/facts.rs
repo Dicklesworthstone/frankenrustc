@@ -163,6 +163,9 @@ pub struct Adt {
     pub discriminant: Term,
     /// It is an enum whose values can be cast to numbers.
     pub is_number: bool,
+    /// For a type of another crate: the parameters whose values lie inside of its own, as those of `T` do in `Option<T>`
+    /// and not in `Box<T>`. One bit for each, if they are few enough.
+    pub inside: Option<u64>,
 }
 
 #[derive(Debug)]
