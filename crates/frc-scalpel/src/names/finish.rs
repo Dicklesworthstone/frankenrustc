@@ -41,8 +41,12 @@ const CHECK: Check = Check { says_private: true, import: None };
 
 impl<W: World> Names<W> {
     /// The modules, enums and traits of the crate, with what is in each. That is for comparisons: it also brings all that
-    /// nobody asked for, so later questions take longer.
+    /// nobody asked for, so later questions take longer. If [`Names::finish`] found an import that failed, then this is how
+    /// things were before that.
     pub fn modules(&mut self) -> Vec<(Def, Vec<Named>)> {
+        if let Some(before) = &self.before_failure {
+            return before.clone();
+        }
         self.bring_all();
         let own = self.modules.iter().enumerate().filter(|&(at, module)| {
             module.is_local && module.kind != ModuleKind::Block && at != ModuleId::EMPTY.0 as usize
@@ -53,9 +57,7 @@ impl<W: World> Names<W> {
 
     fn named(&self, entry: super::EntryId) -> Option<Named> {
         let entry = self.table.entry(entry);
-        // What [`Names::finish`] puts where an import failed hides nothing here.
-        let best =
-            [entry.explicit, entry.glob].into_iter().flatten().find(|&decl| self.decl(decl).def != Def::ERROR)?;
+        let best = entry.best().filter(|&best| self.decl(best).def != Def::ERROR)?;
         let slot = entry.slot;
         let mut meaning = self.meaning(best);
         if self.is_embed_exception(slot.module, best) {
@@ -106,7 +108,7 @@ impl<W: World> Names<W> {
             .is_some_and(|(import, _)| matches!(self.import(import).kind, ImportKind::MacroUse { .. }));
         name.name == Name::RUST_EMBED
             && is_from_macro_use
-            && self.macro_use.contains_key(&name.name)
+            && self.table.of_name(name.name).macro_use.is_some()
             && self
                 .table
                 .get(Self::slot(module, self.key(name), Space::Macros))
@@ -138,6 +140,12 @@ impl<W: World> Names<W> {
                 self.import_mut(import).found = [Found::Known(None); 3];
             }
             if is_open || is_nothing {
+                // What stands there instead keeps later lookups quiet. It can also make the name of a glob certain, which
+                // then goes on to other modules, and nobody wrote that. Only imports by name leave something.
+                let is_single = matches!(self.import(import).kind, ImportKind::Single { .. });
+                if is_single && self.before_failure.is_none() {
+                    self.before_failure = Some(self.modules());
+                }
                 self.plant_nothing(import);
             }
             // `use a;` can stay open in one space. If it is open in all of them, it was found wrong above. rustc also says
