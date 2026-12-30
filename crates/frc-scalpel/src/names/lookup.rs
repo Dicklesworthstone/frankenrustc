@@ -66,6 +66,15 @@ pub(super) enum Scope {
     Primitives,
 }
 
+/// How far a search has come.
+struct Way {
+    context: Context,
+    uses_prelude: bool,
+    is_late: bool,
+    /// Whether it now sees something only because old derives were written like that.
+    is_fallback: bool,
+}
+
 /// How a lookup is done.
 #[derive(Clone, Copy, Default)]
 pub(super) struct How<'a> {
@@ -84,6 +93,8 @@ pub(super) struct Check {
     pub says_private: bool,
     /// The import that is checked, to compare from where it and its rivals can be seen.
     pub import: Option<ImportId>,
+    /// For signatures and bodies. There the innermost meaning counts, even if a glob or a macro made it.
+    pub is_late: bool,
 }
 
 /// What a path stands for.
@@ -141,15 +152,14 @@ impl<W: World> Names<W> {
         }
     }
 
-    /// The scope after this one. `context` changes when the search leaves a macro.
+    /// The scope after this one. The context changes when the search leaves a macro.
     fn next_scope(
         &mut self,
         scope: Scope,
         range: Range,
         start: ModuleId,
         place: &Place,
-        context: &mut Context,
-        uses_prelude: &mut bool,
+        way: &mut Way,
     ) -> Option<Scope> {
         let space = range.space();
         let is_module_only = matches!(range, Range::Module(..));
@@ -176,15 +186,16 @@ impl<W: World> Names<W> {
                 if space != Space::Types {
                     return None;
                 }
-                self.contexts.adjust(context, Expansion::ROOT);
+                self.contexts.adjust(&mut way.context, Expansion::ROOT);
                 Scope::CrateItems
             }
             Scope::Globs(module) => {
-                *uses_prelude = !self.module(module).no_prelude;
-                if let Some(parent) = self.outside(module, context) {
+                way.uses_prelude = !self.module(module).no_prelude;
+                way.is_fallback = false;
+                if let Some(parent) = self.outside(module, way) {
                     Scope::Explicit(parent)
                 } else {
-                    self.contexts.adjust(context, Expansion::ROOT);
+                    self.contexts.adjust(&mut way.context, Expansion::ROOT);
                     match space {
                         Space::Types => Scope::CrateItems,
                         Space::Values => Scope::Prelude,
@@ -206,15 +217,28 @@ impl<W: World> Names<W> {
     }
 
     /// The module around this one, as far as names can be seen through it: from a block, and from what a `macro` wrote.
-    fn outside(&mut self, module: ModuleId, context: &mut Context) -> Option<ModuleId> {
+    fn outside(&mut self, module: ModuleId, way: &mut Way) -> Option<ModuleId> {
         let data = self.module(module);
-        let last = self.contexts.last(*context);
+        let last = self.contexts.last(way.context);
         if last != Expansion::ROOT && !self.contexts.is_inside(data.expansion, last) {
-            let taken = self.contexts.take_last(context);
+            let taken = self.contexts.take_last(&mut way.context);
             return Some(self.home(taken));
         }
         if data.kind == ModuleKind::Block {
             return Some(self.around_items(data.parent.expect("a block stands in a module")));
+        }
+        // Old derives make a module without `use super::*;` and still name things from outside of it.
+        if way.is_late
+            && data.expansion != Expansion::ROOT
+            && let Some(parent) = data.parent
+            && let around = self.module(parent).expansion
+            && data.expansion != around
+            && self.contexts.is_inside(data.expansion, around)
+            && self.contexts.origin(data.expansion).how == Some(Use::Derive)
+            && self.contexts.is_inside(around, last)
+        {
+            way.is_fallback = true;
+            return Some(parent);
         }
         None
     }
@@ -257,8 +281,12 @@ impl<W: World> Names<W> {
             return Err(Miss::Nothing);
         }
         let (mut scope, start) = self.first_scope(range, place);
-        let mut uses_prelude = !self.module(start).no_prelude;
-        let mut context = key.context;
+        let mut way = Way {
+            context: key.context,
+            uses_prelude: !self.module(start).no_prelude,
+            is_late: how.check.is_some_and(|check| check.is_late),
+            is_fallback: false,
+        };
         let mut miss = Miss::Nothing;
         // What was found, from the inside. The first is the answer, but if it is a weak one, which a glob or a macro made,
         // it must not hide another one.
@@ -277,13 +305,16 @@ impl<W: World> Names<W> {
                 }
                 scope = Scope::Explicit(start);
             }
-            if self.is_visited(scope, range, place, uses_prelude, written) {
-                let key = Key { name: key.name, context };
+            if self.is_visited(scope, range, place, way.uses_prelude, written) {
+                let key = Key { name: key.name, context: way.context };
                 // What is further outside is not used, so nobody has to say that it is private.
                 let check = how.check.filter(|_| found.is_empty());
-                match self.find_in(scope, key, written, range, place, uses_prelude, How { check, ..how }) {
+                match self.find_in(scope, key, written, range, place, way.uses_prelude, How { check, ..how }) {
                     Ok(decl) if range.matches(self.decl(decl).def) => {
-                        let Some(check) = how.check else { return Ok(decl) };
+                        if way.is_fallback {
+                            self.lint(Lint::DeriveFallback, key.name);
+                        }
+                        let Some(check) = how.check.filter(|check| !check.is_late) else { return Ok(decl) };
                         self.compare_globs(decl, check, key.name);
                         if !found.is_empty()
                             && self.is_ambiguous(key, written, range, place, decl, scope, &found, check)
@@ -297,7 +328,7 @@ impl<W: World> Names<W> {
                     _ => {}
                 }
             }
-            match self.next_scope(scope, range, start, place, &mut context, &mut uses_prelude) {
+            match self.next_scope(scope, range, start, place, &mut way) {
                 Some(next) => scope = next,
                 None => break,
             }
@@ -927,6 +958,18 @@ impl<W: World> Names<W> {
 
     /// What a path stands for. Without a space it is the part of an import before the last name.
     pub(super) fn path(&mut self, path: &[Ident], space: Option<Space>, place: &Place, how: How) -> Path {
+        self.path_from(path, space, place, how, None)
+    }
+
+    /// The same, where the caller has looked up the first name already, unless it is a word of the language.
+    pub(super) fn path_from(
+        &mut self,
+        path: &[Ident],
+        space: Option<Space>,
+        place: &Place,
+        how: How,
+        first: Option<Result<DeclId, Miss>>,
+    ) -> Path {
         let mut module: Option<Within> = None;
         let mut may_go_up = true;
         for (at, &ident) in path.iter().enumerate() {
@@ -966,9 +1009,10 @@ impl<W: World> Names<W> {
             if ident.name.is_path_word() && at != 0 && !(is_last && ident.name == Name::SELF) {
                 return missing;
             }
-            let found = match module {
-                Some(module) => self.in_module(module, ident, here, place, how),
-                None => self.find(ident, Range::All(here), place, how),
+            let found = match (module, first) {
+                (Some(module), _) => self.in_module(module, ident, here, place, how),
+                (None, Some(first)) => first,
+                (None, None) => self.find(ident, Range::All(here), place, how),
             };
             let decl = match found {
                 Ok(decl) => decl,
@@ -986,7 +1030,7 @@ impl<W: World> Names<W> {
             };
             let def = self.decl(decl).def;
             // Types can have names behind them that are found later.
-            let is_type = space != Some(Space::Macros) && here == Space::Types;
+            let is_type = space != Some(Space::Macros) && def.kind.is_type();
             module = Some(match def.kind {
                 DefKind::OpenCrate => Within::OpenCrate(Name(def.number)),
                 _ if def.has_names() => Within::Module(self.module_of(def)),
@@ -999,6 +1043,24 @@ impl<W: World> Names<W> {
             });
         }
         Path::Module(module.unwrap_or(Within::Here))
+    }
+
+    /// What stands in a trait under a name, no matter who can see it.
+    pub(super) fn member_of(&mut self, of_trait: ModuleId, name: Ident, space: Space) -> Option<Def> {
+        let mut key = self.key(name);
+        let made_by = self.module(of_trait).expansion;
+        self.contexts.adjust(&mut key.context, made_by);
+        let decl = if self.module(of_trait).is_local {
+            self.table.get(Self::slot(of_trait, key, space)).and_then(|entry| self.table.entry(entry).best())
+        } else {
+            self.foreign(of_trait, key, space)
+        };
+        decl.map(|decl| self.decl(decl).def)
+    }
+
+    /// `u8` and the like, whatever else has this name.
+    pub(super) fn primitive(&self, name: Name) -> Option<Def> {
+        self.table.of_name(name).primitive.map(|decl| self.decl(decl).def)
     }
 
     /// The visibility that an import gives to what it imports.

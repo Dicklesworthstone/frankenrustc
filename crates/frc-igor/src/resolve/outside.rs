@@ -13,7 +13,7 @@ use frc_scalpel::names::{
 use rustc_ast::{self as ast, NodeId};
 use rustc_attr_ir::{Attribute, find_attr};
 use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
-use rustc_hir::def::{DefKind as TheirKind, MacroKinds, Namespace, NonMacroAttrKind, Res};
+use rustc_hir::def::{CtorKind, DefKind as TheirKind, MacroKinds, Namespace, NonMacroAttrKind, Res};
 use rustc_hir::def_id::{CrateNum, DefId, LocalDefId};
 use rustc_metadata::creader::{CStore, LoadedMacro};
 use rustc_middle::middle::resolve::ModChild;
@@ -41,6 +41,8 @@ pub struct Outside<'tcx> {
     pub builtins: FxHashMap<Name, Uses>,
     /// The nodes of the definitions of this crate. rustc gives them away only at the end.
     pub nodes: FxHashMap<LocalDefId, NodeId>,
+    /// The modules of blocks with items.
+    pub blocks: FxHashMap<NodeId, ModuleId>,
     pub wrong: Option<Wrong>,
     /// All that was said and answered.
     pub log: Vec<Step>,
@@ -63,9 +65,24 @@ fn kind(kind: TheirKind) -> DefKind {
         TheirKind::Mod => DefKind::Module,
         TheirKind::Enum => DefKind::Enum,
         TheirKind::Trait => DefKind::Trait,
-        TheirKind::AssocFn | TheirKind::AssocConst | TheirKind::AssocTy => DefKind::Member,
+        TheirKind::TraitAlias => DefKind::TraitAlias,
+        TheirKind::Struct => DefKind::Struct,
+        TheirKind::Union => DefKind::Union,
+        TheirKind::Variant => DefKind::Variant,
+        TheirKind::TyAlias => DefKind::Alias,
+        TheirKind::ForeignTy => DefKind::ForeignType,
+        TheirKind::Const => DefKind::Constant,
+        TheirKind::Static { .. } => DefKind::Static,
+        TheirKind::Fn => DefKind::Function,
+        TheirKind::Ctor(_, CtorKind::Const) => DefKind::UnitConstructor,
+        TheirKind::Ctor(_, CtorKind::Fn) => DefKind::TupleConstructor,
+        TheirKind::AssocTy => DefKind::MemberType,
+        TheirKind::AssocConst => DefKind::MemberConstant,
+        TheirKind::AssocFn => DefKind::MemberFunction,
+        TheirKind::TyParam => DefKind::TypeParam,
+        TheirKind::ConstParam => DefKind::ConstantParam,
         TheirKind::Macro(kinds) => DefKind::Macro(uses(kinds)),
-        _ => DefKind::Item,
+        other => unreachable!("no name means {other:?}"),
     }
 }
 
@@ -97,6 +114,7 @@ impl<'tcx> Outside<'tcx> {
             macros: FxHashMap::default(),
             builtins: FxHashMap::default(),
             nodes: FxHashMap::default(),
+            blocks: FxHashMap::default(),
             wrong,
             log: Vec::new(),
             opened: Vec::new(),
@@ -199,7 +217,7 @@ impl<'tcx> Outside<'tcx> {
         Def { kind, number: self.number(def) }
     }
 
-    fn number(&mut self, def: DefId) -> u32 {
+    pub fn number(&mut self, def: DefId) -> u32 {
         match def.as_local() {
             Some(def) => self.nodes[&def].as_u32() * 2,
             None => self.defs.insert_full(def).0 as u32 * 2 + 1,
@@ -331,6 +349,19 @@ impl World for Outside<'_> {
         let builtin = self.facts(of_macro).builtin;
         self.log.push(Step::Builtin(builtin));
         builtin
+    }
+
+    fn constant_inputs(&mut self, function: Def) -> Vec<u32> {
+        // Those of this crate have even numbers.
+        let inputs = match function.number % 2 {
+            0 => None,
+            _ => find_attr!(self.tcx, self.def_id(function), RustcLegacyConstGenerics { fn_indexes, .. } => {
+                fn_indexes.iter().map(|&(at, _)| at as u32).collect()
+            }),
+        };
+        let inputs: Vec<u32> = inputs.unwrap_or_default();
+        self.log.push(Step::ConstantInputs(inputs.clone()));
+        inputs
     }
 }
 

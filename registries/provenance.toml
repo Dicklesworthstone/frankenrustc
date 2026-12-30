@@ -374,6 +374,13 @@ paths = ["compiler/rustc_borrowck/src/type_check/constraint_conversion.rs", "com
 changes = "What each operation demands from the types in it. Asked once per type with a variable for each region, and not for every operation of every body."
 
 [[port]]
+file = "crates/frc-igor/src/resolve/bodies.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_resolve/src/late.rs"]
+changes = "What signatures and bodies bind, and where each scope starts and ends, in the order of the late pass. Writes this down as a list, and looks nothing up."
+
+[[port]]
 file = "crates/frc-igor/src/resolve/walk.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -463,7 +470,7 @@ file = "crates/frc-scalpel/src/names.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_resolve/src/build_reduced_graph.rs", "compiler/rustc_resolve/src/ident.rs", "compiler/rustc_resolve/src/imports.rs", "compiler/rustc_resolve/src/lib.rs", "compiler/rustc_resolve/src/macros.rs"]
-changes = "What modules, imports and macro calls mean while macros are expanded, and what is wrong with them in the end. The same rules over numbered tables, without syntax trees, messages or what bodies need."
+changes = "What modules, imports and macro calls mean while macros are expanded, and what is wrong with them in the end. The same rules over numbered tables, without syntax trees or messages."
 
 [[port]]
 file = "crates/frc-scalpel/src/names/contexts.rs"
@@ -471,6 +478,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_span/src/hygiene.rs"]
 changes = "Where a name that a `macro` wrote is looked up, from `adjust`, `glob_adjust` and `reverse_glob_adjust`. Works on Scalpel's table of contexts."
+
+[[port]]
+file = "crates/frc-scalpel/src/names/scopes.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_resolve/src/ident.rs", "compiler/rustc_resolve/src/late.rs"]
+changes = "What names, labels and `Self` mean in signatures and bodies, and the number of the error if they mean nothing. One chain of bindings for each name in place of a table for each scope, and no suggestions."
 
 [[port]]
 file = "crates/frc-scalpel/src/parse.rs"

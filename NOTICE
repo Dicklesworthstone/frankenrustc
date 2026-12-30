@@ -314,6 +314,12 @@ crates/frc-igor/src/plans.rs
     What each operation demands from the types in it. Asked once per type with a variable for each
     region, and not for every operation of every body.
 
+crates/frc-igor/src/resolve/bodies.rs
+    from compiler/rustc_resolve/src/late.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What signatures and bodies bind, and where each scope starts and ends, in the order of the late
+    pass. Writes this down as a list, and looks nothing up.
+
 crates/frc-igor/src/resolve/walk.rs
     from compiler/rustc_resolve/src/build_reduced_graph.rs
     from compiler/rustc_resolve/src/def_collector.rs
@@ -403,14 +409,21 @@ crates/frc-scalpel/src/names.rs
     from compiler/rustc_resolve/src/macros.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What modules, imports and macro calls mean while macros are expanded, and what is wrong with
-    them in the end. The same rules over numbered tables, without syntax trees, messages or what
-    bodies need.
+    them in the end. The same rules over numbered tables, without syntax trees or messages.
 
 crates/frc-scalpel/src/names/contexts.rs
     from compiler/rustc_span/src/hygiene.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     Where a name that a `macro` wrote is looked up, from `adjust`, `glob_adjust` and
     `reverse_glob_adjust`. Works on Scalpel's table of contexts.
+
+crates/frc-scalpel/src/names/scopes.rs
+    from compiler/rustc_resolve/src/ident.rs
+    from compiler/rustc_resolve/src/late.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What names, labels and `Self` mean in signatures and bodies, and the number of the error if they
+    mean nothing. One chain of bindings for each name in place of a table for each scope, and no
+    suggestions.
 
 crates/frc-scalpel/src/parse.rs
     from compiler/rustc_ast/src/token.rs

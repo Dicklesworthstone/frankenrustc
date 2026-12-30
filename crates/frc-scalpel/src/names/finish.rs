@@ -37,7 +37,7 @@ pub enum Link {
     MacroExport,
 }
 
-const CHECK: Check = Check { says_private: true, import: None };
+const CHECK: Check = Check { says_private: true, import: None, is_late: false };
 
 impl<W: World> Names<W> {
     /// The modules, enums and traits of the crate, with what is in each. That is for comparisons: it also brings all that
@@ -175,7 +175,11 @@ impl<W: World> Names<W> {
             Path::Module(within) => within,
             // That has a fault already.
             Path::Def(..) => return false,
-            Path::Missing { .. } | Path::NotYet => {
+            missing => {
+                // If the glob has no module because of the last name in its path, then rustc says nothing about bodies.
+                let is_clear = self.faults[faults..].iter().all(|fault| fault.what != What::Ambiguous);
+                let is_last = matches!(missing, Path::Missing { is_last: true });
+                self.failed_glob |= is_last && is_clear && matches!(kind, ImportKind::Glob);
                 self.fault(What::Import, name);
                 return false;
             }
@@ -186,6 +190,7 @@ impl<W: World> Names<W> {
         }
         let ImportKind::Single { source, .. } = kind else {
             if within == Within::Module(place.module) {
+                self.failed_glob = true;
                 self.fault(What::Import, name);
             }
             return true;
@@ -193,7 +198,7 @@ impl<W: World> Names<W> {
         let mut is_found = false;
         for space in Space::ALL {
             let but_not = found[space as usize].decl();
-            let check = Check { says_private: false, import: Some(id) };
+            let check = Check { says_private: false, import: Some(id), is_late: false };
             let how = How { check: Some(check), but_not, without: Some(id), ..How::default() };
             let Ok(now) = self.in_module(within, source, space, &place, how) else { continue };
             is_found |= but_not.is_some();

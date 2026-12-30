@@ -19,6 +19,7 @@ use rustc_ast as ast;
 use rustc_span::SyntaxContext;
 use rustc_span::hygiene::LocalExpnId;
 
+use super::bodies::{Events, Meanings, events};
 use super::outside::Outside;
 use crate::driver::Part;
 
@@ -100,8 +101,10 @@ pub enum Step {
     },
     Derives(Expansion, Vec<Vec<Ident>>, bool),
     IsThere(Expansion, Vec<Ident>, &'static [Space]),
-    /// Only answers come after it.
+    /// Only contexts and answers come after it.
     Finish,
+    /// The bodies come after it. Before it are the contexts of their names.
+    Bodies,
     // Contexts, which also change while Scalpel waits for one of the answers below.
     AddOpen,
     AddExpansion(ExpansionData, Origin),
@@ -111,6 +114,7 @@ pub enum Step {
     Crate(Option<Def>),
     Joined(Name),
     Module(ForeignModule),
+    ConstantInputs(Vec<u32>),
     Children(Arc<Children>),
     Home(Def),
     Helpers(Vec<Name>),
@@ -331,10 +335,18 @@ impl<'tcx> Told<'tcx> {
         self.names.finish();
     }
 
-    /// Says everything again, and asks at the end for the modules if they are wanted. Ask after [`Told::finish`] and
+    /// Goes through all signatures and bodies, after [`Told::finish`].
+    pub fn bodies(&mut self, krate: &ast::Crate) -> (Events, Meanings) {
+        let events = events(self, krate);
+        self.note(Step::Bodies);
+        let meanings = events.run(&mut self.names);
+        (events, meanings)
+    }
+
+    /// Says everything again, and asks at the end for the modules if they are wanted. Ask after [`Told::bodies`] and
     /// `modules`.
-    pub fn replay(&self, with_modules: bool) -> Replayed {
-        let mut spent = [Duration::ZERO; 4];
+    pub fn replay(&self, events: &Events, with_modules: bool) -> Replayed {
+        let mut spent = [Duration::ZERO; 5];
         let mut start = Instant::now();
         let mut now = Part::Walk as usize;
         let steps = &self.names.world.log;
@@ -354,19 +366,29 @@ impl<'tcx> Told<'tcx> {
         let start = Instant::now();
         names.finish();
         spent[3] = start.elapsed();
+        loop {
+            match names.world.answer() {
+                Step::Bodies => break,
+                step => assert!(step.change(&mut names.contexts), "only contexts come before the bodies"),
+            }
+        }
+        let start = Instant::now();
+        let meanings = events.run(&mut names);
+        spent[4] = start.elapsed();
         let imports = names.imports().collect();
         let modules = with_modules.then(|| {
             let modules = names.modules();
             assert_eq!(names.world.next, steps.len(), "it asked about other crates only as often as before");
             modules
         });
-        Replayed { spent, modules, imports, faults: std::mem::take(&mut names.faults) }
+        Replayed { spent, modules, imports, meanings, faults: std::mem::take(&mut names.faults) }
     }
 }
 
-/// What came out, and what the three [`Part`]s and `finish` took.
+/// What came out, and what the three [`Part`]s, `finish` and the bodies took.
 pub struct Replayed {
-    pub spent: [Duration; 4],
+    pub spent: [Duration; 5],
+    pub meanings: Meanings,
     pub modules: Option<Vec<(Def, Vec<Named>)>>,
     pub imports: Vec<(u32, [Option<Def>; 3])>,
     pub faults: Vec<Fault>,
@@ -389,7 +411,7 @@ fn structure<W: World>(
 
 fn say(names: &mut Names<Replay<'_>>, step: &Step) {
     match step {
-        Step::Part(_) | Step::Finish => unreachable!("these say nothing"),
+        Step::Part(_) | Step::Finish | Step::Bodies => unreachable!("these say nothing"),
         &Step::End(expansion, place) => names.end(expansion, place),
         Step::Call(place, expansion, declares) => names.call(place, *expansion, *declares),
         Step::AttributeCall(place, expansion) => names.attribute_call(place, *expansion),
@@ -435,7 +457,8 @@ fn say(names: &mut Names<Replay<'_>>, step: &Step) {
         | Step::Children(_)
         | Step::Home(_)
         | Step::Helpers(_)
-        | Step::Builtin(_) => unreachable!("an answer that nobody asked for"),
+        | Step::Builtin(_)
+        | Step::ConstantInputs(_) => unreachable!("an answer that nobody asked for"),
     }
 }
 
@@ -498,5 +521,10 @@ impl World for Replay<'_> {
     fn builtin(&mut self, _: Def) -> Option<Name> {
         let Step::Builtin(name) = self.answer() else { panic!("{ANOTHER}") };
         *name
+    }
+
+    fn constant_inputs(&mut self, _: Def) -> Vec<u32> {
+        let Step::ConstantInputs(inputs) = self.answer() else { panic!("{ANOTHER}") };
+        inputs.clone()
     }
 }

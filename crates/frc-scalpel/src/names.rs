@@ -20,6 +20,7 @@ mod foreign;
 mod globs;
 mod imports;
 mod lookup;
+mod scopes;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ pub use self::finish::{Link, Meaning, Named};
 pub use self::foreign::Children;
 use self::foreign::Foreign;
 use self::globs::Globs;
+pub use self::scopes::{PathUse, Resolved, Scope, Scopes};
 pub use self::table::Key;
 use self::table::{EntryId, Slot, Table};
 use crate::hygiene::{Context, Expansion};
@@ -177,10 +179,34 @@ pub enum DefKind {
     Module,
     Enum,
     Trait,
-    /// A member of a trait. To import it is unstable.
-    Member,
-    /// Everything else with a definition.
-    Item,
+    TraitAlias,
+    Struct,
+    Union,
+    Variant,
+    /// `type a = b;`.
+    Alias,
+    ForeignType,
+    Constant,
+    Static,
+    Function,
+    /// The value that a struct or variant without fields has, and the function that one with `(…)` has.
+    UnitConstructor,
+    TupleConstructor,
+    // The members of traits. To import them is unstable.
+    MemberType,
+    MemberConstant,
+    MemberFunction,
+    // What only counts in a part of an item. The numbers are the caller's here too.
+    TypeParam,
+    ConstantParam,
+    /// A variable, or a label.
+    Local,
+    /// `Self` in a trait. The number is that of the trait.
+    SelfParam,
+    /// `Self` in an `impl`, struct, enum or union, with the number of that.
+    SelfType,
+    /// `Self` as a value in an `impl`, with the number of that.
+    SelfConstructor,
     Macro(Uses),
     /// An attribute of the compiler. The number is that of its [`Name`].
     Builtin,
@@ -208,7 +234,7 @@ pub struct Def {
 }
 
 impl Def {
-    const ERROR: Def = Def { kind: DefKind::Error, number: 0 };
+    pub const ERROR: Def = Def { kind: DefKind::Error, number: 0 };
 
     fn uses(self) -> Option<Uses> {
         match self.kind {
@@ -221,6 +247,19 @@ impl Def {
     /// Whether other names can stand behind it in a path.
     fn has_names(self) -> bool {
         matches!(self.kind, DefKind::Module | DefKind::Enum | DefKind::Trait)
+    }
+
+    fn is_member(self) -> bool {
+        matches!(self.kind, DefKind::MemberType | DefKind::MemberConstant | DefKind::MemberFunction)
+    }
+}
+
+impl DefKind {
+    /// Whether it can stand where a type is wanted. Names behind a type are found later, by what it is.
+    fn is_type(self) -> bool {
+        use DefKind::*;
+        matches!(self, Struct | Union | Enum | Trait | TraitAlias | Alias | ForeignType | MemberType)
+            || matches!(self, TypeParam | Primitive | SelfParam | SelfType)
     }
 }
 
@@ -469,6 +508,8 @@ pub enum What {
     Unstable,
     /// `cfg` as the name of an attribute.
     Reserved,
+    /// Something in a signature or body, with the number of rustc's error, or 0 if that has none.
+    Error(u16),
 }
 
 /// What is only a fault if the crate does not allow it. Each stands for a lint of rustc.
@@ -490,6 +531,8 @@ pub enum Lint {
     EarlyHelper,
     /// `out_of_scope_macro_calls`: a module's attribute calls a macro that is defined in the module.
     MacroOutside,
+    /// `proc_macro_derive_resolution_fallback`: a module that a derive made names something from outside of it.
+    DeriveFallback,
 }
 
 /// What other crates declare, and what the compiler does by itself.
@@ -507,6 +550,8 @@ pub trait World {
     fn helpers(&mut self, of_macro: Def) -> Vec<Name>;
     /// If the compiler itself does what the macro says, its name there.
     fn builtin(&mut self, of_macro: Def) -> Option<Name>;
+    /// The arguments of a function that have to be constants, as for some in `std::arch`. Only those of another crate count.
+    fn constant_inputs(&mut self, function: Def) -> Vec<u32>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -585,6 +630,8 @@ pub struct Names<W> {
     done: Vec<ImportId>,
     /// What [`Names::modules`] said before [`Names::finish`] put something in the place of an import that failed.
     before_failure: Option<Vec<(Def, Vec<Named>)>>,
+    /// Whether a glob failed. It could have brought anything, so nobody complains about names in bodies then.
+    failed_glob: bool,
     /// The lookups that are running, to notice when one needs itself.
     running: Vec<Slot>,
     /// What [`Names::finish`] looks up again.
@@ -631,6 +678,7 @@ impl<W: World> Names<W> {
             open: Vec::new(),
             done: Vec::new(),
             before_failure: None,
+            failed_glob: false,
             running: Vec::new(),
             checks: calls::Checks::default(),
             may_change: false,

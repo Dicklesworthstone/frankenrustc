@@ -69,7 +69,7 @@ pub trait Observer {
     /// The compiler starts to add something to the crate, as if it stood in `module` or in no module.
     fn added(&mut self, _expansion: LocalExpnId, _module: Option<NodeId>) {}
     /// The whole crate is expanded. This is the last moment at which other crates can be loaded.
-    fn finish(&mut self) {}
+    fn finish(&mut self, _krate: &ast::Crate) {}
     fn compare(&mut self, _all: &ResolverGlobalCtxt, _nodes: &ResolverAstLowering<'_>) {}
 }
 
@@ -159,7 +159,7 @@ fn expand<'tcx>(
         sess.is_test_crate(),
         sess.dcx(),
     );
-    watcher.tell(|observer| observer.finish());
+    watcher.tell(|observer| observer.finish(&krate));
     watcher.inner.resolve_crate(&krate);
     CStore::from_tcx(tcx).report_session_incompatibilities(tcx, &krate);
     krate

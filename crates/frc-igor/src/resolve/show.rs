@@ -2,10 +2,11 @@
 //!
 //! A place is `line:column`, and that of a call behind `in` for everything that the call wrote.
 
-use frc_scalpel::names::{Answer, Def, DefKind, Link, Name, Space};
+use frc_scalpel::names::{Answer, Def, DefKind, Link, Name, Resolved, Space};
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_span::Span;
 
+use super::bodies::Meanings;
 use super::outside::node_of;
 use super::{Line, Resolve, Shown};
 
@@ -42,6 +43,32 @@ impl Resolve<'_> {
 
     pub(super) fn show_opened(&self, module: Def, names: usize) -> String {
         format!("opened {} with {names} names", self.path_of(module))
+    }
+
+    /// The paths and jumps in signatures and bodies. Nobody needs to read what `u8` is, or that a new variable is itself.
+    pub(super) fn show_meanings(&self, Meanings { paths, labels }: &Meanings) -> Vec<String> {
+        let place = |node| self.place(self.events.spans[&node]);
+        let paths = paths.iter().filter_map(|&(node, Resolved { def, left })| {
+            let meaning = match def.kind {
+                DefKind::Primitive if left == 0 => return None,
+                DefKind::Local | DefKind::TypeParam | DefKind::ConstantParam if def.number == node * 2 => return None,
+                DefKind::Local => format!("variable {}", place(def.number / 2)),
+                DefKind::SelfType | DefKind::SelfParam | DefKind::SelfConstructor => {
+                    format!("{:?} {}", def.kind, self.path_of(def))
+                }
+                _ => self.path_of(def),
+            };
+            let left = if left == 0 { String::new() } else { format!(", {left} left") };
+            Some(format!("path {} {} = {meaning}{left}", place(node), self.written(node)))
+        });
+        let jumps = labels.iter().map(|&(node, target)| {
+            format!("jump {} {} = {}", place(node), self.written(node), target.map_or("nothing".into(), place))
+        });
+        paths.chain(jumps).collect()
+    }
+
+    fn written(&self, node: u32) -> String {
+        self.tcx.sess.source_map().span_to_snippet(self.events.spans[&node]).unwrap_or_default().replace('\n', " ")
     }
 
     fn show_shown(&self, Shown { def, vis, chain }: &Shown) -> String {

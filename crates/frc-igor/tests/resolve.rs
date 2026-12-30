@@ -1,4 +1,5 @@
-//! Scalpel and rustc find the same meaning for every macro call, every import and every name in a module (plan §9.4).
+//! Scalpel and rustc find the same meaning for every macro call, every import, every name in a module (plan §9.4), and
+//! every path and jump in signatures and bodies (`SCL.07`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,6 +10,8 @@ struct Run {
     findings: BTreeMap<String, Vec<String>>,
     /// What Scalpel found, sorted.
     shown: Vec<String>,
+    /// The same for signatures and bodies.
+    bodies: Vec<String>,
     messages: String,
 }
 
@@ -33,17 +36,19 @@ fn run(program: &str, edition: u32, wrong: Option<&str>) -> Run {
         (name.to_owned(), number.parse().unwrap())
     });
     let numbers = numbers.collect();
-    let (mut findings, mut shown) = (BTreeMap::<String, Vec<String>>::new(), Vec::new());
+    let (mut findings, mut shown, mut bodies) = (BTreeMap::<String, Vec<String>>::new(), Vec::new(), Vec::new());
     for line in lines {
         match line.split_once('\t') {
             Some((class, what)) => findings.entry(class.to_owned()).or_default().push(what.to_owned()),
             // How much Scalpel read of other crates, which depends on what these have.
             None if line.starts_with("opened ") => {}
+            None if line.starts_with("path ") || line.starts_with("jump ") => bodies.push(line.to_owned()),
             None => shown.push(line.to_owned()),
         }
     }
     shown.sort_unstable();
-    Run { numbers, findings, shown, messages }
+    bodies.sort_unstable();
+    Run { numbers, findings, shown, bodies, messages }
 }
 
 fn agrees(run: &Run) {
@@ -144,6 +149,110 @@ fn other_crates_derives_attributes_and_bodies() {
     }
 }
 
+/// This was written by reading `bodies.rs`, before Scalpel or a compiler had seen it. Afterwards only the place of `$name`
+/// changed: it is where the macro has it. Plain types like `u8` are left out.
+const BODIES: &str = "
+path 7:5 COUNT = crate::COUNT
+path 18:17 count = variable 17:12
+path 18:25 self::count = crate::count
+path 20:33 count = variable 20:22
+path 22:13 self::count = crate::count
+path 24:9 count = variable 20:13
+path 24:15 other = crate::shadows::other
+path 26:5 count = variable 18:9
+path 26:13 other = variable 19:9
+path 29:21 Shape = crate::Shape
+path 30:12 shape = variable 29:13
+path 30:19 number = variable 29:28
+path 31:10 Round = crate::Shape::Round::{constructor#0}
+path 31:16 LIMIT = crate::LIMIT
+path 31:30 LIMIT = crate::LIMIT
+path 32:10 Nothing = crate::Shape::Nothing::{constructor#0}
+path 32:27 LIMIT = crate::LIMIT
+path 32:37 limit = variable 32:19
+path 33:10 Round = crate::Shape::Round::{constructor#0}
+path 33:24 Shape::Flat = crate::Shape::Flat
+path 33:38 side = variable 33:16
+path 33:53 side = variable 33:16
+path 34:23 count = variable 34:13
+path 34:36 count = variable 34:13
+path 35:14 number = variable 29:28
+path 40:12 A = crate::Pair::A
+path 41:12 A = crate::Pair::A
+path 41:15 N = crate::Pair::N
+path 44:14 Sized = core::marker::Sized
+path 45:16 Default = core::default::Default
+path 47:18 Self::Kind = SelfParam crate::Known, 1 left
+path 48:9 <Self as Known>::Kind::default = crate::Known::Kind, 1 left
+path 48:10 Self = SelfParam crate::Known
+path 52:9 Clone = core::clone::Clone
+path 52:32 Known = crate::Known
+path 52:42 Pair<A, N> = crate::Pair
+path 52:47 A = crate::{impl#0}::A
+path 52:50 N = crate::{impl#0}::N
+path 54:5 A = crate::{impl#0}::A
+path 54:8 Default = core::default::Default
+path 56:10 Kind = crate::Known::Kind
+path 57:11 SIZE = crate::Known::SIZE
+path 57:25 N = crate::{impl#0}::N
+path 58:8 make = crate::Known::make
+path 59:23 LIMIT = crate::LIMIT
+path 60:28 A = crate::{impl#0}::make::inner::A
+path 60:34 A = crate::{impl#0}::make::inner::A
+path 61:13 first = variable 60:21
+path 63:9 inner::<Self::Kind> = crate::{impl#0}::make::inner
+path 63:17 Self::Kind = SelfType crate::{impl#0}, 1 left
+path 63:29 N = crate::{impl#0}::make::N
+path 63:34 u8::MAX = Primitive u8, 1 left
+path 67:9 Copy = core::marker::Copy
+path 67:15 Pair<A, LIMIT_OF_PAIRS> = crate::Pair
+path 67:20 A = crate::{impl#1}::A
+path 67:23 LIMIT_OF_PAIRS = crate::LIMIT_OF_PAIRS
+path 68:13 self = SelfType crate::{impl#1}
+path 68:22 Self = SelfType crate::{impl#1}
+path 69:13 Self = SelfType crate::{impl#1}
+path 69:36 self = variable 68:13
+path 70:9 Self = SelfType crate::{impl#1}
+path 70:23 rest = variable 69:27
+path 70:39 first = variable 69:20
+path 70:46 LIMIT_OF_PAIRS = crate::LIMIT_OF_PAIRS
+path 77:23 Some = core::option::Option::Some::{constructor#0}
+path 77:36 n = variable 75:14
+path 78:13 n = variable 75:14
+path 78:17 next = variable 77:28
+path 79:29 n = variable 75:14
+path 80:20 n = variable 79:21
+jump 81:30 'a = 79:13
+path 82:27 n = variable 79:21
+jump 83:27 'b = 77:9
+jump 86:22 'a = 76:5
+jump 88:15 'a = 76:5
+path 90:5 n = variable 75:14
+path 97:21 in 103:5 x = variable 94:9
+path 98:21 in 103:5 y = variable 97:17 in 103:5
+path 98:13 in 103:5 $name = variable 102:9
+path 103:18 x = variable 101:9
+path 111:13 close = crate::outer::far
+path 112:13 super::super::outer::far = crate::outer::far
+path 113:17 Some = core::option::Option::Some::{constructor#0}
+path 113:29 Some = core::option::Option::Some::{constructor#0}
+path 114:24 far = variable 113:22
+path 119:21 far = crate::outer::inner::near::{constant#0}::far
+path 120:23 far = variable 115:24
+";
+
+#[test]
+fn names_in_bodies_mean_what_is_written_down_here() {
+    let run = run("bodies", 2024, None);
+    agrees(&run);
+    let mut expected: Vec<&str> = BODIES.trim().lines().collect();
+    expected.sort_unstable();
+    let missing: Vec<_> = expected.iter().filter(|line| !run.bodies.iter().any(|shown| shown == *line)).collect();
+    let more: Vec<_> = run.bodies.iter().filter(|line| !expected.contains(&line.as_str())).collect();
+    assert!(missing.is_empty() && more.is_empty(), "missing: {missing:#?}\nnot expected: {more:#?}");
+    assert_eq!(run.bodies, expected);
+}
+
 /// If the comparison missed one of these, the tests above would say nothing about it.
 #[test]
 fn what_scalpel_is_told_wrongly_is_noticed() {
@@ -158,4 +267,9 @@ fn what_scalpel_is_told_wrongly_is_noticed() {
         let run = run("nested", 2024, Some(wrong));
         assert!(run.findings.contains_key(class), "{wrong}: {:#?}", run.findings);
     }
+    // No name in a pattern is that of a constant, so four of them are new variables.
+    let run = run("bodies", 2024, Some("constants"));
+    let mut names: Vec<_> = run.findings["another path"].iter().map(|line| line.split(' ').next().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["LIMIT", "LIMIT", "LIMIT", "Nothing"]);
 }

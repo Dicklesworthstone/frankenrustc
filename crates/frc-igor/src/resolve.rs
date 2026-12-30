@@ -1,9 +1,11 @@
-//! What names mean outside of function bodies, in rustc and in Scalpel (`IGR.02/1`, `SCL.04`).
+//! What names mean, in rustc and in Scalpel (`IGR.02/1`, `SCL.04`, `SCL.07`).
 //!
 //! While rustc expands the crate, `frc_scalpel::names` hears what each piece of it declares, and answers the same questions
 //! as rustc's resolver at the same moments: which macro a call means, or that this cannot be known yet. In the end both
-//! must have the same meaning for every import, and the same names in every module, with the imports that lead there.
+//! must have the same meaning for every import, and the same names in every module, with the imports that lead there. Then
+//! every path in a signature or body is compared, see [`bodies`].
 
+mod bodies;
 mod outside;
 mod replay;
 mod show;
@@ -31,6 +33,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::LocalExpnId;
 use rustc_span::{Symbol, sym};
 
+use self::bodies::{Events, Meanings};
 use self::outside::{Outside, local, node_of};
 use self::replay::{Replayed, Setup, Told};
 use self::walk::Walk;
@@ -50,6 +53,8 @@ pub enum Wrong {
     Imports,
     /// Every import has the number of another one.
     Chain,
+    /// No name alone in a pattern can be that of a constant.
+    Constants,
 }
 
 impl Wrong {
@@ -60,6 +65,7 @@ impl Wrong {
             "hygiene" => Wrong::Hygiene,
             "imports" => Wrong::Imports,
             "chain" => Wrong::Chain,
+            "constants" => Wrong::Constants,
             other => panic!("FRC_IGOR_WRONG_NAMES={other} is unknown"),
         })
     }
@@ -85,6 +91,12 @@ struct Seen {
     /// Lints of both, and those that only rustc has.
     lints: u64,
     later: u64,
+    /// Paths in signatures and bodies that mean a variable, all others, and those that Scalpel is not asked about.
+    locals: u64,
+    paths: u64,
+    left_paths: u64,
+    /// `break` and `continue` with a label.
+    jumps: u64,
     /// Modules of other crates that Scalpel looked into, and the names in them.
     opened: [usize; 2],
     /// What the tables of these modules took.
@@ -94,10 +106,10 @@ struct Seen {
     errors: usize,
     /// What rustc took for each [`Part`]. That includes reading about other crates.
     theirs: [Duration; 3],
-    /// What Scalpel took in the first and the fastest [`replay`], and for looking everything up again at the end. There
-    /// it has all about other crates at hand.
-    first: [Duration; 4],
-    fastest: [Duration; 4],
+    /// What Scalpel took in the first and the fastest [`replay`], also for looking everything up again at the end, and for
+    /// the signatures and bodies. There it has all about other crates at hand.
+    first: [Duration; 5],
+    fastest: [Duration; 5],
     findings: Vec<String>,
     shown: Vec<String>,
     /// Findings that did not fit.
@@ -130,7 +142,8 @@ pub fn text(crate_name: &str) -> String {
     with_seen(|seen| {
         let mut text = format!(
             "{crate_name}\tdone {}\tcalls {}\topen {}\tleft {}\tderives {}\taccessible {}\timports {}\tmodules {}\tnames {}\t\
-             rivals {}\tlints {}\tlater {}\terrors {}\tmore {}\topened {}\topened names {}\ttable ns {}",
+             rivals {}\tlints {}\tlater {}\tpaths {}\tlocals {}\tleft paths {}\tjumps {}\terrors {}\tmore {}\t\
+             opened {}\topened names {}\ttable ns {}",
             u8::from(seen.is_done),
             seen.calls,
             seen.open,
@@ -143,13 +156,17 @@ pub fn text(crate_name: &str) -> String {
             seen.rivals,
             seen.lints,
             seen.later,
+            seen.paths,
+            seen.locals,
+            seen.left_paths,
+            seen.jumps,
             seen.errors,
             seen.more,
             seen.opened[0],
             seen.opened[1],
             seen.table_time.as_nanos(),
         );
-        for (at, part) in ["walk", "import", "call", "last"].iter().enumerate() {
+        for (at, part) in ["walk", "import", "call", "last", "body"].iter().enumerate() {
             if let Some(theirs) = seen.theirs.get(at) {
                 text += &format!("\t{part} ns {}", theirs.as_nanos());
             }
@@ -185,6 +202,10 @@ pub struct Resolve<'tcx> {
     /// What is compared at the end.
     imports: Vec<(u32, [Option<Def>; 3])>,
     modules: Vec<(Def, Vec<Named>)>,
+    events: Events,
+    meanings: Meanings,
+    /// Where rustc says that the jumps lead.
+    jumps: BTreeMap<u32, u32>,
 }
 
 impl<'tcx> Resolve<'tcx> {
@@ -234,6 +255,9 @@ impl<'tcx> Resolve<'tcx> {
             defs: BTreeMap::new(),
             imports: Vec::new(),
             modules: Vec::new(),
+            events: Events::default(),
+            meanings: Meanings::default(),
+            jumps: BTreeMap::new(),
         }
     }
 
@@ -411,11 +435,12 @@ impl Observer for Resolve<'_> {
         self.names.set_call(expansion, Home::Module(home));
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, krate: &ast::Crate) {
         if self.wrong == Some(Wrong::Imports) {
             self.names.resolve_imports();
         }
         self.names.finish();
+        (self.events, self.meanings) = self.names.bodies(krate);
         self.imports = self.names.imports().collect();
         self.modules = self.names.modules();
         self.replay();
@@ -453,11 +478,13 @@ impl Observer for Resolve<'_> {
                 .iter()
                 .flat_map(|(module, names)| names.iter().map(|named| self.show_name(*module, &self.line_of(named))));
             let opened = self.names.world.opened.iter().map(|&(module, names)| self.show_opened(module, names));
-            let shown = calls.into_iter().chain(imports).chain(modules).chain(opened).collect();
+            let bodies = self.show_meanings(&self.meanings);
+            let shown = calls.into_iter().chain(imports).chain(modules).chain(opened).chain(bodies).collect();
             with_seen(|seen| seen.shown = shown);
         }
         self.compare_imports(nodes);
         self.compare_modules(all);
+        self.compare_bodies(nodes);
         self.compare_faults(nodes);
         with_seen(|seen| {
             seen.is_done = true;
@@ -470,15 +497,16 @@ impl Resolve<'_> {
     /// Measures Scalpel alone. The same things must come out each time.
     fn replay(&self) {
         for at in 0..tries() {
-            let Replayed { spent, modules, imports, faults } = self.names.replay(at == 0);
+            let Replayed { spent, modules, imports, meanings, faults } = self.names.replay(&self.events, at == 0);
             let is_same = modules.is_none_or(|modules| modules == self.modules)
                 && imports == self.imports
+                && meanings == self.meanings
                 && faults == self.names.faults;
             with_seen(|seen| {
                 if !is_same {
                     seen.find("another result in a replay", "", String::new());
                 }
-                if seen.first == [Duration::ZERO; 4] {
+                if seen.first == [Duration::ZERO; 5] {
                     seen.first = spent;
                     seen.fastest = spent;
                 } else if spent.iter().sum::<Duration>() < seen.fastest.iter().sum() {
@@ -688,5 +716,6 @@ fn name_of(lint: Lint) -> &'static str {
         Lint::MacroByPath => "macro_expanded_macro_exports_accessed_by_absolute_paths",
         Lint::EarlyHelper => "legacy_derive_helpers",
         Lint::MacroOutside => "out_of_scope_macro_calls",
+        Lint::DeriveFallback => "proc_macro_derive_resolution_fallback",
     }
 }

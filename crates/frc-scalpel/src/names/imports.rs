@@ -6,8 +6,8 @@
 use super::lookup::{How, Miss, Path};
 use super::table::EntryId;
 use super::{
-    Context, Decl, DeclId, Def, DefKind, Found, Import, ImportId, ImportKind, Key, ModuleId, Name, Names, Space, What,
-    Within, World,
+    Context, Decl, DeclId, Def, Found, Import, ImportId, ImportKind, Key, ModuleId, Name, Names, Space, What, Within,
+    World,
 };
 
 /// What a round finds out about an import.
@@ -191,7 +191,7 @@ impl<W: World> Names<W> {
                         }
                         Found::Known(Some(source)) => {
                             let decl = self.import_decl(source, id);
-                            if self.decl(decl).def.kind == DefKind::Member && !self.imports_members {
+                            if self.decl(decl).def.is_member() && !self.imports_members {
                                 self.fault(What::Unstable, target.name);
                             }
                             self.plant(key, space, decl);

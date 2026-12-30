@@ -75,8 +75,15 @@ impl Walk<'_, '_> {
         // What is in a variant can be seen wherever the variant can.
         let fields = if is_variant { &[][..] } else { data.fields() };
         let fields: Vec<_> = fields.iter().map(|field| self.written_vis(&field.vis)).collect();
-        let constructor = CtorKind::from_ast(data).map(|(_, node)| (local(DefKind::Item, node), fields));
-        self.names.structure(&self.place, name, local(DefKind::Item, node), vis, open, constructor);
+        let constructor = CtorKind::from_ast(data).map(|(kind, node)| {
+            let kind = match kind {
+                CtorKind::Const => DefKind::UnitConstructor,
+                CtorKind::Fn => DefKind::TupleConstructor,
+            };
+            (local(kind, node), fields)
+        });
+        let kind = if is_variant { DefKind::Variant } else { DefKind::Struct };
+        self.names.structure(&self.place, name, local(kind, node), vis, open, constructor);
     }
 
     fn open_module(&mut self, item: &ast::Item, name: rustc_span::Ident, kind: DefKind, vis: Vis) {
@@ -88,7 +95,7 @@ impl Walk<'_, '_> {
     /// Everything but macros. Afterwards, [`Walk::place`] is where the parts of the item stand.
     fn item(&mut self, item: &ast::Item) {
         let vis = self.vis(&item.vis);
-        let def = local(DefKind::Item, item.id);
+        let def = |kind| local(kind, item.id);
         match &item.kind {
             ItemKind::Use(tree) => {
                 let written = self.tree(tree, item.id);
@@ -117,22 +124,22 @@ impl Walk<'_, '_> {
             ItemKind::Mod(_, name, _) => self.open_module(item, *name, DefKind::Module, vis),
             ItemKind::Enum(name, ..) => self.open_module(item, *name, DefKind::Enum, vis),
             ItemKind::Trait(item_trait) => self.open_module(item, item_trait.ident, DefKind::Trait, vis),
-            ItemKind::Const(item) => self.declare(item.ident, Space::Values, def, vis),
-            ItemKind::Delegation(item) => self.declare(item.ident, Space::Values, def, vis),
-            ItemKind::Static(item) => self.declare(item.ident, Space::Values, def, vis),
+            ItemKind::Const(item) => self.declare(item.ident, Space::Values, def(DefKind::Constant), vis),
+            ItemKind::Delegation(item) => self.declare(item.ident, Space::Values, def(DefKind::Function), vis),
+            ItemKind::Static(item) => self.declare(item.ident, Space::Values, def(DefKind::Static), vis),
             ItemKind::Fn(function) => {
-                self.declare(function.ident, Space::Values, def, vis);
+                self.declare(function.ident, Space::Values, def(DefKind::Function), vis);
                 if let Some((name, uses)) = as_macro(item, function.ident) {
                     let name = self.ident(name);
                     self.names.procedural_macro(&self.place, name, local(DefKind::Macro(uses), item.id), vis);
                 }
             }
-            ItemKind::TyAlias(item) => self.declare(item.ident, Space::Types, def, vis),
-            ItemKind::TraitAlias(item) => self.declare(item.ident, Space::Types, def, vis),
+            ItemKind::TyAlias(item) => self.declare(item.ident, Space::Types, def(DefKind::Alias), vis),
+            ItemKind::TraitAlias(item) => self.declare(item.ident, Space::Types, def(DefKind::TraitAlias), vis),
             ItemKind::Struct(name, _, data) => {
                 self.structure(*name, item.id, vis, contains_name(&item.attrs, sym::non_exhaustive), data);
             }
-            ItemKind::Union(name, ..) => self.declare(*name, Space::Types, def, vis),
+            ItemKind::Union(name, ..) => self.declare(*name, Space::Types, def(DefKind::Union), vis),
             ItemKind::Impl(_)
             | ItemKind::ForeignMod(_)
             | ItemKind::GlobalAsm(_)
@@ -268,6 +275,7 @@ impl<'ast> Visitor<'ast> for Walk<'_, '_> {
         if block.stmts.iter().any(|stmt| matches!(stmt.kind, StmtKind::Item(_) | StmtKind::MacCall(_))) {
             let context = self.context(block.span);
             self.place = self.names.open_block(&self.place, context);
+            self.names.world.blocks.insert(block.id, self.place.module);
         }
         visit::walk_block(self, block);
         self.place = outside;
@@ -281,14 +289,14 @@ impl<'ast> Visitor<'ast> for Walk<'_, '_> {
     }
 
     fn visit_foreign_item(&mut self, item: &'ast ast::ForeignItem) {
-        let (name, space) = match &item.kind {
-            ForeignItemKind::Static(item) => (item.ident, Space::Values),
-            ForeignItemKind::Fn(item) => (item.ident, Space::Values),
-            ForeignItemKind::TyAlias(item) => (item.ident, Space::Types),
+        let (name, space, kind) = match &item.kind {
+            ForeignItemKind::Static(item) => (item.ident, Space::Values, DefKind::Static),
+            ForeignItemKind::Fn(item) => (item.ident, Space::Values, DefKind::Function),
+            ForeignItemKind::TyAlias(item) => (item.ident, Space::Types, DefKind::ForeignType),
             ForeignItemKind::MacCall(_) => return self.call(item.id, true),
         };
         let vis = self.vis(&item.vis);
-        self.declare(name, space, local(DefKind::Item, item.id), vis);
+        self.declare(name, space, local(kind, item.id), vis);
         visit::walk_item(self, item);
     }
 
@@ -303,17 +311,17 @@ impl<'ast> Visitor<'ast> for Walk<'_, '_> {
     }
 
     fn visit_assoc_item(&mut self, item: &'ast ast::AssocItem, context: AssocCtxt) {
-        let (name, space) = match &item.kind {
-            AssocItemKind::Fn(item) => (item.ident, Space::Values),
-            AssocItemKind::Delegation(item) => (item.ident, Space::Values),
-            AssocItemKind::Const(item) => (item.ident, Space::Values),
-            AssocItemKind::Type(item) => (item.ident, Space::Types),
+        let (name, space, kind) = match &item.kind {
+            AssocItemKind::Fn(item) => (item.ident, Space::Values, DefKind::MemberFunction),
+            AssocItemKind::Delegation(item) => (item.ident, Space::Values, DefKind::MemberFunction),
+            AssocItemKind::Const(item) => (item.ident, Space::Values, DefKind::MemberConstant),
+            AssocItemKind::Type(item) => (item.ident, Space::Types, DefKind::MemberType),
             AssocItemKind::MacCall(_) => return self.call(item.id, context == AssocCtxt::Trait),
             AssocItemKind::DelegationMac(_) => unreachable!("rustc has expanded it"),
         };
         let vis = self.vis(&item.vis);
         if context == AssocCtxt::Trait {
-            self.declare(name, space, local(DefKind::Member, item.id), vis);
+            self.declare(name, space, local(kind, item.id), vis);
         }
         visit::walk_assoc_item(self, item, context);
     }

@@ -4,6 +4,8 @@
 use super::*;
 use crate::hygiene::{ExpansionData, Transparency};
 
+mod bodies;
+
 /// One other crate, `other`, with `pub fn far` and the modules `m0`, `m1` and `m2`.
 struct Other {
     words: Words,
@@ -12,7 +14,7 @@ struct Other {
 }
 
 const OTHER: Def = Def { kind: DefKind::Module, number: 1000 };
-const FAR: Def = Def { kind: DefKind::Item, number: 1001 };
+const FAR: Def = Def { kind: DefKind::Function, number: 1001 };
 const INNER: [Def; 3] = [
     Def { kind: DefKind::Module, number: 1010 },
     Def { kind: DefKind::Module, number: 1011 },
@@ -57,6 +59,10 @@ impl World for Other {
     fn builtin(&mut self, _: Def) -> Option<Name> {
         None
     }
+
+    fn constant_inputs(&mut self, _: Def) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 struct Crate {
@@ -98,7 +104,7 @@ impl Crate {
 
     /// `pub fn name() {}`, or a private one.
     fn function(&mut self, place: &Place, name: &str, vis: WrittenVis) -> Def {
-        let (name, def) = (self.ident(name), self.def(DefKind::Item));
+        let (name, def) = (self.ident(name), self.def(DefKind::Function));
         let vis = self.names.visibility(place, vis);
         self.names.declare(place, name, Space::Values, def, vis);
         def
@@ -332,7 +338,7 @@ fn a_failed_import_brings_nothing_to_other_modules() {
     };
     assert_eq!(all.faults(), [(What::Unclear, "{{root}}".into())]);
     assert_eq!(kinds(&mut all, &root), [DefKind::Module]);
-    assert_eq!(kinds(&mut all, &own), [DefKind::Module, DefKind::Item]);
+    assert_eq!(kinds(&mut all, &own), [DefKind::Module, DefKind::Function]);
 }
 
 /// Random numbers that are the same each time.
@@ -375,7 +381,7 @@ fn random_crate(seed: u64, when: When) -> (Outcome, usize) {
             }
             // Two modules can have the same function.
             let of = if random.below(2) == 0 { 0 } else { 10 * (module + 1) };
-            let def = Def { kind: DefKind::Item, number: 1100 + of + number };
+            let def = Def { kind: DefKind::Function, number: 1100 + of + number };
             let seen_in = (random.below(6) == 0).then_some(OTHER);
             let rival = (random.below(6) == 0).then_some((Def { number: 1200 + number, ..def }, None));
             inner.push(Child { name, space: Space::Values, def, seen_in, rival });
