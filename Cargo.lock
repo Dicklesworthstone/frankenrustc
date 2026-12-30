@@ -581,6 +581,7 @@ version = "0.0.0"
 dependencies = [
  "frc-export",
  "frc-isa",
+ "frc-sinew",
 ]
 
 [[package]]
