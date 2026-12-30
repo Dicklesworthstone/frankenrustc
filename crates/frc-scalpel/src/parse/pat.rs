@@ -335,7 +335,13 @@ impl Parser<'_> {
         }
         let node = self.here();
         self.literal_with_sign()?;
-        if self.kind_of(node) == NodeKind::Literal { Ok(()) } else { self.fail() }
+        if self.kind_of(node) != NodeKind::Literal {
+            return self.fail();
+        }
+        // rustc takes only the literal out of the group, and forgets attributes before it.
+        self.tree.nodes.truncate(node + 1);
+        self.tree.nodes[node].size = 1;
+        Ok(())
     }
 
     /// Makes a range of the literal or path at `start` if `..` or the like follows.

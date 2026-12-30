@@ -3,11 +3,17 @@
 //! This is where the two are told to mean the same, so it says nothing with a default. What rustc's tree does not keep,
 //! such as the `:` in `trait A: {}`, is looked up in the tokens.
 
+use frc_scalpel::parse::{Slot, Tree};
 use frc_scalpel::token::{Kind, Tokens, Word};
 use frc_scalpel::tree::{self, Node, NodeKind};
 use rustc_ast::ast;
+use rustc_ast::token::TokenKind;
+use rustc_ast::tokenstream::TokenStream;
 use rustc_ast::visit::{self, Visitor};
-use rustc_span::{BytePos, Span, Symbol, kw};
+use rustc_expand::expand::{AstFragment, AstFragmentKind, parse_ast_fragment};
+use rustc_parse::parser::Parser;
+use rustc_session::parse::ParseSess;
+use rustc_span::{BytePos, Span, kw};
 
 /// The token at a place, and whether the place is behind the first sign of it.
 type At = (u32, u16);
@@ -24,12 +30,59 @@ pub fn nodes(tokens: &Tokens, file: &ast::Crate) -> Vec<Node> {
         this.inner(&file.attrs);
         file.items.iter().for_each(|item| this.module_item(item));
     });
-    // Outer and inner attributes are in one list, and each place takes only those that it expects.
     let mut all = Attributes(0);
     visit::walk_crate(&mut all, file);
-    let ours = this.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Attr | NodeKind::Doc)).count();
-    assert_eq!(ours, all.0, "attributes of rustc are missing");
-    this.nodes
+    this.finish(all)
+}
+
+/// The places where a macro can be called, as we name them and as rustc does.
+pub const SLOTS: [(Slot, AstFragmentKind); 9] = [
+    (Slot::Items, AstFragmentKind::Items),
+    (Slot::TraitItems, AstFragmentKind::TraitItems),
+    (Slot::ImplItems, AstFragmentKind::ImplItems),
+    (Slot::ForeignItems, AstFragmentKind::ForeignItems),
+    (Slot::Statements, AstFragmentKind::Stmts),
+    (Slot::Expr, AstFragmentKind::Expr),
+    (Slot::MaybeExpr, AstFragmentKind::OptExpr),
+    (Slot::Type, AstFragmentKind::Ty),
+    (Slot::Pattern, AstFragmentKind::Pat),
+];
+
+/// Reads what a macro made with rustc's own function for that. Errors are reported to the session. For what is done with
+/// the rest, see `ParserAnyMacro::make` in `rustc_expand/src/mbe/macro_rules.rs`.
+pub fn read(session: &ParseSess, tokens: TokenStream, slot: Slot) -> Option<AstFragment> {
+    let (_, kind) = SLOTS[slot as usize];
+    let mut parser = Parser::new(session, tokens, None);
+    let made = parse_ast_fragment(&mut parser, kind).map_err(|error| error.emit()).ok()?;
+    if slot == Slot::Expr && parser.token == TokenKind::Semi {
+        parser.bump();
+    }
+    if parser.token != TokenKind::Eof {
+        session.dcx().err("the macro made more than fits");
+        return None;
+    }
+    Some(made)
+}
+
+/// The nodes for what a macro made, one tree behind the other.
+pub fn made(tokens: &Tokens, made: &AstFragment) -> Vec<Node> {
+    let mut this = Theirs { tokens, nodes: Vec::new() };
+    match made {
+        AstFragment::Items(items) => items.iter().for_each(|item| this.module_item(item)),
+        AstFragment::TraitItems(items) | AstFragment::ImplItems(items) => {
+            items.iter().for_each(|item| this.member(item));
+        }
+        AstFragment::ForeignItems(items) => items.iter().for_each(|item| this.foreign_item(item)),
+        AstFragment::Stmts(statements) => this.statements(statements),
+        AstFragment::Expr(expr) => _ = this.expr(expr),
+        AstFragment::OptExpr(expr) => this.exprs(expr),
+        AstFragment::Ty(ty) => this.ty(ty),
+        AstFragment::Pat(pat) => this.pat(pat),
+        _ => panic!("no macro is called for this"),
+    }
+    let mut all = Attributes(0);
+    made.visit_with(&mut all);
+    this.finish(all)
 }
 
 /// Counts them.
@@ -47,6 +100,14 @@ fn when(is_so: bool, flag: u16) -> u16 {
 }
 
 impl Theirs<'_> {
+    /// The nodes, which have to hold all attributes of rustc's tree. Outer and inner ones are in one list there, and each
+    /// place takes only those that it expects.
+    fn finish(self, all: Attributes) -> Vec<Node> {
+        let ours = self.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Attr | NodeKind::Doc)).count();
+        assert_eq!(ours, all.0, "attributes of rustc are missing");
+        self.nodes
+    }
+
     // Places.
 
     fn kind(&self, token: u32) -> Kind {
@@ -608,7 +669,11 @@ impl Theirs<'_> {
                         let colon = this.next(bound.bounded_ty.span.hi());
                         this.node(NodeKind::WhereType, (colon, 0), 0, |this| {
                             this.outer(&predicate.attrs);
-                            this.binder(this.at(predicate.span.lo()).0, &bound.bound_generic_params);
+                            // In a `$x:ty`, the `for` is one of the type.
+                            let (start, ty) = (this.at(predicate.span.lo()), this.exact(bound.bounded_ty.span.lo()));
+                            if start != ty {
+                                this.binder(start.0, &bound.bound_generic_params);
+                            }
                             this.ty(&bound.bounded_ty);
                             this.bounds(&bound.bounds, colon + 1);
                         });
@@ -855,8 +920,9 @@ impl Theirs<'_> {
     // Patterns.
 
     fn pat(&mut self, pat: &ast::Pat) {
-        let at = self.at(pat.span.lo());
+        // Attributes in a `$x:expr` are none of the pattern around it.
         let start = pat.span.lo();
+        let at = self.exact(start);
         let all = |pats: &[ast::Pat], this: &mut Self| pats.iter().for_each(|pat| this.pat(pat));
         match &pat.kind {
             ast::PatKind::Wild => self.leaf(NodeKind::WildPat, at, 0),
@@ -1180,7 +1246,7 @@ impl Theirs<'_> {
     }
 
     fn arm(&mut self, arm: &ast::Arm) {
-        let at = self.at(arm.pat.span.lo());
+        let at = self.exact(arm.pat.span.lo());
         self.node(NodeKind::Arm, at, when(arm.guard.is_some(), tree::GUARD), |this| {
             this.outer(&arm.attrs);
             this.pat(&arm.pat);
@@ -1206,7 +1272,8 @@ impl Theirs<'_> {
                 // Without a type, rustc puts one in the place of the pattern.
                 let has_type = param.ty.span.lo() != param.pat.span.lo();
                 let flags = tree::NAMED | when(has_type, tree::TYPED);
-                this.node(NodeKind::Param, this.at(param.span.lo()), flags, |this| {
+                // Attributes in a `$x:expr` are none of the parameter.
+                this.node(NodeKind::Param, this.exact(param.pat.span.lo()), flags, |this| {
                     this.outer(&param.attrs);
                     this.pat(&param.pat);
                     if has_type {
@@ -1229,7 +1296,11 @@ impl Theirs<'_> {
 
     fn inside(&mut self, block: &ast::Block, attributes: &[ast::Attribute]) {
         self.inner(attributes);
-        for statement in &block.stmts {
+        self.statements(&block.stmts);
+    }
+
+    fn statements(&mut self, statements: &[ast::Stmt]) {
+        for statement in statements {
             match &statement.kind {
                 ast::StmtKind::Let(local) => self.local(local),
                 ast::StmtKind::Item(item) => self.module_item(item),
@@ -1340,10 +1411,36 @@ fn binding_flags(ast::BindingMode(by_ref, mutability): ast::BindingMode) -> u16 
 }
 
 /// The names of the features whose syntax a session has seen.
-pub fn gates(session: &rustc_session::parse::ParseSess) -> Vec<Symbol> {
+pub fn gates(session: &ParseSess) -> Vec<String> {
     let spans = session.gated_spans.spans.borrow();
     #[allow(rustc::potential_query_instability)]
-    let mut names: Vec<Symbol> = spans.iter().filter(|(_, spans)| !spans.is_empty()).map(|(name, _)| *name).collect();
-    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut names: Vec<String> =
+        spans.iter().filter(|(_, spans)| !spans.is_empty()).map(|(name, _)| name.to_string()).collect();
+    names.sort();
+    names
+}
+
+/// The names of the features that we have seen, as rustc writes them.
+pub fn our_gates(tree: &Tree, tokens: &Tokens) -> Vec<String> {
+    let mut names: Vec<String> = tree
+        .gates
+        .iter()
+        .map(|(gate, _)| {
+            let mut name = String::new();
+            for letter in format!("{gate:?}").chars() {
+                if letter.is_uppercase() && !name.is_empty() {
+                    name.push('_');
+                }
+                name.extend(letter.to_lowercase());
+            }
+            name
+        })
+        .collect();
+    // rustc's lexer notes this one. For us, the token says it.
+    if tokens.list.iter().any(|token| token.kind == Kind::ForcedKeyword) {
+        names.push("forced_keywords".into());
+    }
+    names.sort();
+    names.dedup();
     names
 }

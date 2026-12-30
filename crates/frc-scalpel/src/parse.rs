@@ -131,6 +131,59 @@ pub fn body(text: &Text, tokens: &Tokens, edition: Edition, brace: u32) -> Parse
     Ok(parser.tree)
 }
 
+/// Where a macro is called, which decides what its result is read as.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Slot {
+    Items,
+    TraitItems,
+    ImplItems,
+    ForeignItems,
+    Statements,
+    Expr,
+    /// An expression where there can also be none, such as an argument that `#[cfg]` can take away. That is for procedural
+    /// macros. One with rules has to make an expression there, so this is [`Slot::Expr`] for it.
+    MaybeExpr,
+    Type,
+    Pattern,
+}
+
+/// Parses what a macro made for a call in this place, up to the [`Kind::Eof`] at the end. The result has no root: each item
+/// or statement is a tree of its own, one behind the other. After `parse_ast_fragment` in `rustc_expand/src/expand.rs`
+/// and `ParserAnyMacro::make` in `rustc_expand/src/mbe/macro_rules.rs` at 6f5af70d5 (MIT or Apache-2.0).
+pub fn made(tokens: View, slot: Slot) -> Parsed<Tree> {
+    let memory = Tree { nodes: Vec::with_capacity(tokens.list.len() / 2), gates: Vec::new() };
+    // Each token has its own edition here.
+    let mut parser = Parser::new(tokens, Edition::E2024, 0, memory);
+    let place = match slot {
+        Slot::TraitItems => item::Place::Trait,
+        Slot::ImplItems => item::Place::Impl,
+        Slot::ForeignItems => item::Place::Foreign,
+        _ => item::Place::Module,
+    };
+    match slot {
+        Slot::Items | Slot::TraitItems | Slot::ImplItems | Slot::ForeignItems => {
+            while parser.kind != Kind::Eof {
+                parser.item(place)?;
+            }
+        }
+        Slot::Statements => {
+            while parser.kind != Kind::Eof {
+                parser.statement()?;
+            }
+        }
+        Slot::Expr => {
+            parser.expr()?;
+            // `macro_rules! a { () => { b(); } }` can be called for a value. rustc has a lint for it.
+            parser.eat(Kind::Semi);
+        }
+        Slot::MaybeExpr if parser.kind == Kind::Eof => {}
+        Slot::MaybeExpr => parser.expr()?,
+        Slot::Type => parser.ty()?,
+        Slot::Pattern => parser.guarded_pattern()?,
+    }
+    if parser.kind == Kind::Eof { Ok(parser.tree) } else { parser.fail() }
+}
+
 /// Where a part of what a macro is called with ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct End {
@@ -407,6 +460,11 @@ impl<'t> Parser<'t> {
         self.leave();
         self.recovers = recovers;
         Ok(result)
+    }
+
+    /// Whether all tokens since this one are a group.
+    fn is_one_group(&self, first: u32) -> bool {
+        self.tokens.list[first as usize].kind == Kind::OpenGroup && self.tokens.partner(first) + 1 == self.at
     }
 
     /// Whether `{` or `$x:block` stands so far on.

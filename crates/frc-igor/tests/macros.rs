@@ -77,7 +77,9 @@ fn repetitions_hygiene_and_expressions_of_macros() {
     assert!(run.findings.is_empty(), "{:#?}", run.findings);
     assert_eq!(run.numbers["calls"], run.numbers["same"], "{:?}", run.numbers);
     // All that the program makes, also from inside of other macros.
-    assert_eq!(run.numbers["calls"], 48, "{:?}", run.numbers);
+    assert_eq!(run.numbers["calls"], 58, "{:?}", run.numbers);
+    // Both parsers make the same of it.
+    assert_eq!((run.numbers["read"], run.numbers["unread"]), (58, 0), "{:?}", run.numbers);
 }
 
 /// If the comparison missed one of these, the tests above would say nothing about it.
@@ -85,6 +87,7 @@ fn repetitions_hygiene_and_expressions_of_macros() {
 fn what_scalpel_is_told_wrongly_is_noticed() {
     let faults = [
         ("edition", "another edition"),
+        ("groups", "another tree"),
         ("hygiene", "another context"),
         ("name", "another token"),
         ("spacing", "another spacing"),

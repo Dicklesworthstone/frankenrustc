@@ -455,8 +455,8 @@ changes = "How often a repetition runs, and which tokens come out with which spa
 file = "crates/frc-scalpel/src/parse.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_ast/src/token.rs", "compiler/rustc_parse/src/parser/mod.rs", "compiler/rustc_parse/src/parser/nonterminal.rs"]
-changes = "Which tokens can be split, with which tokens an expression, a type or a fragment can start, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
+paths = ["compiler/rustc_ast/src/token.rs", "compiler/rustc_expand/src/expand.rs", "compiler/rustc_expand/src/mbe/macro_rules.rs", "compiler/rustc_parse/src/parser/mod.rs", "compiler/rustc_parse/src/parser/nonterminal.rs"]
+changes = "Which tokens can be split, with which tokens an expression, a type or a fragment can start, what the result of a macro is read as, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
 
 [[port]]
 file = "crates/frc-scalpel/src/parse/expr.rs"

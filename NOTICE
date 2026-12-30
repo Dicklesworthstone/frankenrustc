@@ -390,12 +390,14 @@ crates/frc-scalpel/src/macros/transcribe.rs
 
 crates/frc-scalpel/src/parse.rs
     from compiler/rustc_ast/src/token.rs
+    from compiler/rustc_expand/src/expand.rs
+    from compiler/rustc_expand/src/mbe/macro_rules.rs
     from compiler/rustc_parse/src/parser/mod.rs
     from compiler/rustc_parse/src/parser/nonterminal.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    Which tokens can be split, with which tokens an expression, a type or a fragment can start, and
-    which syntax is noted as unstable. Works on an array of tokens with partners for the brackets,
-    and makes no error messages.
+    Which tokens can be split, with which tokens an expression, a type or a fragment can start, what
+    the result of a macro is read as, and which syntax is noted as unstable. Works on an array of
+    tokens with partners for the brackets, and makes no error messages.
 
 crates/frc-scalpel/src/parse/expr.rs
     from compiler/rustc_ast/src/classify.rs

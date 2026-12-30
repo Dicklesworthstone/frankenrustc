@@ -11,12 +11,15 @@
 extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_errors;
+extern crate rustc_expand;
 extern crate rustc_parse;
 extern crate rustc_session;
 extern crate rustc_span;
 
 #[path = "support/files.rs"]
 mod files;
+#[path = "syntax/groups.rs"]
+mod groups;
 #[path = "syntax/random.rs"]
 mod random;
 #[path = "syntax/theirs.rs"]
@@ -31,9 +34,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use files::{EDITIONS, accepts, edition_of, for_each, session, sources, with_rustc};
 use frc_scalpel::lex::{self, Edition};
-use frc_scalpel::parse::{self, Tree, Why};
+use frc_scalpel::parse::{self, Why};
 use frc_scalpel::text::Text;
-use frc_scalpel::token::{Kind, Tokens};
+use frc_scalpel::token::Tokens;
 use frc_scalpel::tree::{Node, NodeKind};
 use rustc_parse::lexer::StripTokens;
 use rustc_span::FileName;
@@ -81,33 +84,7 @@ fn theirs(source: &str, tokens: Option<&Tokens>) -> Option<(Vec<Node>, Vec<Strin
         }
     });
     let parsed = parsed.ok().flatten().filter(|_| accepts(&session))?;
-    let gates = theirs::gates(&session).iter().map(|name| name.to_string()).collect();
-    Some((tokens.map_or(Vec::new(), |tokens| theirs::nodes(tokens, &parsed)), gates))
-}
-
-/// The names of the features that we have seen, as rustc writes them.
-fn our_gates(tree: &Tree, tokens: &Tokens) -> Vec<String> {
-    let mut names: Vec<String> = tree
-        .gates
-        .iter()
-        .map(|(gate, _)| {
-            let mut name = String::new();
-            for letter in format!("{gate:?}").chars() {
-                if letter.is_uppercase() && !name.is_empty() {
-                    name.push('_');
-                }
-                name.extend(letter.to_lowercase());
-            }
-            name
-        })
-        .collect();
-    // rustc's lexer notes this one. For us, the token says it.
-    if tokens.list.iter().any(|token| token.kind == Kind::ForcedKeyword) {
-        names.push("forced_keywords".into());
-    }
-    names.sort();
-    names.dedup();
-    names
+    Some((tokens.map_or(Vec::new(), |tokens| theirs::nodes(tokens, &parsed)), theirs::gates(&session)))
 }
 
 /// The tree of a file whose functions were left out at first and parsed one by one afterwards.
@@ -191,7 +168,7 @@ fn compare(source: &str, edition: Edition) -> Result<Verdict, Difference> {
     if let Some(difference) = first_difference(&text, &tokens, &ours.nodes, &theirs.0) {
         return Err(Difference::Tree(difference));
     }
-    let gates = our_gates(&ours, &tokens);
+    let gates = theirs::our_gates(&ours, &tokens);
     if gates != theirs.1 {
         return Err(Difference::Gates(format!("ours {gates:?}, rustc's {:?}", theirs.1)));
     }
@@ -202,7 +179,12 @@ fn compare(source: &str, edition: Edition) -> Result<Verdict, Difference> {
 
 /// The same, with what rustc does when it panics.
 fn compare_safely(source: &str, edition: Edition) -> Result<Verdict, Difference> {
-    catch_unwind(AssertUnwindSafe(|| compare(source, edition))).unwrap_or_else(|panic| {
+    without_panic(|| compare(source, edition))
+}
+
+/// A panic is a difference.
+fn without_panic<T>(compare: impl FnOnce() -> Result<T, Difference>) -> Result<T, Difference> {
+    catch_unwind(AssertUnwindSafe(compare)).unwrap_or_else(|panic| {
         let why = panic.downcast_ref::<String>().cloned();
         let why = why.or_else(|| panic.downcast_ref::<&str>().map(|why| why.to_string()));
         Err(Difference::Tree(format!("panic: {}", why.unwrap_or_default())))

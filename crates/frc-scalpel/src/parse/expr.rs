@@ -7,8 +7,8 @@ use super::{GENERIC, Gate, LET, NO_STRUCT, Parsed, Parser, Rules, STATEMENT, beg
 use crate::lex::{Edition, hash_of};
 use crate::token::{Fragment, Kind, Token, Word};
 use crate::tree::{
-    ASYNC, BASE, CLOSED, CONST, ELSE, GEN, GUARD, HIGH, INIT, LOW, MOVE, MUT, NodeKind, POSTFIX, RAW, REST, SECOND,
-    SEMI, SHORT, STATIC, SUPER, TRY, TURBOFISH, TYPED, UNSAFE, USE, parts,
+    ASYNC, BASE, CLOSED, CONST, ELSE, GEN, GLOBAL, GUARD, HIGH, INIT, LOW, MOVE, MUT, NodeKind, POSTFIX, RAW, REST,
+    SECOND, SEMI, SHORT, STATIC, SUPER, TRY, TURBOFISH, TYPED, UNSAFE, USE, parts,
 };
 
 // How strongly operators bind. What is between two of them belongs to the stronger one.
@@ -509,7 +509,12 @@ impl Parser<'_> {
                     return self.fail();
                 }
                 if self.starts_expr() && (self.kind != Kind::OpenBrace || self.rules & NO_STRUCT == 0) {
+                    let value = self.here();
                     self.expr()?;
+                    // `while break a $x`: rustc takes `a` for a label without its quote.
+                    if self.recovers && self.starts_expr() && self.is_single_name(value) {
+                        return self.fail();
+                    }
                 }
                 self.close(node);
                 Ok(())
@@ -729,10 +734,7 @@ impl Parser<'_> {
         let nodes = &self.tree.nodes;
         let mut node = start;
         let mut count = 0;
-        while nodes[node].kind == NodeKind::Binary
-            && self.tokens.list[nodes[node].token as usize].kind == Kind::AndAnd
-            && !nodes[node].has(SECOND)
-        {
+        while self.is_and(node) {
             let mut both = parts(nodes, node);
             let (Some(left), Some(right)) = (both.next(), both.next()) else { return count };
             count += u32::from(nodes[right].kind == NodeKind::Let);
@@ -746,8 +748,8 @@ impl Parser<'_> {
         let edition = self.edition();
         self.bump();
         self.condition(NO_STRUCT, Some(edition))?;
-        if self.kind != Kind::OpenBrace && self.ends_with_block(node + 1) {
-            // `if a == {} $x`: rustc thinks that the condition is not complete.
+        if self.kind != Kind::OpenBrace && (self.ends_with_block(node + 1) || self.ends_with_if(node + 1)) {
+            // `if a == {} $x` and `if a && if b {} $x`: rustc thinks that the condition is not complete.
             return self.fail();
         }
         self.block()?;
@@ -757,6 +759,9 @@ impl Parser<'_> {
                 self.if_expr()?;
                 self.leave();
             } else {
+                if self.kind == Kind::OpenGroup {
+                    self.not_a_condition()?;
+                }
                 self.block()?;
             }
         } else if self.recovers && self.kind == Kind::OpenBrace && self.rules & STATEMENT == 0 {
@@ -767,6 +772,30 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Fails in `else $x? {`: rustc first reads a whole expression behind `else` if there is no `{`, and takes it for a
+    /// condition without its `if` if a `{` comes next. Else it goes back, and so does this.
+    fn not_a_condition(&mut self) -> Parsed {
+        let (at, node, depth, lets) = (self.at, self.here(), self.depth, self.lets);
+        self.leaf(NodeKind::Block, at, 0);
+        self.go_to(self.tokens.partner(at) + 1);
+        let result = self.with_rules(0, |this| {
+            this.suffixes(node)?;
+            this.operators(node, 0)
+        });
+        if result.is_err() {
+            // What goes wrong here can be an error for rustc or a reason to go back.
+            return self.unknown();
+        }
+        if self.kind == Kind::OpenBrace && !self.is_complete(node) {
+            return self.fail();
+        }
+        // Unstable syntax that rustc has seen on the way stays noted.
+        self.tree.nodes.truncate(node);
+        self.go_to(at);
+        (self.depth, self.lets) = (depth, lets);
+        Ok(())
+    }
+
     /// Whether an expression is a block, or an operator with one behind it.
     fn ends_with_block(&self, node: usize) -> bool {
         let right = || parts(&self.tree.nodes, node).nth(1);
@@ -774,17 +803,41 @@ impl Parser<'_> {
             || self.kind_of(node) == NodeKind::Binary && right().is_some_and(|right| self.is_block_node(right))
     }
 
+    /// Whether an expression is `&&` with an `if` behind it.
+    fn ends_with_if(&self, node: usize) -> bool {
+        let right = || parts(&self.tree.nodes, node).nth(1);
+        self.is_and(node) && right().is_some_and(|right| self.kind_of(right) == NodeKind::If)
+    }
+
+    fn is_and(&self, node: usize) -> bool {
+        let sign = self.tree.nodes[node];
+        sign.kind == NodeKind::Binary && self.tokens.list[sign.token as usize].kind == Kind::AndAnd && !sign.has(SECOND)
+    }
+
+    /// Whether an expression is a block without a label.
     fn is_block_node(&self, node: usize) -> bool {
-        let node = self.tree.nodes[node];
-        node.kind == NodeKind::Block && !node.has(ASYNC | GEN | TRY | CONST)
+        let has_label =
+            || parts(&self.tree.nodes, node).next().is_some_and(|part| self.kind_of(part) == NodeKind::Label);
+        self.kind_of(node) == NodeKind::Block && !self.is_other_block(node) && !has_label()
+    }
+
+    /// Whether a block is one of those that are something else for rustc, such as `async {}`.
+    fn is_other_block(&self, node: usize) -> bool {
+        self.tree.nodes[node].has(ASYNC | GEN | TRY | CONST)
+    }
+
+    /// Whether an expression is a name and nothing else.
+    fn is_single_name(&self, node: usize) -> bool {
+        let path = self.tree.nodes[node];
+        let has_arguments = || parts(&self.tree.nodes, node).next().is_some();
+        path.kind == NodeKind::Path && path.count == 1 && !path.has(GLOBAL) && !has_arguments()
     }
 
     fn while_loop(&mut self, label: Option<u32>) -> Parsed {
         let edition = self.edition();
         let node = self.open_loop(NodeKind::While, label);
         self.condition(NO_STRUCT, Some(edition))?;
-        self.block_expr()?;
-        self.close(node);
+        self.loop_body(node)?;
         // As for `if`.
         let is_unclear = self.recovers && self.kind == Kind::OpenBrace && self.rules & STATEMENT == 0;
         if is_unclear { self.unknown() } else { Ok(()) }
@@ -792,9 +845,15 @@ impl Parser<'_> {
 
     fn endless_loop(&mut self, label: Option<u32>) -> Parsed {
         let node = self.open_loop(NodeKind::Loop, label);
+        self.loop_body(node)
+    }
+
+    /// The block of a loop, and the end of the loop.
+    fn loop_body(&mut self, node: usize) -> Parsed {
         self.block_expr()?;
         self.close(node);
-        Ok(())
+        // `let a = loop $x else {}`: rustc takes the `else` for one of the loop.
+        if self.recovers && self.word() == Word::Else { self.fail() } else { Ok(()) }
     }
 
     fn for_loop(&mut self, label: Option<u32>) -> Parsed {
@@ -808,13 +867,12 @@ impl Parser<'_> {
         self.expect_word(Word::In)?;
         let values = self.here();
         self.with_rules(NO_STRUCT, |this| this.expr_from(0))?;
-        if self.recovers && self.kind != Kind::OpenBrace && self.is_block_node(values) {
-            // `for a in {} $x`: rustc thinks that the values are missing.
+        let is_block = self.kind_of(values) == NodeKind::Block && !self.is_other_block(values);
+        if self.recovers && self.kind != Kind::OpenBrace && is_block {
+            // `for a in {} $x`: rustc thinks that the values are missing, also if the block has a label.
             return self.fail();
         }
-        self.block_expr()?;
-        self.close(node);
-        Ok(())
+        self.loop_body(node)
     }
 
     fn open_loop(&mut self, kind: NodeKind, label: Option<u32>) -> usize {
@@ -865,11 +923,15 @@ impl Parser<'_> {
         while !self.eat(Kind::CloseBrace) {
             let start = self.here();
             self.outer_attributes()?;
-            let arm = self.open(NodeKind::Arm, self.at);
+            let first = self.at;
+            let arm = self.open(NodeKind::Arm, first);
             self.pattern()?;
-            // In `1, 2 => {}`, the brackets are missing.
-            if self.kind == Kind::Comma && !self.can_be_never(self.last_alternative(arm + 1)) {
-                return self.fail();
+            // In `1, 2 => {}`, the brackets are missing. rustc looks at each alternative, but a `$x:pat` is only one.
+            if self.kind == Kind::Comma {
+                let last = if self.is_one_group(first) { arm + 1 } else { self.last_alternative(arm + 1) };
+                if !self.can_be_never(last) {
+                    return self.fail();
+                }
             }
             if self.word() == Word::If || self.opens(|fragment| fragment == Fragment::Guard) {
                 self.flag(arm, GUARD);
@@ -1061,7 +1123,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn statement(&mut self) -> Parsed {
+    pub(super) fn statement(&mut self) -> Parsed {
         let start = self.here();
         if self.opens(|fragment| fragment == Fragment::Stmt) {
             // A `;` behind it is a statement of its own. And in `match a {} | b`, the `|` goes on with the `match`, because the
@@ -1076,12 +1138,19 @@ impl Parser<'_> {
             _ if self.eat(Kind::Semi) => self.flag(start, SEMI),
             StatementEnd::MaybeSemi => {}
             StatementEnd::Expr => {
-                if !self.is_complete(start) && !matches!(self.kind, Kind::CloseBrace | Kind::Eof) {
+                let is_whole = self.is_complete(start) || self.is_macro_with_braces(start);
+                if !is_whole && !matches!(self.kind, Kind::CloseBrace | Kind::Eof) {
                     return self.fail();
                 }
             }
         }
         Ok(())
+    }
+
+    /// `a! { … }`. If it stands there as it is, [`Parser::path_statement`] takes it. This is for `$x:expr`.
+    fn is_macro_with_braces(&self, node: usize) -> bool {
+        let node = self.tree.nodes[node];
+        node.kind == NodeKind::MacroCall && self.tokens.list[node.token as usize + 1].kind == Kind::OpenBrace
     }
 
     /// A statement without the `;` behind it. `rules` says how its expression ends, unless that starts with a path.
@@ -1185,12 +1254,13 @@ impl Parser<'_> {
         }
         if self.eat(Kind::Eq) {
             self.flag(node, INIT);
-            let value = self.here();
+            let (value, first) = (self.here(), self.at);
             self.expr()?;
             if self.word() == Word::Else {
-                let last = self.tokens.list[self.at as usize - 1].kind;
-                let can_end_so = matches!(last, Kind::CloseBrace | Kind::CloseGroup);
-                if self.is_lazy(value) || can_end_so && self.ends_with_brace(value)? {
+                // As `$x:expr`, the value can end in any way.
+                let has_brace = self.tokens.list[self.at as usize - 1].kind == Kind::CloseBrace;
+                let is_lazy = self.is_lazy(value) && !self.is_one_group(first);
+                if is_lazy || has_brace && self.ends_with_brace(value)? {
                     return self.fail();
                 }
                 self.bump();

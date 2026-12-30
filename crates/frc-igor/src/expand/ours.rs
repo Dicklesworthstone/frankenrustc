@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use frc_scalpel::hygiene::{Context, Expansion, ExpansionData, Transparency as OurTransparency};
 use frc_scalpel::lex::{Edition as OurEdition, lex};
 use frc_scalpel::macros::{Call, Definition, Expander, Macro, Miss, Output, define};
-use frc_scalpel::parse::Why;
+use frc_scalpel::parse::{Slot, Why};
 use frc_scalpel::text::Text;
 use frc_scalpel::token::{
-    Fragment, Kind, MADE, Mark, Source, Sources, Spacing as OurSpacing, Stream, Token as OurToken, View, Word,
+    Fragment, Kind, MADE, Mark, Source, Sources, Spacing as OurSpacing, Stream, Token as OurToken, Tokens, View, Word,
 };
 use rustc_ast::MacroDef;
 use rustc_ast::token::{Delimiter, InvisibleOrigin, LitKind, MetaVarKind, NtExprKind, NtPatKind, Token, TokenKind};
@@ -22,6 +22,8 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_span::edition::Edition;
 use rustc_span::hygiene::Transparency;
 use rustc_span::{ExpnId, Span, SyntaxContext, kw};
+
+use super::trees::{self, Trees};
 
 /// What Scalpel knows of the crate.
 pub struct Ours {
@@ -35,12 +37,14 @@ pub struct Ours {
 }
 
 /// Tokens of rustc as Scalpel reads them.
-struct Written {
+pub struct Written {
     /// The number of the first byte.
-    base: u32,
-    text: Text,
-    tokens: Stream,
-    /// For each token, the first byte of it in rustc.
+    pub base: u32,
+    pub text: Text,
+    pub tokens: Stream,
+    /// The tokens of the text, so without the brackets of groups.
+    pub plain: Tokens,
+    /// For each token of the stream, the first byte of it in rustc.
     places: Vec<u32>,
 }
 
@@ -61,6 +65,8 @@ impl OurMacro {
 enum Wrong {
     /// All macros are of edition 2015.
     Edition,
+    /// What a macro made is parsed as if nobody could see what stood for `$x`.
+    Groups,
     /// The names of all macros mean what they mean at the call.
     Hygiene,
     /// The first name in each call is another one.
@@ -74,6 +80,8 @@ pub enum Verdict {
     /// The same tokens, or the same error. So many tokens stand at another place.
     Same {
         moved: u32,
+        /// What both parsers make of the tokens, if there are any.
+        trees: Option<Trees>,
     },
     /// Scalpel leaves this call to rustc.
     Left(String),
@@ -256,7 +264,7 @@ impl Writer<'_> {
         let end = Mark::new(Context::ROOT, OurEdition::E2024, OurSpacing::Alone);
         tokens.push(read.list[next], base + read.starts[next], end);
         places.push(0);
-        Ok(Written { base, text, tokens, places })
+        Ok(Written { base, text, tokens, plain: read, places })
     }
 }
 
@@ -276,12 +284,13 @@ impl Ours {
             wrong: std::env::var("FRC_IGOR_WRONG_MACROS").ok().map(|wrong| {
                 let known = match wrong.as_str() {
                     "edition" => Some(Wrong::Edition),
+                    "groups" => Some(Wrong::Groups),
                     "hygiene" => Some(Wrong::Hygiene),
                     "name" => Some(Wrong::Name),
                     "spacing" => Some(Wrong::Spacing),
                     _ => None,
                 };
-                known.expect("FRC_IGOR_WRONG_MACROS is edition, hygiene, name or spacing")
+                known.expect("FRC_IGOR_WRONG_MACROS is edition, groups, hygiene, name or spacing")
             }),
         }
     }
@@ -365,7 +374,7 @@ impl Ours {
     }
 
     /// Makes the call as well and compares. `made` is the rule and the tokens of rustc, or `None` if it reported an error.
-    /// `has_errors` is set if it reported some and went on all the same.
+    /// `has_errors` is set if it reported some and went on all the same. `slot` is where the call stands.
     pub fn call(
         &mut self,
         ours: &OurMacro,
@@ -373,6 +382,7 @@ impl Ours {
         input: &TokenStream,
         made: Option<(u32, &TokenStream)>,
         has_errors: bool,
+        slot: Slot,
     ) -> (Verdict, Duration) {
         let crate_edition = self.output.hygiene.edition(Context::ROOT);
         let base = ours.written.text.len() as u32 + 1;
@@ -400,10 +410,11 @@ impl Ours {
         }
         let (result, last) = self.make(ours, &input, len, from, &files);
         let spent = spent.min(last);
+        let mut their_tokens = None;
         let verdict = match (result, theirs) {
             (Err(Miss::Unknown), _) => Verdict::Left(shown(&input)),
-            (Err(_), None) => Verdict::Same { moved: 0 },
-            (Err(_), Some(_)) if has_errors => Verdict::Same { moved: 0 },
+            (Err(_), None) => Verdict::Same { moved: 0, trees: None },
+            (Err(_), Some(_)) if has_errors => Verdict::Same { moved: 0, trees: None },
             (Err(miss), Some(_)) => different("only Scalpel refuses", format!("{miss:?}\t{}", shown(&input))),
             (Ok(made), None) => different("only rustc refuses", format!("rule {}\t{}", made.rule, shown(&input))),
             (Ok(made), Some((rule, _))) if made.rule != rule => {
@@ -411,11 +422,20 @@ impl Ours {
             }
             (Ok(made), Some((_, theirs))) => {
                 let made = self.output.view(made.tokens, &files);
-                compare(made, &theirs, &[(0, &ours.written), (base, &input)])
+                let verdict = compare(made, &theirs, &[(0, &ours.written), (base, &input)]);
+                their_tokens = Some(theirs);
+                verdict
             }
         };
         self.output.tokens.truncate(before.0);
         self.output.text.truncate(before.1);
+        let verdict = match (verdict, made, their_tokens) {
+            (Verdict::Same { moved, .. }, Some((_, made)), Some(written)) => {
+                let has_groups = self.wrong != Some(Wrong::Groups);
+                Verdict::Same { moved, trees: Some(trees::compare(made, &written, has_groups, slot, self.tries)) }
+            }
+            (verdict, ..) => verdict,
+        };
         (verdict, spent)
     }
 
@@ -515,7 +535,7 @@ fn compare(ours: View, theirs: &Written, sources: &[(u32, &Written)]) -> Verdict
         }
     }
     if ours.list.len() == their_view.list.len() {
-        Verdict::Same { moved }
+        Verdict::Same { moved, trees: None }
     } else {
         different("another length", format!("{} and not {}", ours.list.len(), their_view.list.len()))
     }

@@ -374,6 +374,10 @@ impl Parser<'_> {
         if self.word() == Word::For || self.kind == Kind::Lt || self.kind == Kind::Shl {
             return self.fail();
         }
+        // A `$x:ty` is no trait, even if it is a path.
+        if !self.at_path() {
+            return self.fail();
+        }
         self.path(Style::Type)?;
         if is_paren {
             self.expect(Kind::CloseParen)?;

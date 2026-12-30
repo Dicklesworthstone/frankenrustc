@@ -246,7 +246,8 @@ impl Parser<'_> {
         self.inside(|this| this.item(Place::Module))?;
         let kind = self.kind_of(node);
         let is_here = match place {
-            Place::Module | Place::Statement => true,
+            Place::Module => true,
+            Place::Statement => kind != NodeKind::ConstItem,
             Place::Trait | Place::Impl => {
                 matches!(kind, NodeKind::Fn | NodeKind::Const | NodeKind::TypeAlias | NodeKind::MacroCall)
             }

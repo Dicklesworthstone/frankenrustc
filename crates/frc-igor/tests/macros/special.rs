@@ -113,6 +113,39 @@ macro_rules! closing {
     ($($x:tt)*) => { $($x)*; };
 }
 
+// What stands for `$x` is one thing, whatever is around it.
+macro_rules! twice {
+    ($x:expr) => { $x * 2 };
+}
+
+// Calls at all other places where one can stand. A `$x:vis` can be empty.
+macro_rules! pair {
+    ($x:ty) => { ($x, $x) };
+}
+macro_rules! either {
+    ($x:pat, $y:pat) => { $x | $y };
+}
+macro_rules! method {
+    ($how:vis $name:ident) => { $how fn $name(&self) -> u8 { 1 } };
+}
+macro_rules! foreign {
+    ($name:ident) => { safe fn $name(x: i32) -> i32; };
+}
+struct Holder;
+impl Holder {
+    method!(pub one);
+    method!(two);
+}
+trait Three {
+    method!(three);
+}
+impl Three for Holder {
+    method!(three);
+}
+unsafe extern "C" {
+    foreign!(abs);
+}
+
 fn main() {
     let firsts = [first!(), first!(a), first!(a b), first!(b), first!(b c), first!(-1), first!(1), first!(+ +)];
     assert_eq!(firsts, [0, 1, 2, 3, 4, 5, 6, 7]);
@@ -131,6 +164,13 @@ fn main() {
     assert_eq!(numbers!(a [1, 2], b [4], c [3])[0], (0, 3, 2, 2));
     assert_eq!((left_right(), UPPER_left), ("text", "text"));
     assert_eq!((one.len(), two.len(), three[0].1), (2, 0, 3));
+    let both: pair!(u8) = (1, 2);
+    let is_one = match both.0 {
+        either!(1, 3) => true,
+        _ => false,
+    };
+    assert_eq!((twice!(1 + 1), is_one, abs(-4)), (4, true, 4));
+    assert_eq!(Holder.one() + Holder.two() + Holder.three(), 3);
     println!("{x:?} {} {visible}", vec![1; 3].len());
     closing!(let y = matches!(x, 1 | 2 if x > 0));
     if !y || (x..=2) != (1..=2) {

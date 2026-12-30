@@ -7,9 +7,11 @@
 //! `__capture! { number { … } }` around what each rule makes. Read as an item, that is a call whose input is what the rule
 //! made, token by token with places and hygiene, because rustc itself does not look into the input of a call.
 //!
-//! [`ours`] gives Scalpel the same definitions and the same calls, and compares.
+//! [`ours`] gives Scalpel the same definitions and the same calls, and compares. [`trees`] does it with what both parsers
+//! make of the result.
 
 mod ours;
+mod trees;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -27,7 +29,7 @@ use rustc_expand::base::{
     DeriveResolution, ExpandResult, ExtCtxt, Indeterminate, LintStoreExpand, MacroExpanderResult, ResolverExpand,
     SyntaxExtension, SyntaxExtensionKind, TTMacroExpander,
 };
-use rustc_expand::expand::{AstFragment, ExpansionConfig, Invocation};
+use rustc_expand::expand::{AstFragment, AstFragmentKind, ExpansionConfig, Invocation};
 use rustc_hir::def::MacroKinds;
 use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
 use rustc_lint::{EarlyCheckNode, LintStore};
@@ -44,6 +46,7 @@ use rustc_span::{DUMMY_SP, Ident, Span, Symbol, sym};
 use rustc_structures::CrateType;
 
 use self::ours::{OurMacro, Ours, Verdict};
+use self::trees::Trees;
 
 pub fn install(providers: &mut Providers) {
     providers.queries.resolver_for_lowering_raw = resolver_for_lowering;
@@ -70,6 +73,14 @@ struct Seen {
     left: u64,
     /// Tokens that stand at another place than in rustc.
     moved: u64,
+    /// Where each call stands.
+    slots: FxHashMap<LocalExpnId, AstFragmentKind>,
+    /// The results of calls that both parsers read in the same way, and those that Scalpel's left to rustc.
+    read: u64,
+    unread: u64,
+    nodes: u64,
+    read_spent: Duration,
+    our_read_spent: Duration,
     /// The calls that both made and the times, by the macro's name.
     costs: FxHashMap<String, (u64, Duration, Duration)>,
     /// What is different.
@@ -83,6 +94,24 @@ impl Seen {
     fn find(&mut self, class: &str, name: Symbol, place: String, what: &str) {
         if self.findings.len() < MOST_FINDINGS {
             self.findings.push(format!("{class}\t{name}\t{place}\t{}", what.replace('\n', "\\n")));
+        }
+    }
+
+    fn add_trees(&mut self, name: Symbol, place: String, trees: Trees) {
+        match trees {
+            Trees::Same { nodes, spent, our_spent } => {
+                self.read += 1;
+                self.nodes += nodes;
+                self.read_spent += spent;
+                self.our_read_spent += our_spent;
+            }
+            Trees::Left(what) => {
+                self.unread += 1;
+                if self.unread <= MOST_FINDINGS as u64 / 8 {
+                    self.find("tree left to rustc", name, place, &what);
+                }
+            }
+            Trees::Different { class, what } => self.find(class, name, place, &what),
         }
     }
 
@@ -137,7 +166,7 @@ pub fn text(crate_name: &str) -> String {
     with_seen(|seen| {
         let mut text = format!(
             "{crate_name}\tcalls {}\tfailed {}\ttokens in {}\ttokens out {}\tsame {}\tleft {}\tmoved {}\tns {}\tour ns {}\t\
-             defined {}\tdefine ns {}\tour define ns {}",
+             defined {}\tdefine ns {}\tour define ns {}\tread {}\tunread {}\tnodes {}\tread ns {}\tour read ns {}",
             seen.calls,
             seen.failed,
             seen.tokens[0],
@@ -150,6 +179,11 @@ pub fn text(crate_name: &str) -> String {
             seen.defined,
             seen.define_spent.as_nanos(),
             seen.our_define_spent.as_nanos(),
+            seen.read,
+            seen.unread,
+            seen.nodes,
+            seen.read_spent.as_nanos(),
+            seen.our_read_spent.as_nanos(),
         );
         for (why, count) in &seen.unknown {
             text += &format!("\tunknown: {why} {count}");
@@ -520,13 +554,17 @@ impl TTMacroExpander for Recorder {
             seen.tokens[1] += made.as_ref().map_or(0, |made| count(&made.tokens));
             let ours = self.ours.as_ref()?;
             let tokens = made.as_ref().map(|made| (made.rule, &made.tokens));
+            let slot = trees::slot(seen.slots[&ecx.current_expansion.id]);
             let scalpel = seen.ours.as_mut().expect("it read the definition");
             let tries = scalpel.tries;
-            let (verdict, spent) = scalpel.call(ours, call, &input, tokens, has_errors);
+            let (verdict, spent) = scalpel.call(ours, call, &input, tokens, has_errors, slot);
             match verdict {
-                Verdict::Same { moved } => {
+                Verdict::Same { moved, trees } => {
                     seen.same += 1;
                     seen.moved += u64::from(moved);
+                    if let Some(trees) = trees {
+                        seen.add_trees(self.name, place(), trees);
+                    }
                     // What an error costs does not count.
                     return made.is_some().then_some((tries, spent));
                 }
@@ -580,7 +618,9 @@ impl ResolverExpand for Watcher<'_, '_, '_> {
         force: bool,
     ) -> Result<Arc<SyntaxExtension>, Indeterminate> {
         let original = self.inner.resolve_macro_invocation(invocation, root, force)?;
-        let def = invocation.expansion_data.id.expn_data().macro_def_id;
+        let id = invocation.expansion_data.id;
+        with_seen(|seen| seen.slots.insert(id, invocation.fragment_kind));
+        let def = id.expn_data().macro_def_id;
         Ok(self.recorder(original, def))
     }
 

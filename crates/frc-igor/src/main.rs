@@ -20,7 +20,7 @@
 //!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items` leaves
 //!   one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one ending in
 //!   `.built`, with a comparison of the bodies that Custody and rustc build. `macros` leaves one ending in `.macros`,
-//!   with a comparison of what each `macro_rules!` call expands to in Scalpel and in rustc.
+//!   with a comparison of what each `macro_rules!` call expands to in Scalpel and in rustc, as tokens and as a tree.
 //! - `FRC_IGOR_ALL_FEATURES`: set to compare the checks of `items` also in crates with unstable features that Cortex does
 //!   not know. That says something about crates without errors, such as the standard library.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
@@ -39,8 +39,8 @@
 //!   before the comparison, which has to notice it. With `written`, places where the same type is written share an entry.
 //!   With `arm` or `guard`, Custody does not see the last arm of a `match` or its guards as it checks patterns. With
 //!   `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
-//! - `FRC_IGOR_WRONG_MACROS`: `edition`, `hygiene`, `name` or `spacing`. With `macros`, tells Scalpel something wrong of
-//!   that kind about the macros or their calls. The comparison has to notice it.
+//! - `FRC_IGOR_WRONG_MACROS`: `edition`, `groups`, `hygiene`, `name` or `spacing`. With `macros`, tells Scalpel something
+//!   wrong of that kind about the macros, their calls or what those made. The comparison has to notice it.
 
 #![feature(rustc_private)]
 
@@ -67,6 +67,7 @@ extern crate rustc_lint;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+extern crate rustc_parse;
 extern crate rustc_pattern_analysis;
 extern crate rustc_resolve;
 extern crate rustc_session;
