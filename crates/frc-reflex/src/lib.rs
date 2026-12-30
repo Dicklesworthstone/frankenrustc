@@ -181,7 +181,12 @@ pub fn generate<'p, M: Machine>(
         if let Some(first) = &mut first {
             match first.code(inst) {
                 Ok(code) => {
-                    let one = Function { inst, frame: Frame { saved: code.saved, ..Frame::default() } };
+                    let table = code.calls.iter().any(|call| call.pad.is_some()).then(|| {
+                        let start = text.tables.len() as u32;
+                        unwind::calls(code.calls.iter().copied(), &mut text.tables);
+                        start
+                    });
+                    let one = Function { inst, frame: Frame { saved: code.saved, table, ..Frame::default() } };
                     text.add(p, one, &code.bytes, &code.relocations, &first.rows, M::FILLER);
                     text.by_sinew += 1;
                     continue;

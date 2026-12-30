@@ -28,6 +28,7 @@ pub struct Functions<'s, 'p> {
 struct ToExport<'f> {
     p: &'f Program<'f>,
     body: &'f Body,
+    abort: Option<InstId>,
 }
 
 impl Links for ToExport<'_> {
@@ -47,6 +48,10 @@ impl Links for ToExport<'_> {
             Target::Place(span) => (Symbol::Caller(span), Distance::Here),
             Target::Library(row) => (Symbol::Runtime(LIBRARY[row as usize / 2][row as usize % 2]), Distance::Elsewhere),
         }
+    }
+
+    fn abort(&self) -> Option<Symbol> {
+        self.abort.map(Symbol::Function)
     }
 }
 
@@ -83,7 +88,8 @@ impl<'s, 'p> Functions<'s, 'p> {
         if let Err(flaw) = verify(body) {
             return Err(format!("a body that the verifier refuses: {flaw:?}").into());
         }
-        let code = self.generator.x64(body, &ToExport { p: self.p, body }).map_err(|skip| skip.0)?;
+        let links = ToExport { p: self.p, body, abort: self.import.abort };
+        let code = self.generator.x64(body, &links).map_err(|skip| skip.0)?;
 
         self.rows.clear();
         let whole = instance.filled.as_ref().and_then(|filled| self.p.body(filled.body)).map(|body| body.span);

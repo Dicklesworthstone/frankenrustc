@@ -9,7 +9,7 @@
 //! down can be needed there, whichever way control came. The walk refuses bodies in another order.
 
 use frc_sinew::ops::{Op, Word};
-use frc_sinew::{Block, Body, Convention, Inst, Kind, Link, List, Panic, PanicData, Pass, Scalar, Type, Value};
+use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, List, Panic, PanicData, Pass, Scalar, Type, Value};
 
 use crate::machine::{Result, Skip};
 
@@ -161,6 +161,7 @@ impl Plan {
                         self.need(self.list[n as usize], at, inside);
                     }
                 }
+                self.keep(body, inst, at + 1);
                 let how = self.again(inst, &is_far);
                 shape(inst.ty, |class, bytes| {
                     self.list.push(self.pieces.len() as u32);
@@ -356,6 +357,34 @@ impl Plan {
         }
     }
 
+    /// What comes after a panic in this instruction needs some of its operands once more. So they live until the next one,
+    /// and no result takes their registers.
+    fn keep(&mut self, body: &Body, inst: &Inst, last: u32) {
+        let args = cold(inst).into_iter().flat_map(|edge| body.edge(edge).1);
+        let [_, data, handler, _] = inst.words;
+        let caught = [data, handler].into_iter().filter(|_| inst.op == Op::Catch).map(Value);
+        for value in args.chain(caught) {
+            let (from, to) = self.values[value.index()];
+            for n in from..to {
+                self.keep_piece(self.list[n as usize], last);
+            }
+        }
+    }
+
+    fn keep_piece(&mut self, piece: u32, last: u32) {
+        let the = &mut self.pieces[piece as usize];
+        the.last = the.last.max(last);
+        if let How::Address(n) = the.how {
+            let Address { base, index, .. } = self.addresses[n as usize];
+            if let Base::Piece(base) = base {
+                self.keep_piece(base, last);
+            }
+            if index != NONE {
+                self.keep_piece(index, last);
+            }
+        }
+    }
+
     /// The pieces of a value.
     pub fn of(&self, value: Value) -> &[u32] {
         let (from, to) = self.values[value.index()];
@@ -379,6 +408,12 @@ impl Plan {
         let Loop { first, end, .. } = self.loops[at];
         Some(self.calls[end as usize + 1] > self.calls[first as usize])
     }
+}
+
+/// Where a panic in a call or a check leads to, if this function has something to clean up then.
+pub fn cold(inst: &Inst) -> Option<Edge> {
+    let at = inst.op.row().words.iter().position(|word| *word == Word::Cold)?;
+    Some(inst.words[at]).filter(|edge| *edge != NONE).map(Edge)
 }
 
 /// What a check calls if it fails, and the place in the source if that is an argument of this function.

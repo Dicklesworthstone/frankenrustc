@@ -4,6 +4,10 @@
 //! The arguments are placed here once more, after the text of the System V convention, and not by the code under test:
 //! those that a function gets, and those that it has to hand on to others. Whoever it calls leaves nothing as it was that
 //! a callee may change.
+//!
+//! There is a small unwinder as well. It finds its way with what the generator says about calls that may panic and about
+//! registers that a function saves, and it leaves garbage wherever the real one promises nothing. How the real one gets to
+//! know these things is not tested here.
 
 use std::fs::{File, OpenOptions};
 use std::ops::Range;
@@ -20,9 +24,9 @@ use frc_reflex::sinew::Code as Function;
 use frc_sinew::interpret::memory::Piece;
 use frc_sinew::{Pass, Scalar, SignatureData, Type};
 
-use crate::world::{ANSWERS, CALLED, FIXED, PANICS};
+use crate::world::{ANSWERS, ENDS, EXCEPTION, FIXED, PANICS, known};
 
-/// Functions that call each other by their places here, and the signatures of those from [`CALLED`] on.
+/// Functions that call each other by their places here, and the signatures of those that [`known`] knows.
 pub struct Unit<'c> {
     pub codes: Vec<Function>,
     pub called: &'c [SignatureData],
@@ -39,25 +43,39 @@ pub struct Run {
     /// Those that a function has to give back, as in [`KEPT`].
     pub kept: [u64; 6],
     pub stack: Vec<u64>,
+    /// Which calls panic, as in the world of the interpreter.
+    pub throws: u64,
 }
 
-/// How they are after it.
+/// How a call ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum How {
+    Returned,
+    /// A panic has left the function.
+    Unwound,
+    /// The function was called that ends the program.
+    Ended,
+    /// The unwinder does not know where to go, or something was wrong with what it got.
+    Lost,
+}
+
+/// How the registers are after a call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Left {
+    pub how: How,
     /// `rax`, `rdx`, `xmm0` and `xmm1`.
     pub general: [u64; 2],
     pub floats: [u64; 2],
+    /// Those that a function has to give back. A panic brings them back as well.
     pub kept: [u64; 6],
-    /// How far the stack pointer is from where it was. [`PANICKED`] if the function did not come back.
+    /// How far the stack pointer is from where it was.
     pub moved: u64,
     /// What the function has handed on to others, as [`heard`] adds it up, and how often it has called one.
     pub sum: u64,
     pub count: u64,
+    /// What the last check that failed has handed on.
+    pub panic: [u64; 3],
 }
-
-/// Then `general` and the first one of `floats` are the arguments of the function that a failed check calls, and the
-/// stack was aligned for a call.
-pub const PANICKED: u64 = 0x108;
 
 const GENERAL: [Gpr; 9] = [Gpr::RDI, Gpr::RDX, Gpr::RCX, Gpr::R8, Gpr::R9, Gpr::RAX, Gpr::R10, Gpr::R11, Gpr::RSI];
 /// Where the arguments go one after the other, as places in [`GENERAL`].
@@ -82,15 +100,23 @@ const AROUND: u64 = 64 * 4096;
 const SMALL_STACK: u64 = 2048;
 
 /// Words of a call before those for its stack.
-const WORDS: i32 = 2 + 9 + 8 + 6;
+const WORDS: i32 = 2 + 9 + 8 + 6 + 2;
 /// Words that are written after a call.
-const OUT: usize = 2 + 2 + 6 + 3;
+const OUT: usize = 2 + 2 + 6 + 3 + 4;
 const MOVED: usize = 10;
 const SUM: usize = 11;
 const COUNT: usize = 12;
+const HOW: usize = 13;
+const PANIC: usize = 14;
 
 /// Words that a stand-in looks at before those on the stack: the registers for arguments, `rax` and the stack pointer.
 const LOOKS: usize = ARGS.len() + FLOATS + 2;
+/// Words of the driver behind those: which calls panic, the calls of the present unit, where a panic goes, and the
+/// registers of the frame that the unwinder looks at.
+const THROWS: usize = 3 + OUT + LOOKS;
+const SITES: usize = THROWS + 1;
+const PAD: usize = THROWS + 2;
+const FRAME: usize = THROWS + 3;
 const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
 /// No address, and as a float neither small nor a NaN.
 const GARBAGE: u64 = 0xdead_beef_0bad_f00d;
@@ -232,6 +258,11 @@ pub fn heard(sum: u64, signature: &SignatureData, noted: &[Piece]) -> Result<u64
     Ok(words.iter().fold(sum, |sum, word| (sum ^ word).wrapping_mul(FACTOR).rotate_right(29)))
 }
 
+/// The same for the function that a failed check calls. Its arguments are in [`Left::panic`].
+pub fn failed(sum: u64) -> u64 {
+    (sum ^ 8).wrapping_mul(FACTOR).rotate_right(29)
+}
+
 impl Run {
     /// A call with these arguments. Whatever does not matter gets a random value: other registers, and the upper bits of
     /// small arguments whose convention says nothing about them.
@@ -243,6 +274,7 @@ impl Run {
             floats: std::array::from_fn(|_| random()),
             kept: std::array::from_fn(|_| random()),
             stack: (0..stack.next_multiple_of(2)).map(|_| random()).collect(),
+            throws: 0,
         };
         for (((ty, pass), arg), words) in signature.params.iter().zip(args).zip(&all) {
             assert!(!matches!(pass, Pass::Stack { .. }), "only functions here hand on copies");
@@ -258,9 +290,10 @@ impl Run {
         run
     }
 
-    fn words(&self, at: u64) -> impl Iterator<Item = u64> {
+    fn words(&self, at: u64, sites: u64) -> impl Iterator<Item = u64> {
         let first = [at, self.stack.len() as u64];
-        first.into_iter().chain(self.general).chain(self.floats).chain(self.kept).chain(self.stack.iter().copied())
+        let registers = self.general.into_iter().chain(self.floats).chain(self.kept);
+        first.into_iter().chain(registers).chain([self.throws, sites]).chain(self.stack.iter().copied())
     }
 }
 
@@ -289,9 +322,21 @@ fn patch(c: &mut Code, end: usize) {
     c.bytes_mut()[end - 4..end].copy_from_slice(&distance.to_le_bytes());
 }
 
-/// The program that makes all calls, up to one without a function. Also says where in it the function begins that a failed
-/// check calls.
-fn driver() -> Written<(Vec<u8>, usize)> {
+/// The program that makes all calls, and where its other functions begin.
+struct Driver {
+    code: Vec<u8>,
+    /// What a failed check calls.
+    panics: usize,
+    /// Ends the program because a panic must not go on.
+    ends: usize,
+    /// `_Unwind_Resume`.
+    resumes: usize,
+    /// Unwinds as if the function had panicked that called whoever jumps here.
+    throws: usize,
+}
+
+/// Calls everything up to a call without a function.
+fn driver() -> Written<Driver> {
     let mut code = Code::new(&[]);
     let c = &mut code;
     // prctl(PR_SET_DUMPABLE, 0): a crash is a result like any other here. With a report about each one, it takes a second
@@ -318,14 +363,19 @@ fn driver() -> Written<(Vec<u8>, usize)> {
     isa::test_r64_r64(c, Gpr::RAX, Gpr::RAX)?;
     isa::cmovcc_r64_r64(c, Cond::NE, Gpr::RSP, Gpr::RAX)?;
     let again = c.bytes().len();
-    isa::mov_m64_i32(c, out(SUM), 0)?;
-    isa::mov_m64_i32(c, out(COUNT), 0)?;
+    for n in [SUM, COUNT, HOW, PANIC, PANIC + 1, PANIC + 2] {
+        isa::mov_m64_i32(c, out(n), 0)?;
+    }
     isa::mov_r64_m64(c, Gpr::RSI, own(0))?;
     isa::mov_r64_m64(c, Gpr::RAX, Mem::base(Gpr::RSI, 0))?;
     isa::mov_m64_r64(c, own(1), Gpr::RAX)?;
     isa::test_r64_r64(c, Gpr::RAX, Gpr::RAX)?;
     isa::jcc_rel32(c, Cond::E, 0)?;
     let done = c.bytes().len();
+    for (n, to) in (2 + 9 + 8 + 6..).zip([THROWS, SITES]) {
+        isa::mov_r64_m64(c, Gpr::RAX, Mem::base(Gpr::RSI, 8 * n))?;
+        isa::mov_m64_r64(c, own(to), Gpr::RAX)?;
+    }
 
     // The stack, the last word first.
     isa::mov_r64_m64(c, Gpr::RCX, Mem::base(Gpr::RSI, 8))?;
@@ -352,6 +402,8 @@ fn driver() -> Written<(Vec<u8>, usize)> {
     }
     isa::call_m64(c, own(1))?;
 
+    // Here a panic ends as well.
+    let left = c.bytes().len();
     isa::mov_m64_r64(c, out(0), Gpr::RAX)?;
     isa::mov_m64_r64(c, out(1), Gpr::RDX)?;
     for n in 0..2 {
@@ -384,16 +436,127 @@ fn driver() -> Written<(Vec<u8>, usize)> {
     isa::mov_r32_u32(c, Gpr::RDI, 0)?;
     isa::syscall(c)?;
 
-    // A check has failed. After a call, the stack pointer is 8 more than a multiple of 16.
+    let lost = c.bytes().len();
+    isa::mov_m64_i32(c, out(HOW), How::Lost as i64)?;
+    isa::jmp_rel32(c, back(c, next, 5))?;
+    // After a call, the stack pointer is 8 more than a multiple of 16.
+    let is_aligned = |c: &mut Code| {
+        isa::mov_r64_r64(c, Gpr::RAX, Gpr::RSP)?;
+        isa::and_r64_i8(c, Gpr::RAX, 15)?;
+        isa::cmp_r64_i8(c, Gpr::RAX, 8)?;
+        isa::jcc_rel32(c, Cond::NE, back(c, lost, 6))
+    };
+
+    let ends = c.bytes().len();
+    is_aligned(c)?;
+    isa::mov_m64_i32(c, out(HOW), How::Ended as i64)?;
+    isa::jmp_rel32(c, back(c, next, 5))?;
+
     let panics = c.bytes().len();
     for (n, register) in [Gpr::RDI, Gpr::RSI, Gpr::RDX].into_iter().enumerate() {
-        isa::mov_m64_r64(c, out(n), register)?;
+        isa::mov_m64_r64(c, out(PANIC + n), register)?;
     }
-    isa::and_r64_i8(c, Gpr::RSP, 15)?;
-    isa::add_r64_i32(c, Gpr::RSP, 0x100)?;
-    isa::mov_m64_r64(c, out(MOVED), Gpr::RSP)?;
+    isa::mov_r64_r64(c, Gpr::RAX, Gpr::RSP)?;
+    isa::and_r64_i8(c, Gpr::RAX, 15)?;
+    isa::xor_r64_m64(c, Gpr::RAX, out(SUM))?;
+    isa::movabs_r64_i64(c, Gpr::R8, FACTOR as i64)?;
+    isa::imul_r64_r64(c, Gpr::RAX, Gpr::R8)?;
+    isa::ror_r64_u6(c, Gpr::RAX, 29)?;
+    isa::mov_m64_r64(c, out(SUM), Gpr::RAX)?;
+    isa::mov_r64_m64(c, Gpr::RAX, out(COUNT))?;
+    isa::add_r64_i8(c, Gpr::RAX, 1)?;
+    isa::mov_m64_r64(c, out(COUNT), Gpr::RAX)?;
+    isa::jmp_rel32(c, 0)?;
+    let thrown = c.bytes().len();
+
+    let resumes = c.bytes().len();
+    is_aligned(c)?;
+    isa::cmp_r64_i32(c, Gpr::RDI, EXCEPTION as i64)?;
+    isa::jcc_rel32(c, Cond::NE, back(c, lost, 6))?;
+
+    patch(c, thrown);
+    let throws = c.bytes().len();
+    unwinder(c, left, lost)?;
+    Ok(Driver { code: code.into_bytes(), panics, ends, resumes, throws })
+}
+
+/// Goes from one function to its caller until a call has a landing pad, or up to the driver, where the first call returns
+/// to `left`. For the functions of a unit, there is a table with four words for each call that may panic: where it begins
+/// and ends, its landing pad or 0, and the address of a list with the registers that its function saves.
+fn unwinder(c: &mut Code, left: usize, lost: usize) -> Written {
+    let frame = |n: usize| own(FRAME + n);
+    let restore = |c: &mut Code| {
+        for (n, register) in KEPT.into_iter().enumerate() {
+            isa::mov_r64_m64(c, register, frame(n))?;
+        }
+        Written::Ok(())
+    };
+    let rbp = KEPT.iter().position(|register| *register == Gpr::RBP).expect("a function gives it back");
+
+    // `rdi` is where the return address is.
+    for (n, register) in KEPT.into_iter().enumerate() {
+        isa::mov_m64_r64(c, frame(n), register)?;
+    }
+    isa::mov_r64_r64(c, Gpr::RDI, Gpr::RSP)?;
+    let further = c.bytes().len();
+    isa::mov_r64_m64(c, Gpr::RAX, Mem::base(Gpr::RDI, 0))?;
+    isa::add_r64_i8(c, Gpr::RDI, 8)?;
+    isa::cmp_r64_i32(c, Gpr::RAX, (DRIVER_AT + left as u64) as i64)?;
+    isa::jcc_rel32(c, Cond::E, 0)?;
+    let is_out = c.bytes().len();
+
+    // The return address may belong to what comes behind the call. As in the real one, the calls are in the order of
+    // their addresses, and the first one that begins further up ends the search.
+    isa::add_r64_i8(c, Gpr::RAX, -1)?;
+    isa::mov_r64_m64(c, Gpr::RSI, own(SITES))?;
+    let next = c.bytes().len();
+    isa::cmp_r64_m64(c, Gpr::RAX, Mem::base(Gpr::RSI, 0))?;
+    isa::jcc_rel32(c, Cond::B, back(c, lost, 6))?;
+    isa::cmp_r64_m64(c, Gpr::RAX, Mem::base(Gpr::RSI, 8))?;
+    isa::jcc_rel32(c, Cond::B, 0)?;
+    let found = c.bytes().len();
+    isa::add_r64_i8(c, Gpr::RSI, 32)?;
     isa::jmp_rel32(c, back(c, next, 5))?;
-    Ok((code.into_bytes(), panics))
+    patch(c, found);
+    isa::mov_r64_m64(c, Gpr::RCX, Mem::base(Gpr::RSI, 16))?;
+    isa::test_r64_r64(c, Gpr::RCX, Gpr::RCX)?;
+    isa::jcc_rel32(c, Cond::NE, 0)?;
+    let has_pad = c.bytes().len();
+
+    // Out of this frame. The list has places in `KEPT` and distances from the frame pointer.
+    isa::mov_r64_m64(c, Gpr::RDX, Mem::base(Gpr::RSI, 24))?;
+    isa::mov_r64_m64(c, Gpr::R8, frame(rbp))?;
+    let each = c.bytes().len();
+    isa::mov_r64_m64(c, Gpr::RCX, Mem::base(Gpr::RDX, 0))?;
+    isa::cmp_r64_i8(c, Gpr::RCX, -1)?;
+    isa::jcc_rel32(c, Cond::E, 0)?;
+    let all = c.bytes().len();
+    isa::mov_r64_m64(c, Gpr::R9, Mem::base(Gpr::RDX, 8))?;
+    isa::mov_r64_m64(c, Gpr::R9, Mem::indexed(Gpr::R8, Gpr::R9, Scale::One, 0))?;
+    let first = (OWN_AT + 8 * FRAME as u64) as i32;
+    isa::mov_m64_r64(c, Mem::scaled(Gpr::RCX, Scale::Eight, first), Gpr::R9)?;
+    isa::add_r64_i8(c, Gpr::RDX, 16)?;
+    isa::jmp_rel32(c, back(c, each, 5))?;
+    patch(c, all);
+    isa::mov_r64_m64(c, Gpr::RCX, Mem::base(Gpr::R8, 0))?;
+    isa::mov_m64_r64(c, frame(rbp), Gpr::RCX)?;
+    isa::lea_r64_mem(c, Gpr::RDI, Mem::base(Gpr::R8, 8))?;
+    isa::jmp_rel32(c, back(c, further, 5))?;
+
+    // To the landing pad. The stack pointer is where it was before the call.
+    patch(c, has_pad);
+    isa::mov_m64_r64(c, own(PAD), Gpr::RCX)?;
+    isa::mov_r64_r64(c, Gpr::RSP, Gpr::RDI)?;
+    wreck(c, &[Gpr::RCX, Gpr::RDX, Gpr::RSI, Gpr::RDI, Gpr::R8, Gpr::R9, Gpr::R10], 0..16)?;
+    restore(c)?;
+    isa::mov_r32_u32(c, Gpr::RAX, EXCEPTION as i64)?;
+    isa::jmp_m64(c, own(PAD))?;
+
+    patch(c, is_out);
+    isa::mov_r64_r64(c, Gpr::RSP, Gpr::RDI)?;
+    restore(c)?;
+    isa::mov_m64_i32(c, out(HOW), How::Unwound as i64)?;
+    isa::jmp_rel32(c, back(c, left, 5))
 }
 
 /// Leaves garbage in these registers, and below the stack pointer.
@@ -412,8 +575,9 @@ fn wreck(c: &mut Code, general: &[Gpr], floats: Range<u8>) -> Written {
 }
 
 /// Stands in for a function that the interpreter carries out itself. `r11` is the address of how many words it looks at,
-/// and behind that number are their masks.
-fn stand_in() -> Written<Vec<u8>> {
+/// and behind that number are how willingly it panics, as [`known`] says, and the masks of the words. To panic, it goes on
+/// at `throws`.
+fn stand_in(throws: u64) -> Written<Vec<u8>> {
     let mut code = Code::new(&[]);
     let c = &mut code;
     let look = |n: usize| own(3 + OUT + n);
@@ -427,7 +591,7 @@ fn stand_in() -> Written<Vec<u8>> {
     isa::mov_m64_r64(c, look(LOOKS - 1), Gpr::RSP)?;
 
     let mix = |c: &mut Code| {
-        isa::and_r64_m64(c, Gpr::RDX, Mem::indexed(Gpr::R11, Gpr::RCX, Scale::Eight, 8))?;
+        isa::and_r64_m64(c, Gpr::RDX, Mem::indexed(Gpr::R11, Gpr::RCX, Scale::Eight, 16))?;
         isa::xor_r64_r64(c, Gpr::RAX, Gpr::RDX)?;
         isa::imul_r64_r64(c, Gpr::RAX, Gpr::R8)?;
         isa::ror_r64_u6(c, Gpr::RAX, 29)?;
@@ -458,6 +622,18 @@ fn stand_in() -> Written<Vec<u8>> {
     isa::mov_r64_m64(c, Gpr::RAX, out(COUNT))?;
     isa::add_r64_i8(c, Gpr::RAX, 1)?;
     isa::mov_m64_r64(c, out(COUNT), Gpr::RAX)?;
+
+    isa::mov_r64_m64(c, Gpr::RAX, own(THROWS))?;
+    isa::rol_r64_u6(c, Gpr::RAX, 1)?;
+    isa::mov_m64_r64(c, own(THROWS), Gpr::RAX)?;
+    isa::and_r64_i8(c, Gpr::RAX, 1)?;
+    isa::add_r64_m64(c, Gpr::RAX, Mem::base(Gpr::R11, 8))?;
+    isa::cmp_r64_i8(c, Gpr::RAX, 2)?;
+    isa::jcc_rel32(c, Cond::B, 0)?;
+    let returns = c.bytes().len();
+    isa::mov_r64_i32(c, Gpr::R10, throws as i64)?;
+    isa::jmp_r64(c, Gpr::R10)?;
+    patch(c, returns);
 
     wreck(c, &[Gpr::RCX, Gpr::RSI, Gpr::RDI, Gpr::R8, Gpr::R9, Gpr::R10], 2..16)?;
     for n in 0..2 {
@@ -556,34 +732,70 @@ pub enum Stack {
     Small,
 }
 
+/// Writes the table that [`unwinder`] reads, with the calls of these functions in the order that the generator gives.
+fn put_sites(image: &mut Image, unit: &Unit, starts: &[u64]) -> u64 {
+    let mut sites = Vec::new();
+    for (function, start) in unit.codes.iter().zip(starts) {
+        let mut list = Vec::new();
+        if let Some(saved) = function.saved {
+            let is_saved = |register: &Gpr| saved.registers & 1 << register.number() != 0;
+            let mut registers: Vec<_> = Gpr::ALL.into_iter().filter(is_saved).collect();
+            registers.sort_unstable();
+            for (n, register) in (0..).zip(registers) {
+                let place = KEPT.iter().position(|kept| *kept == register).expect("a register that has to come back");
+                list.extend([place as u64, -i64::from(saved.below + 8 * n) as u64]);
+            }
+        }
+        list.push(u64::MAX);
+        let list = image.put_words(&list);
+        for call in &function.calls {
+            let pad = call.pad.map_or(0, |(pad, _)| start + u64::from(pad));
+            sites.extend([start + u64::from(call.start), start + u64::from(call.end), pad, list]);
+        }
+    }
+    // Nothing is behind this one.
+    sites.push(u64::MAX);
+    image.put_words(&sites)
+}
+
 /// An executable file for x86-64 Linux with one part that may be read, written and executed.
 fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
     let code = "every operand fits";
     let mut image = Image(vec![0; (DRIVER_AT - BASE) as usize]);
     image.write(FIXED_AT, &std::array::from_fn::<u8, 16, _>(|n| n as u8 + 1));
-    let (driver, panics) = driver().expect(code);
-    assert_eq!(image.put(&driver), DRIVER_AT);
-    let panics = DRIVER_AT + panics as u64;
-    let stand_in = image.put(&stand_in().expect(code));
+    let driver = driver().expect(code);
+    assert_eq!(image.put(&driver.code), DRIVER_AT);
+    let [panics, ends, resumes, throws] =
+        [driver.panics, driver.ends, driver.resumes, driver.throws].map(|at| DRIVER_AT + at as u64);
+    let stand_in = image.put(&stand_in(throws).expect(code));
     let library = RUNTIME.map(|(name, work)| (name, image.put(&runtime(name, work).expect(code))));
     let starts: Vec<Vec<u64>> =
         units.iter().map(|unit| unit.codes.iter().map(|code| image.put(&code.bytes)).collect()).collect();
+    let mut sites = Vec::new();
     for (unit, starts) in units.iter().zip(&starts) {
+        sites.push(put_sites(&mut image, unit, starts));
+        // Each one three times, since they differ in how willingly they panic.
         let mut called = Vec::new();
         for signature in unit.called {
             let masks = masks(signature);
-            let table: Vec<u64> = [masks.len() as u64].into_iter().chain(masks).collect();
-            let table = image.put_words(&table);
-            called.push(image.put(&stub(table, stand_in).expect(code)));
+            called.push([0, 1, 2].map(|panics| {
+                let table: Vec<u64> = [masks.len() as u64, panics].into_iter().chain(masks.iter().copied()).collect();
+                let table = image.put_words(&table);
+                image.put(&stub(table, stand_in).expect(code))
+            }));
         }
         // What a linker does.
         for (function, start) in unit.codes.iter().zip(starts) {
             for one in &function.relocations {
                 let to = match one.to {
                     Symbol::Named(StrId(PANICS)) => panics,
+                    Symbol::Named(StrId(ENDS)) => ends,
                     Symbol::Named(StrId(FIXED)) => FIXED_AT,
-                    Symbol::Named(StrId(n)) if n >= CALLED => called[(n - CALLED) as usize],
-                    Symbol::Named(StrId(n)) => starts[n as usize],
+                    Symbol::Named(StrId(n)) => match known(n) {
+                        Some((signature, panics)) => called[signature][panics as usize],
+                        None => starts[n as usize],
+                    },
+                    Symbol::Runtime("_Unwind_Resume") => resumes,
                     Symbol::Runtime(name) => {
                         let is_there = !name.starts_with("fma") || std::arch::is_x86_feature_detected!("fma");
                         assert!(is_there, "this processor cannot stand in for {name}");
@@ -602,7 +814,8 @@ fn program(units: &[Unit], runs: &[Run], stack: Stack) -> Vec<u8> {
             }
         }
     }
-    let calls: Vec<u64> = runs.iter().flat_map(|run| run.words(starts[run.unit][0])).chain([0]).collect();
+    let words = |run: &Run| run.words(starts[run.unit][0], sites[run.unit]).collect::<Vec<_>>();
+    let calls: Vec<u64> = runs.iter().flat_map(words).chain([0]).collect();
     let calls = image.put_words(&calls);
     image.write(OWN_AT, &calls.to_le_bytes());
     if stack == Stack::Small {
@@ -671,12 +884,19 @@ pub fn run(
         .0
         .iter()
         .map(|words| Left {
+            how: match words[HOW] {
+                0 => How::Returned,
+                1 => How::Unwound,
+                2 => How::Ended,
+                _ => How::Lost,
+            },
             general: [words[0], words[1]],
             floats: [words[2], words[3]],
             kept: words[4..MOVED].try_into().unwrap(),
             moved: words[MOVED],
             sum: words[SUM],
             count: words[COUNT],
+            panic: [words[PANIC], words[PANIC + 1], words[PANIC + 2]],
         })
         .collect();
     if left.len() == runs.len() && ended.is_some_and(|status| status.success()) { Ok(left) } else { Err((left, ended)) }

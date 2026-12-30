@@ -3,6 +3,9 @@
 //!
 //! They come to an end, because every way back takes one from a number in memory. They have no undefined behaviour, and
 //! their results do not depend on where memory is.
+//!
+//! What may panic often has a cleanup, which does whatever the rest of a function does, with all values that are known on
+//! each way to it.
 
 use std::collections::HashMap;
 
@@ -10,7 +13,7 @@ use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
 use crate::support::Random;
-use crate::world::{CALLED, FIXED, PANICS};
+use crate::world::{ALWAYS, CALLED, ENDS, FIXED, PANICS, THROWS};
 
 const INTS: [Type; 4] = [Type::I8, Type::I16, Type::I32, Type::I64];
 const TYPES: [Type; 11] = [
@@ -32,6 +35,8 @@ const ROOM: u64 = 64;
 const LAST: u32 = 48;
 /// The slots with numbers. Behind them are one with addresses and one that ends all loops.
 const NUMBERS: u32 = 3;
+/// How many blocks clean up after panics at most.
+const CLEANUPS: usize = 6;
 
 /// The copies on the stack that a function may get.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,16 +57,41 @@ struct Callee {
     is_located: bool,
 }
 
+/// Everything that a function can call.
+#[derive(Default)]
+struct Others {
+    callees: Vec<Callee>,
+    /// Functions for [`Op::Catch`], and one that it can give a panic to.
+    tries: Vec<u32>,
+    handler: u32,
+    /// One that takes an address and always panics.
+    always: u32,
+}
+
+/// A block that some panics lead to.
+struct Cleanup {
+    block: Block,
+    args: Vec<Type>,
+    /// What is known on each way here, and the cleanups that each of them has passed.
+    known: Vec<Value>,
+    above: Vec<usize>,
+    params: Vec<Value>,
+}
+
 struct Writer<'c> {
     random: Random,
     builder: Builder,
-    callees: &'c [Callee],
+    others: &'c Others,
     /// How many ways back a call of this function takes at most.
     rounds: usize,
     /// What the present block can use.
     known: Vec<Value>,
     /// The slot of an address, if that is known, and how far it is from the beginning at most.
     places: HashMap<Value, (Option<u32>, u32)>,
+    /// Whether this function has something to clean up, all blocks for that so far, and which of them is written now.
+    cleans: bool,
+    cleanups: Vec<Cleanup>,
+    present: Option<usize>,
 }
 
 /// Where a block goes on: forward, and perhaps back.
@@ -74,15 +104,28 @@ struct Ends {
 pub struct Program {
     pub bodies: Vec<(Body, SignatureData)>,
     pub called: Vec<SignatureData>,
+    /// Which calls of those panic.
+    pub throws: u64,
 }
 
 pub fn program(seed: u64) -> Program {
     let mut random = Random(seed);
-    let called: Vec<_> = (0..1 + random.below(4)).map(|_| signature(&mut random, 15, Copies::Any).0).collect();
-    let mut callees: Vec<Callee> = (CALLED..)
-        .zip(&called)
-        .map(|(number, signature)| Callee { number, signature: signature.clone(), is_located: false })
-        .collect();
+    let mut called: Vec<_> = (0..1 + random.below(4)).map(|_| signature(&mut random, 15, Copies::Any).0).collect();
+    let mut others = Others::default();
+    for (number, signature) in (0..).zip(&called) {
+        let number = number + random.one(&[CALLED, THROWS, THROWS]);
+        others.callees.push(Callee { number, signature: signature.clone(), is_located: false });
+    }
+    // What gets one address, and what gets a panic as well.
+    let [tried, handler] = [1, 2].map(|count| {
+        let params = vec![(Type::ADDRESS, Pass::Plain); count];
+        let result = (Type::NOTHING, Pass::Plain);
+        called.push(SignatureData { convention: Convention::Rust, variadic: None, result, params });
+        called.len() as u32 - 1
+    });
+    others.tries = [CALLED, THROWS, THROWS, ALWAYS].map(|first| first + tried).to_vec();
+    others.handler = CALLED + handler;
+    others.always = ALWAYS + tried;
     let count = 1 + random.below(3);
     let mut bodies = Vec::new();
     // The last one first, so that each one calls only others that are there already, and the calls come to an end.
@@ -90,18 +133,27 @@ pub fn program(seed: u64) -> Program {
         // How the first one is called says the test, which has no copies to hand on.
         let copies = if number == 0 { Copies::None } else { Copies::Rooms };
         let rounds = if number == 0 { 12 } else { 3 };
-        let next = Random(random.below(1 << 40) as u64 | 1);
-        let (body, signature, is_located) = body(next, &callees, copies, rounds);
-        callees.push(Callee { number, signature: signature.clone(), is_located });
+        let mut next = Random(random.below(1 << 40) as u64 | 1);
+        // Some can be tried. Their only argument says where they were called.
+        let is_tried = number != 0 && random.below(3) == 0;
+        let (signature, is_located) =
+            if is_tried { (called[tried as usize].clone(), true) } else { signature(&mut next, 11, copies) };
+        let body = body(next, &others, &signature, is_located, rounds);
+        others.tries.extend(is_tried.then_some(number));
+        others.callees.push(Callee { number, signature: signature.clone(), is_located });
         bodies.insert(0, (body, signature));
     }
-    Program { bodies, called }
+    let mut word = || random.below(1 << 32) as u64 | (random.below(1 << 32) as u64) << 32;
+    let words = [word(), word(), word()];
+    let throws = random.one(&[0, words[0], words[0] & words[1], words[0] & words[1] & words[2]]);
+    Program { bodies, called, throws }
 }
 
 /// A function that calls nobody, with its signature, whose parameters are scalars.
 pub fn function(seed: u64) -> (Body, SignatureData) {
-    let (body, signature, _) = body(Random(seed), &[], Copies::None, 30);
-    (body, signature)
+    let mut random = Random(seed);
+    let (signature, is_located) = signature(&mut random, 11, Copies::None);
+    (body(random, &Others::default(), &signature, is_located, 30), signature)
 }
 
 /// A signature, and whether its last argument says where the caller stands in the source.
@@ -164,12 +216,11 @@ fn signature(random: &mut Random, most: usize, copies: Copies) -> (SignatureData
     (signature, is_located)
 }
 
-/// A function that may call others, with its signature, and whether its last argument says where its caller stands.
-fn body(mut random: Random, callees: &[Callee], copies: Copies, rounds: usize) -> (Body, SignatureData, bool) {
+/// A function that may call others. If it `is_located`, its last argument says where its caller stands.
+fn body(mut random: Random, others: &Others, signature: &SignatureData, is_located: bool, rounds: usize) -> Body {
     let count = 2 + random.below(11);
     let ends = flow(&mut random, count);
     let above = dominators(&ends);
-    let (signature, is_located) = signature(&mut random, 11, copies);
     let ty = signature.result.0;
 
     let mut builder = Builder::new(State::Concrete);
@@ -177,9 +228,11 @@ fn body(mut random: Random, callees: &[Callee], copies: Copies, rounds: usize) -
         builder.slot(SlotData { ty: Type::NOTHING, size: ROOM, align: 16 });
     }
     builder.slot(SlotData { ty: Type::I32, size: 4, align: 4 });
-    builder.called_as(&signature, is_located);
+    builder.called_as(signature, is_located);
     let blocks: Vec<Block> = (0..count).map(|_| builder.block(false)).collect();
-    let mut w = Writer { random, builder, callees, rounds, known: Vec::new(), places: HashMap::new() };
+    let cleans = random.below(3) != 0;
+    let (known, places, cleanups) = (Vec::new(), HashMap::new(), Vec::new());
+    let mut w = Writer { random, builder, others, rounds, known, places, cleans, cleanups, present: None };
 
     // What an edge to each block hands on.
     let args: Vec<Vec<Type>> =
@@ -207,14 +260,22 @@ fn body(mut random: Random, callees: &[Callee], copies: Copies, rounds: usize) -
         for _ in 0..w.random.below(9) {
             w.anything();
         }
-        if n + 1 == count {
-            w.give_back(ty);
-        } else {
+        if n + 1 < count {
             w.end(&ends[n], |to| (blocks[to], &args[to], params_of.get(to).map_or(&[][..], |params| params)));
+        } else if !others.callees.is_empty() && w.random.below(8) == 0 {
+            w.leave();
+        } else {
+            w.give_back(ty);
         }
         own.push(w.known[before..].to_vec());
     }
-    (w.builder.finish(), signature, is_located)
+    // While these are written, there may be more of them.
+    let mut n = 0;
+    while n < w.cleanups.len() {
+        w.clean_up(n);
+        n += 1;
+    }
+    w.builder.finish()
 }
 
 fn flow(random: &mut Random, count: usize) -> Vec<Ends> {
@@ -345,7 +406,8 @@ impl Writer<'_> {
             words[..count].fill_with(|| self.some(ty).0);
             return self.computed(op, Flags::NONE, ty, words);
         }
-        let Callee { number, ref signature, is_located } = self.callees[self.random.below(self.callees.len())];
+        let others = self.others;
+        let Callee { number, ref signature, is_located } = others.callees[self.random.below(others.callees.len())];
         let mut args = Vec::new();
         for (n, &(ty, pass)) in signature.params.iter().enumerate() {
             args.push(match pass {
@@ -371,15 +433,15 @@ impl Writer<'_> {
             });
         }
         let ty = signature.result.0;
-        // A check in another function here may fail.
-        let flags = if number >= CALLED && self.random.below(2) == 0 { Flags::NEVER } else { Flags::LEAVES };
+        let never = (CALLED..THROWS).contains(&number) && self.random.below(2) == 0;
+        let (flags, cold) = if never { (Flags::NEVER, NONE) } else { self.unwinding() };
         let (link, list) = (self.builder.link(number), self.builder.list(&args));
         let signature = self.builder.signature(signature);
         let result = if self.random.below(3) == 0 {
             let at = self.builder.push(Op::Link, Flags::NONE, Type::ADDRESS, [link.0, 0, 0, 0]);
-            self.push(Op::CallAddress, flags, ty, [at.0, list.0, signature.0, NONE])
+            self.push(Op::CallAddress, flags, ty, [at.0, list.0, signature.0, cold])
         } else {
-            self.push(Op::Call, flags, ty, [link.0, list.0, signature.0, NONE])
+            self.push(Op::Call, flags, ty, [link.0, list.0, signature.0, cold])
         };
         if let Kind::Tuple { parts } = ty.kind() {
             let types: Vec<_> = (0..parts).filter_map(|n| ty.part(n)).collect();
@@ -387,9 +449,124 @@ impl Writer<'_> {
         }
     }
 
+    /// Where a panic goes that comes from here: as flags, and as a word for an edge.
+    fn unwinding(&mut self) -> (Flags, u32) {
+        if self.present.is_some() {
+            return (Flags::ABORTS, NONE);
+        }
+        if !self.cleans || self.random.below(4) == 0 {
+            return (Flags::LEAVES, NONE);
+        }
+        let to = self.cleanup(0).expect("there is always room for the first one");
+        let args: Vec<_> = self.cleanups[to].args.clone().into_iter().map(|ty| self.some(ty)).collect();
+        self.meet(to);
+        (Flags::CLEANS, self.builder.edge(self.cleanups[to].block, &args).0)
+    }
+
+    /// One of the cleanups from this one on, or a new one if there is room.
+    fn cleanup(&mut self, first: usize) -> Option<usize> {
+        let count = self.cleanups.len();
+        let is_full = count == CLEANUPS;
+        if first < count && (is_full || self.random.below(3) != 0) {
+            return Some(first + self.random.below(count - first));
+        }
+        if is_full {
+            return None;
+        }
+        let args = (0..self.random.below(4)).map(|_| self.random.one(&TYPES)).collect();
+        // Until the first way there, everything is known.
+        let (known, above) = (Vec::new(), vec![usize::MAX]);
+        self.cleanups.push(Cleanup { block: self.builder.block(true), args, known, above, params: Vec::new() });
+        Some(count)
+    }
+
+    /// Control can go from here to this cleanup.
+    fn meet(&mut self, to: usize) {
+        let above = match self.present {
+            Some(n) => self.cleanups[n].above.iter().copied().chain([n]).collect(),
+            None => Vec::new(),
+        };
+        let to = &mut self.cleanups[to];
+        if to.above == [usize::MAX] {
+            (to.known, to.above) = (self.known.clone(), above);
+        } else {
+            to.known.retain(|value| self.known.contains(value));
+            to.above.retain(|n| above.contains(n));
+        }
+    }
+
+    /// Writes a block that a panic leads to.
+    fn clean_up(&mut self, n: usize) {
+        self.present = Some(n);
+        self.builder.enter(self.cleanups[n].block);
+        self.known = self.cleanups[n].known.clone();
+        let before = self.known.len();
+        for ty in self.cleanups[n].args.clone() {
+            let value = self.builder.param(ty);
+            self.known.push(value);
+            self.places.insert(value, (None, LAST));
+        }
+        self.cleanups[n].params = self.known[before..].to_vec();
+        if self.random.below(6) == 0 {
+            let (link, list) = (self.builder.link(ENDS), self.builder.list(&[]));
+            let (convention, result) = (Convention::Rust, (Type::NOTHING, Pass::Plain));
+            let signature = SignatureData { convention, variadic: None, result, params: Vec::new() };
+            let words = [link.0, list.0, self.builder.signature(&signature).0, NONE];
+            self.builder.push(Op::Call, Flags::NEVER | Flags::NO_RETURN, Type::NOTHING, words);
+            self.builder.push(Op::Unreachable, Flags::NONE, Type::NOTHING, [0; 4]);
+            return;
+        }
+        for _ in 0..self.random.below(6) {
+            self.anything();
+        }
+        let forward: Vec<usize> = (0..self.random.below(3)).filter_map(|_| self.cleanup(n + 1)).collect();
+        if forward.is_empty() {
+            self.builder.push(Op::Resume, Flags::NONE, Type::NOTHING, [0; 4]);
+            return;
+        }
+        // Only to one that every way here has passed, so that all of them know what it needs.
+        let above: Vec<_> = self.cleanups[n].above.iter().copied().chain([n]).collect();
+        let back = (self.random.below(3) == 0).then(|| self.random.one(&above));
+        let all: Vec<_> = self.cleanups.iter().map(|to| (to.block, to.args.clone(), to.params.clone())).collect();
+        let ends = Ends { forward, back };
+        self.end(&ends, |to| (all[to].0, &all[to].1, &all[to].2));
+        for to in ends.forward {
+            self.meet(to);
+        }
+    }
+
+    /// Calls a function with an address, and hands on what comes from there.
+    fn attempt(&mut self) {
+        let function = self.random.one(&self.others.tries);
+        let [function, handler] = [function, self.others.handler].map(|number| {
+            let link = self.builder.link(number);
+            self.builder.push(Op::Link, Flags::NONE, Type::ADDRESS, [link.0, 0, 0, 0])
+        });
+        let data = self.data();
+        self.push(Op::Catch, Flags::NONE, Type::BOOL, [function.0, data.0, handler.0, 0]);
+    }
+
+    /// A number as an address. Nobody looks there.
+    fn data(&mut self) -> Value {
+        let number = self.some(Type::I64);
+        self.builder.one(Op::Bits, Flags::NONE, Type::ADDRESS, number)
+    }
+
+    /// Ends the function with a call that always panics.
+    fn leave(&mut self) {
+        let data = self.data();
+        let (flags, cold) = self.unwinding();
+        let (link, list) = (self.builder.link(self.others.always), self.builder.list(&[data]));
+        let (convention, result) = (Convention::Rust, (Type::NOTHING, Pass::Plain));
+        let params = vec![(Type::ADDRESS, Pass::Plain)];
+        let signature = self.builder.signature(&SignatureData { convention, variadic: None, result, params });
+        self.builder.push(Op::Call, flags | Flags::NO_RETURN, Type::NOTHING, [link.0, list.0, signature.0, cold]);
+        self.builder.push(Op::Unreachable, Flags::NONE, Type::NOTHING, [0; 4]);
+    }
+
     fn anything(&mut self) {
-        if !self.callees.is_empty() && self.random.below(5) == 0 {
-            return self.call();
+        if !self.others.callees.is_empty() && self.random.below(5) == 0 {
+            return if self.random.below(6) == 0 { self.attempt() } else { self.call() };
         }
         let int = self.random.one(&INTS);
         let any_int = self.random.one(&[Type::I8, Type::I16, Type::I32, Type::I64, Type::I128]);
@@ -594,6 +771,8 @@ impl Writer<'_> {
 
     /// A check that holds most of the time, so that what comes after it runs as well.
     fn check(&mut self, int: Type, signed: Flags) {
+        // The first thing, so that nothing comes between a comparison and its check.
+        let (unwinding, cold) = self.unwinding();
         let bits = 8 * int.bytes().expect("a type with a size") as u32;
         let is_free = self.random.below(8) == 0;
         // The last bits of a value, or all of them.
@@ -649,8 +828,8 @@ impl Writer<'_> {
         let place = if is_located { None } else { Some(self.builder.link(FIXED)) };
         let offset = if is_located { 0 } else { self.random.below(16) as u32 };
         let panic = self.builder.panic(PanicData { function, place, offset }).0;
-        let words = if op == Op::Check { [a.0, panic, 0, NONE] } else { [a.0, b.0, panic, NONE] };
-        self.push(op, flags | Flags::LEAVES, ty, words);
+        let words = if op == Op::Check { [a.0, panic, 0, cold] } else { [a.0, b.0, panic, cold] };
+        self.push(op, flags | unwinding, ty, words);
     }
 
     /// The parts of a tuple, often without one of them.

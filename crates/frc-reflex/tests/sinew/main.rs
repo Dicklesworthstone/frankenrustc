@@ -34,6 +34,10 @@ impl Links for ToWorld<'_> {
     fn link(&self, link: Link) -> (Symbol, Distance) {
         (Symbol::Named(StrId(self.body.links[link.index()])), self.distance)
     }
+
+    fn abort(&self) -> Option<Symbol> {
+        Some(Symbol::Named(StrId(world::ENDS)))
+    }
 }
 
 /// Registers by their numbers. A shift needs `rcx`, a choice between two floats that are both needed later takes three
@@ -90,14 +94,15 @@ mod for_real {
     use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
 
+    use frc_reflex::unwind::Action;
     use frc_sinew::interpret::memory::{Kind as MemoryKind, Numbers, Piece};
     use frc_sinew::interpret::{End, Machine, Stop, World};
     use frc_sinew::ops::Op;
 
     use super::support::{Random, seeds};
     use super::*;
-    use crate::run::{FIXED_AT, GUARD_AT, Left, PANICKED, Run, Stack, Unit, heard, run};
-    use crate::world::{CALLED, FIXED, Few};
+    use crate::run::{FIXED_AT, GUARD_AT, How, Left, Run, Stack, Unit, failed, heard, run};
+    use crate::world::{ALWAYS, CALLED, ENDS, FIXED, Few, PANICS, THROWS, known};
     use crate::{limits, shapes, shrink, world};
 
     /// A function, and what tells it apart from others in a message.
@@ -110,12 +115,14 @@ mod for_real {
         /// get.
         others: Vec<Body>,
         called: Vec<SignatureData>,
+        /// Which calls of those panic, as in [`Few::throws`].
+        throws: u64,
     }
 
     impl Case {
         /// A function that calls nobody.
         fn alone(what: String, (body, signature): (Body, SignatureData), args: Vec<Vec<u128>>) -> Case {
-            Case { what, body, signature, args, others: Vec::new(), called: Vec::new() }
+            Case { what, body, signature, args, others: Vec::new(), called: Vec::new(), throws: 0 }
         }
 
         fn bodies(&self) -> impl Iterator<Item = &Body> {
@@ -125,6 +132,8 @@ mod for_real {
         fn machine(&self) -> Machine<Few> {
             let mut machine = world::machine(self.bodies().cloned(), Numbers::Visible);
             machine.world.called = self.called.clone();
+            machine.world.throws = self.throws;
+            machine.world.last = Some(ENDS);
             machine
         }
     }
@@ -142,13 +151,19 @@ mod for_real {
     #[derive(Clone, PartialEq, Eq, Debug)]
     enum Outcome {
         Returned(Vec<u128>),
-        /// A check failed, and called its function with these arguments.
-        Panicked(Vec<u64>),
+        /// A panic has left the function.
+        Unwound,
+        /// A panic went where none may go, so the program ends.
+        Ended,
+        /// Only the unwinder of the test says this, and it is always wrong.
+        Lost,
     }
 
     #[derive(PartialEq, Eq, Debug)]
     struct Expected {
         outcome: Outcome,
+        /// The arguments that the last failed check gave to its function.
+        panic: Option<Vec<u64>>,
         /// What others got from it, added up, and how often one of them was called.
         sum: u64,
         count: u64,
@@ -185,15 +200,16 @@ mod for_real {
         Ok(result)
     }
 
-    /// What the last function without a body got, with the addresses that the generated program has.
-    fn noted(machine: &mut Machine<Few>) -> std::result::Result<Vec<u64>, String> {
-        let (_, args) = machine.world.noted.pop().ok_or("a panic that nobody noted")?;
+    /// What the function of the last failed check got, with the addresses that the generated program has.
+    fn last_panic(machine: &mut Machine<Few>) -> std::result::Result<Option<Vec<u64>>, String> {
+        let last = machine.world.noted.iter().rev().find(|(function, _)| *function == PANICS);
+        let Some((_, args)) = last.cloned() else { return Ok(None) };
         let fixed = machine.world.address(0, FIXED, &mut machine.memory).map_err(|stop| format!("{stop:?}"))?;
         let number = |arg: &Piece| {
             let at = arg.as_address().map_err(|error| error.to_string())?;
             Ok(if at.object == fixed.object { FIXED_AT + (at.number - fixed.number) } else { at.number })
         };
-        args.iter().map(number).collect()
+        args.iter().map(number).collect::<std::result::Result<_, _>>().map(Some)
     }
 
     fn interpreted(case: &Case, args: &[u128], before: u64) -> std::result::Result<Option<Expected>, Useless> {
@@ -205,18 +221,23 @@ mod for_real {
                 Some(n) => vec![args[n]],
                 None => numbers(&case.signature, &pieces)?,
             }),
-            Ok(End::Unwound(_)) => Outcome::Panicked(noted(&mut machine)?),
+            Ok(End::Unwound(_)) => Outcome::Unwound,
+            Err(failure) if failure.stop == Stop::Aborted => Outcome::Ended,
             Err(failure) if failure.stop == Stop::TooLong => return Ok(None),
             Err(failure) => {
                 let (kind, how) = (format!("{:?}", failure.stop), format!("the interpreter says {failure:?}"));
                 return Err(Useless { kind, how });
             }
         };
+        let panic = last_panic(&mut machine)?;
         let mut sum = 0;
         for (function, args) in &machine.world.noted {
-            sum = heard(sum, &case.called[(function - CALLED) as usize], args)?;
+            sum = match known(*function) {
+                Some((signature, _)) => heard(sum, &case.called[signature], args)?,
+                None => failed(sum),
+            };
         }
-        Ok(Some(Expected { outcome, sum, count: machine.world.noted.len() as u64 }))
+        Ok(Some(Expected { outcome, panic, sum, count: machine.world.noted.len() as u64 }))
     }
 
     /// Which argument is the address where a C function puts its result. It gives that back.
@@ -304,7 +325,7 @@ mod for_real {
                         // The same as when this case is alone.
                         let mut random = Random(0x5555_1234_9876_5431);
                         let word = || random.below(1 << 32) as u64 | (random.below(1 << 32) as u64) << 32;
-                        runs.push(Run::new(n, &case.signature, args, word));
+                        runs.push(Run { throws: case.throws, ..Run::new(n, &case.signature, args, word) });
                         wanted.push((n, args, result));
                     }
                     Ok(None) => {}
@@ -320,16 +341,16 @@ mod for_real {
             Err((left, end)) => (left, Some(end)),
         };
         for ((one, left), &(case, args, ref result)) in runs.iter().zip(&left).zip(&wanted) {
-            let (found, is_kept) = if left.moved == PANICKED {
-                // Three registers may have arguments, and the interpreter knows how many do.
-                let args = [left.general[0], left.general[1], left.floats[0]];
-                let count = if let Outcome::Panicked(args) = &result.outcome { args.len() } else { args.len() };
-                (Outcome::Panicked(args[..count].to_vec()), true)
-            } else {
-                let is_kept = left.kept == one.kept && left.moved == 0;
-                (Outcome::Returned(found(&cases[case].signature, left)), is_kept)
+            let is_kept = left.kept == one.kept && left.moved == 0;
+            let (outcome, is_kept) = match left.how {
+                How::Returned => (Outcome::Returned(found(&cases[case].signature, left)), is_kept),
+                How::Unwound => (Outcome::Unwound, is_kept),
+                How::Ended => (Outcome::Ended, true),
+                How::Lost => (Outcome::Lost, true),
             };
-            let found = Expected { outcome: found, sum: left.sum, count: left.count };
+            // Three registers may have arguments, and the interpreter knows how many do.
+            let panic = result.panic.as_ref().map(|args| left.panic[..args.len()].to_vec());
+            let found = Expected { outcome, panic, sum: left.sum, count: left.count };
             if found != *result || !is_kept {
                 let how = format!("not {result:x?}, but {found:x?}, from {one:x?} to {left:x?}");
                 // First of all, others got something else.
@@ -372,6 +393,7 @@ mod for_real {
             let mut small_case = Case::alone(String::new(), (body.clone(), signature), vec![args.to_vec()]);
             small_case.others = others.to_vec();
             small_case.called = case.called.clone();
+            small_case.throws = case.throws;
             match check(&small, &[small_case], registers) {
                 Err(other) if other.kind == wrong.kind => {
                     last = other.how;
@@ -405,9 +427,12 @@ mod for_real {
         for (n, other) in (1..).zip(&bodies[1..]).filter(|(n, _)| is_linked(*n)) {
             text += &format!("\nfunction {n}:\n{}", print(other, &Numbered));
         }
-        for (n, signature) in (CALLED..).zip(&case.called).filter(|(n, _)| is_linked(*n)) {
-            text += &format!("\nfunction {n} has {signature:?}");
+        for first in [CALLED, THROWS, ALWAYS] {
+            for (n, signature) in (first..).zip(&case.called).filter(|(n, _)| is_linked(*n)) {
+                text += &format!("\nfunction {n} has {signature:?}");
+            }
         }
+        text += &format!("\nthe calls that panic are {:#x}", case.throws);
         panic!("{} with {called}: {last} for {args:x?} in\n{text}", case.what) // ubs:ignore
     }
 
@@ -433,13 +458,13 @@ mod for_real {
     }
 
     /// Functions that call each other, and others of which nobody knows more than the signature: with arguments of all
-    /// kinds, in registers and on the stack.
+    /// kinds, in registers and on the stack. Some calls panic, and find everything in the cleanups that they need there.
     #[test]
     fn random_calls_give_the_results_of_the_interpreter() {
         compare_random("calls", 1000, |seed| {
-            let random::Program { mut bodies, called } = random::program(seed);
+            let random::Program { mut bodies, called, throws } = random::program(seed);
             let others = bodies.split_off(1).into_iter().map(|(body, _)| body).collect();
-            Case { others, called, ..Case::alone(String::new(), bodies.remove(0), Vec::new()) }
+            Case { others, called, throws, ..Case::alone(String::new(), bodies.remove(0), Vec::new()) }
         });
     }
 
@@ -646,6 +671,36 @@ mod for_real {
             Ok(left) => assert_eq!(left.len(), count),
             Err((left, end)) => panic!("after {} calls: {end:?}", left.len()), // ubs:ignore - a test fails here
         }
+    }
+
+    /// Whichever of the calls panics, the cleanup has every value, wherever that was at the time.
+    #[test]
+    fn a_panic_at_every_call_finds_every_value() {
+        const CALLS: usize = 5;
+        let shapes = (0..=20).flat_map(|busy| (0..=CALLS).map(move |call| (busy, call)));
+        let cases: Vec<_> = shapes
+            .map(|(busy, call)| {
+                let (body, signature, called) = shapes::panics(busy, CALLS);
+                let args = vec![vec![0x1234_5678_9abc_def1], vec![0xfedc_ba98_7654_3210]];
+                let what = format!("{busy} values and a panic in call {call} of {CALLS}");
+                // The last time, there is no panic.
+                let throws = if call < CALLS { 1 << (63 - call) } else { 0 };
+                Case { called, throws, ..Case::alone(what, (body, signature), args) }
+            })
+            .collect();
+        compare_all("panics", &cases);
+    }
+
+    /// The real unwinder first looks for somebody who ends a panic, and only then cleans up. The one here does not, so it
+    /// would not notice the difference between a cleanup and the end of the program.
+    #[test]
+    fn a_landing_pad_says_what_it_is_for() {
+        let code = code(&mut Generator::default(), &shapes::all_kinds(), &[]);
+        let found: Vec<_> = code.calls.iter().map(|call| call.pad.map(|(_, action)| action)).collect();
+        let (cleans, catches, stops) = (Some(Action::Cleans), Some(Action::Catches), Some(Action::Stops));
+        // Apart from what runs without a panic are the call of the handler, and then the cleanup.
+        assert_eq!(found, [None, catches, cleans, stops, None, stops, None]);
+        assert!(code.calls.is_sorted_by(|one, other| one.end <= other.start), "{:?}", code.calls);
     }
 
     /// A C function returns the address of a result in memory, whatever it did in between.

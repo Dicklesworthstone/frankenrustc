@@ -14,11 +14,14 @@ mod x64;
 use frc_sinew::{Body, Link};
 
 use crate::machine::{Distance, Relocation, Result, Symbol};
-use crate::unwind::Saved;
+use crate::unwind::{Call, Saved};
 
 /// What the links of a body lead to.
 pub trait Links {
     fn link(&self, link: Link) -> (Symbol, Distance);
+
+    /// The function that ends the program if a call unwinds that [must not](frc_sinew::ops::Flags::ABORTS).
+    fn abort(&self) -> Option<Symbol>;
 }
 
 /// The code of a function.
@@ -32,6 +35,8 @@ pub struct Code {
     pub saved: Option<Saved>,
     /// Where the code comes from, in the order of the code: from which byte on, and [`Inst::at`](frc_sinew::Inst::at).
     pub places: Vec<(u32, u32)>,
+    /// The calls that may unwind, in the order of the code.
+    pub calls: Vec<Call>,
 }
 
 /// Writes functions one after the other, and keeps the memory that it takes for the next one.

@@ -43,17 +43,50 @@ const RELATIVE: u8 = 0x1B;
 /// The same, but there is only the address of what is meant.
 const INDIRECT: u8 = 0x9B;
 
+/// What an unwinder does when it finds a landing pad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    /// It goes on with the search for somebody who catches the panic, and comes back here once that is found.
+    Cleans,
+    /// The panic is caught here.
+    Catches,
+    /// The search ends here as well, because the program does.
+    Stops,
+}
+
+/// A stretch of code with calls that may unwind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Call {
+    pub start: u32,
+    pub end: u32,
+    /// The place of the landing pad. Without one, the panic goes on to the caller.
+    pub pad: Option<(u32, Action)>,
+}
+
 /// Appends the table of one function. `sites` are in the order of the code.
 pub fn table(sites: &[Site], pads: &[Pad], out: &mut Vec<u8>) {
-    let mut calls = Vec::with_capacity(8 * sites.len());
-    for site in sites {
-        let (pad, action) = match site.pad.map(|pad| pads[pad as usize]) {
+    let call = |&Site { start, end, pad }: &Site| {
+        let pad = pad.map(|pad| pads[pad as usize]).map(|Pad { landing, at }| match landing {
+            Landing::Cleanup(_) => (at, Action::Cleans),
+            Landing::Catch => (at, Action::Catches),
+            Landing::Stop(_) => (at, Action::Stops),
+        });
+        Call { start, end, pad }
+    };
+    calls(sites.iter().map(call), out);
+}
+
+/// The same for calls that know their landing pads, also in the order of the code.
+pub fn calls(all: impl Iterator<Item = Call>, out: &mut Vec<u8>) {
+    let mut calls = Vec::with_capacity(8 * all.size_hint().0);
+    for Call { start, end, pad } in all {
+        let (pad, action) = match pad {
             None => (0, 0),
-            Some(Pad { landing: Landing::Cleanup(_), at }) => (at, 0),
-            Some(Pad { landing: Landing::Catch, at }) => (at, 1),
-            Some(Pad { landing: Landing::Stop(_), at }) => (at, 3),
+            Some((at, Action::Cleans)) => (at, 0),
+            Some((at, Action::Catches)) => (at, 1),
+            Some((at, Action::Stops)) => (at, 3),
         };
-        for number in [site.start, site.end - site.start, pad, action] {
+        for number in [start, end - start, pad, action] {
             uleb(number, &mut calls);
         }
     }
@@ -250,4 +283,22 @@ fn a_table_names_pads_and_actions() {
     table(&sites, &pads, &mut out);
     let calls = [1, 5, 0xC8, 1, 0, 6, 3, 0, 0, 10, 2, 100, 1, 12, 1, 50, 3];
     assert_eq!(out, [&[OMITTED, OMITTED, ULEB128, 17], &calls[..], &[1, 0, 0x7F, 0]].concat());
+}
+
+/// However far it is to the place where all registers are saved.
+#[test]
+fn saved_registers_are_named_with_their_places() {
+    let places = [
+        (4 + 0x3F, &[ADVANCE | 0x3F][..]),
+        (4 + 0x40, &[ADVANCE_1, 0x40]),
+        (4 + 0xFF, &[ADVANCE_1, 0xFF]),
+        (4 + 0x100, &[ADVANCE_4, 0, 1, 0, 0]),
+        (4 + 0x1_2345, &[ADVANCE_4, 0x45, 0x23, 1, 0]),
+    ];
+    for (at, advance) in places {
+        let mut out = Vec::new();
+        // `rbx`, `r12` and `r15`, 24, 32 and 40 bytes below the frame pointer, and that is 16 below the end of the frame.
+        registers(Saved { registers: 1 << 3 | 1 << 12 | 1 << 15, below: 24, at }, &mut out);
+        assert_eq!(out, [advance, &[SAVED | 3, 5, SAVED | 12, 6, SAVED | 15, 7]].concat());
+    }
 }

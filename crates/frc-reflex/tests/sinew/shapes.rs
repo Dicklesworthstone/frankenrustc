@@ -3,7 +3,7 @@
 use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
-use crate::world::CALLED;
+use crate::world::{CALLED, THROWS};
 
 const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15;
 
@@ -177,6 +177,93 @@ pub fn memory_there(op: Op, size: u32, writes: bool) -> (Body, SignatureData) {
     b.push(op, Flags::align(1), Type::NOTHING, [to.0, from.0, count.0, 0]);
     b.give_back(Some(zero));
     (b.finish(), signature)
+}
+
+/// Calls something that may panic, so many times, while `busy` values of different types are needed. Each call has the
+/// same cleanup, which hands all values on to somebody, with the number of the call and what the calls before have given.
+/// Also says what is called: the first one panics, the second one gets the values.
+pub fn panics(busy: usize, calls: usize) -> (Body, SignatureData, Vec<SignatureData>) {
+    let (mut b, signature, args) = begin(&[Type::I64]);
+    let types = [Type::I64, Type::F64, Type::I32, Type::I128, Type::F32, Type::I8];
+    let made: Vec<_> = (0..)
+        .zip(products(&mut b, args[0], busy))
+        .map(|(n, value): (usize, _)| {
+            let small = |b: &mut Builder| b.one(Op::Truncate, Flags::NONE, Type::I32, value);
+            match types[n % types.len()] {
+                Type::I64 => value,
+                ty @ Type::F64 => b.one(Op::Bits, Flags::NONE, ty, value),
+                Type::F32 => {
+                    let bits = small(&mut b);
+                    b.one(Op::Bits, Flags::NONE, Type::F32, bits)
+                }
+                ty @ Type::I128 => b.one(Op::Extend, Flags::SIGNED, ty, value),
+                ty => b.one(Op::Truncate, Flags::NONE, ty, value),
+            }
+        })
+        .collect();
+    let convention = Convention::Rust;
+    let result = (Type::I64, Pass::Plain);
+    let thrower = SignatureData { convention, variadic: None, result, params: plain(&[Type::I64]) };
+    let handed = [Type::I64, Type::I32].into_iter().chain(made.iter().map(|value| b.body().inst(*value).ty));
+    let handed = plain(&handed.collect::<Vec<_>>());
+    let hearer = SignatureData { convention, variadic: None, result: (Type::NOTHING, Pass::Plain), params: handed };
+
+    let cleanup = b.block(true);
+    let mut sum = args[0];
+    for n in 0..calls {
+        let number = b.number(Type::I32, n as u128);
+        let edge = b.edge(cleanup, &[sum, number]);
+        let (link, list, how) = (b.link(THROWS), b.list(&[sum]), b.signature(&thrower));
+        let answer = b.push(Op::Call, Flags::CLEANS, Type::I64, [link.0, list.0, how.0, edge.0]);
+        sum = add(&mut b, sum, answer);
+    }
+    for value in &made {
+        if b.body().inst(*value).ty == Type::I64 {
+            sum = add(&mut b, sum, *value);
+        }
+    }
+    b.give_back(Some(sum));
+
+    b.enter(cleanup);
+    let own = [b.param(Type::I64), b.param(Type::I32)];
+    let all: Vec<_> = own.iter().chain(&made).copied().collect();
+    let (link, list, how) = (b.link(CALLED + 1), b.list(&all), b.signature(&hearer));
+    b.push(Op::Call, Flags::ABORTS, Type::NOTHING, [link.0, list.0, how.0, NONE]);
+    b.push(Op::Resume, Flags::NONE, Type::NOTHING, [0; 4]);
+    (b.finish(), signature, vec![thrower, hearer])
+}
+
+/// Calls in all ways that there are for a panic in them: none may come, it goes on to the caller, somebody catches it, it
+/// has a cleanup, and one that only ends the program. In the cleanup is a call whose panic ends the program as well.
+pub fn all_kinds() -> Body {
+    let (mut b, _, args) = begin(&[Type::I64]);
+    let nothing = (Type::NOTHING, Pass::Plain);
+    let signature = |b: &mut Builder, count| {
+        let params = plain(&vec![Type::I64; count]);
+        b.signature(&SignatureData { convention: Convention::Rust, variadic: None, result: nothing, params })
+    };
+    let [cleans, ends] = [true; 2].map(|cleanup| b.block(cleanup));
+    let call = |b: &mut Builder, how: Flags, args: &[Value], cold: u32| {
+        let (link, list, called) = (b.link(CALLED), b.list(args), signature(b, args.len()));
+        b.push(Op::Call, how, Type::NOTHING, [link.0, list.0, called.0, cold]);
+    };
+    call(&mut b, Flags::NEVER, &args, NONE);
+    call(&mut b, Flags::LEAVES, &args, NONE);
+    let link = b.link(CALLED);
+    let function = b.push(Op::Link, Flags::NONE, Type::ADDRESS, [link.0, 0, 0, 0]);
+    b.push(Op::Catch, Flags::NONE, Type::BOOL, [function.0, function.0, function.0, 0]);
+    for to in [cleans, ends] {
+        let edge = b.edge(to, &[]);
+        call(&mut b, Flags::CLEANS, &args, edge.0);
+    }
+    b.give_back(Some(args[0]));
+    b.enter(cleans);
+    call(&mut b, Flags::ABORTS, &args, NONE);
+    b.push(Op::Resume, Flags::NONE, Type::NOTHING, [0; 4]);
+    b.enter(ends);
+    call(&mut b, Flags::NEVER | Flags::NO_RETURN, &[], NONE);
+    b.push(Op::Unreachable, Flags::NONE, Type::NOTHING, [0; 4]);
+    b.finish()
 }
 
 /// Adds a value to a sum, so that the order matters.

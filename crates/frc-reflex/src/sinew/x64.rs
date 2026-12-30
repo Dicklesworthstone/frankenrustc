@@ -7,12 +7,13 @@ use frc_isa::x64::{self as isa, Code, Cond, Gpr, Mem, Refused, Scale, Xmm};
 use frc_sinew::ops::{Effect, Flags, Op};
 use frc_sinew::{Block, Body, Convention, Edge, Inst, Kind, Link, List, NONE, Pass, Signature, Type, Value};
 
+use self::calls::Thrown;
 use self::floats::To;
 use super::Links;
-use super::plan::{Base, Class, How, Piece, Plan, failure, hidden, shape};
+use super::plan::{Base, Class, How, Piece, Plan, cold, failure, hidden, shape};
 use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit};
 use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip, Symbol};
-use crate::unwind::Saved;
+use crate::unwind::{Action, Call, Saved};
 
 mod calls;
 mod floats;
@@ -180,6 +181,22 @@ pub struct X64<'l> {
     places: [Vec<(u32, u32)>; 2],
     /// Where the last `return` comes from. All of them share the way out.
     end: u32,
+    /// The calls that may unwind.
+    sites: Vec<Site>,
+    /// For each block, the label of a way there from a panic, if it is a cleanup and one of them moves nothing.
+    pads: Vec<u32>,
+    /// The place in the frame for the exception of a cleanup, or 0.
+    exception: i32,
+    /// The label of the code that ends the program, if anything needs it.
+    stop: Option<u32>,
+}
+
+/// A call that may unwind.
+struct Site {
+    start: u32,
+    end: u32,
+    /// The label of the code that the panic finds, and what that is for. Otherwise it goes on to the caller.
+    pad: Option<(u32, Action)>,
 }
 
 /// Marks a place in the cold code.
@@ -198,7 +215,31 @@ impl<'l> X64<'l> {
             sent: 0,
             places: Default::default(),
             end: 0,
+            sites: Vec::new(),
+            pads: vec![UNBOUND; blocks],
+            exception: 0,
+            stop: None,
         }
+    }
+
+    /// The label of the code that ends the program after a panic where none may be.
+    fn stop(&mut self) -> u32 {
+        if let Some(label) = self.stop {
+            return label;
+        }
+        let label = self.label();
+        *self.stop.insert(label)
+    }
+
+    /// Writes that code.
+    fn write_stop(&mut self) -> Result {
+        let Some(label) = self.stop else { return Ok(()) };
+        let function = self.links.abort().ok_or(Skip("a panic that nobody ends"))?;
+        self.cold = true;
+        self.comes_from(0);
+        self.bind(label);
+        self.call(function)?;
+        ok(isa::ud2(self.code()))
     }
 
     /// Whatever is written from now on, here or apart from what runs, comes from this place in the source.
@@ -387,7 +428,18 @@ impl<'l> X64<'l> {
         for (start, part) in [hot, cold].into_iter().zip(&self.places) {
             places.extend(part.iter().map(|&(at, place)| (start + at, place)));
         }
-        Ok(super::Code { bytes, relocations: self.relocations, frame: size, saved: kept, places })
+        let mut calls = Vec::with_capacity(self.sites.len());
+        for Site { start, end, pad } in self.sites {
+            let pad = match pad.map(|(label, action)| (self.labels[label as usize], action)) {
+                Some((UNBOUND, _)) => return Err(Skip("a panic that finds no code")),
+                Some((at, action)) => Some((place(at), action)),
+                None => None,
+            };
+            calls.push(Call { start: place(start), end: place(end), pad });
+        }
+        // The unwinder stops looking at the first one behind the place that it wants.
+        calls.sort_unstable_by_key(|call| call.start);
+        Ok(super::Code { bytes, relocations: self.relocations, frame: size, saved: kept, places, calls })
     }
 }
 
@@ -525,6 +577,7 @@ pub fn function(body: &Body, plan: &mut Plan, links: &dyn Links, allowed: Set) -
         }
         at = data.end;
     }
+    walk.target.write_stop()?;
     let (touched, depth) = (walk.touched, walk.frame.depth);
     walk.target.assemble(touched, depth, body.blocks.len())
 }
@@ -728,6 +781,8 @@ impl Walk64<'_, '_> {
             Op::Switch => self.switch(inst),
             Op::Return => self.give_back(inst),
             Op::Call | Op::CallAddress => self.call(inst, result),
+            Op::Catch => self.catch(inst, result),
+            Op::Resume => self.resume(),
             Op::Abort | Op::Unreachable => ok(isa::ud2(self.target.code())),
             _ => Err(Skip(inst.op.row().name)),
         }
@@ -995,18 +1050,6 @@ impl Walk64<'_, '_> {
     /// If a check `fails`, calls a function that does not come back, with these pieces and the place in the source. That
     /// code stands apart from what runs, and changes nothing for it.
     fn check(&mut self, inst: &Inst, fails: Test, pieces: &[u32]) -> Result {
-        match inst.flags.only(Flags::UNWIND) {
-            Flags::LEAVES | Flags::NEVER => {}
-            _ => return Err(Skip("a panic that does not go straight on to the caller")),
-        }
-        let (panic, place) = failure(self.body, inst).ok_or(Skip("a check without a panic"))?;
-        let mut pieces = pieces.to_vec();
-        let to_place = ARGS[pieces.len()];
-        pieces.extend(place.map(|place| self.plan.one(place)));
-        self.moves.clear();
-        self.moves_to(&pieces, &ARGS.map(Place::Register)[..pieces.len()])?;
-        let mut moves = std::mem::take(&mut self.moves);
-
         let label = self.target.label();
         let is_cold = std::mem::replace(&mut self.target.cold, true);
         if is_cold {
@@ -1018,16 +1061,7 @@ impl Walk64<'_, '_> {
             self.target.cold = true;
             self.target.bind(label);
         }
-        self.go(&mut moves)?;
-        self.moves = moves;
-        if let Some(link) = panic.place {
-            self.target.address(to_place, Reached { base: self.start(link), index: None, offset: 0 })?;
-            self.add_number(gpr(to_place), panic.offset.into())?;
-        }
-        let function = self.target.links.link(panic.function).0;
-        self.target.call(function)?;
-        // The return address has to lie in this function, for whoever looks up where the panic came from.
-        ok(isa::ud2(self.target.code()))?;
+        self.dead_end(|walk| walk.fail(inst, pieces))?;
         if is_cold {
             self.target.bind(label);
         }
@@ -1035,6 +1069,41 @@ impl Walk64<'_, '_> {
         // What comes now may claim registers.
         self.unlock();
         Ok(())
+    }
+
+    /// Calls the function for a check that has failed, and writes what its panic finds.
+    fn fail(&mut self, inst: &Inst, pieces: &[u32]) -> Result {
+        self.unlock();
+        let (panic, place) = failure(self.body, inst).ok_or(Skip("a check without a panic"))?;
+        let thrown = self.thrown(inst)?;
+        let mut pieces = pieces.to_vec();
+        let to_place = ARGS[pieces.len()];
+        pieces.extend(place.map(|place| self.plan.one(place)));
+        if let Thrown::To(edge) = thrown {
+            let (to, args) = self.edge(edge);
+            self.hold(&args)?;
+            self.prepare(&pieces)?;
+            // Only the cleanup needs anything after this.
+            self.store_all(!X64::SAVED, self.body.blocks[to.index()].first)?;
+        } else {
+            self.prepare(&pieces)?;
+        }
+        self.moves.clear();
+        self.moves_to(&pieces, &ARGS.map(Place::Register)[..pieces.len()])?;
+        let mut moves = std::mem::take(&mut self.moves);
+        self.go(&mut moves)?;
+        self.moves = moves;
+        if let Some(link) = panic.place {
+            self.target.address(to_place, Reached { base: self.start(link), index: None, offset: 0 })?;
+            self.add_number(gpr(to_place), panic.offset.into())?;
+        }
+        let function = self.target.links.link(panic.function).0;
+        let start = self.target.here();
+        self.target.call(function)?;
+        // The return address has to lie in this function, for whoever looks up where the panic came from.
+        ok(isa::ud2(self.target.code()))?;
+        self.forget(!X64::SAVED);
+        self.lands(start, thrown)
     }
 
     fn check_index(&mut self, inst: &Inst, index: u32, count: u32) -> Result {
@@ -1149,7 +1218,7 @@ impl Walk64<'_, '_> {
 
     fn way(&mut self, to: Block, args: &[u32]) -> Result<Vec<Move>> {
         self.moves.clear();
-        self.lead(to, args, false)?;
+        self.lead(to, args)?;
         Ok(std::mem::take(&mut self.moves))
     }
 

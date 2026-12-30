@@ -17,6 +17,21 @@ enum Callee {
     Piece(u32),
 }
 
+/// Where a panic in a call goes.
+#[derive(Clone, Copy)]
+pub(super) enum Thrown {
+    /// There is none.
+    Nowhere,
+    /// On to the caller.
+    Out,
+    /// To a cleanup of this function.
+    To(Edge),
+    /// To the function that ends the program.
+    Stop,
+    /// Nowhere else: these two are the data of a `catch`, and its handler.
+    Caught([u32; 2]),
+}
+
 /// An argument, or a half of one.
 #[derive(Clone, Copy)]
 struct Sent {
@@ -92,6 +107,15 @@ pub(super) fn places(params: &[(Type, Pass)], frame: impl Fn(u32) -> i32) -> Res
     Ok((places, stack))
 }
 
+/// Whether a cleanup does nothing but call a function that does not come back.
+fn ends_the_program(body: &Body, block: Block) -> bool {
+    let mut insts = body.block(block).map(|(_, inst)| inst);
+    let is_alone = |inst: &Inst| {
+        inst.op == Op::Call && inst.flags.has(Flags::NO_RETURN) && body.list(List(inst.words[1])).next().is_none()
+    };
+    insts.next().is_some_and(is_alone) && insts.next().is_some_and(|inst| inst.op == Op::Unreachable)
+}
+
 /// The registers of a result.
 fn result_places(ty: Type) -> Result<Vec<Register>> {
     let (mut ints, mut floats) = (0, 0);
@@ -115,10 +139,7 @@ impl Walk64<'_, '_> {
     /// A call that is an instruction of the body.
     pub(super) fn call(&mut self, inst: &Inst, result: &[u32]) -> Result {
         let [to, args, signature, _] = inst.words;
-        match inst.flags.only(Flags::UNWIND) {
-            Flags::LEAVES | Flags::NEVER => {}
-            _ => return Err(Skip("a call whose panic does not go straight on to the caller")),
-        }
+        let thrown = self.thrown(inst)?;
         let (body, plan) = (self.body, self.plan);
         let signature = body.signature(Signature(signature));
         let mut sent = Vec::with_capacity(signature.params.len() + 1);
@@ -135,8 +156,115 @@ impl Walk64<'_, '_> {
         let floats = places.iter().filter(|place| matches!(place, Place::Register(32..))).count();
         let floats = signature.variadic.is_some().then_some(floats);
         self.target.sent = self.target.sent.max(stack);
-        self.call_with(callee, &sent, &places, floats)?;
+        self.call_with(callee, &sent, &places, floats, thrown)?;
         self.results(result, inst.ty)
+    }
+
+    /// Where a panic in this call or check goes.
+    pub(super) fn thrown(&self, inst: &Inst) -> Result<Thrown> {
+        match inst.flags.only(Flags::UNWIND) {
+            Flags::NEVER => Ok(Thrown::Nowhere),
+            Flags::LEAVES => Ok(Thrown::Out),
+            Flags::ABORTS => Ok(Thrown::Stop),
+            _ => cold(inst).map(Thrown::To).ok_or(Skip("a panic that goes nowhere")),
+        }
+    }
+
+    /// The call that began at `start` ends here. Notes where a panic in it goes, and writes the code that finds it there.
+    /// Registers that a callee gives back have what was in them, and everything else is in the frame.
+    pub(super) fn lands(&mut self, start: u32, thrown: Thrown) -> Result {
+        let end = self.target.here();
+        let pad = match thrown {
+            Thrown::Nowhere => return Ok(()),
+            Thrown::Out => None,
+            Thrown::Stop => Some((self.target.stop(), Action::Stops)),
+            Thrown::To(edge) => Some(self.pad(edge)?),
+            Thrown::Caught(later) => Some((self.caught(later)?, Action::Catches)),
+        };
+        self.target.sites.push(Site { start, end, pad });
+        Ok(())
+    }
+
+    /// The code between a panic and a cleanup.
+    fn pad(&mut self, edge: Edge) -> Result<(u32, Action)> {
+        let (to, args) = self.edge(edge);
+        let mut moves = self.way(to, &args)?;
+        // If a cleanup only ends the program, no function further up can catch the panic, so the search for one is over.
+        let action = if ends_the_program(self.body, to) { Action::Stops } else { Action::Cleans };
+        let known = self.target.pads[to.index()];
+        if moves.is_empty() && known != UNBOUND {
+            self.moves = moves;
+            return Ok((known, action));
+        }
+        let label = self.target.label();
+        if moves.is_empty() {
+            self.target.pads[to.index()] = label;
+        }
+        let exception = self.exception()?;
+        let before = std::mem::replace(&mut self.target.cold, true);
+        self.target.bind(label);
+        ok(isa::mov_m64_r64(self.target.code(), exception, Gpr::RAX))?;
+        self.go(&mut moves)?;
+        self.target.jump(to.0)?;
+        self.target.cold = before;
+        self.moves = moves;
+        Ok((label, action))
+    }
+
+    /// Where the exception is while its cleanup runs. There is only one at a time, since no panic leaves a cleanup.
+    fn exception(&mut self) -> Result<Mem> {
+        if self.target.exception == 0 {
+            self.target.exception = self.frame.room(8, 8)?;
+        }
+        Ok(Mem::base(Gpr::RBP, self.target.exception))
+    }
+
+    /// The cleanup is done, and the panic goes on to the caller.
+    pub(super) fn resume(&mut self) -> Result {
+        let exception = self.exception()?;
+        ok(isa::mov_r64_m64(self.target.code(), gpr(ARGS[0]), exception))?;
+        let start = self.target.here();
+        self.target.call(Symbol::Runtime("_Unwind_Resume"))?;
+        self.lands(start, Thrown::Out)?;
+        ok(isa::ud2(self.target.code()))
+    }
+
+    /// Calls a function with one argument. If that panics, calls another one with this argument and the exception.
+    pub(super) fn catch(&mut self, inst: &Inst, result: &[u32]) -> Result {
+        let [function, data, handler, _] = inst.words.map(Value);
+        let later = [self.plan.one(data), self.plan.one(handler)];
+        self.hold(&later)?;
+        let sent = [Sent { piece: later[0], pass: Pass::Plain, bytes: 8 }];
+        let callee = Callee::Piece(self.plan.one(function));
+        self.call_with(callee, &sent, &[Place::Register(ARGS[0])], None, Thrown::Caught(later))?;
+        self.results(result, inst.ty)
+    }
+
+    /// Leaves 0 in the register of the result if there was no panic. After one, calls the handler and leaves 1.
+    fn caught(&mut self, later: [u32; 2]) -> Result<u32> {
+        let (label, done) = (self.target.label(), self.target.label());
+        self.target.number(Class::General, RAX, 0)?;
+        let is_cold = std::mem::replace(&mut self.target.cold, true);
+        if is_cold {
+            self.target.jump(done)?;
+        }
+        self.target.bind(label);
+        ok(isa::mov_r64_r64(self.target.code(), gpr(ARGS[1]), Gpr::RAX))?;
+        self.moves.clear();
+        self.moves_to(&later, &[ARGS[0], CALLEE].map(Place::Register))?;
+        let mut moves = std::mem::take(&mut self.moves);
+        self.go(&mut moves)?;
+        self.moves = moves;
+        let start = self.target.here();
+        ok(isa::call_r64(self.target.code(), gpr(CALLEE)))?;
+        self.lands(start, Thrown::Out)?;
+        self.target.number(Class::General, RAX, 1)?;
+        if !is_cold {
+            self.target.jump(done)?;
+        }
+        self.target.cold = is_cold;
+        self.target.bind(done);
+        Ok(label)
     }
 
     /// A function of the C library that takes and gives floats of one type. It has a name for each of the two.
@@ -149,7 +277,7 @@ impl Walk64<'_, '_> {
         let sent = |value: &u32| Sent { piece: self.one(*value), pass: Pass::Plain, bytes: 8 };
         let sent: Vec<_> = args.iter().map(sent).collect();
         let places: Vec<_> = (32..).map(Place::Register).take(args.len()).collect();
-        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None)?;
+        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None, Thrown::Nowhere)?;
         self.results(result, ty)
     }
 
@@ -157,15 +285,26 @@ impl Walk64<'_, '_> {
     pub(super) fn memory(&mut self, name: &'static str, args: [u32; 3], result: &[u32]) -> Result {
         let sent = args.map(|value| Sent { piece: self.one(value), pass: Pass::Plain, bytes: 8 });
         let places = [ARGS[0], ARGS[1], ARGS[2]].map(Place::Register);
-        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None)?;
+        self.call_with(Callee::Symbol(Symbol::Runtime(name)), &sent, &places, None, Thrown::Nowhere)?;
         self.results(result, if result.is_empty() { Type::NOTHING } else { Type::I32 })
     }
 
     /// Brings the arguments to their places and calls. After that, only registers that a callee gives back still have
     /// what was in them.
-    fn call_with(&mut self, callee: Callee, sent: &[Sent], places: &[Place], floats: Option<usize>) -> Result {
+    fn call_with(
+        &mut self,
+        callee: Callee,
+        sent: &[Sent],
+        places: &[Place],
+        floats: Option<usize>,
+        thrown: Thrown,
+    ) -> Result {
         if sent.len() != places.len() {
             return Err(Skip("a call with other arguments than its signature"));
+        }
+        if let Thrown::To(edge) = thrown {
+            let (_, args) = self.edge(edge);
+            self.hold(&args)?;
         }
         let mut pieces: Vec<u32> = sent.iter().map(|one| one.piece).collect();
         if let Callee::Piece(piece) = callee {
@@ -180,7 +319,7 @@ impl Walk64<'_, '_> {
                 Place::Register(_) | Place::Made(_) => {}
             }
         }
-        self.store_all(!X64::SAVED)?;
+        self.store_all(!X64::SAVED, self.now + 1)?;
         self.moves.clear();
         for (one, place) in sent.iter().zip(places) {
             if let Place::Register(_) = place {
@@ -201,11 +340,13 @@ impl Walk64<'_, '_> {
         if let Some(floats) = floats {
             ok(isa::mov_r32_u32(self.target.code(), Gpr::RAX, floats as i64))?;
         }
+        let start = self.target.here();
         match callee {
             Callee::Symbol(to) => self.target.call(to)?,
             Callee::Piece(_) => ok(isa::call_r64(self.target.code(), gpr(CALLEE)))?,
         }
         self.forget(!X64::SAVED);
+        self.lands(start, thrown)?;
         self.take_back();
         Ok(())
     }

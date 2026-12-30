@@ -568,17 +568,70 @@ impl<'b, T: Target> Walk<'b, T> {
         Ok(())
     }
 
-    /// Stores what is needed after this instruction and is in one of these registers, because a callee may change them.
-    /// The registers keep what is in them.
-    pub fn store_all(&mut self, among: Set) -> Result {
+    /// Stores what is needed by the instruction `from` or further down and is in one of these registers, because a callee
+    /// may change them. The registers keep what is in them.
+    pub fn store_all(&mut self, among: Set, from: u32) -> Result {
         for register in each(self.alone & among) {
-            let piece = self.held[register as usize];
-            if !self.ends(piece) {
-                let to = self.place_in_frame(piece)?;
-                let Piece { class, bytes, .. } = *self.piece(piece);
-                self.target.store(class, bytes, to, register)?;
-                self.alone &= !bit(register);
+            // What the present instruction makes is no use to whoever comes after a panic in it.
+            let the = self.piece(self.held[register as usize]);
+            if the.last >= from && the.made < self.now {
+                self.save(register)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Stores the piece in a register, which keeps it.
+    fn save(&mut self, register: Register) -> Result {
+        let piece = self.held[register as usize];
+        let to = self.place_in_frame(piece)?;
+        let Piece { class, bytes, .. } = *self.piece(piece);
+        self.target.store(class, bytes, to, register)?;
+        self.alone &= !bit(register);
+        Ok(())
+    }
+
+    /// Makes sure that these pieces are still somewhere when a callee has changed all registers that it may.
+    pub fn hold(&mut self, pieces: &[u32]) -> Result {
+        for &piece in pieces {
+            let register = self.homes[piece as usize].register;
+            if self.plan.registers(piece) != 0 {
+                self.briefly(|walk| {
+                    let register = walk.need(piece)?;
+                    walk.lend(piece, register)
+                })?;
+            } else if register != NO_REGISTER && self.alone & !T::SAVED & bit(register) != 0 {
+                self.save(register)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores an address to a place in the frame, for the present instruction.
+    fn lend(&mut self, piece: u32, register: Register) -> Result {
+        if self.homes[piece as usize].frame == 0 {
+            let to = self.frame.place(self.now, self.now, false)?;
+            self.target.store(Class::General, 8, to, register)?;
+            self.homes[piece as usize].frame = to;
+            self.lent.push(piece);
+        }
+        Ok(())
+    }
+
+    /// Writes code for a way that never comes back here. After it, everything is where it was before.
+    pub fn dead_end(&mut self, write: impl FnOnce(&mut Self) -> Result) -> Result {
+        let before = (self.held, self.taken, self.alone, self.locked, self.read);
+        let lent = self.lent.len();
+        write(self)?;
+        for piece in self.lent.drain(lent..) {
+            self.homes[piece as usize].frame = 0;
+        }
+        for register in each(self.taken) {
+            self.homes[self.held[register as usize] as usize].register = NO_REGISTER;
+        }
+        (self.held, self.taken, self.alone, self.locked, self.read) = before;
+        for register in each(self.taken) {
+            self.homes[self.held[register as usize] as usize].register = register;
         }
         Ok(())
     }
@@ -626,12 +679,7 @@ impl<'b, T: Target> Walk<'b, T> {
             let register = self.need(piece)?;
             // Making the next one can take three registers.
             if (self.class(Class::General) & !self.locked).count_ones() < 3 {
-                if self.homes[piece as usize].frame == 0 {
-                    let to = self.frame.place(self.now, self.now, false)?;
-                    self.target.store(Class::General, 8, to, register)?;
-                    self.homes[piece as usize].frame = to;
-                    self.lent.push(piece);
-                }
+                self.lend(piece, register)?;
                 self.release(register);
                 self.locked &= !bit(register);
             }
@@ -639,7 +687,7 @@ impl<'b, T: Target> Walk<'b, T> {
         Ok(())
     }
 
-    /// Takes back the places in the frame that [`Walk::prepare`] used.
+    /// Takes back the places in the frame that [`Walk::prepare`] and [`Walk::hold`] used.
     pub fn take_back(&mut self) {
         for piece in self.lent.drain(..) {
             self.homes[piece as usize].frame = 0;
@@ -755,9 +803,8 @@ impl<'b, T: Target> Walk<'b, T> {
     // ---------------------------------------------------------------- edges
 
     /// Collects the moves for an edge from here to a block, with these arguments. If the edge is the first one, it
-    /// decides where values are when the block begins. If a panic `throws` control there, only registers that a callee
-    /// gives back still have what is in them.
-    pub fn lead(&mut self, to: Block, args: &[u32], throws: bool) -> Result {
+    /// decides where values are when the block begins.
+    pub fn lead(&mut self, to: Block, args: &[u32]) -> Result {
         let first = self.body.blocks[to.index()].first;
         // The pieces of the block's arguments have numbers in a row.
         let own = params(self.body, to).flat_map(|value| self.plan.of(value)).next().copied().unwrap_or(0);
@@ -767,7 +814,7 @@ impl<'b, T: Target> Walk<'b, T> {
             the.uses > 0 && the.made < first && the.last >= first && the.how == How::Computed
         };
         let Some((from, end)) = self.entries[to.index()] else {
-            let keep = if throws || self.plan.calls_in_loop(first) == Some(true) { T::SAVED } else { !0 };
+            let keep = if self.plan.calls_in_loop(first) == Some(true) { T::SAVED } else { !0 };
             let from = self.states.len() as u32;
             let mut full = 0;
             for register in each(self.taken) {
@@ -790,7 +837,7 @@ impl<'b, T: Target> Walk<'b, T> {
                     continue;
                 }
                 let from = self.place(arg).ok_or(NOWHERE)?;
-                let among = self.class(the.class) & !full & if throws { T::SAVED } else { !0 };
+                let among = self.class(the.class) & !full;
                 let to = match from {
                     Place::Register(register) if among & bit(register) != 0 => Place::Register(register),
                     _ if among == 0 => Place::Frame(self.place_in_frame(piece)?),
