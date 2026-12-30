@@ -5,16 +5,16 @@
 //! must have the same meaning for every import, and the same names in every module, with the imports that lead there.
 
 mod outside;
+mod replay;
 mod show;
 mod walk;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use frc_scalpel::hygiene::Expansion;
 use frc_scalpel::names::{
-    Answer, Def, DefKind, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named, Names, Options, Space, Use, Vis,
+    Answer, Def, DefKind, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named, Space, Use, Vis,
 };
 use rustc_ast::attr::contains_name;
 use rustc_ast::{self as ast, NodeId};
@@ -32,6 +32,7 @@ use rustc_span::hygiene::LocalExpnId;
 use rustc_span::{Symbol, sym};
 
 use self::outside::{Outside, local, node_of};
+use self::replay::{Replayed, Setup, Told};
 use self::walk::Walk;
 use crate::driver::{Found, Observer, Part};
 use crate::expand::edition;
@@ -84,15 +85,19 @@ struct Seen {
     /// Lints of both, and those that only rustc has.
     lints: u64,
     later: u64,
+    /// Modules of other crates that Scalpel looked into, and the names in them.
+    opened: [usize; 2],
+    /// What the tables of these modules took.
+    table_time: Duration,
     /// Whether the end was reached.
     is_done: bool,
     errors: usize,
-    /// What rustc and Scalpel took for each [`Part`]. rustc is always asked first, so what both need of another crate is
-    /// already loaded for Scalpel.
+    /// What rustc took for each [`Part`]. That includes reading about other crates.
     theirs: [Duration; 3],
-    ours: [Duration; 3],
-    /// What Scalpel took to look everything up again at the end.
-    last: Duration,
+    /// What Scalpel took in the first and the fastest [`replay`], and for looking everything up again at the end. There
+    /// it has all about other crates at hand.
+    first: [Duration; 4],
+    fastest: [Duration; 4],
     findings: Vec<String>,
     shown: Vec<String>,
     /// Findings that did not fit.
@@ -111,6 +116,11 @@ impl Seen {
     }
 }
 
+/// How often Scalpel is measured (`FRC_IGOR_TRIES`).
+fn tries() -> usize {
+    std::env::var("FRC_IGOR_TRIES").map_or(3, |tries| tries.parse().expect("FRC_IGOR_TRIES is a number of tries"))
+}
+
 fn with_seen<T>(part: impl FnOnce(&mut Seen) -> T) -> T {
     part(SEEN.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default())
 }
@@ -120,7 +130,7 @@ pub fn text(crate_name: &str) -> String {
     with_seen(|seen| {
         let mut text = format!(
             "{crate_name}\tdone {}\tcalls {}\topen {}\tleft {}\tderives {}\taccessible {}\timports {}\tmodules {}\tnames {}\t\
-             rivals {}\tlints {}\tlater {}\terrors {}\tmore {}",
+             rivals {}\tlints {}\tlater {}\terrors {}\tmore {}\topened {}\topened names {}\ttable ns {}",
             u8::from(seen.is_done),
             seen.calls,
             seen.open,
@@ -135,11 +145,18 @@ pub fn text(crate_name: &str) -> String {
             seen.later,
             seen.errors,
             seen.more,
+            seen.opened[0],
+            seen.opened[1],
+            seen.table_time.as_nanos(),
         );
-        for (part, (theirs, ours)) in ["walk", "import", "call"].iter().zip(seen.theirs.iter().zip(&seen.ours)) {
-            text += &format!("\t{part} ns {}\tour {part} ns {}", theirs.as_nanos(), ours.as_nanos());
+        for (at, part) in ["walk", "import", "call", "last"].iter().enumerate() {
+            if let Some(theirs) = seen.theirs.get(at) {
+                text += &format!("\t{part} ns {}", theirs.as_nanos());
+            }
+            let [first, fastest] = [seen.first, seen.fastest].map(|times| times[at].as_nanos());
+            text += &format!("\tour first {part} ns {first}\tour {part} ns {fastest}");
         }
-        text += &format!("\tour last ns {}\n", seen.last.as_nanos());
+        text += "\n";
         for line in seen.findings.iter().chain(&seen.shown) {
             text += &format!("{line}\n");
         }
@@ -156,7 +173,7 @@ struct Later {
 
 pub struct Resolve<'tcx> {
     tcx: TyCtxt<'tcx>,
-    names: Names<Outside<'tcx>>,
+    names: Told<'tcx>,
     wrong: Option<Wrong>,
     /// The derives of the calls that are not done.
     derives: FxHashMap<LocalExpnId, Vec<Vec<Ident>>>,
@@ -196,21 +213,20 @@ impl<'tcx> Resolve<'tcx> {
         let tools: Vec<Symbol> = tcx.registered_attr_tools(()).keys().map(|tool| tool.name).collect();
         let context = frc_scalpel::hygiene::Context::ROOT;
         let tools: Vec<_> = all(&tools).into_iter().map(|name| Ident { name, context }).collect();
-        let options = Options {
+        let setup = Setup {
             edition: edition(tcx.sess.edition()),
             root: local(DefKind::Module, ast::CRATE_NODE_ID),
             no_prelude: contains_name(attributes, sym::no_implicit_prelude),
-            crates: &crates,
-            open_crates: &open_crates,
-            attributes: &builtins,
-            tools: &tools,
-            primitives: &primitives,
+            crates,
+            open_crates,
+            attributes: builtins,
+            tools,
+            primitives,
             imports_members: tcx.features().import_trait_associated_functions(),
         };
-        let names = Names::new(world, &options);
         Resolve {
             tcx,
-            names,
+            names: Told::new(world, setup),
             wrong,
             derives: FxHashMap::default(),
             later: Vec::new(),
@@ -219,14 +235,6 @@ impl<'tcx> Resolve<'tcx> {
             imports: Vec::new(),
             modules: Vec::new(),
         }
-    }
-
-    fn call(&mut self, id: LocalExpnId) -> Expansion {
-        self.names.world.call(id, &mut self.names.contexts)
-    }
-
-    fn path(&mut self, path: &ast::Path) -> Vec<Ident> {
-        self.names.world.path(path, &mut self.names.contexts)
     }
 
     fn show(&self, path: &ast::Path) -> String {
@@ -282,14 +290,6 @@ impl<'tcx> Resolve<'tcx> {
     }
 }
 
-fn timed<T>(part: Part, ask: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let result = ask();
-    let spent = start.elapsed();
-    with_seen(|seen| seen.ours[part as usize] += spent);
-    result
-}
-
 impl Observer for Resolve<'_> {
     fn spent(&mut self, part: Part, time: Duration) {
         with_seen(|seen| seen.theirs[part as usize] += time);
@@ -313,48 +313,50 @@ impl Observer for Resolve<'_> {
             InvocationKind::GlobDelegation { .. } => {
                 with_seen(|seen| seen.left += 1);
                 if found.is_ok() {
-                    self.names.world.set_call(id, Home::Module(ModuleId::ROOT), &mut self.names.contexts);
+                    self.names.set_call(id, Home::Module(ModuleId::ROOT));
                 }
                 return found;
             }
         };
-        let (own, eager) = (self.call(id), self.call(root));
-        let names = self.path(path);
-        let derives: Vec<_> = derives.iter().map(|derive| self.path(derive)).collect();
-        let ours = timed(Part::Calls, || self.names.resolve_macro(own, eager, &names, how, &derives, force));
+        let (own, eager) = (self.names.expansion(id), self.names.expansion(root));
+        let names = self.names.path(path);
+        let derives: Vec<_> = derives.iter().map(|derive| self.names.path(derive)).collect();
+        self.names.part(Part::Calls);
+        let ours = self.names.resolve_macro(own, eager, &names, how, &derives, force);
         self.show_call(path, ours);
         let home = self.compare_call(path, ours, found.is_ok().then(|| id.expn_data().macro_def_id));
         if found.is_ok() {
-            self.names.world.set_call(id, home, &mut self.names.contexts);
+            self.names.set_call(id, home);
         }
         found
     }
 
     fn collected(&mut self, expansion: LocalExpnId, fragment: &AstFragment) {
-        let expansion = self.call(expansion);
-        timed(Part::Walk, || {
-            let (place, in_attribute) = (self.names.start(expansion), self.names.is_in_attribute(expansion));
-            let mut walk = Walk { names: &mut self.names, place, in_attribute };
-            fragment.visit_with(&mut walk);
-            let end = walk.place;
-            self.names.end(expansion, end);
-        });
+        let expansion = self.names.expansion(expansion);
+        self.names.part(Part::Walk);
+        let (place, in_attribute) = (self.names.start(expansion), self.names.is_in_attribute(expansion));
+        let mut walk = Walk { names: &mut self.names, place, in_attribute };
+        fragment.visit_with(&mut walk);
+        let end = walk.place;
+        self.names.end(expansion, end);
     }
 
     fn imported(&mut self) {
         if self.wrong != Some(Wrong::Imports) {
-            timed(Part::Imports, || self.names.resolve_imports());
+            self.names.part(Part::Imports);
+            self.names.resolve_imports();
         }
     }
 
     fn derived(&mut self, call: LocalExpnId, force: bool, paths: Option<Vec<ast::Path>>, is_known: bool) {
         if let Some(paths) = paths {
-            let paths = paths.iter().map(|path| self.path(path)).collect();
+            let paths = paths.iter().map(|path| self.names.path(path)).collect();
             self.derives.insert(call, paths);
         }
-        let own = self.call(call);
+        let own = self.names.expansion(call);
         let paths = &self.derives[&call];
-        let ours = timed(Part::Calls, || self.names.resolve_derives(own, paths, force));
+        self.names.part(Part::Calls);
+        let ours = self.names.resolve_derives(own, paths, force);
         with_seen(|seen| {
             if ours.is_some() == is_known {
                 seen.derives += 1;
@@ -368,10 +370,11 @@ impl Observer for Resolve<'_> {
     }
 
     fn accessible(&mut self, call: LocalExpnId, path: &ast::Path, in_macros: bool, found: Option<bool>) {
-        let own = self.call(call);
-        let names = self.path(path);
+        let own = self.names.expansion(call);
+        let names = self.names.path(path);
         let spaces = if in_macros { &[Space::Macros][..] } else { &Space::ALL };
-        let ours = timed(Part::Calls, || self.names.is_there(own, &names, spaces));
+        self.names.part(Part::Calls);
+        let ours = self.names.is_there(own, &names, spaces);
         let what = format!("{} is {ours:?}, and {found:?} in rustc", self.show(path));
         with_seen(|seen| {
             if ours == found {
@@ -405,22 +408,23 @@ impl Observer for Resolve<'_> {
                 .known_module(local(DefKind::Module, node))
                 .expect("the compiler adds things only to modules of the crate"),
         };
-        self.names.world.set_call(expansion, Home::Module(home), &mut self.names.contexts);
+        self.names.set_call(expansion, Home::Module(home));
     }
 
     fn finish(&mut self) {
         if self.wrong == Some(Wrong::Imports) {
             self.names.resolve_imports();
         }
-        self.modules = self.names.modules();
-        let start = Instant::now();
         self.names.finish();
-        let last = start.elapsed();
-        with_seen(|seen| seen.last = last);
         self.imports = self.names.imports().collect();
+        self.modules = self.names.modules();
+        self.replay();
         // rustc may end before the comparison because of the same thing.
         let words = &self.names.world.words;
+        let (opened, table_time) = (&self.names.world.opened, self.names.world.table_time);
         with_seen(|seen| {
+            seen.opened = [opened.len(), opened.iter().map(|(_, names)| names).sum()];
+            seen.table_time = table_time;
             for fault in &self.names.faults {
                 seen.find("fault", words.text(fault.name), format!("{:?}", fault.what));
             }
@@ -448,7 +452,8 @@ impl Observer for Resolve<'_> {
                 .modules
                 .iter()
                 .flat_map(|(module, names)| names.iter().map(|named| self.show_name(*module, &self.line_of(named))));
-            let shown = calls.into_iter().chain(imports).chain(modules).collect();
+            let opened = self.names.world.opened.iter().map(|&(module, names)| self.show_opened(module, names));
+            let shown = calls.into_iter().chain(imports).chain(modules).chain(opened).collect();
             with_seen(|seen| seen.shown = shown);
         }
         self.compare_imports(nodes);
@@ -462,6 +467,25 @@ impl Observer for Resolve<'_> {
 }
 
 impl Resolve<'_> {
+    /// Measures Scalpel alone. The same things must come out each time.
+    fn replay(&self) {
+        for _ in 0..tries() {
+            let Replayed { spent, modules, imports, faults } = self.names.replay();
+            let is_same = modules == self.modules && imports == self.imports && faults == self.names.faults;
+            with_seen(|seen| {
+                if !is_same {
+                    seen.find("another result in a replay", "", String::new());
+                }
+                if seen.first == [Duration::ZERO; 4] {
+                    seen.first = spent;
+                    seen.fastest = spent;
+                } else if spent.iter().sum::<Duration>() < seen.fastest.iter().sum() {
+                    seen.fastest = spent;
+                }
+            });
+        }
+    }
+
     fn compare_imports(&mut self, nodes: &ResolverAstLowering<'_>) {
         let mut theirs: BTreeMap<u32, _> = BTreeMap::new();
         for owner in owners(nodes) {

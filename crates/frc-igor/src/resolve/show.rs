@@ -40,6 +40,10 @@ impl Resolve<'_> {
         format!("name {}: {space:?} {name} = {}{rival}", self.path_of(module), self.show_shown(shown))
     }
 
+    pub(super) fn show_opened(&self, module: Def, names: usize) -> String {
+        format!("opened {} with {names} names", self.path_of(module))
+    }
+
     fn show_shown(&self, Shown { def, vis, chain }: &Shown) -> String {
         let mut text = self.path_of(*def);
         for link in chain {

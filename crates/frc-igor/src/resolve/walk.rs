@@ -4,9 +4,7 @@
 //! Apache-2.0).
 
 use frc_scalpel::hygiene::Context;
-use frc_scalpel::names::{
-    Constructor, Def, DefKind, Ident, Names, Place, Space, Tree, TreeKind, Uses, Vis, WrittenVis,
-};
+use frc_scalpel::names::{Def, DefKind, Ident, Place, Space, Tree, TreeKind, Uses, Vis};
 use rustc_ast::attr::{contains_name, find_by_name};
 use rustc_ast::token::TokenKind;
 use rustc_ast::tokenstream::TokenTree;
@@ -18,39 +16,23 @@ use rustc_hir::def::CtorKind;
 use rustc_span::{Span, sym};
 
 use super::Wrong;
-use super::outside::{Outside, local};
+use super::outside::local;
+use super::replay::{OwnedVis, Told};
 
 pub struct Walk<'a, 'tcx> {
-    pub names: &'a mut Names<Outside<'tcx>>,
+    pub names: &'a mut Told<'tcx>,
     pub place: Place,
     /// Whether this is an attribute of a module or of the crate.
     pub in_attribute: bool,
 }
 
-/// A visibility with its path, which [`WrittenVis`] only borrows.
-enum OwnedVis {
-    Public,
-    Inherited,
-    In(Vec<Ident>),
-}
-
-impl OwnedVis {
-    fn written(&self) -> WrittenVis<'_> {
-        match self {
-            OwnedVis::Public => WrittenVis::Public,
-            OwnedVis::Inherited => WrittenVis::Inherited,
-            OwnedVis::In(path) => WrittenVis::In(path),
-        }
-    }
-}
-
 impl Walk<'_, '_> {
     fn context(&mut self, span: Span) -> Context {
-        self.names.world.context(span.ctxt(), &mut self.names.contexts)
+        self.names.context(span.ctxt())
     }
 
     fn ident(&mut self, ident: rustc_span::Ident) -> Ident {
-        self.names.world.ident(ident, &mut self.names.contexts)
+        self.names.ident(ident)
     }
 
     fn written_vis(&mut self, vis: &ast::Visibility) -> OwnedVis {
@@ -58,20 +40,18 @@ impl Walk<'_, '_> {
             _ if self.names.world.wrong == Some(Wrong::Vis) => OwnedVis::Public,
             VisibilityKind::Public => OwnedVis::Public,
             VisibilityKind::Inherited => OwnedVis::Inherited,
-            VisibilityKind::Restricted { path, .. } => {
-                OwnedVis::In(self.names.world.path(path, &mut self.names.contexts))
-            }
+            VisibilityKind::Restricted { path, .. } => OwnedVis::In(self.names.path(path)),
         }
     }
 
     fn vis(&mut self, vis: &ast::Visibility) -> Vis {
         let vis = self.written_vis(vis);
-        self.names.visibility(&self.place, vis.written())
+        self.names.visibility(&self.place, vis)
     }
 
     /// A call that makes no item of the module, or something in an enum or trait.
     fn call(&mut self, node: NodeId, declares: bool) {
-        let expansion = self.names.world.call(node.placeholder_to_expn_id(), &mut self.names.contexts);
+        let expansion = self.names.expansion(node.placeholder_to_expn_id());
         if self.in_attribute {
             self.names.attribute_call(&self.place, expansion);
         } else {
@@ -80,7 +60,7 @@ impl Walk<'_, '_> {
     }
 
     fn item_call(&mut self, node: NodeId) {
-        let expansion = self.names.world.call(node.placeholder_to_expn_id(), &mut self.names.contexts);
+        let expansion = self.names.expansion(node.placeholder_to_expn_id());
         self.names.item_call(&mut self.place, expansion);
     }
 
@@ -95,9 +75,7 @@ impl Walk<'_, '_> {
         // What is in a variant can be seen wherever the variant can.
         let fields = if is_variant { &[][..] } else { data.fields() };
         let fields: Vec<_> = fields.iter().map(|field| self.written_vis(&field.vis)).collect();
-        let fields: Vec<_> = fields.iter().map(OwnedVis::written).collect();
-        let constructor =
-            CtorKind::from_ast(data).map(|(_, node)| Constructor { def: local(DefKind::Item, node), fields: &fields });
+        let constructor = CtorKind::from_ast(data).map(|(_, node)| (local(DefKind::Item, node), fields));
         self.names.structure(&self.place, name, local(DefKind::Item, node), vis, open, constructor);
     }
 
@@ -167,7 +145,7 @@ impl Walk<'_, '_> {
     }
 
     fn tree(&mut self, tree: &ast::UseTree, node: NodeId) -> Tree {
-        let path = self.names.world.path(&tree.prefix, &mut self.names.contexts);
+        let path = self.names.path(&tree.prefix);
         let kind = match &tree.kind {
             UseTreeKind::Simple(rename) => TreeKind::Simple(rename.map(|rename| self.ident(rename))),
             &UseTreeKind::Glob(star) => TreeKind::Glob(self.context(star)),

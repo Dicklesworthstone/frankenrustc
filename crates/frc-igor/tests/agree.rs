@@ -1667,6 +1667,12 @@ const A64: Runner = Runner {
     start: &["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"],
 };
 
+/// Reflex's generators, by what `FRC_IGOR_CODEGEN` calls them. The one that starts from Sinew only knows x86-64.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn generators(runner: Runner) -> &'static [&'static str] {
+    if cfg!(target_arch = "x86_64") && runner.compiler.is_empty() { &["1", "sinew"] } else { &["1"] }
+}
+
 /// Builds a program. Igor's messages say who made the code.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn built(mut compiler: Command, runner: Runner, program: &str, panic: &str, folder: &str) -> (PathBuf, String) {
@@ -1763,20 +1769,27 @@ fn trace_the_same(runner: Runner) {
     std::thread::scope(|scope| {
         for panic in ["abort", "unwind"] {
             scope.spawn(move || {
-                let mut igor = igor_program();
-                igor.env("FRC_IGOR_CODEGEN", "1").arg("-Cdebuginfo=2");
-                let (ours, messages) = built(igor, runner, "lines", panic, &format!("reflex-{panic}"));
-                assert!(messages.contains("llvm 0, debug information without variables and types"), "{messages}");
+                let ours = generators(runner).iter().map(|by| {
+                    let mut igor = igor_program();
+                    igor.env("FRC_IGOR_CODEGEN", by).arg("-Cdebuginfo=2");
+                    let (ours, messages) = built(igor, runner, "lines", panic, &format!("reflex-{by}-{panic}"));
+                    assert!(messages.contains("llvm 0, debug information without variables and types"), "{messages}");
+                    ours
+                });
+                let ours: Vec<PathBuf> = ours.collect();
                 let mut rustc = plain_rustc();
                 rustc.arg("-Cdebuginfo=2");
                 let (theirs, _) = built(rustc, runner, "lines", panic, &format!("rustc-{panic}"));
                 for_each(&numbers(7), 2, |_, ending| {
-                    let (ours, theirs) = (traces(runner, &ours, ending), traces(runner, &theirs, ending));
+                    let theirs = traces(runner, &theirs, ending);
                     assert!(theirs.len() > 400, "{theirs:?}");
-                    let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
-                    let near = |all: &[String]| first.map(|at| all[at.saturating_sub(3)..=at].join("\n"));
-                    assert_eq!(near(&ours), near(&theirs), "{panic} {ending}");
-                    assert_eq!(ours.len(), theirs.len(), "{panic} {ending}");
+                    for program in &ours {
+                        let ours = traces(runner, program, ending);
+                        let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
+                        let near = |all: &[String]| first.map(|at| all[at.saturating_sub(3)..=at].join("\n"));
+                        assert_eq!(near(&ours), near(&theirs), "{} {ending}", program.display());
+                        assert_eq!(ours.len(), theirs.len(), "{} {ending}", program.display());
+                    }
                 });
             });
         }
@@ -1807,23 +1820,72 @@ fn run_the_same(runner: Runner) {
         for (program, endings, left) in programs {
             for panic in ["abort", "unwind"] {
                 scope.spawn(move || {
-                    let mut igor = igor_program();
-                    igor.env("FRC_IGOR_CODEGEN", "1");
-                    let (ours, messages) = built(igor, runner, program, panic, &format!("reflex-{panic}"));
-                    assert!(messages.contains(&format!("igor: {program} reflex ")), "{program}: {messages}");
-                    let count = messages.split_once(" us, llvm ").and_then(|(_, rest)| rest.lines().next());
-                    let count = count.and_then(|count| count.parse::<u32>().ok());
-                    assert!(count.is_some_and(|n| n >= left && (n > 0) == (left > 0)), "{program}: {messages}");
+                    let ours = generators(runner).iter().map(|by| {
+                        let mut igor = igor_program();
+                        igor.env("FRC_IGOR_CODEGEN", by);
+                        let (ours, messages) = built(igor, runner, program, panic, &format!("reflex-{by}-{panic}"));
+                        let about = format!("{program} {panic} {by}: {messages}");
+                        let number = |before: &str, after: &str| {
+                            let (_, rest) = messages.split_once(before)?;
+                            rest.split_once(after)?.0.parse::<u32>().ok()
+                        };
+                        let all = number(&format!("igor: {program} reflex "), " functions ").expect(&about);
+                        assert!(
+                            number(" us, llvm ", "\n").is_some_and(|n| n >= left && (n > 0) == (left > 0)),
+                            "{about}"
+                        );
+                        let by_sinew = number(&format!("igor: {program} sinew "), " of these functions");
+                        assert_eq!(by_sinew.is_some(), *by == "sinew", "{about}");
+                        assert!(by_sinew.is_none_or(|n| 2 * n > all), "{about}");
+                        ours
+                    });
+                    let ours: Vec<PathBuf> = ours.collect();
                     let (theirs, _) = built(plain_rustc(), runner, program, panic, &format!("rustc-{panic}"));
                     for_each(&numbers(endings), 2, |_, ending| {
                         let args = [ending.to_string()];
-                        let (ours, theirs) = (outcome(runner, &ours, &args), outcome(runner, &theirs, &args));
-                        assert_eq!(ours, theirs, "{program} {panic} {ending}");
+                        let theirs = outcome(runner, &theirs, &args);
+                        for ours in &ours {
+                            assert_eq!(outcome(runner, ours, &args), theirs, "{} {ending}", ours.display());
+                        }
                     });
                 });
             }
         }
     });
+}
+
+/// In a program, the linker makes up for an address that was wrongly taken as near. In a shared library, it refuses it.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn a_shared_library_finds_what_lies_elsewhere() {
+    // LLVM makes the code of shared libraries, but not that of other crates in them.
+    let library = |mut compiler: Command, folder: &str| {
+        compiler.arg("--crate-type=rlib");
+        let (path, messages) = built(compiler, HERE, "library", "unwind", folder);
+        let mut shell = plain_rustc();
+        shell.args(["--crate-type=cdylib", "--extern"]);
+        shell.arg(format!("library={}", path.with_file_name("liblibrary.rlib").display()));
+        let (path, _) = built(shell, HERE, "shell", "unwind", folder);
+        (path.with_file_name("libshell.so"), messages)
+    };
+    let mut rustc = plain_rustc();
+    rustc.arg("-Zexport-executable-symbols");
+    let (loads, _) = built(rustc, HERE, "loads", "unwind", "rustc-unwind");
+    let printed = |library: PathBuf| outcome(HERE, &loads, &[library.display().to_string()]);
+
+    let theirs = printed(library(plain_rustc(), "rustc-unwind").0);
+    assert_eq!((theirs.0, theirs.1.lines().count()), ([Some(0), None], 7), "{theirs:?}");
+    // With its own function `who`, the library would get less than this.
+    assert!(theirs.1.lines().all(|line| line.parse::<i32>().unwrap() > 100_000), "{theirs:?}");
+    for by in generators(HERE) {
+        let mut igor = igor_program();
+        igor.env("FRC_IGOR_CODEGEN", by);
+        let (ours, messages) = library(igor, &format!("reflex-{by}-unwind"));
+        assert!(messages.contains("igor: library reflex ") && messages.contains(" us, llvm 0\n"), "{messages}");
+        // Code of the other generator would say nothing about this one.
+        assert!(!messages.contains("    not "), "{messages}");
+        assert_eq!(printed(ours), theirs, "{by}");
+    }
 }
 
 #[test]

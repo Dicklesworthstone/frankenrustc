@@ -2,9 +2,13 @@
 //!
 //! A definition of this crate has twice the number of its node, and one of another crate an odd number.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use frc_scalpel::hygiene::{Context, Expansion, ExpansionData, Transparency as OurTransparency};
 use frc_scalpel::names::{
-    Child, Contexts, Def, DefKind, ForeignModule, Home, Ident, ModuleId, Name, Origin, Space, Use, Uses, Words, World,
+    Child, Children, Contexts, Def, DefKind, ForeignModule, Home, Ident, ModuleId, Name, Origin, Space, Use, Uses,
+    Words, World,
 };
 use rustc_ast::{self as ast, NodeId};
 use rustc_attr_ir::{Attribute, find_attr};
@@ -19,6 +23,7 @@ use rustc_span::hygiene::{ExpnKind, LocalExpnId, MacroKind, Transparency};
 use rustc_span::{ExpnId, Symbol, SyntaxContext};
 
 use super::Wrong;
+use super::replay::Step;
 use crate::expand::edition;
 
 /// The rest of the world, and the names of everything.
@@ -37,6 +42,12 @@ pub struct Outside<'tcx> {
     /// The nodes of the definitions of this crate. rustc gives them away only at the end.
     pub nodes: FxHashMap<LocalDefId, NodeId>,
     pub wrong: Option<Wrong>,
+    /// All that was said and answered.
+    pub log: Vec<Step>,
+    /// The modules of other crates that Scalpel looked into, and how many names each has.
+    pub opened: Vec<(Def, usize)>,
+    /// What it took to make their tables. That is no part of a replay, as a build needs each only once.
+    pub table_time: Duration,
 }
 
 /// What a macro says of itself.
@@ -87,6 +98,9 @@ impl<'tcx> Outside<'tcx> {
             builtins: FxHashMap::default(),
             nodes: FxHashMap::default(),
             wrong,
+            log: Vec::new(),
+            opened: Vec::new(),
+            table_time: Duration::ZERO,
         }
     }
 
@@ -118,6 +132,7 @@ impl<'tcx> Outside<'tcx> {
                 Transparency::SemiOpaque => OurTransparency::SemiOpaque,
                 Transparency::Opaque => OurTransparency::Opaque,
             };
+            self.log.push(Step::AddContext(ours, expansion, how));
             ours = contexts.hygiene.add(ours, expansion, how);
         }
         self.contexts.insert(context, ours);
@@ -126,7 +141,10 @@ impl<'tcx> Outside<'tcx> {
 
     /// The expansion of a call of this crate, also before its macro is known.
     pub fn call(&mut self, id: LocalExpnId, contexts: &mut Contexts) -> Expansion {
-        *self.expansions.entry(id.to_expn_id()).or_insert_with(|| contexts.add_open())
+        *self.expansions.entry(id.to_expn_id()).or_insert_with(|| {
+            self.log.push(Step::AddOpen);
+            contexts.add_open()
+        })
     }
 
     /// An expansion that is done. Those of other crates come with the names that they wrote.
@@ -140,6 +158,7 @@ impl<'tcx> Outside<'tcx> {
             _ => Home::Module(ModuleId::ROOT),
         };
         let (data, origin) = self.data(id, home, contexts);
+        self.log.push(Step::AddExpansion(data, origin));
         let ours = contexts.add_expansion(data, origin);
         self.expansions.insert(id, ours);
         ours
@@ -163,6 +182,7 @@ impl<'tcx> Outside<'tcx> {
     pub fn set_call(&mut self, id: LocalExpnId, home: Home, contexts: &mut Contexts) {
         let expansion = self.call(id, contexts);
         let (data, origin) = self.data(id.to_expn_id(), home, contexts);
+        self.log.push(Step::SetExpansion(expansion, data, origin));
         contexts.set(expansion, data, origin);
     }
 
@@ -264,8 +284,58 @@ pub fn space(space: Namespace) -> Space {
     }
 }
 
+/// Every answer is written down for [`super::replay`].
 impl World for Outside<'_> {
     fn crate_named(&mut self, name: Name) -> Option<Def> {
+        let found = self.read_crate(name);
+        self.log.push(Step::Crate(found));
+        found
+    }
+
+    fn joined(&mut self, outer: Name, inner: Name) -> Name {
+        let joined = format!("{}::{}", self.words.text(outer), self.words.text(inner));
+        let joined = self.words.add(&joined);
+        self.log.push(Step::Joined(joined));
+        joined
+    }
+
+    fn module(&mut self, module: Def, contexts: &mut Contexts) -> ForeignModule {
+        let module = self.read_module(module, contexts);
+        self.log.push(Step::Module(module));
+        module
+    }
+
+    fn children(&mut self, module: Def, contexts: &mut Contexts) -> Arc<Children> {
+        let children = self.read_children(module, contexts);
+        self.opened.push((module, children.len()));
+        let start = Instant::now();
+        let children = Arc::new(Children::new(children, &contexts.hygiene));
+        self.table_time += start.elapsed();
+        self.log.push(Step::Children(children.clone()));
+        children
+    }
+
+    fn home_of(&mut self, of_macro: Def) -> Def {
+        let home = self.read_home(of_macro);
+        self.log.push(Step::Home(home));
+        home
+    }
+
+    fn helpers(&mut self, of_macro: Def) -> Vec<Name> {
+        let helpers = self.facts(of_macro).helpers;
+        self.log.push(Step::Helpers(helpers.clone()));
+        helpers
+    }
+
+    fn builtin(&mut self, of_macro: Def) -> Option<Name> {
+        let builtin = self.facts(of_macro).builtin;
+        self.log.push(Step::Builtin(builtin));
+        builtin
+    }
+}
+
+impl Outside<'_> {
+    fn read_crate(&mut self, name: Name) -> Option<Def> {
         if let Some(&known) = self.crates.get(&name) {
             return known;
         }
@@ -276,12 +346,7 @@ impl World for Outside<'_> {
         found
     }
 
-    fn joined(&mut self, outer: Name, inner: Name) -> Name {
-        let joined = format!("{}::{}", self.words.text(outer), self.words.text(inner));
-        self.words.add(&joined)
-    }
-
-    fn module(&mut self, module: Def, contexts: &mut Contexts) -> ForeignModule {
+    fn read_module(&mut self, module: Def, contexts: &mut Contexts) -> ForeignModule {
         let def = self.def_id(module);
         let store = CStore::from_tcx(self.tcx);
         let mut parent = self.tcx.opt_parent(def);
@@ -301,7 +366,7 @@ impl World for Outside<'_> {
         }
     }
 
-    fn children(&mut self, module: Def, contexts: &mut Contexts) -> Vec<Child> {
+    fn read_children(&mut self, module: Def, contexts: &mut Contexts) -> Vec<Child> {
         let def = self.def_id(module);
         let children = self.tcx.module_children(def);
         let ambiguous: Vec<_> = CStore::from_tcx(self.tcx).ambig_module_children_untracked(self.tcx, def).collect();
@@ -310,7 +375,7 @@ impl World for Outside<'_> {
         all.filter_map(|(child, rival)| self.child(child, rival, contexts)).collect()
     }
 
-    fn home_of(&mut self, of_macro: Def) -> Def {
+    fn read_home(&mut self, of_macro: Def) -> Def {
         let store = CStore::from_tcx(self.tcx);
         let mut home = self.def_id(of_macro);
         while !store.def_kind_untracked(home).is_module_like() {
@@ -318,13 +383,5 @@ impl World for Outside<'_> {
         }
         drop(store);
         self.def(home)
-    }
-
-    fn helpers(&mut self, of_macro: Def) -> Vec<Name> {
-        self.facts(of_macro).helpers
-    }
-
-    fn builtin(&mut self, of_macro: Def) -> Option<Name> {
-        self.facts(of_macro).builtin
     }
 }

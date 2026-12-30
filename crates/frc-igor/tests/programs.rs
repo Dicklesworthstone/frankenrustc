@@ -188,6 +188,18 @@ fn compare(
         }
         Ended::Exited(_) | Ended::Aborted => {}
     }
+    let ours = written(&ran.out, &ran.err, order);
+    if let Some(difference) = difference(&ours, &written(&native.stdout, &native.stderr, order)) {
+        return Verdict::Different(difference);
+    }
+    if ran.ended != expected {
+        return Verdict::Different(format!("{:?} instead of {expected:?} in\n  {calls}", ran.ended));
+    }
+    Verdict::Same(ours)
+}
+
+/// What a program has written, as far as it can be compared.
+fn written(out: &[u8], errors: &[u8], order: Order) -> String {
     let text = |of: &[u8]| {
         let text = comparable(of);
         let mut lines: Vec<_> = text.split_inclusive('\n').collect();
@@ -196,23 +208,22 @@ fn compare(
         }
         lines.concat()
     };
-    let [ours, theirs] =
-        [(&ran.out, &ran.err), (&native.stdout, &native.stderr)].map(|(out, err)| text(out) + BETWEEN + &text(err));
+    text(out) + BETWEEN + &text(errors)
+}
+
+fn difference(ours: &str, theirs: &str) -> Option<String> {
     let mut lines = ours.lines().zip(theirs.lines()).enumerate();
     if let Some((n, (ours, theirs))) = lines.find(|(_, (ours, theirs))| ours != theirs) {
-        return Verdict::Different(format!("line {} is\n{ours}\nand should be\n{theirs}", n + 1));
+        return Some(format!("line {} is\n{ours}\nand should be\n{theirs}", n + 1));
     }
-    if ours != theirs {
-        let ours_is_longer = ours.len() > theirs.len();
-        let (more, less) = if ours_is_longer { (&ours, &theirs) } else { (&theirs, &ours) };
-        let rest: Vec<_> = more.lines().skip(less.lines().count()).collect();
-        let what = if ours_is_longer { "too much" } else { "missing" };
-        return Verdict::Different(format!("{what} at the end:\n{}", rest.join("\n")));
+    if ours == theirs {
+        return None;
     }
-    if ran.ended != expected {
-        return Verdict::Different(format!("{:?} instead of {expected:?} in\n  {calls}", ran.ended));
-    }
-    Verdict::Same(ours)
+    let ours_is_longer = ours.len() > theirs.len();
+    let (more, less) = if ours_is_longer { (ours, theirs) } else { (theirs, ours) };
+    let rest: Vec<_> = more.lines().skip(less.lines().count()).collect();
+    let what = if ours_is_longer { "too much" } else { "missing" };
+    Some(format!("{what} at the end:\n{}", rest.join("\n")))
 }
 
 fn same(name: &str, args: &[&str]) {
@@ -415,9 +426,7 @@ fn wished(wishes: &[&str], revision: &str) -> Result<Wished, String> {
 /// Compiles a file into a folder and returns its export, or why there is none.
 fn compiled(file: &Path, flags: &[String], output: &[String], folder: &Path) -> Result<Vec<u8>, String> {
     let mut igor = Command::new(IGOR);
-    igor.env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "runtime").arg(file).args(flags).args(output);
-    igor.args(["-Zunstable-options", "-Awarnings", "-Ccodegen-units=1", "--error-format=short", "--target", TARGET]);
-    igor.arg("-L").arg(folder);
+    igor.env("FRC_IGOR_PHASES", "runtime");
     for file in &BUILT.files {
         let name = file.file_name().unwrap().to_str().unwrap().strip_prefix("lib").unwrap().split('-').next().unwrap();
         igor.arg("-L").arg(format!("dependency={}", file.parent().unwrap().display()));
@@ -438,23 +447,47 @@ fn compiled(file: &Path, flags: &[String], output: &[String], folder: &Path) -> 
     for path in new() {
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
     }
-    let done = igor.output().unwrap();
-    if !done.status.success() {
-        let errors = String::from_utf8_lossy(&done.stderr);
-        let error = errors.lines().find(|line| line.contains("error")).unwrap_or("").rsplit("error").next().unwrap();
-        return Err(format!("it does not compile here: {}", error.chars().take(80).collect::<String>()));
-    }
+    compile(igor, file, flags, output, folder)?;
     let exports = new();
     let [path] = &exports[..] else { panic!("Igor writes one export for a crate, and not {exports:?}") };
     Ok(std::fs::read(path).unwrap())
 }
 
-/// Compiles a program and all crates that it needs, and compares. An error says why it is left out.
-fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<Verdict, String> {
+/// Lets a compiler make something of a file, and returns its messages, or the first error among them.
+fn compile(
+    mut compiler: Command,
+    file: &Path,
+    flags: &[String],
+    output: &[String],
+    folder: &Path,
+) -> Result<String, String> {
+    compiler.env("RUSTC_ICE", "0").arg(file).args(flags).args(output).arg("-L").arg(folder);
+    compiler.args(["-Zunstable-options", "-Awarnings", "-Ccodegen-units=1", "--error-format=short"]);
+    let done = compiler.args(["--target", TARGET]).output().unwrap();
+    let messages = String::from_utf8_lossy(&done.stderr).into_owned();
+    if !done.status.success() {
+        let error = messages.lines().find(|line| line.contains("error")).unwrap_or("").rsplit("error").next().unwrap();
+        return Err(format!("it does not compile here: {}", error.chars().take(80).collect::<String>()));
+    }
+    Ok(messages)
+}
+
+/// Where [`whole`] leaves a program.
+const PROGRAM: &str = "program";
+
+/// Lets `compile` make all crates that a program needs, and then the program, and returns what it says about each. An
+/// error says why the program is left out.
+fn whole<T>(
+    file: &Path,
+    revision: &str,
+    more: &[String],
+    folder: &Path,
+    compile: impl Fn(&Path, &[String], &[String]) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
     let ask =
         |file: &Path| wished(&wishes(&String::from_utf8_lossy(&std::fs::read(file).unwrap()), revision), revision);
     let mut program = ask(file)?;
-    let mut exports = Vec::new();
+    let mut all = Vec::new();
     for other in &program.others {
         let (name, other) = other.split_once('=').map_or((None, &other[..]), |(name, other)| (Some(name), other));
         let path = file.with_file_name("auxiliary").join(other);
@@ -466,15 +499,24 @@ fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<
             return Err("it wants a crate that wants others".into());
         }
         let output = ["--crate-type=lib".into(), format!("--out-dir={}", folder.display())];
-        exports.push(compiled(&path, &[&own.flags, more].concat(), &output, folder)?);
+        all.push(compile(&path, &[&own.flags, more].concat(), &output)?);
         if let Some(name) = name {
             let library = path.file_stem().unwrap().to_str().unwrap().replace('-', "_");
             program.flags.push(format!("--extern={name}={}", folder.join(format!("lib{library}.rlib")).display()));
         }
     }
-    let binary = folder.join("program");
-    let output = [format!("-o{}", binary.display())];
-    exports.push(compiled(file, &[&program.flags, more].concat(), &output, folder)?);
+    let output = [format!("-o{}", folder.join(PROGRAM).display())];
+    all.push(compile(file, &[&program.flags, more].concat(), &output)?);
+    Ok(all)
+}
+
+fn order(file: &Path) -> Order {
+    if AT_ONCE.iter().any(|name| file.ends_with(name)) { Order::Open } else { Order::Fixed }
+}
+
+/// Compares a program with what the interpreter makes of it. An error says why it is left out.
+fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<Verdict, String> {
+    let exports = whole(file, revision, more, folder, |file, flags, output| compiled(file, flags, output, folder))?;
     let mut programs = Vec::new();
     for export in &exports {
         match x::Export::open(export).map(Program::new) {
@@ -486,8 +528,62 @@ fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<
             Ok(Err(fault)) | Err(fault) => return Ok(Verdict::Different(format!("an export is wrong: {fault}"))),
         }
     }
-    let order = if AT_ONCE.iter().any(|name| file.ends_with(name)) { Order::Open } else { Order::Fixed };
-    Ok(compare(&binary, [&BUILT.library, &programs], &[], folder, MANY, order))
+    Ok(compare(&folder.join(PROGRAM), [&BUILT.library, &programs], &[], folder, MANY, order(file)))
+}
+
+/// Compares a program that `rustc` makes with the one that has code from Reflex. An error says why it is left out.
+fn check_code(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<Verdict, String> {
+    // Both have the same name, because some programs print it.
+    let binary = folder.join(PROGRAM);
+    let ran = || {
+        // The system would spend a second on each core file.
+        let mut program = Command::new("prlimit"); // ubs:ignore - runs what was built above
+        program.args(["--core=1", "timeout", "-s", "KILL", "20"]).arg(&binary).env_clear().current_dir(folder);
+        let done = program.output().unwrap();
+        ([done.status.code(), done.status.signal()], written(&done.stdout, &done.stderr, order(file)))
+    };
+    let rustc = std::env::var_os("RUSTC").unwrap_or("rustc".into()); // ubs:ignore - Cargo's own variable
+    whole(file, revision, more, folder, |file, flags, output| {
+        compile(Command::new(&rustc), file, flags, output, folder)
+    })?;
+    let theirs = ran();
+    if theirs.0 == [Some(137), None] {
+        return Err("the program itself takes too long".into());
+    }
+    // If there is no new program, the old one must not take its place.
+    std::fs::rename(&binary, folder.join("program-of-rustc")).unwrap();
+
+    let messages = whole(file, revision, more, folder, |file, flags, output| {
+        let mut igor = Command::new(IGOR);
+        igor.env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", std::env::var("FRC_GENERATOR").unwrap_or("sinew".into()));
+        compile(igor, file, flags, output, folder)
+    });
+    let messages = match messages {
+        Ok(messages) => messages.concat(),
+        Err(why) => return Ok(Verdict::Different(why)),
+    };
+    let says = messages.lines().filter_map(|line| line.strip_prefix("igor: "));
+    if let Some((_, why)) = says.clone().find_map(|line| line.split_once(" llvm because of ")) {
+        return Err(format!("LLVM makes the code because of {why}"));
+    }
+    let count = |what: &str| {
+        let numbers = says.clone().filter_map(|line| line.split_once(what)?.1.split(' ').next()?.parse::<u32>().ok());
+        numbers.sum::<u32>()
+    };
+    let (all, by_sinew) = (count(" reflex "), count(" sinew "));
+    println!("{} {revision}: {all} functions, {by_sinew} from Sinew", file.display());
+    if all == 0 {
+        return Ok(Verdict::Different("no function has code from Reflex".into()));
+    }
+
+    let ours = ran();
+    if let Some(difference) = difference(&ours.1, &theirs.1) {
+        return Ok(Verdict::Different(difference));
+    }
+    if ours.0 != theirs.0 {
+        return Ok(Verdict::Different(format!("exit code and signal {:?} instead of {:?}", ours.0, theirs.0)));
+    }
+    Ok(Verdict::Same(ours.1))
 }
 
 /// All programs that have to run. `FRC_ONLY` is a part of the path of those that are wanted, and `FRC_FLAGS` has more
@@ -495,6 +591,18 @@ fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<
 #[test]
 #[ignore = "needs the folder tests/ui of rustc's sources in FRC_UI"]
 fn programs_of_rustc() {
+    all_of_rustc("rustc", check);
+}
+
+/// The same programs, with machine code from Reflex. `FRC_GENERATOR` says which of its generators comes first, as
+/// `FRC_IGOR_CODEGEN` does for Igor.
+#[test]
+#[ignore = "needs the folder tests/ui of rustc's sources in FRC_UI"]
+fn reflex_makes_the_same_of_them() {
+    all_of_rustc("code", check_code);
+}
+
+fn all_of_rustc(name: &str, check: impl Fn(&Path, &str, &[String], &Path) -> Result<Verdict, String> + Sync) {
     let ui = PathBuf::from(std::env::var_os("FRC_UI").expect("FRC_UI names the folder tests/ui"));
     let only = std::env::var("FRC_ONLY").unwrap_or_default();
     let more = std::env::var("FRC_FLAGS").unwrap_or_default();
@@ -503,7 +611,7 @@ fn programs_of_rustc() {
     sources(&ui, &mut files);
     files.retain(|file| file.to_str().is_some_and(|name| name.contains(&only)));
     files.sort();
-    compare_all("rustc", &files, |file, folder| {
+    compare_all(name, &files, |file, folder| {
         let source = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
         let name = file.strip_prefix(&ui).unwrap().to_str().unwrap();
         let open = OPEN.iter().find(|(start, _)| name.starts_with(start));

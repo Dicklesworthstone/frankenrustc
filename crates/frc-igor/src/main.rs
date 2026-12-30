@@ -37,7 +37,8 @@
 //! - `FRC_IGOR_SHOW_NAMES`: set to let `resolve` also write down all that Scalpel found, for people to read.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
 //! - `FRC_IGOR_TRIES`: how often `types` measures each body. The default is 5, and 0 only compares. `macros` measures each
-//!   call and each correct definition 3 times, and at least once.
+//!   call and each correct definition 3 times, and at least once. `resolve` tells Scalpel 3 times all that it was told, to
+//!   measure it without rustc, and never with 0.
 //! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
 //!   before the comparison, which has to notice it. With `written`, places where the same type is written share an entry.
 //!   With `arm` or `guard`, Custody does not see the last arm of a `match` or its guards as it checks patterns. With
