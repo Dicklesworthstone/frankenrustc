@@ -1,11 +1,9 @@
 //! What the crate's `macro_rules!` macros expand to, call by call, in rustc and in Scalpel (`SCL.03`).
 //!
-//! rustc keeps the tokens that a macro makes to itself. So this module takes the place of the driver around rustc's
-//! expander, which is small and made of public parts, and stands between the expander and the resolver. That is after
-//! `configure_and_expand` in `rustc_interface/src/passes.rs` at 6f5af70d5 (MIT or Apache-2.0). Whenever a macro is resolved,
-//! the expander gets a [`Recorder`] in its place. This one has a second macro with the same rules, but with
-//! `__capture! { number { … } }` around what each rule makes. Read as an item, that is a call whose input is what the rule
-//! made, token by token with places and hygiene, because rustc itself does not look into the input of a call.
+//! rustc keeps the tokens that a macro makes to itself. So whenever a macro is resolved, the expander gets a [`Recorder`] in
+//! its place. This one has a second macro with the same rules, but with `__capture! { number { … } }` around what each rule
+//! makes. Read as an item, that is a call whose input is what the rule made, token by token with places and hygiene, because
+//! rustc itself does not look into the input of a call.
 //!
 //! [`ours`] gives Scalpel the same definitions and the same calls, and compares. [`trees`] does it with what both parsers
 //! make of the result.
@@ -16,41 +14,29 @@ mod trees;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustc_ast as ast;
 use rustc_ast::token::{Delimiter, IdentKind, LitKind, Token, TokenKind};
 use rustc_ast::tokenstream::{DelimSpacing, DelimSpan, Spacing, TokenStream, TokenTree};
 use rustc_ast::visit::{self, Visitor};
-use rustc_ast::{self as ast, NodeId};
 use rustc_attr_ir::{Attribute, AttributeKind, find_attr};
 use rustc_data_structures::fx::FxHashMap;
-use rustc_data_structures::steal::Steal;
-use rustc_data_structures::sync::WorkerLocal;
-use rustc_errors::BufferedEarlyLint;
 use rustc_expand::base::{
-    DeriveResolution, ExpandResult, ExtCtxt, Indeterminate, LintStoreExpand, MacroExpanderResult, ResolverExpand,
-    SyntaxExtension, SyntaxExtensionKind, TTMacroExpander,
+    ExpandResult, ExtCtxt, MacroExpanderResult, SyntaxExtension, SyntaxExtensionKind, TTMacroExpander,
 };
-use rustc_expand::expand::{AstFragment, AstFragmentKind, ExpansionConfig, Invocation};
+use rustc_expand::expand::{AstFragment, AstFragmentKind, Invocation};
 use rustc_hir::def::MacroKinds;
-use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
-use rustc_lint::{EarlyCheckNode, LintStore};
-use rustc_lint_defs::RegisteredTools;
+use rustc_hir::def_id::DefId;
 use rustc_metadata::creader::{CStore, LoadedMacro};
-use rustc_middle::middle::resolve::{ResolverAstLowering, ResolverGlobalCtxt};
 use rustc_middle::ty::TyCtxt;
-use rustc_middle::util::Providers;
-use rustc_resolve::Resolver;
 use rustc_session::Session;
 use rustc_span::edition::Edition;
-use rustc_span::hygiene::{AstPass, LocalExpnId, Transparency};
+use rustc_span::hygiene::{LocalExpnId, Transparency};
 use rustc_span::{DUMMY_SP, Ident, Span, Symbol, sym};
-use rustc_structures::CrateType;
 
+pub use self::ours::edition;
 use self::ours::{OurMacro, Ours, Verdict};
 use self::trees::Trees;
-
-pub fn install(providers: &mut Providers) {
-    providers.queries.resolver_for_lowering_raw = resolver_for_lowering;
-}
+use crate::driver::{Found, Observer};
 
 /// What was seen of the crate so far.
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
@@ -199,116 +185,9 @@ pub fn text(crate_name: &str) -> String {
     })
 }
 
-/// Stands in for rustc's own function of nearly the same name, and does the same with a [`Watcher`] in between.
-fn resolver_for_lowering<'tcx>(
+/// Puts the recorders into the expander.
+pub struct Macros<'tcx> {
     tcx: TyCtxt<'tcx>,
-    (): (),
-) -> (&'tcx Steal<ResolverAstLowering<'tcx>>, &'tcx Steal<ast::Crate>, &'tcx ResolverGlobalCtxt) {
-    let arenas = WorkerLocal::new(|_| Resolver::arenas());
-    let _ = tcx.registered_attr_tools(());
-    let _ = tcx.registered_lint_tools(());
-    let (krate, attributes) = tcx.crate_for_resolver(()).steal();
-    let mut resolver = Resolver::new(tcx, &attributes, krate.spans.inner_span, krate.spans.inject_use_span, &arenas);
-    let krate = expand(tcx, krate, &attributes, &mut resolver);
-    tcx.untracked().freeze_cstore();
-    let outputs = resolver.into_outputs();
-    (
-        tcx.arena.alloc(Steal::new(outputs.ast_lowering)),
-        tcx.arena.alloc(Steal::new(krate)),
-        tcx.arena.alloc(outputs.global_ctxt),
-    )
-}
-
-/// `configure_and_expand` without the errors about the types of a crate, which have nothing to do with macros.
-fn expand<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    mut krate: ast::Crate,
-    attributes: &[ast::Attribute],
-    resolver: &mut Resolver<'_, 'tcx>,
-) -> ast::Crate {
-    let (sess, features) = (tcx.sess, tcx.features());
-    let lints = rustc_lint::unerased_lint_store(sess);
-    let crate_name = tcx.crate_name(LOCAL_CRATE);
-    let node = EarlyCheckNode::CrateRoot(&krate, attributes);
-    rustc_lint::check_ast_node(sess, features, true, lints, tcx.registered_lint_tools(()), None, node);
-    rustc_builtin_macros::register_builtin_macros(resolver);
-    let imports =
-        rustc_builtin_macros::standard_library_imports::inject(&mut krate, attributes, resolver, sess, features);
-
-    let config = ExpansionConfig {
-        crate_name,
-        features,
-        recursion_limit: tcx.recursion_limit(),
-        trace_mac: sess.opts.unstable_opts.trace_macros,
-        should_test: sess.is_test_crate(),
-        span_debug: sess.opts.unstable_opts.span_debug,
-        proc_macro_backtrace: sess.opts.unstable_opts.proc_macro_backtrace,
-    };
-    let lints = Lints(lints);
-    let mut watcher = Watcher { tcx, inner: resolver, local: FxHashMap::default(), recorders: FxHashMap::default() };
-    let mut ecx = ExtCtxt::new(sess, config, &mut watcher, Some(&lints));
-    ecx.num_standard_library_imports = imports;
-    krate = ecx.monotonic_expander().expand_crate(krate);
-    if ecx.nb_macro_errors > 0 || ecx.reduced_recursion_limit.is_some() {
-        sess.dcx().abort_if_errors();
-    }
-    sess.psess.buffered_lints.with_lock(|lints: &mut Option<Vec<BufferedEarlyLint>>| {
-        lints.as_mut().expect("they are taken later").append(&mut ecx.buffered_early_lint);
-    });
-    ecx.resolver.check_unused_macros();
-
-    rustc_builtin_macros::test_harness::inject(&mut krate, sess, features, resolver);
-    let has_macros = rustc_ast_passes::ast_validation::check_crate(
-        sess,
-        features,
-        &krate,
-        tcx.is_sdylib_interface_build(),
-        resolver.lint_buffer(),
-    );
-    let is_macro_crate = tcx.crate_types().contains(&CrateType::ProcMacro);
-    rustc_builtin_macros::proc_macro_harness::inject(
-        &mut krate,
-        sess,
-        features,
-        resolver,
-        is_macro_crate,
-        has_macros,
-        sess.is_test_crate(),
-        sess.dcx(),
-    );
-    resolver.resolve_crate(&krate);
-    CStore::from_tcx(tcx).report_session_incompatibilities(tcx, &krate);
-    krate
-}
-
-struct Lints<'a>(&'a LintStore);
-
-impl LintStoreExpand for Lints<'_> {
-    fn pre_expansion_lint(
-        &self,
-        sess: &Session,
-        features: &rustc_feature::Features,
-        tools: &RegisteredTools,
-        attributes: &[ast::Attribute],
-        items: &[Box<ast::Item>],
-        _: Symbol,
-    ) {
-        rustc_lint::check_ast_node(
-            sess,
-            features,
-            true,
-            self.0,
-            tools,
-            None,
-            EarlyCheckNode::LoadedMod(attributes, items),
-        );
-    }
-}
-
-/// Stands between rustc's expander and its resolver.
-struct Watcher<'r, 'ra, 'tcx> {
-    tcx: TyCtxt<'tcx>,
-    inner: &'r mut Resolver<'ra, 'tcx>,
     /// The macros defined in this crate, by the place of the definition. `None` if two of them share it: a macro can make
     /// more than one with a repetition.
     local: FxHashMap<(Span, Symbol), Option<Local>>,
@@ -377,7 +256,11 @@ impl Finder<'_, '_> {
     }
 }
 
-impl Watcher<'_, '_, '_> {
+impl<'tcx> Macros<'tcx> {
+    pub fn new(tcx: TyCtxt<'tcx>) -> Macros<'tcx> {
+        Macros { tcx, local: FxHashMap::default(), recorders: FxHashMap::default() }
+    }
+
     fn find_definitions(&mut self, walk: impl FnOnce(&mut Finder<'_, '_>)) {
         walk(&mut Finder { tcx: self.tcx, found: &mut self.local });
     }
@@ -610,132 +493,16 @@ fn count(tokens: &TokenStream) -> u64 {
         .sum()
 }
 
-impl ResolverExpand for Watcher<'_, '_, '_> {
-    fn resolve_macro_invocation(
-        &mut self,
-        invocation: &Invocation,
-        root: LocalExpnId,
-        force: bool,
-    ) -> Result<Arc<SyntaxExtension>, Indeterminate> {
-        let original = self.inner.resolve_macro_invocation(invocation, root, force)?;
-        let id = invocation.expansion_data.id;
-        with_seen(|seen| seen.slots.insert(id, invocation.fragment_kind));
+impl Observer for Macros<'_> {
+    fn resolved(&mut self, call: &Invocation, _: LocalExpnId, _: bool, found: Found) -> Found {
+        let original = found?;
+        let id = call.expansion_data.id;
+        with_seen(|seen| seen.slots.insert(id, call.fragment_kind));
         let def = id.expn_data().macro_def_id;
         Ok(self.recorder(original, def))
     }
 
-    fn visit_ast_fragment_with_placeholders(&mut self, expansion: LocalExpnId, fragment: &AstFragment) {
+    fn coming(&mut self, fragment: &AstFragment) {
         self.find_definitions(|finder| fragment.visit_with(finder));
-        self.inner.visit_ast_fragment_with_placeholders(expansion, fragment);
-    }
-
-    // The rest goes to the resolver as it is.
-
-    fn next_node_id(&mut self) -> NodeId {
-        self.inner.next_node_id()
-    }
-
-    fn invocation_parent(&self, id: LocalExpnId) -> LocalDefId {
-        self.inner.invocation_parent(id)
-    }
-
-    fn resolve_dollar_crates(&self) {
-        self.inner.resolve_dollar_crates();
-    }
-
-    fn register_builtin_macro(&mut self, name: Symbol, extension: SyntaxExtensionKind) {
-        self.inner.register_builtin_macro(name, extension);
-    }
-
-    fn expansion_for_ast_pass(
-        &mut self,
-        call_site: Span,
-        pass: AstPass,
-        features: &[Symbol],
-        parent_module: Option<NodeId>,
-    ) -> LocalExpnId {
-        self.inner.expansion_for_ast_pass(call_site, pass, features, parent_module)
-    }
-
-    fn resolve_imports(&mut self) {
-        ResolverExpand::resolve_imports(self.inner);
-    }
-
-    fn record_macro_rule_usage(&mut self, id: NodeId, rule: usize) {
-        self.inner.record_macro_rule_usage(id, rule);
-    }
-
-    fn check_unused_macros(&mut self) {
-        self.inner.check_unused_macros();
-    }
-
-    fn has_derive_copy(&self, expansion: LocalExpnId) -> bool {
-        self.inner.has_derive_copy(expansion)
-    }
-
-    fn has_derive_ord(&self, expansion: LocalExpnId) -> bool {
-        self.inner.has_derive_ord(expansion)
-    }
-
-    fn resolve_derives(
-        &mut self,
-        expansion: LocalExpnId,
-        force: bool,
-        paths: &dyn Fn() -> Vec<DeriveResolution>,
-    ) -> Result<(), Indeterminate> {
-        self.inner.resolve_derives(expansion, force, paths)
-    }
-
-    fn take_derive_resolutions(&mut self, expansion: LocalExpnId) -> Option<Vec<DeriveResolution>> {
-        self.inner.take_derive_resolutions(expansion)
-    }
-
-    fn cfg_accessible(&mut self, expansion: LocalExpnId, path: &ast::Path) -> Result<bool, Indeterminate> {
-        self.inner.cfg_accessible(expansion, path)
-    }
-
-    fn macro_accessible(&mut self, expansion: LocalExpnId, path: &ast::Path) -> Result<bool, Indeterminate> {
-        self.inner.macro_accessible(expansion, path)
-    }
-
-    fn get_proc_macro_quoted_span(&self, krate: CrateNum, id: usize) -> Span {
-        self.inner.get_proc_macro_quoted_span(krate, id)
-    }
-
-    fn declare_proc_macro(&mut self, id: NodeId) {
-        self.inner.declare_proc_macro(id);
-    }
-
-    fn append_stripped_cfg_item(&mut self, parent: NodeId, name: Ident, cfg: rustc_attr_ir::CfgEntry, span: Span) {
-        self.inner.append_stripped_cfg_item(parent, name, cfg, span);
-    }
-
-    fn registered_attr_tools(&self) -> &RegisteredTools {
-        self.inner.registered_attr_tools()
-    }
-
-    fn registered_lint_tools(&self) -> &RegisteredTools {
-        self.inner.registered_lint_tools()
-    }
-
-    fn register_glob_delegation(&mut self, id: LocalExpnId) {
-        self.inner.register_glob_delegation(id);
-    }
-
-    fn glob_delegation_suffixes(
-        &self,
-        of_trait: DefId,
-        of_impl: LocalDefId,
-        star: Span,
-    ) -> Result<Vec<(Ident, Option<Ident>)>, Indeterminate> {
-        self.inner.glob_delegation_suffixes(of_trait, of_impl, star)
-    }
-
-    fn insert_impl_trait_name(&mut self, id: NodeId, name: Symbol) {
-        self.inner.insert_impl_trait_name(id, name);
-    }
-
-    fn mark_scope_with_compile_error(&mut self, parent: NodeId) {
-        self.inner.mark_scope_with_compile_error(parent);
     }
 }

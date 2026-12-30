@@ -27,6 +27,10 @@ impl fmt::Debug for Context {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Expansion(pub u32);
 
+impl Expansion {
+    pub const ROOT: Expansion = Expansion(0);
+}
+
 /// Which names that a macro writes can be seen from outside.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Transparency {
@@ -83,6 +87,11 @@ impl Hygiene {
         self.expansions.push(data);
         self.firsts.push(Context::ROOT);
         Expansion(self.expansions.len() as u32 - 1)
+    }
+
+    /// Corrects what was said of an expansion before anything was written by it.
+    pub fn set_expansion(&mut self, expansion: Expansion, data: ExpansionData) {
+        self.expansions[expansion.0 as usize] = data;
     }
 
     fn data(&self, context: Context) -> &ContextData {

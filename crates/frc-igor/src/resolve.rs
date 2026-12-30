@@ -1,0 +1,666 @@
+//! What names mean outside of function bodies, in rustc and in Scalpel (`IGR.02/1`, `SCL.04`).
+//!
+//! While rustc expands the crate, `frc_scalpel::names` hears what each piece of it declares, and answers the same questions
+//! as rustc's resolver at the same moments: which macro a call means, or that this cannot be known yet. In the end both
+//! must have the same meaning for every import, and the same names in every module, with the imports that lead there.
+
+mod outside;
+mod show;
+mod walk;
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use frc_scalpel::hygiene::Expansion;
+use frc_scalpel::names::{
+    Answer, Def, DefKind, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named, Names, Options, Space, Use, Vis,
+};
+use rustc_ast::attr::contains_name;
+use rustc_ast::{self as ast, NodeId};
+use rustc_data_structures::fx::FxHashMap;
+use rustc_expand::base::SyntaxExtensionKind;
+use rustc_expand::expand::{AstFragment, Invocation, InvocationKind, SupportsMacroExpansion};
+use rustc_hir::PrimTy;
+use rustc_hir::def::MacroKinds;
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_middle::middle::resolve::{
+    ModChild, PerOwnerResolverData, Reexport, ResolverAstLowering, ResolverGlobalCtxt,
+};
+use rustc_middle::ty::TyCtxt;
+use rustc_span::hygiene::LocalExpnId;
+use rustc_span::{Symbol, sym};
+
+use self::outside::{Outside, local, node_of};
+use self::walk::Walk;
+use crate::driver::{Found, Observer, Part};
+use crate::expand::edition;
+
+/// Something wrong that Scalpel is told, which the comparison has to notice (`FRC_IGOR_WRONG_NAMES`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wrong {
+    /// Every item is `pub`.
+    Vis,
+    /// Every module is `#[macro_use]`.
+    Rules,
+    /// Nobody but people writes names.
+    Hygiene,
+    /// Imports are resolved only at the end.
+    Imports,
+    /// Every import has the number of another one.
+    Chain,
+}
+
+impl Wrong {
+    fn wanted() -> Option<Wrong> {
+        Some(match std::env::var("FRC_IGOR_WRONG_NAMES").ok()?.as_str() {
+            "vis" => Wrong::Vis,
+            "rules" => Wrong::Rules,
+            "hygiene" => Wrong::Hygiene,
+            "imports" => Wrong::Imports,
+            "chain" => Wrong::Chain,
+            other => panic!("FRC_IGOR_WRONG_NAMES={other} is unknown"),
+        })
+    }
+}
+
+/// What was compared so far.
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Seen {
+    /// Questions for a macro with the same answer, and how many of these answers were "not yet".
+    calls: u64,
+    open: u64,
+    /// Calls that Scalpel does not know.
+    left: u64,
+    derives: u64,
+    accessible: u64,
+    imports: u64,
+    modules: u64,
+    names: u64,
+    /// Names that two globs disagree about.
+    rivals: u64,
+    /// Lints of both, and those that only rustc has.
+    lints: u64,
+    later: u64,
+    /// Whether the end was reached.
+    is_done: bool,
+    errors: usize,
+    /// What rustc and Scalpel took for each [`Part`]. rustc is always asked first, so what both need of another crate is
+    /// already loaded for Scalpel.
+    theirs: [Duration; 3],
+    ours: [Duration; 3],
+    /// What Scalpel took to look everything up again at the end.
+    last: Duration,
+    findings: Vec<String>,
+    shown: Vec<String>,
+    /// Findings that did not fit.
+    more: u64,
+}
+
+const MOST_FINDINGS: usize = 400;
+
+impl Seen {
+    fn find(&mut self, class: &str, name: &str, what: String) {
+        if self.findings.len() < MOST_FINDINGS {
+            self.findings.push(format!("{class}\t{name}\t{}", what.replace('\n', "\\n")));
+        } else {
+            self.more += 1;
+        }
+    }
+}
+
+fn with_seen<T>(part: impl FnOnce(&mut Seen) -> T) -> T {
+    part(SEEN.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default())
+}
+
+/// What the file says about the crate: numbers on the first line, then a line for each finding.
+pub fn text(crate_name: &str) -> String {
+    with_seen(|seen| {
+        let mut text = format!(
+            "{crate_name}\tdone {}\tcalls {}\topen {}\tleft {}\tderives {}\taccessible {}\timports {}\tmodules {}\tnames {}\t\
+             rivals {}\tlints {}\tlater {}\terrors {}\tmore {}",
+            u8::from(seen.is_done),
+            seen.calls,
+            seen.open,
+            seen.left,
+            seen.derives,
+            seen.accessible,
+            seen.imports,
+            seen.modules,
+            seen.names,
+            seen.rivals,
+            seen.lints,
+            seen.later,
+            seen.errors,
+            seen.more,
+        );
+        for (part, (theirs, ours)) in ["walk", "import", "call"].iter().zip(seen.theirs.iter().zip(&seen.ours)) {
+            text += &format!("\t{part} ns {}\tour {part} ns {}", theirs.as_nanos(), ours.as_nanos());
+        }
+        text += &format!("\tour last ns {}\n", seen.last.as_nanos());
+        for line in seen.findings.iter().chain(&seen.shown) {
+            text += &format!("{line}\n");
+        }
+        text
+    })
+}
+
+/// A macro of this crate, as both found it. Only at the end it is known whether these are the same.
+struct Later {
+    name: String,
+    ours: Def,
+    theirs: DefId,
+}
+
+pub struct Resolve<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    names: Names<Outside<'tcx>>,
+    wrong: Option<Wrong>,
+    /// The derives of the calls that are not done.
+    derives: FxHashMap<LocalExpnId, Vec<Vec<Ident>>>,
+    later: Vec<Later>,
+    /// The calls, if they are to be shown.
+    shown: Option<Vec<(String, Answer)>>,
+    /// The definitions of the crate by their nodes, which are only known at the end.
+    defs: BTreeMap<u32, LocalDefId>,
+    /// What is compared at the end.
+    imports: Vec<(u32, [Option<Def>; 3])>,
+    modules: Vec<(Def, Vec<Named>)>,
+}
+
+impl<'tcx> Resolve<'tcx> {
+    pub fn new(tcx: TyCtxt<'tcx>, attributes: &[ast::Attribute]) -> Resolve<'tcx> {
+        let wrong = Wrong::wanted();
+        let mut world = Outside::new(tcx, wrong);
+        let mut crates = Vec::new();
+        for (name, entry) in tcx.sess.opts.externs.iter() {
+            let name = Symbol::intern(name);
+            if entry.add_prelude && name.can_be_raw() {
+                crates.push(name);
+            }
+        }
+        let bases = crates.iter().filter_map(|name| Some(Symbol::intern(name.as_str().split_once("::")?.0)));
+        let open: Vec<_> = bases.filter(|base| base.can_be_raw() && !crates.contains(base)).collect();
+        if !contains_name(attributes, sym::no_core) {
+            crates.push(sym::core);
+            if !contains_name(attributes, sym::no_std) {
+                crates.push(sym::std);
+            }
+        }
+        let mut all = |list: &[Symbol]| list.iter().map(|&name| world.name(name)).collect::<Vec<_>>();
+        let (crates, open_crates) = (all(&crates), all(&open));
+        let builtins = all(rustc_feature::BUILTIN_ATTRIBUTES);
+        let primitives = all(&PrimTy::ALL.map(PrimTy::name));
+        let tools: Vec<Symbol> = tcx.registered_attr_tools(()).keys().map(|tool| tool.name).collect();
+        let context = frc_scalpel::hygiene::Context::ROOT;
+        let tools: Vec<_> = all(&tools).into_iter().map(|name| Ident { name, context }).collect();
+        let options = Options {
+            edition: edition(tcx.sess.edition()),
+            root: local(DefKind::Module, ast::CRATE_NODE_ID),
+            no_prelude: contains_name(attributes, sym::no_implicit_prelude),
+            crates: &crates,
+            open_crates: &open_crates,
+            attributes: &builtins,
+            tools: &tools,
+            primitives: &primitives,
+            imports_members: tcx.features().import_trait_associated_functions(),
+        };
+        let names = Names::new(world, &options);
+        Resolve {
+            tcx,
+            names,
+            wrong,
+            derives: FxHashMap::default(),
+            later: Vec::new(),
+            shown: std::env::var_os("FRC_IGOR_SHOW_NAMES").map(|_| Vec::new()),
+            defs: BTreeMap::new(),
+            imports: Vec::new(),
+            modules: Vec::new(),
+        }
+    }
+
+    fn call(&mut self, id: LocalExpnId) -> Expansion {
+        self.names.world.call(id, &mut self.names.contexts)
+    }
+
+    fn path(&mut self, path: &ast::Path) -> Vec<Ident> {
+        self.names.world.path(path, &mut self.names.contexts)
+    }
+
+    fn show(&self, path: &ast::Path) -> String {
+        let place = self.tcx.sess.source_map().span_to_diagnostic_string(path.span);
+        format!("{} at {place}", rustc_ast_pretty::pprust::path_to_string(path))
+    }
+
+    /// The home of what a call writes, if both agree on the macro.
+    fn compare_call(&mut self, path: &ast::Path, ours: Answer, theirs: Option<Option<DefId>>) -> Home {
+        let theirs = match theirs {
+            None if ours == Answer::NotYet => {
+                with_seen(|seen| (seen.calls, seen.open) = (seen.calls + 1, seen.open + 1));
+                return Home::Module(ModuleId::ROOT);
+            }
+            None => {
+                let what = format!("{} is {ours:?}, and rustc has to wait", self.show(path));
+                with_seen(|seen| seen.find("Scalpel knows a macro too early", &self.name_of(path), what));
+                return Home::Module(ModuleId::ROOT);
+            }
+            Some(theirs) => theirs,
+        };
+        let is_same = match (ours, theirs) {
+            (Answer::Found(ours @ Def { kind: DefKind::Macro(_), .. }), Some(theirs)) => match theirs.as_local() {
+                Some(_) => {
+                    self.later.push(Later { name: self.show(path), ours, theirs });
+                    node_of(ours).is_some()
+                }
+                None => self.names.world.def(theirs) == ours,
+            },
+            (Answer::Found(ours), None) => !matches!(ours.kind, DefKind::Macro(_)),
+            (Answer::Nothing, None) => true,
+            _ => false,
+        };
+        if is_same {
+            with_seen(|seen| seen.calls += 1);
+        } else {
+            // The nice way to write a path asks for the resolver.
+            let theirs = theirs.map_or("no macro".to_owned(), |def| self.tcx.def_path_debug_str(def));
+            let what = format!("{} is {ours:?}, and for rustc {theirs}", self.show(path));
+            with_seen(|seen| seen.find("another macro", &self.name_of(path), what));
+        }
+        match (ours, theirs) {
+            (_, Some(theirs)) if !theirs.is_local() => Home::Macro(self.names.world.def(theirs)),
+            (Answer::Found(ours @ Def { kind: DefKind::Macro(_), .. }), Some(_)) if node_of(ours).is_some() => {
+                Home::Macro(ours)
+            }
+            _ => Home::Module(ModuleId::ROOT),
+        }
+    }
+
+    fn name_of(&self, path: &ast::Path) -> String {
+        path.segments.last().map_or(String::new(), |last| last.ident.to_string())
+    }
+}
+
+fn timed<T>(part: Part, ask: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = ask();
+    let spent = start.elapsed();
+    with_seen(|seen| seen.ours[part as usize] += spent);
+    result
+}
+
+impl Observer for Resolve<'_> {
+    fn spent(&mut self, part: Part, time: Duration) {
+        with_seen(|seen| seen.theirs[part as usize] += time);
+    }
+
+    fn resolved(&mut self, call: &Invocation, root: LocalExpnId, force: bool, found: Found) -> Found {
+        let id = call.expansion_data.id;
+        let (path, how, derives) = match &call.kind {
+            InvocationKind::Attr { attr, derives, .. } => {
+                let is_inner = attr.style == ast::AttrStyle::Inner;
+                let how = match call.fragment_kind.supports_macro_expansion() {
+                    SupportsMacroExpansion::Yes { supports_inner_attrs } if supports_inner_attrs || !is_inner => {
+                        Use::Attribute
+                    }
+                    _ => Use::Mark,
+                };
+                (&attr.get_normal_item().path, how, derives.as_slice())
+            }
+            InvocationKind::Bang { mac, .. } => (&mac.path, Use::Call, &[][..]),
+            InvocationKind::Derive { path, .. } => (path, Use::Derive, &[][..]),
+            InvocationKind::GlobDelegation { .. } => {
+                with_seen(|seen| seen.left += 1);
+                if found.is_ok() {
+                    self.names.world.set_call(id, Home::Module(ModuleId::ROOT), &mut self.names.contexts);
+                }
+                return found;
+            }
+        };
+        let (own, eager) = (self.call(id), self.call(root));
+        let names = self.path(path);
+        let derives: Vec<_> = derives.iter().map(|derive| self.path(derive)).collect();
+        let ours = timed(Part::Calls, || self.names.resolve_macro(own, eager, &names, how, &derives, force));
+        self.show_call(path, ours);
+        let home = self.compare_call(path, ours, found.is_ok().then(|| id.expn_data().macro_def_id));
+        if found.is_ok() {
+            self.names.world.set_call(id, home, &mut self.names.contexts);
+        }
+        found
+    }
+
+    fn collected(&mut self, expansion: LocalExpnId, fragment: &AstFragment) {
+        let expansion = self.call(expansion);
+        timed(Part::Walk, || {
+            let (place, in_attribute) = (self.names.start(expansion), self.names.is_in_attribute(expansion));
+            let mut walk = Walk { names: &mut self.names, place, in_attribute };
+            fragment.visit_with(&mut walk);
+            let end = walk.place;
+            self.names.end(expansion, end);
+        });
+    }
+
+    fn imported(&mut self) {
+        if self.wrong != Some(Wrong::Imports) {
+            timed(Part::Imports, || self.names.resolve_imports());
+        }
+    }
+
+    fn derived(&mut self, call: LocalExpnId, force: bool, paths: Option<Vec<ast::Path>>, is_known: bool) {
+        if let Some(paths) = paths {
+            let paths = paths.iter().map(|path| self.path(path)).collect();
+            self.derives.insert(call, paths);
+        }
+        let own = self.call(call);
+        let paths = &self.derives[&call];
+        let ours = timed(Part::Calls, || self.names.resolve_derives(own, paths, force));
+        with_seen(|seen| {
+            if ours.is_some() == is_known {
+                seen.derives += 1;
+            } else {
+                seen.find("derives known at another time", "derive", format!("{is_known} in rustc: {paths:?}"));
+            }
+        });
+        if is_known {
+            self.derives.remove(&call);
+        }
+    }
+
+    fn accessible(&mut self, call: LocalExpnId, path: &ast::Path, in_macros: bool, found: Option<bool>) {
+        let own = self.call(call);
+        let names = self.path(path);
+        let spaces = if in_macros { &[Space::Macros][..] } else { &Space::ALL };
+        let ours = timed(Part::Calls, || self.names.is_there(own, &names, spaces));
+        let what = format!("{} is {ours:?}, and {found:?} in rustc", self.show(path));
+        with_seen(|seen| {
+            if ours == found {
+                seen.accessible += 1;
+            } else {
+                seen.find("another answer to `cfg_accessible`", &self.name_of(path), what);
+            }
+        });
+    }
+
+    fn registered(&mut self, name: Symbol, extension: &SyntaxExtensionKind) {
+        let kinds = match extension {
+            SyntaxExtensionKind::MacroRules(rules) => rules.kinds(),
+            SyntaxExtensionKind::Attr(_) | SyntaxExtensionKind::AstAttr(_) | SyntaxExtensionKind::NonMacroAttr => {
+                MacroKinds::ATTR
+            }
+            SyntaxExtensionKind::Derive(_) | SyntaxExtensionKind::AstDerive(_) => MacroKinds::DERIVE,
+            SyntaxExtensionKind::Bang(_) | SyntaxExtensionKind::AstBang(_) | SyntaxExtensionKind::GlobDelegation(_) => {
+                MacroKinds::BANG
+            }
+        };
+        let name = self.names.world.name(name);
+        self.names.world.builtins.insert(name, outside::uses(kinds));
+    }
+
+    fn added(&mut self, expansion: LocalExpnId, module: Option<NodeId>) {
+        let home = match module {
+            None => ModuleId::EMPTY,
+            Some(node) => self
+                .names
+                .known_module(local(DefKind::Module, node))
+                .expect("the compiler adds things only to modules of the crate"),
+        };
+        self.names.world.set_call(expansion, Home::Module(home), &mut self.names.contexts);
+    }
+
+    fn finish(&mut self) {
+        if self.wrong == Some(Wrong::Imports) {
+            self.names.resolve_imports();
+        }
+        self.modules = self.names.modules();
+        let start = Instant::now();
+        self.names.finish();
+        let last = start.elapsed();
+        with_seen(|seen| seen.last = last);
+        self.imports = self.names.imports().collect();
+        // rustc may end before the comparison because of the same thing.
+        let words = &self.names.world.words;
+        with_seen(|seen| {
+            for fault in &self.names.faults {
+                seen.find("fault", words.text(fault.name), format!("{:?}", fault.what));
+            }
+        });
+    }
+
+    fn compare(&mut self, all: &ResolverGlobalCtxt, nodes: &ResolverAstLowering<'_>) {
+        for owner in owners(nodes) {
+            let inner = owner.node_id_to_def_id.items().map(|(&node, &def)| (node.as_u32(), def));
+            let inner = inner.into_sorted_stable_ord_by_key(|(node, _)| node);
+            self.defs.extend(inner);
+            self.defs.insert(owner.id.as_u32(), owner.def_id);
+        }
+        self.names.world.nodes = self.defs.iter().map(|(&node, &def)| (def, NodeId::from_u32(node))).collect();
+        for Later { name, ours, theirs } in std::mem::take(&mut self.later) {
+            if self.names.world.nodes.get(&theirs.expect_local()).copied() != node_of(ours) {
+                let what = format!("{name} is {ours:?}, and for rustc {}", self.tcx.def_path_debug_str(theirs));
+                with_seen(|seen| seen.find("another macro of the crate", "", what));
+            }
+        }
+        if self.shown.is_some() {
+            let calls = self.show_calls();
+            let imports = self.imports.iter().map(|&(number, found)| self.show_import(number, found));
+            let modules = self
+                .modules
+                .iter()
+                .flat_map(|(module, names)| names.iter().map(|named| self.show_name(*module, &self.line_of(named))));
+            let shown = calls.into_iter().chain(imports).chain(modules).collect();
+            with_seen(|seen| seen.shown = shown);
+        }
+        self.compare_imports(nodes);
+        self.compare_modules(all);
+        self.compare_faults(nodes);
+        with_seen(|seen| {
+            seen.is_done = true;
+            seen.errors = self.tcx.dcx().err_count();
+        });
+    }
+}
+
+impl Resolve<'_> {
+    fn compare_imports(&mut self, nodes: &ResolverAstLowering<'_>) {
+        let mut theirs: BTreeMap<u32, _> = BTreeMap::new();
+        for owner in owners(nodes) {
+            let found = owner.import_res.items().map(|(node, found)| (node.as_u32(), *found));
+            theirs.extend(found.into_sorted_stable_ord_by_key(|(node, _)| node));
+        }
+        for (number, ours) in std::mem::take(&mut self.imports) {
+            let found = theirs.remove(&number);
+            let spaces = found.map(|found| [found.type_ns, found.value_ns, found.macro_ns]);
+            let spaces = spaces.unwrap_or_default().map(|res| res.and_then(|res| self.names.world.res(res)));
+            let ours = ours.map(|def| def.filter(|def| def.kind != DefKind::Error));
+            let place = self.place_of(number);
+            with_seen(|seen| {
+                if spaces == ours {
+                    seen.imports += 1;
+                } else {
+                    seen.find("another import", &place, format!("{ours:?}, and {spaces:?} in rustc"));
+                }
+            });
+        }
+        for number in theirs.into_keys() {
+            let place = self.place_of(number);
+            with_seen(|seen| seen.find("an import that Scalpel does not see", &place, String::new()));
+        }
+    }
+
+    /// Where a node of the crate stands.
+    fn place_of(&self, node: u32) -> String {
+        let Some(&def) = self.defs.get(&node) else { return format!("node {node}") };
+        self.tcx.sess.source_map().span_to_diagnostic_string(self.tcx.source_span(def))
+    }
+
+    /// Writes down what rustc found. The chain ends where another crate begins: rustc copies the rest from its metadata.
+    fn show_theirs(&mut self, child: &ModChild) -> Option<Shown> {
+        let def = self.names.world.res(child.res)?;
+        let vis = self.names.world.seen_in(child.vis);
+        let nodes = &self.names.world.nodes;
+        let number = |def: DefId| def.as_local().map(|def| nodes[&def].as_u32());
+        let chain = child.reexport_chain.iter().map_while(|link| match *link {
+            Reexport::Single(def) => number(def).map(Link::Single),
+            Reexport::Glob(def) => number(def).map(Link::Glob),
+            Reexport::ExternCrate(def) => number(def).map(Link::Crate),
+            Reexport::MacroUse => Some(Link::MacroUse),
+            Reexport::MacroExport => Some(Link::MacroExport),
+        });
+        Some(Shown::new(def, vis, chain.collect()))
+    }
+
+    fn show_ours(&self, meaning: &Meaning) -> Shown {
+        let vis = match meaning.vis {
+            Vis::Public => None,
+            Vis::In(module) => Some(self.names.def_of(module)),
+        };
+        Shown::new(meaning.def, vis, meaning.chain.clone())
+    }
+
+    fn compare_modules(&mut self, all: &ResolverGlobalCtxt) {
+        let mut theirs: BTreeMap<u32, Vec<Line>> = BTreeMap::new();
+        for (node, def) in self.defs.clone() {
+            let mut lines = Vec::new();
+            for child in all.module_children.get(&def).into_iter().flatten() {
+                lines.extend(self.line(child, None));
+            }
+            for child in all.ambig_module_children.get(&def).into_iter().flatten() {
+                lines.extend(self.line(&child.main, Some(&child.second)));
+            }
+            if !lines.is_empty() {
+                theirs.insert(node, lines);
+            }
+        }
+        let mut modules = std::mem::take(&mut self.modules);
+        for (node, lines) in &theirs {
+            let def = local(DefKind::Module, NodeId::from_u32(*node));
+            if !modules.iter().any(|(module, _)| module.number == def.number) {
+                with_seen(|seen| seen.find("a module only in rustc", "", format!("{} names", lines.len())));
+                modules.push((def, Vec::new()));
+            }
+        }
+        for (module, names) in modules {
+            let mut ours: Vec<Line> = names.iter().map(|named| self.line_of(named)).collect();
+            let node = node_of(module).map_or(0, NodeId::as_u32);
+            let mut theirs = theirs.remove(&node).unwrap_or_default();
+            ours.sort();
+            theirs.sort();
+            let rivals = ours.iter().filter(|line| line.3.is_some()).count();
+            with_seen(|seen| {
+                seen.modules += 1;
+                seen.names += ours.len() as u64;
+                seen.rivals += rivals as u64;
+            });
+            if ours == theirs {
+                continue;
+            }
+            let place = self.place_of(node);
+            for (class, one, other) in
+                [("a name only in Scalpel", &ours, &theirs), ("a name only in rustc", &theirs, &ours)]
+            {
+                for line in one.iter().filter(|line| !other.contains(line)) {
+                    let name = self.names.world.words.text(Name(line.0)).to_owned();
+                    let what = format!("in {place}: {:?} {:?} rival {:?}", line.1, line.2, line.3);
+                    with_seen(|seen| seen.find(class, &name, what));
+                }
+            }
+        }
+    }
+
+    fn line_of(&self, named: &Named) -> Line {
+        let rival = named.rival.as_ref().map(|rival| self.show_ours(rival));
+        (named.key.name.0, named.space, self.show_ours(&named.meaning), rival)
+    }
+
+    fn line(&mut self, child: &ModChild, rival: Option<&ModChild>) -> Option<Line> {
+        let name = self.names.world.name(child.ident.name);
+        let space = outside::space(child.res.ns()?);
+        let rival = match rival {
+            Some(rival) => Some(self.show_theirs(rival)?),
+            None => None,
+        };
+        Some((name.0, space, self.show_theirs(child)?, rival))
+    }
+
+    fn compare_faults(&mut self, nodes: &ResolverAstLowering<'_>) {
+        let mut lints: FxHashMap<&str, [u64; 2]> = FxHashMap::default();
+        for &(lint, _) in &self.names.lints {
+            lints.entry(name_of(lint)).or_default()[0] += 1;
+        }
+        let known = LINTS.map(name_of);
+        let mut count = |name: String| {
+            if let Some(known) = known.iter().find(|&&known| known == name) {
+                lints.entry(known).or_default()[1] += 1;
+            }
+        };
+        nodes.lint_buffer.borrow().map.values().flatten().for_each(|lint| count(lint.lint_id.lint.name_lower()));
+        // Some wait elsewhere, with those of the parser.
+        self.tcx.sess.psess.buffered_lints.with_lock(|lints| {
+            lints.iter().flatten().for_each(|lint| count(lint.lint_id.lint.name_lower()));
+        });
+        with_seen(|seen| {
+            for name in known {
+                let [ours, theirs] = lints.get(name).copied().unwrap_or_default();
+                seen.lints += ours;
+                // rustc finds more of them in bodies and signatures.
+                seen.later += theirs.saturating_sub(ours);
+                if ours > theirs {
+                    seen.find("lints that rustc does not have", name, format!("{ours}, and {theirs} in rustc"));
+                }
+            }
+        });
+    }
+}
+
+/// What rustc found, in the order of the nodes.
+fn owners<'a, 'tcx>(nodes: &'a ResolverAstLowering<'tcx>) -> impl Iterator<Item = &'a PerOwnerResolverData<'tcx>> {
+    let owners = nodes.owners.items().map(|(node, owner)| (node.as_u32(), owner));
+    owners.into_sorted_stable_ord_by_key(|(node, _)| node).into_iter().map(|(_, owner)| owner)
+}
+
+/// A name in a module: the word, the space, what it means, and what another glob says.
+type Line = (u32, Space, Shown, Option<Shown>);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Shown {
+    def: Def,
+    /// The module that can see it, or `None` if everybody can.
+    vis: Option<Def>,
+    chain: Vec<Link>,
+}
+
+impl Shown {
+    fn new(def: Def, vis: Option<Def>, mut chain: Vec<Link>) -> Shown {
+        // For a macro of another crate, nobody can tell where such a link was made.
+        while node_of(def).is_none() && matches!(chain.last(), Some(Link::MacroUse | Link::MacroExport)) {
+            chain.pop();
+        }
+        Shown { def, vis, chain }
+    }
+}
+
+const LINTS: [Lint; 8] = [
+    Lint::AmbiguousGlobs,
+    Lint::AmbiguousVis,
+    Lint::AmbiguousPanic,
+    Lint::PrivateMacro,
+    Lint::PrivateCrate,
+    Lint::MacroByPath,
+    Lint::EarlyHelper,
+    Lint::MacroOutside,
+];
+
+/// The name in rustc.
+fn name_of(lint: Lint) -> &'static str {
+    match lint {
+        Lint::AmbiguousGlobs => "ambiguous_glob_imports",
+        Lint::AmbiguousVis => "ambiguous_import_visibilities",
+        Lint::AmbiguousPanic => "ambiguous_panic_imports",
+        Lint::PrivateMacro => "private_macro_use",
+        Lint::PrivateCrate => "pub_use_of_private_extern_crate",
+        Lint::MacroByPath => "macro_expanded_macro_exports_accessed_by_absolute_paths",
+        Lint::EarlyHelper => "legacy_derive_helpers",
+        Lint::MacroOutside => "out_of_scope_macro_calls",
+    }
+}

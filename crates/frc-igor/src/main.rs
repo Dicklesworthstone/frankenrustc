@@ -21,6 +21,8 @@
 //!   one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one ending in
 //!   `.built`, with a comparison of the bodies that Custody and rustc build. `macros` leaves one ending in `.macros`,
 //!   with a comparison of what each `macro_rules!` call expands to in Scalpel and in rustc, as tokens and as a tree.
+//!   `resolve` leaves one ending in `.resolve`, with a comparison of what Scalpel and rustc find for every macro call,
+//!   import and name in a module.
 //! - `FRC_IGOR_ALL_FEATURES`: set to compare the checks of `items` also in crates with unstable features that Cortex does
 //!   not know. That says something about crates without errors, such as the standard library.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
@@ -32,6 +34,7 @@
 //! - `FRC_IGOR_OWN_BODIES`: set to let Custody check the borrows of bodies that it has built itself, for `borrows`.
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
 //!   workers.
+//! - `FRC_IGOR_SHOW_NAMES`: set to let `resolve` also write down all that Scalpel found, for people to read.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
 //! - `FRC_IGOR_TRIES`: how often `types` measures each body. The default is 5, and 0 only compares. `macros` measures each
 //!   call and each correct definition 3 times, and at least once.
@@ -41,6 +44,8 @@
 //!   `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
 //! - `FRC_IGOR_WRONG_MACROS`: `edition`, `groups`, `hygiene`, `name` or `spacing`. With `macros`, tells Scalpel something
 //!   wrong of that kind about the macros, their calls or what those made. The comparison has to notice it.
+//! - `FRC_IGOR_WRONG_NAMES`: `chain`, `hygiene`, `imports`, `rules` or `vis`. With `resolve`, tells Scalpel something wrong
+//!   of that kind about the crate, or asks it too late. The comparison has to notice it.
 
 #![feature(rustc_private)]
 
@@ -50,6 +55,7 @@ extern crate rustc_ast;
 extern crate rustc_ast_passes;
 extern crate rustc_ast_pretty;
 extern crate rustc_attr_ir;
+extern crate rustc_attr_parsing;
 extern crate rustc_borrowck;
 extern crate rustc_builtin_macros;
 extern crate rustc_codegen_ssa;
@@ -83,6 +89,7 @@ mod bodies;
 mod borrows;
 mod clock;
 mod collect;
+mod driver;
 mod expand;
 mod facts;
 mod goals;
@@ -92,6 +99,7 @@ mod names;
 mod nature;
 mod outline;
 mod plans;
+mod resolve;
 mod structure;
 mod table;
 mod tree;
@@ -155,6 +163,11 @@ fn main() -> ExitCode {
         // Also for a rejected crate, because an error in a macro ends rustc before any other comparison could be written.
         write(&path.with_extension("macros"), expand::text(&igor.crate_name).as_bytes());
     }
+    if let Some(path) = &igor.path
+        && phases().resolve
+    {
+        write(&path.with_extension("resolve"), resolve::text(&igor.crate_name).as_bytes());
+    }
     if let Some(path) = igor.path.filter(|_| exit != ExitCode::SUCCESS && phases().bodies()) {
         write_rejection(&path, &igor.crate_name);
     }
@@ -192,6 +205,7 @@ struct Phases {
     items: bool,
     built: bool,
     macros: bool,
+    resolve: bool,
 }
 
 impl Phases {
@@ -200,8 +214,8 @@ impl Phases {
     }
 
     fn any(self) -> bool {
-        let compares = self.types || self.borrows || self.names || self.items || self.built || self.macros;
-        self.bodies() || self.goals || compares
+        let early = self.names || self.macros || self.resolve;
+        self.bodies() || self.goals || self.types || self.borrows || self.items || self.built || early
     }
 }
 
@@ -222,6 +236,7 @@ fn phases() -> Phases {
             items: has("items"),
             built: has("built"),
             macros: has("macros"),
+            resolve: has("resolve"),
         }
     })
 }
@@ -288,8 +303,8 @@ fn override_queries(_: &Session, providers: &mut Providers) {
     if phases().built {
         bodies::install(providers);
     }
-    if phases().macros {
-        expand::install(providers);
+    if phases().macros || phases().resolve {
+        driver::install(providers);
     }
 }
 

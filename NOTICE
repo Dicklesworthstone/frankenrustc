@@ -300,12 +300,12 @@ crates/frc-igor/src/collect.rs
     Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place
     looks like, from `span_as_caller_location`. Writes records in place of items and constants.
 
-crates/frc-igor/src/expand.rs
+crates/frc-igor/src/driver.rs
     from compiler/rustc_interface/src/passes.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     How the expander is started and what is done with its result, from `configure_and_expand` and
     `resolver_for_lowering_raw`. Stands between the expander and the resolver, to record what macros
-    make.
+    make and what names mean.
 
 crates/frc-igor/src/plans.rs
     from compiler/rustc_borrowck/src/type_check/constraint_conversion.rs
@@ -313,6 +313,13 @@ crates/frc-igor/src/plans.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What each operation demands from the types in it. Asked once per type with a variable for each
     region, and not for every operation of every body.
+
+crates/frc-igor/src/resolve/walk.rs
+    from compiler/rustc_resolve/src/build_reduced_graph.rs
+    from compiler/rustc_resolve/src/def_collector.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    In which order a crate is walked, and what each piece of syntax declares. Tells Scalpel what it
+    finds, and makes neither modules nor definitions.
 
 crates/frc-igor/src/structure.rs
     from compiler/rustc_trait_selection/src/traits/implied_outlives_bounds.rs
@@ -387,6 +394,23 @@ crates/frc-scalpel/src/macros/transcribe.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     How often a repetition runs, and which tokens come out with which spacing and context. Runs over
     a flat list of steps and appends to an array.
+
+crates/frc-scalpel/src/names.rs
+    from compiler/rustc_resolve/src/build_reduced_graph.rs
+    from compiler/rustc_resolve/src/ident.rs
+    from compiler/rustc_resolve/src/imports.rs
+    from compiler/rustc_resolve/src/lib.rs
+    from compiler/rustc_resolve/src/macros.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What modules, imports and macro calls mean while macros are expanded, and what is wrong with
+    them in the end. The same rules over numbered tables, without syntax trees, messages or what
+    bodies need.
+
+crates/frc-scalpel/src/names/contexts.rs
+    from compiler/rustc_span/src/hygiene.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Where a name that a `macro` wrote is looked up, from `adjust`, `glob_adjust` and
+    `reverse_glob_adjust`. Works on Scalpel's table of contexts.
 
 crates/frc-scalpel/src/parse.rs
     from compiler/rustc_ast/src/token.rs

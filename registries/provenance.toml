@@ -360,11 +360,11 @@ paths = ["compiler/rustc_middle/src/mir/consts.rs", "compiler/rustc_monomorphize
 changes = "Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place looks like, from `span_as_caller_location`. Writes records in place of items and constants."
 
 [[port]]
-file = "crates/frc-igor/src/expand.rs"
+file = "crates/frc-igor/src/driver.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_interface/src/passes.rs"]
-changes = "How the expander is started and what is done with its result, from `configure_and_expand` and `resolver_for_lowering_raw`. Stands between the expander and the resolver, to record what macros make."
+changes = "How the expander is started and what is done with its result, from `configure_and_expand` and `resolver_for_lowering_raw`. Stands between the expander and the resolver, to record what macros make and what names mean."
 
 [[port]]
 file = "crates/frc-igor/src/plans.rs"
@@ -372,6 +372,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_borrowck/src/type_check/constraint_conversion.rs", "compiler/rustc_borrowck/src/type_check/mod.rs"]
 changes = "What each operation demands from the types in it. Asked once per type with a variable for each region, and not for every operation of every body."
+
+[[port]]
+file = "crates/frc-igor/src/resolve/walk.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_resolve/src/build_reduced_graph.rs", "compiler/rustc_resolve/src/def_collector.rs"]
+changes = "In which order a crate is walked, and what each piece of syntax declares. Tells Scalpel what it finds, and makes neither modules nor definitions."
 
 [[port]]
 file = "crates/frc-igor/src/structure.rs"
@@ -450,6 +457,20 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_expand/src/mbe/transcribe.rs"]
 changes = "How often a repetition runs, and which tokens come out with which spacing and context. Runs over a flat list of steps and appends to an array."
+
+[[port]]
+file = "crates/frc-scalpel/src/names.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_resolve/src/build_reduced_graph.rs", "compiler/rustc_resolve/src/ident.rs", "compiler/rustc_resolve/src/imports.rs", "compiler/rustc_resolve/src/lib.rs", "compiler/rustc_resolve/src/macros.rs"]
+changes = "What modules, imports and macro calls mean while macros are expanded, and what is wrong with them in the end. The same rules over numbered tables, without syntax trees, messages or what bodies need."
+
+[[port]]
+file = "crates/frc-scalpel/src/names/contexts.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_span/src/hygiene.rs"]
+changes = "Where a name that a `macro` wrote is looked up, from `adjust`, `glob_adjust` and `reverse_glob_adjust`. Works on Scalpel's table of contexts."
 
 [[port]]
 file = "crates/frc-scalpel/src/parse.rs"
