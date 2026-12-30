@@ -175,10 +175,9 @@ impl Walk<'_, '_> {
         let name = self.ident(name);
         if definition.macro_rules {
             let is_exported = contains_name(&item.attrs, sym::macro_export);
-            let mut after = self.place;
-            self.names.macro_rules(&mut after, name, def, is_exported);
+            // The attributes do not see the macro yet.
             visit::walk_item(self, item);
-            self.place = after;
+            self.names.macro_rules(&mut self.place, name, def, is_exported);
         } else {
             let vis = self.vis(&item.vis);
             self.names.macro_item(&self.place, name, def, vis);

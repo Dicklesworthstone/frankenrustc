@@ -6,8 +6,8 @@ use super::{Gate, Parsed, Parser};
 use crate::lex::{Edition, hash_of};
 use crate::token::{Fragment, IS_STRING, Kind, Word};
 use crate::tree::{
-    AUTO, CONST, DEFAULT, FINAL, GLOB, GLOBAL, IN, INNER, LOADED, MUT, NAMED, NEGATIVE, NESTED, NodeKind, OF_TRAIT,
-    PIN, REF, SAFE, TUPLE, TYPED, UNSAFE,
+    AUTO, CONST, DEFAULT, FINAL, GLOB, GLOBAL, IN, INNER, LOADED, MACRO_STATEMENT, MUT, NAMED, NEGATIVE, NESTED,
+    NodeKind, OF_TRAIT, PIN, REF, SAFE, TUPLE, TYPED, UNSAFE,
 };
 
 const MACRO_RULES: u32 = hash_of("macro_rules");
@@ -256,6 +256,9 @@ impl Parser<'_> {
             }
             Place::Type => false,
         };
+        if place == Place::Statement && kind == NodeKind::MacroCall {
+            self.flag(node, MACRO_STATEMENT);
+        }
         self.adopt(start, node);
         if is_here { Ok(()) } else { self.fail() }
     }

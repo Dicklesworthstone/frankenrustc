@@ -7,12 +7,16 @@
 //! [`token::Fault`] or a [`parse::Stop`] goes to rustc, and so does a crate with a [`names::Fault`]. rustc has the last word,
 //! so a fault that it does not share costs time and nothing else.
 
+pub mod config;
+pub mod files;
 pub mod hygiene;
 pub mod item;
 pub mod lex;
+pub mod literal;
 pub mod macros;
 pub mod names;
 pub mod parse;
+pub mod piece;
 pub mod text;
 pub mod token;
 pub mod tree;

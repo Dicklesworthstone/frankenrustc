@@ -61,7 +61,7 @@ pub enum OwnedVis {
 }
 
 impl OwnedVis {
-    fn written(&self) -> WrittenVis<'_> {
+    pub fn written(&self) -> WrittenVis<'_> {
         match self {
             OwnedVis::Public => WrittenVis::Public,
             OwnedVis::Inherited => WrittenVis::Inherited,
@@ -101,6 +101,9 @@ pub enum Step {
     },
     Derives(Expansion, Vec<Vec<Ident>>, bool),
     IsThere(Expansion, Vec<Ident>, &'static [Space]),
+    /// Nobody has to hear this, because each step has its place. It is the end of a module with `#[macro_use]`, and the place
+    /// is the one around it.
+    Keep(Place),
     /// Only contexts and answers come after it.
     Finish,
     /// The bodies come after it. Before it are the contexts of their names.
@@ -122,6 +125,29 @@ pub enum Step {
 }
 
 impl Step {
+    /// Where this stands, if it says what a piece of the crate declares.
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Step::Call(place, ..)
+            | Step::AttributeCall(place, _)
+            | Step::ItemCall(place, _)
+            | Step::Visibility(place, _)
+            | Step::Declare(place, ..)
+            | Step::Structure(place, ..)
+            | Step::OpenModule(place, ..)
+            | Step::OpenBlock(place, _)
+            | Step::UseItem(place, ..)
+            | Step::UsePrelude(place, _)
+            | Step::ExternCrate(place, ..)
+            | Step::MacroRules(place, ..)
+            | Step::MacroItem(place, ..)
+            | Step::ProceduralMacro(place, ..)
+            | Step::Attribute(place, _)
+            | Step::Keep(place) => Some(place),
+            _ => None,
+        }
+    }
+
     /// Does what changes the contexts. Returns whether this is such a step.
     fn change(&self, contexts: &mut Contexts) -> bool {
         match *self {
@@ -256,6 +282,11 @@ impl<'tcx> Told<'tcx> {
     pub fn open_block(&mut self, place: &Place, context: Context) -> Place {
         self.note(Step::OpenBlock(*place, context));
         self.names.open_block(place, context)
+    }
+
+    pub fn keep_rules(&mut self, place: &mut Place, inside: &Place) {
+        self.note(Step::Keep(*place));
+        self.names.keep_rules(place, inside);
     }
 
     pub fn use_item(&mut self, place: &Place, tree: &Tree, vis: Vis) {
@@ -438,6 +469,7 @@ fn say(names: &mut Names<Replay<'_>>, step: &Step) {
         Step::MacroItem(place, name, def, vis) => names.macro_item(place, *name, *def, *vis),
         Step::ProceduralMacro(place, name, def, vis) => names.procedural_macro(place, *name, *def, *vis),
         Step::Attribute(place, name) => names.attribute(place, *name),
+        Step::Keep(_) => {}
         Step::Imports => names.resolve_imports(),
         Step::Macro { call, eager, path, how, derives, force } => {
             names.resolve_macro(*call, *eager, path, *how, derives, *force);

@@ -7,8 +7,8 @@ use super::{GENERIC, Gate, LET, NO_STRUCT, Parsed, Parser, Rules, STATEMENT, beg
 use crate::lex::{Edition, hash_of};
 use crate::token::{Fragment, Kind, Token, Word};
 use crate::tree::{
-    ASYNC, BASE, CLOSED, CONST, ELSE, GEN, GLOBAL, GUARD, HIGH, INIT, LOW, MOVE, MUT, NodeKind, POSTFIX, RAW, REST,
-    SECOND, SEMI, SHORT, STATIC, SUPER, TRY, TURBOFISH, TYPED, UNSAFE, USE, parts,
+    ASYNC, BASE, CLOSED, CONST, ELSE, GEN, GLOBAL, GUARD, HIGH, INIT, LOW, MACRO_STATEMENT, MOVE, MUT, NodeKind,
+    POSTFIX, RAW, REST, SECOND, SEMI, SHORT, STATIC, SUPER, TRY, TURBOFISH, TYPED, UNSAFE, USE, parts,
 };
 
 // How strongly operators bind. What is between two of them belongs to the stronger one.
@@ -1218,6 +1218,7 @@ impl Parser<'_> {
                     _ => has_braces,
                 };
                 if is_whole {
+                    self.flag(node, MACRO_STATEMENT);
                     self.adopt(start, node);
                     return Ok(StatementEnd::MaybeSemi);
                 }

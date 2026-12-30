@@ -409,6 +409,20 @@ paths = ["compiler/rustc_codegen_llvm/src/debuginfo/mod.rs", "compiler/rustc_spa
 changes = "Where a debugger shows code that came out of a macro, from `walk_chain_collapsed` and `lookup_debug_loc`. Works on exported spans."
 
 [[port]]
+file = "crates/frc-scalpel/src/config.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_attr_parsing/src/attributes/util.rs"]
+changes = "Which texts are versions of the language, from `parse_version`."
+
+[[port]]
+file = "crates/frc-scalpel/src/files.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_expand/src/module.rs"]
+changes = "Where the file of a module is, and what `#[path]` changes. Keeps the files with their trees, and makes no error messages."
+
+[[port]]
 file = "crates/frc-scalpel/src/hygiene.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -508,6 +522,13 @@ paths = ["compiler/rustc_parse/src/parser/attr.rs", "compiler/rustc_parse/src/pa
 changes = "The order of decisions in items, attributes and parameters. Writes a flat tree, can leave bodies for later, and stops where rustc tries to go on after an error."
 
 [[port]]
+file = "crates/frc-scalpel/src/parse/meta.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_attr_parsing/src/attributes/cfg.rs", "compiler/rustc_attr_parsing/src/parser.rs", "compiler/rustc_feature/src/builtin_attrs.rs"]
+changes = "What `cfg` and `cfg_attr` say, which conditions are wrong, and which names in them are unstable. Decides while it reads, and keeps no condition."
+
+[[port]]
 file = "crates/frc-scalpel/src/parse/pat.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -527,6 +548,20 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_parse/src/parser/ty.rs"]
 changes = "The order of decisions in types and bounds. Writes a flat tree, and stops where rustc tries to go on after an error."
+
+[[port]]
+file = "crates/frc-scalpel/src/piece.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_expand/src/expand.rs", "compiler/rustc_resolve/src/build_reduced_graph.rs"]
+changes = "Which module an item belongs to, what it declares there, and where a macro may stand. Reads a list of steps in place of a syntax tree."
+
+[[port]]
+file = "crates/frc-scalpel/src/piece/walk.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast/src/visit.rs", "compiler/rustc_attr_parsing/src/attributes/macro_attrs.rs", "compiler/rustc_builtin_macros/src/standard_library_imports.rs", "compiler/rustc_expand/src/config.rs", "compiler/rustc_expand/src/expand.rs", "compiler/rustc_resolve/src/build_reduced_graph.rs", "compiler/rustc_resolve/src/def_collector.rs", "compiler/rustc_span/src/lib.rs"]
+changes = "In which order a crate is walked, which attribute is a call, what goes away with `cfg`, and what each piece of syntax declares. One walk over the flat tree in place of several. It writes down steps and changes no tree."
 
 [[port]]
 file = "crates/frc-scalpel/src/text.rs"

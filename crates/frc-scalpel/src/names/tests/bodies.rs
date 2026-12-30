@@ -142,11 +142,13 @@ fn a_name_in_a_pattern_is_that_of_a_constant_or_new() {
 
 #[test]
 fn all_alternatives_bind_the_same_names() {
+    type Case = (&'static [(&'static str, u8)], bool, &'static [u16]);
+
     let mut all = Crate::new();
     let root = all.names.start(Expansion::ROOT);
     let mut scopes = all.bodies(root);
     // `A(a, b) | B(…)`, where the second one has both names, only one, one with `ref`, and nothing but `!`.
-    let cases: [(&[(&str, u8)], bool, &[u16]); 4] = [
+    let cases: [Case; 4] = [
         (&[("b", PLAIN), ("a", PLAIN)], false, &[]),
         (&[("a", PLAIN)], false, &[408]),
         (&[("a", 2), ("b", PLAIN)], false, &[409, 409]),
@@ -391,7 +393,7 @@ fn what_an_old_derive_made_sees_the_module_around_it() {
         let mut scopes = all.bodies(root);
         scopes.open(Scope::Module(made.module));
         assert_eq!(scopes.means(value("f")), if is_found { f } else { Def::ERROR });
-        assert_eq!(scopes.errors().first(), Some(&425).filter(|_| !is_found));
+        assert_eq!(scopes.errors().first(), (!is_found).then_some(&425));
         assert_eq!(scopes.names.lints.len(), usize::from(is_found));
     }
 }

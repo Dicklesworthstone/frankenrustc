@@ -47,7 +47,7 @@ use crate::lex::Edition;
 pub struct Name(pub u32);
 
 /// The words that have a fixed number, in the order of these numbers.
-const FIXED: [&str; 13] = [
+const FIXED: [&str; 27] = [
     "{{root}}",
     "crate",
     "$crate",
@@ -61,6 +61,20 @@ const FIXED: [&str; 13] = [
     "core_panic",
     "std_panic",
     "RustEmbed",
+    "derive",
+    "macro_escape",
+    "macro_export",
+    "macro_use",
+    "no_implicit_prelude",
+    "non_exhaustive",
+    "path",
+    "prelude_import",
+    "proc_macro",
+    "proc_macro_attribute",
+    "proc_macro_derive",
+    "rustc_builtin_macro",
+    "crate_name",
+    "crate_type",
 ];
 
 impl Name {
@@ -72,12 +86,26 @@ impl Name {
     pub const SUPER: Name = Name(4);
     pub const SELF_TYPE: Name = Name(5);
     pub const UNDERSCORE: Name = Name(6);
-    const CFG: Name = Name(7);
-    const CFG_ATTR: Name = Name(8);
+    pub(crate) const CFG: Name = Name(7);
+    pub(crate) const CFG_ATTR: Name = Name(8);
     const PANIC: Name = Name(9);
     const CORE_PANIC: Name = Name(10);
     const STD_PANIC: Name = Name(11);
     const RUST_EMBED: Name = Name(12);
+    pub(crate) const DERIVE: Name = Name(13);
+    pub(crate) const MACRO_ESCAPE: Name = Name(14);
+    pub(crate) const MACRO_EXPORT: Name = Name(15);
+    pub(crate) const MACRO_USE: Name = Name(16);
+    pub(crate) const NO_IMPLICIT_PRELUDE: Name = Name(17);
+    pub(crate) const NON_EXHAUSTIVE: Name = Name(18);
+    pub(crate) const PATH: Name = Name(19);
+    pub(crate) const PRELUDE_IMPORT: Name = Name(20);
+    pub(crate) const PROC_MACRO: Name = Name(21);
+    pub(crate) const PROC_MACRO_ATTRIBUTE: Name = Name(22);
+    pub(crate) const PROC_MACRO_DERIVE: Name = Name(23);
+    pub(crate) const RUSTC_BUILTIN_MACRO: Name = Name(24);
+    pub(crate) const CRATE_NAME: Name = Name(25);
+    pub(crate) const CRATE_TYPE: Name = Name(26);
 
     /// Whether it says where a path starts, so that no item can have this name.
     fn is_path_word(self) -> bool {

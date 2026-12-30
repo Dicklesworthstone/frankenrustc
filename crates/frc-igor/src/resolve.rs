@@ -7,6 +7,7 @@
 
 mod bodies;
 mod outside;
+mod own;
 mod replay;
 mod show;
 mod walk;
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use frc_scalpel::hygiene::Expansion;
 use frc_scalpel::names::{
     Answer, Def, DefKind, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named, Space, Use, Vis,
 };
@@ -35,6 +37,7 @@ use rustc_span::{Symbol, sym};
 
 use self::bodies::{Events, Meanings};
 use self::outside::{Outside, local, node_of};
+use self::own::Own;
 use self::replay::{Replayed, Setup, Told};
 use self::walk::Walk;
 use crate::driver::{Found, Observer, Part};
@@ -55,6 +58,8 @@ pub enum Wrong {
     Chain,
     /// No name alone in a pattern can be that of a constant.
     Constants,
+    /// Nothing is set that `cfg` can ask for.
+    Cfg,
 }
 
 impl Wrong {
@@ -66,6 +71,7 @@ impl Wrong {
             "imports" => Wrong::Imports,
             "chain" => Wrong::Chain,
             "constants" => Wrong::Constants,
+            "cfg" => Wrong::Cfg,
             other => panic!("FRC_IGOR_WRONG_NAMES={other} is unknown"),
         })
     }
@@ -97,6 +103,14 @@ struct Seen {
     left_paths: u64,
     /// `break` and `continue` with a label.
     jumps: u64,
+    /// What Scalpel found in the files of the crate by itself: steps and calls as in rustc, and files. Or that it leaves
+    /// the crate to rustc.
+    own_steps: usize,
+    own_calls: u64,
+    files: usize,
+    left_files: u64,
+    /// What that took with all files, and for the walk alone.
+    own_time: [Duration; 2],
     /// Modules of other crates that Scalpel looked into, and the names in them.
     opened: [usize; 2],
     /// What the tables of these modules took.
@@ -173,6 +187,15 @@ pub fn text(crate_name: &str) -> String {
             let [first, fastest] = [seen.first, seen.fastest].map(|times| times[at].as_nanos());
             text += &format!("\tour first {part} ns {first}\tour {part} ns {fastest}");
         }
+        text += &format!(
+            "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}",
+            seen.own_steps,
+            seen.own_calls,
+            seen.files,
+            seen.left_files,
+            seen.own_time[0].as_nanos(),
+            seen.own_time[1].as_nanos(),
+        );
         text += "\n";
         for line in seen.findings.iter().chain(&seen.shown) {
             text += &format!("{line}\n");
@@ -206,6 +229,8 @@ pub struct Resolve<'tcx> {
     meanings: Meanings,
     /// Where rustc says that the jumps lead.
     jumps: BTreeMap<u32, u32>,
+    /// What Scalpel found in the files, if it is the same as in rustc.
+    own: Option<Own>,
 }
 
 impl<'tcx> Resolve<'tcx> {
@@ -258,6 +283,7 @@ impl<'tcx> Resolve<'tcx> {
             events: Events::default(),
             meanings: Meanings::default(),
             jumps: BTreeMap::new(),
+            own: None,
         }
     }
 
@@ -309,6 +335,50 @@ impl<'tcx> Resolve<'tcx> {
         }
     }
 
+    /// Lets Scalpel read the crate by itself. `first` is the first step that rustc's tree gave.
+    fn compare_files(&mut self, first: usize) {
+        let has_cfg = self.wrong != Some(Wrong::Cfg);
+        let Outside { tcx, words, builtins, log, .. } = &mut self.names.world;
+        let builtins = builtins.iter().map(|(&name, &uses)| (name, uses)).collect();
+        let mut own = match own::walk(*tcx, builtins, words, has_cfg) {
+            Ok(own) => own,
+            Err(why) => {
+                with_seen(|seen| {
+                    seen.left_files += 1;
+                    seen.shown.push(format!("files left to rustc\t\t{}", why.replace('\n', "\\n")));
+                });
+                return;
+            }
+        };
+        let steps = own.compare(&log[first..], words);
+        with_seen(|seen| {
+            seen.files = own.files.list.len();
+            seen.own_time = own.spent;
+            match steps {
+                Ok(steps) => seen.own_steps = steps,
+                Err(what) => seen.find("another step", "", what),
+            }
+        });
+        self.own = Some(own);
+    }
+
+    fn compare_own_call(
+        &mut self,
+        expansion: Expansion,
+        call: &Invocation,
+        path: &[Ident],
+        how: Use,
+        derives: &[Vec<Ident>],
+    ) {
+        let own = self.own.as_ref();
+        let same = own.and_then(|own| own.compare_call(self.tcx, expansion, call, path, how, derives));
+        with_seen(|seen| match same {
+            None => {}
+            Some(Ok(())) => seen.own_calls += 1,
+            Some(Err(what)) => seen.find("another call in the files", "", what),
+        });
+    }
+
     fn name_of(&self, path: &ast::Path) -> String {
         path.segments.last().map_or(String::new(), |last| last.ident.to_string())
     }
@@ -345,6 +415,7 @@ impl Observer for Resolve<'_> {
         let (own, eager) = (self.names.expansion(id), self.names.expansion(root));
         let names = self.names.path(path);
         let derives: Vec<_> = derives.iter().map(|derive| self.names.path(derive)).collect();
+        self.compare_own_call(own, call, &names, how, &derives);
         self.names.part(Part::Calls);
         let ours = self.names.resolve_macro(own, eager, &names, how, &derives, force);
         self.show_call(path, ours);
@@ -357,12 +428,17 @@ impl Observer for Resolve<'_> {
 
     fn collected(&mut self, expansion: LocalExpnId, fragment: &AstFragment) {
         let expansion = self.names.expansion(expansion);
+        let first = self.names.world.log.len();
         self.names.part(Part::Walk);
         let (place, in_attribute) = (self.names.start(expansion), self.names.is_in_attribute(expansion));
         let mut walk = Walk { names: &mut self.names, place, in_attribute };
         fragment.visit_with(&mut walk);
         let end = walk.place;
         self.names.end(expansion, end);
+        // The harness of a macro crate comes later, and also belongs to nobody.
+        if matches!(fragment, AstFragment::Crate(_)) && expansion == Expansion::ROOT {
+            self.compare_files(first);
+        }
     }
 
     fn imported(&mut self) {

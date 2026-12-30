@@ -16,6 +16,10 @@ struct Run {
 }
 
 fn run(program: &str, edition: u32, wrong: Option<&str>) -> Run {
+    run_file(&format!("tests/resolve/{program}.rs"), program, edition, wrong)
+}
+
+fn run_file(path: &str, program: &str, edition: u32, wrong: Option<&str>) -> Run {
     let folder = format!("resolve-{program}-{edition}-{}", wrong.unwrap_or("right"));
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
     std::fs::create_dir_all(&out).unwrap();
@@ -25,7 +29,7 @@ fn run(program: &str, edition: u32, wrong: Option<&str>) -> Run {
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).envs([("RUSTC_ICE", "0"), ("FRC_IGOR_PHASES", "resolve")]);
     igor.env("FRC_IGOR_SHOW_NAMES", "1").envs(wrong.map(|wrong| ("FRC_IGOR_WRONG_NAMES", wrong)));
-    igor.arg(format!("tests/resolve/{program}.rs")).arg(format!("--edition={edition}"));
+    igor.args([path, "--cfg=yes"]).arg(format!("--edition={edition}"));
     let done = igor.args(["--crate-type=lib", "--emit=metadata", "--out-dir"]).arg(&out).output().unwrap();
     let messages = String::from_utf8_lossy(&done.stderr).into_owned();
     let text = std::fs::read_to_string(&file).unwrap();
@@ -54,8 +58,10 @@ fn run(program: &str, edition: u32, wrong: Option<&str>) -> Run {
 fn agrees(run: &Run) {
     assert!(!run.messages.lines().any(|line| line.starts_with("error")), "{}", run.messages);
     assert!(run.findings.is_empty(), "{:#?}", run.findings);
-    let [done, left, more] = ["done", "left", "more"].map(|name| run.numbers[name]);
-    assert_eq!((done, left, more), (1, 0, 0), "{:?}", run.numbers);
+    let [done, left, left_files, more] = ["done", "left", "left files", "more"].map(|name| run.numbers[name]);
+    assert_eq!((done, left, left_files, more), (1, 0, 0, 0), "{:?}", run.numbers);
+    // Scalpel has read the files by itself.
+    assert!(run.numbers["own steps"] > 0, "{:?}", run.numbers);
 }
 
 /// Igor wrote these lines. Each was then checked by reading `nested.rs`, without asking a compiler.
@@ -251,6 +257,70 @@ fn names_in_bodies_mean_what_is_written_down_here() {
     let more: Vec<_> = run.bodies.iter().filter(|line| !expected.contains(&line.as_str())).collect();
     assert!(missing.is_empty() && more.is_empty(), "missing: {missing:#?}\nnot expected: {more:#?}");
     assert_eq!(run.bodies, expected);
+}
+
+/// All ways to put three of these before an item, and what makes it a call or takes it away.
+#[test]
+fn attributes_in_any_order() {
+    const HEAD: &str = "#![feature(macro_attr, macro_derive, proc_macro_hygiene, stmt_expr_attributes)]
+        #![allow(unused, unexpected_cfgs)]
+        macro_rules! keep { attr($($more:tt)*) ($($item:tt)*) => { $($item)* } }
+        macro_rules! One { derive() ($($item:tt)*) => {} }
+        macro_rules! Two { derive() ($($item:tt)*) => {} }
+        mod inside { pub(crate) use {One, keep}; }\n";
+    /// The last three can only stand before a type.
+    const PARTS: [&str; 10] = [
+        "#[allow(dead_code)]",
+        "#[keep]",
+        "#[crate::inside::keep(1, 2)]",
+        "#[cfg(yes)]",
+        "#[cfg(no)]",
+        "#[cfg_attr(yes, allow(unused), keep)]",
+        "#[cfg_attr(no, keep, nothing)]",
+        "#[derive(One)]",
+        "#[derive(crate::inside::One, Two)]",
+        "#[cfg_attr(yes, derive(Two))]",
+    ];
+    let mut program = HEAD.to_owned();
+    let (mut calls, mut gone, mut number) = (0, 0, 0);
+    let mut add = |[before, after]: [&str; 2], parts: &[&str]| {
+        program += before;
+        for (a, first) in parts.iter().enumerate() {
+            for (b, second) in parts.iter().enumerate().filter(|&(b, _)| b != a) {
+                for (_, third) in parts.iter().enumerate().filter(|&(c, _)| c != a && c != b) {
+                    let all = [first, second, third];
+                    let has = |texts: &[&str]| all.iter().any(|part| texts.iter().any(|text| part.contains(text)));
+                    if has(&["cfg(no)"]) {
+                        gone += 1;
+                    } else if has(&["[keep]", "::keep", "(yes, ", "derive"]) {
+                        calls += 1;
+                    }
+                    program += &format!("{first} {second} {third} {}\n", after.replace("NUMBER", &number.to_string()));
+                    number += 1;
+                }
+            }
+        }
+        program += "}\n";
+    };
+    add(["mod types {", "struct SNUMBER;"], &PARTS);
+    add(["mod functions {", "fn fNUMBER() {}"], &PARTS[..7]);
+    add(["struct S; impl S {", "fn fNUMBER() {}"], &PARTS[..7]);
+    add(["trait T {", "type ANUMBER;"], &PARTS[..7]);
+    add(["fn statements() {", "let xNUMBER = 1;"], &PARTS[..7]);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("orders.rs");
+    std::fs::write(&path, program).unwrap();
+    for edition in [2018, 2024] {
+        let run = run_file(path.to_str().unwrap(), "orders", edition, None);
+        agrees(&run);
+        // Of the ten, one takes the item away, and three others do nothing to it.
+        assert_eq!(number, 720 + 4 * 210);
+        assert_eq!(gone, 3 * 9 * 8 + 4 * 3 * 6 * 5);
+        assert_eq!(calls, (9 * 8 * 7 - 6) + 4 * (6 * 5 * 4 - 6));
+        assert_eq!(run.numbers["own calls"], calls, "{:?}", run.numbers);
+    }
+    // With other settings, Scalpel must find something else in the files than rustc.
+    let run = run_file(path.to_str().unwrap(), "orders", 2024, Some("cfg"));
+    assert_eq!(run.findings.keys().collect::<Vec<_>>(), ["another step"], "{:#?}", run.findings);
 }
 
 /// If the comparison missed one of these, the tests above would say nothing about it.

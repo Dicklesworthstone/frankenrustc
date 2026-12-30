@@ -352,6 +352,17 @@ crates/frc-reflex/src/program.rs
     Where a debugger shows code that came out of a macro, from `walk_chain_collapsed` and
     `lookup_debug_loc`. Works on exported spans.
 
+crates/frc-scalpel/src/config.rs
+    from compiler/rustc_attr_parsing/src/attributes/util.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which texts are versions of the language, from `parse_version`.
+
+crates/frc-scalpel/src/files.rs
+    from compiler/rustc_expand/src/module.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Where the file of a module is, and what `#[path]` changes. Keeps the files with their trees, and
+    makes no error messages.
+
 crates/frc-scalpel/src/hygiene.rs
     from compiler/rustc_span/src/hygiene.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
@@ -452,6 +463,14 @@ crates/frc-scalpel/src/parse/item.rs
     The order of decisions in items, attributes and parameters. Writes a flat tree, can leave bodies
     for later, and stops where rustc tries to go on after an error.
 
+crates/frc-scalpel/src/parse/meta.rs
+    from compiler/rustc_attr_parsing/src/attributes/cfg.rs
+    from compiler/rustc_attr_parsing/src/parser.rs
+    from compiler/rustc_feature/src/builtin_attrs.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What `cfg` and `cfg_attr` say, which conditions are wrong, and which names in them are unstable.
+    Decides while it reads, and keeps no condition.
+
 crates/frc-scalpel/src/parse/pat.rs
     from compiler/rustc_parse/src/parser/pat.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
@@ -470,6 +489,27 @@ crates/frc-scalpel/src/parse/ty.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     The order of decisions in types and bounds. Writes a flat tree, and stops where rustc tries to
     go on after an error.
+
+crates/frc-scalpel/src/piece.rs
+    from compiler/rustc_expand/src/expand.rs
+    from compiler/rustc_resolve/src/build_reduced_graph.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which module an item belongs to, what it declares there, and where a macro may stand. Reads a
+    list of steps in place of a syntax tree.
+
+crates/frc-scalpel/src/piece/walk.rs
+    from compiler/rustc_ast/src/visit.rs
+    from compiler/rustc_attr_parsing/src/attributes/macro_attrs.rs
+    from compiler/rustc_builtin_macros/src/standard_library_imports.rs
+    from compiler/rustc_expand/src/config.rs
+    from compiler/rustc_expand/src/expand.rs
+    from compiler/rustc_resolve/src/build_reduced_graph.rs
+    from compiler/rustc_resolve/src/def_collector.rs
+    from compiler/rustc_span/src/lib.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    In which order a crate is walked, which attribute is a call, what goes away with `cfg`, and what
+    each piece of syntax declares. One walk over the flat tree in place of several. It writes down
+    steps and changes no tree.
 
 crates/frc-scalpel/src/text.rs
     from compiler/rustc_span/src/lib.rs

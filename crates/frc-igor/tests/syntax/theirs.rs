@@ -1303,7 +1303,12 @@ impl Theirs<'_> {
         for statement in statements {
             match &statement.kind {
                 ast::StmtKind::Let(local) => self.local(local),
-                ast::StmtKind::Item(item) => self.module_item(item),
+                ast::StmtKind::Item(item) => {
+                    let slot = self.nodes.len();
+                    self.module_item(item);
+                    self.nodes[slot].flags |=
+                        when(matches!(item.kind, ast::ItemKind::MacCall(_)), tree::MACRO_STATEMENT);
+                }
                 ast::StmtKind::Expr(expr) => _ = self.expr(expr),
                 ast::StmtKind::Semi(expr) => {
                     let slot = self.expr(expr);
@@ -1313,7 +1318,7 @@ impl Theirs<'_> {
                 ast::StmtKind::MacCall(call) => {
                     let slot = self.macro_call(&call.mac, |this| this.outer(&call.attrs));
                     let has_semicolon = matches!(call.style, ast::MacStmtStyle::Semicolon);
-                    self.nodes[slot].flags |= when(has_semicolon, tree::SEMI);
+                    self.nodes[slot].flags |= tree::MACRO_STATEMENT | when(has_semicolon, tree::SEMI);
                 }
             }
         }
@@ -1422,20 +1427,7 @@ pub fn gates(session: &ParseSess) -> Vec<String> {
 
 /// The names of the features that we have seen, as rustc writes them.
 pub fn our_gates(tree: &Tree, tokens: &Tokens) -> Vec<String> {
-    let mut names: Vec<String> = tree
-        .gates
-        .iter()
-        .map(|(gate, _)| {
-            let mut name = String::new();
-            for letter in format!("{gate:?}").chars() {
-                if letter.is_uppercase() && !name.is_empty() {
-                    name.push('_');
-                }
-                name.extend(letter.to_lowercase());
-            }
-            name
-        })
-        .collect();
+    let mut names: Vec<String> = tree.gates.iter().map(|(gate, _)| gate.feature()).collect();
     // rustc's lexer notes this one. For us, the token says it.
     if tokens.list.iter().any(|token| token.kind == Kind::ForcedKeyword) {
         names.push("forced_keywords".into());

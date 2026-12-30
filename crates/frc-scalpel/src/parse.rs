@@ -15,6 +15,7 @@
 
 mod expr;
 mod item;
+pub mod meta;
 mod pat;
 mod path;
 mod ty;
@@ -50,6 +51,21 @@ pub enum Gate {
     AsyncForLoop,
     AsyncTraitBounds,
     AutoTraits,
+    CfgCTypes,
+    CfgContractChecks,
+    CfgOverflowChecks,
+    CfgRelocationModel,
+    CfgSanitize,
+    CfgSanitizerCfi,
+    CfgTargetCompact,
+    CfgTargetHasAtomic,
+    CfgTargetHasReliableF16F128,
+    CfgTargetHasReliableF16b,
+    CfgTargetHasThreads,
+    CfgTargetObjectFormat,
+    CfgTargetThreadLocal,
+    CfgUbChecks,
+    CfgVersion,
     ClosureLifetimeBinder,
     ConstBlockItems,
     ConstClosures,
@@ -60,6 +76,7 @@ pub enum Gate {
     ErgonomicClones,
     ExplicitTailCalls,
     FinalAssociatedFunctions,
+    FmtDebug,
     FunctionArgConstGenerics,
     GenBlocks,
     GenericConstItems,
@@ -91,6 +108,20 @@ pub enum Gate {
     WhereClauseAttrs,
     YeetExpr,
     YieldExpr,
+}
+
+impl Gate {
+    /// The name in `#![feature(…)]`.
+    pub fn feature(self) -> String {
+        let mut name = String::new();
+        for letter in format!("{self:?}").chars() {
+            if letter.is_uppercase() && !name.is_empty() {
+                name.push('_');
+            }
+            name.extend(letter.to_lowercase());
+        }
+        name
+    }
 }
 
 /// Something parsed.
@@ -265,6 +296,8 @@ struct Parser<'t> {
     depth: u32,
     /// How many `let` there were in the condition so far.
     lets: u32,
+    /// Whether rustc would have reported an error and gone on. Only [`meta`] uses it.
+    is_wrong: bool,
     tree: Tree,
 }
 
@@ -282,6 +315,7 @@ impl<'t> Parser<'t> {
             rules: 0,
             depth: 0,
             lets: 0,
+            is_wrong: false,
             tree,
         }
     }

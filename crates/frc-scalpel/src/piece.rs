@@ -1,0 +1,277 @@
+//! What a piece of a crate declares, as a list of steps (plan §9.4).
+//!
+//! A piece is what stands in the files of the crate, or what one macro call made. [`Walk`] goes through its tree once and
+//! writes down what matters for the names in modules: items, imports, calls. It asks nobody what a name means, so pieces do
+//! not depend on each other, and [`Names::take`] puts them together afterwards.
+
+mod walk;
+
+use std::ops::Range;
+use std::sync::Arc;
+
+pub use self::walk::{Rules, Walk, Wrong};
+use crate::files::Directory;
+use crate::hygiene::{Context, Expansion};
+use crate::names::{Constructor, Def, Ident, Name, Names, Place, Space, Tree, Use, Vis, World, WrittenVis};
+use crate::parse::{Gate, Slot};
+
+/// A visibility as it is written. The path is a range of [`Piece::idents`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Seen {
+    Public,
+    Inherited,
+    In(Range<u32>),
+}
+
+/// One thing that the names have to know. Calls are given by their number in [`Piece::calls`].
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// A call among items or statements.
+    ItemCall(u32),
+    /// Any other call, and whether it can make members of a trait or an enum.
+    Call(u32, bool),
+    /// A call in an attribute of a module.
+    AttributeCall(u32),
+    /// The visibility of something that has no name in a module, such as a field.
+    Visibility(Seen),
+    Declare {
+        name: Ident,
+        space: Space,
+        def: Def,
+        vis: Seen,
+    },
+    /// A struct or a variant, and what makes a value of it if its fields have no names. These are a range of
+    /// [`Piece::fields`].
+    Structure {
+        name: Ident,
+        def: Def,
+        vis: Seen,
+        is_non_exhaustive: bool,
+        constructor: Option<(Def, Range<u32>)>,
+    },
+    /// What follows stands in a module, an enum or a trait, up to [`Step::Close`].
+    OpenModule {
+        name: Ident,
+        def: Def,
+        vis: Seen,
+        context: Context,
+        no_prelude: bool,
+    },
+    /// The same for a block. The number is that of the node.
+    OpenBlock(Context, u32),
+    Close,
+    /// The end of a module with `#[macro_use]`.
+    CloseAndKeep,
+    /// An import, by its number in [`Piece::uses`].
+    Use(u32, Seen),
+    UsePrelude(u32),
+    ExternCrate {
+        original: Option<Name>,
+        name: Ident,
+        vis: Seen,
+        /// What `#[macro_use]` says, if it is there: the names in its brackets, or `None` for all.
+        macros: Option<Option<Range<u32>>>,
+        number: u32,
+    },
+    MacroRules {
+        name: Ident,
+        def: Def,
+        is_exported: bool,
+    },
+    MacroItem {
+        name: Ident,
+        def: Def,
+        vis: Seen,
+    },
+    ProceduralMacro {
+        name: Ident,
+        def: Def,
+        vis: Seen,
+    },
+    /// An attribute of the compiler.
+    Attribute(Ident),
+}
+
+/// Where something stands that a macro can take the place of.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Spot {
+    Crate,
+    Items,
+    TraitItems,
+    ImplItems,
+    ForeignItems,
+    Statements,
+    Expr,
+    /// An expression that `#[cfg]` can take away, such as an argument.
+    MaybeExpr,
+    /// The `a` of `a.b()`.
+    Receiver,
+    Type,
+    Pattern,
+    // No macro can be called here, so an attribute can only be a mark for others.
+    Arm,
+    FieldValue,
+    FieldPattern,
+    GenericParam,
+    Param,
+    Field,
+    Variant,
+    Predicate,
+}
+
+impl Spot {
+    /// How an attribute that no one knows is looked up here.
+    ///
+    /// After `supports_macro_expansion` in `rustc_expand/src/expand.rs` at 6f5af70d5 (MIT or Apache-2.0).
+    pub fn attribute(self, is_inner: bool) -> Use {
+        match self {
+            Spot::Crate | Spot::Items | Spot::TraitItems | Spot::ImplItems | Spot::ForeignItems => Use::Attribute,
+            Spot::Statements | Spot::Expr | Spot::MaybeExpr | Spot::Receiver | Spot::Type | Spot::Pattern
+                if !is_inner =>
+            {
+                Use::Attribute
+            }
+            _ => Use::Mark,
+        }
+    }
+
+    /// How the result of a macro with rules is read here.
+    pub fn slot(self) -> Option<Slot> {
+        Some(match self {
+            Spot::Items | Spot::Crate => Slot::Items,
+            Spot::TraitItems => Slot::TraitItems,
+            Spot::ImplItems => Slot::ImplItems,
+            Spot::ForeignItems => Slot::ForeignItems,
+            Spot::Statements => Slot::Statements,
+            Spot::Expr | Spot::MaybeExpr | Spot::Receiver => Slot::Expr,
+            Spot::Type => Slot::Type,
+            Spot::Pattern => Slot::Pattern,
+            _ => return None,
+        })
+    }
+}
+
+/// What a call takes.
+#[derive(Clone, Debug)]
+pub enum Called {
+    /// `a!(…)`, with the bracket that opens.
+    Bang { group: u32 },
+    /// An attribute on this node, by the number of its text and the first token of its path. `derives` are the paths in the
+    /// `#[derive(…)]` behind it, as a range of [`Piece::paths`].
+    Attribute { text: u32, token: u32, node: usize, is_inner: bool, derives: Range<u32> },
+}
+
+/// A macro call that the walk came upon.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub what: Called,
+    pub spot: Spot,
+    /// The path of the macro, a range of [`Piece::idents`].
+    pub path: Range<u32>,
+    /// The number of the text that its tokens stand in, see [`walk::Input::number`].
+    pub input: u32,
+    /// Where the files of modules are that it makes.
+    pub directory: Arc<Directory>,
+    pub is_in_block: bool,
+}
+
+/// See the head of this module.
+#[derive(Default)]
+pub struct Piece {
+    pub steps: Vec<Step>,
+    pub calls: Vec<Call>,
+    pub uses: Vec<Tree>,
+    /// Paths and lists of names.
+    pub idents: Vec<Ident>,
+    /// Ranges of `idents`.
+    pub paths: Vec<Range<u32>>,
+    pub fields: Vec<Seen>,
+    /// Unstable names in conditions, with their tokens.
+    pub gates: Vec<(Gate, u32)>,
+    /// What rustc would complain about. The crate goes to it if there is anything.
+    pub wrong: Vec<Wrong>,
+}
+
+impl Piece {
+    pub fn list(&self, range: &Range<u32>) -> &[Ident] {
+        &self.idents[range.start as usize..range.end as usize]
+    }
+
+    /// The same with its path.
+    pub fn written(&self, seen: &Seen) -> WrittenVis<'_> {
+        match seen {
+            Seen::Public => WrittenVis::Public,
+            Seen::Inherited => WrittenVis::Inherited,
+            Seen::In(path) => WrittenVis::In(self.list(path)),
+        }
+    }
+}
+
+impl<W: World> Names<W> {
+    /// Takes in what `expansion` made. Its calls get new expansions, and the first one is returned.
+    ///
+    /// After `rustc_resolve/src/build_reduced_graph.rs` at 6f5af70d5 (MIT or Apache-2.0).
+    pub fn take(&mut self, piece: &Piece, expansion: Expansion) -> Option<Expansion> {
+        let calls: Vec<Expansion> = piece.calls.iter().map(|_| self.contexts.add_open()).collect();
+        let mut place = self.start(expansion);
+        let mut outside: Vec<Place> = Vec::new();
+        for step in &piece.steps {
+            match step {
+                Step::ItemCall(call) => self.item_call(&mut place, calls[*call as usize]),
+                Step::Call(call, declares) => self.call(&place, calls[*call as usize], *declares),
+                Step::AttributeCall(call) => self.attribute_call(&place, calls[*call as usize]),
+                Step::Visibility(vis) => _ = self.visibility(&place, piece.written(vis)),
+                &Step::Declare { name, space, def, ref vis } => {
+                    let vis = self.visibility(&place, piece.written(vis));
+                    self.declare(&place, name, space, def, vis);
+                }
+                &Step::Structure { name, def, ref vis, is_non_exhaustive, ref constructor } => {
+                    let vis = self.visibility(&place, piece.written(vis));
+                    let fields = constructor.as_ref().map_or(0..0, |(_, fields)| fields.clone());
+                    let fields = &piece.fields[fields.start as usize..fields.end as usize];
+                    let fields: Vec<_> = fields.iter().map(|field| piece.written(field)).collect();
+                    let constructor = constructor.as_ref().map(|&(def, _)| Constructor { def, fields: &fields });
+                    self.structure(&place, name, def, vis, is_non_exhaustive, constructor);
+                }
+                &Step::OpenModule { name, def, ref vis, context, no_prelude } => {
+                    let vis = self.visibility(&place, piece.written(vis));
+                    let inside = self.open_module(&place, name, def, vis, context, no_prelude);
+                    outside.push(std::mem::replace(&mut place, inside));
+                }
+                &Step::OpenBlock(context, _) => {
+                    let inside = self.open_block(&place, context);
+                    outside.push(std::mem::replace(&mut place, inside));
+                }
+                Step::Close => place = outside.pop().expect("something was opened"),
+                Step::CloseAndKeep => {
+                    let inside = place;
+                    place = outside.pop().expect("something was opened");
+                    self.keep_rules(&mut place, &inside);
+                }
+                Step::Use(tree, vis) => {
+                    let vis = self.visibility(&place, piece.written(vis));
+                    self.use_item(&place, &piece.uses[*tree as usize], vis);
+                }
+                Step::UsePrelude(tree) => self.use_prelude(&place, &piece.uses[*tree as usize]),
+                &Step::ExternCrate { original, name, ref vis, ref macros, number } => {
+                    let vis = self.visibility(&place, piece.written(vis));
+                    let macros = macros.as_ref().map(|names| names.as_ref().map(|names| piece.list(names)));
+                    self.extern_crate(&place, original, name, vis, macros, number);
+                }
+                &Step::MacroRules { name, def, is_exported } => self.macro_rules(&mut place, name, def, is_exported),
+                &Step::MacroItem { name, def, ref vis } => {
+                    let vis = self.visibility(&place, piece.written(vis));
+                    self.macro_item(&place, name, def, vis);
+                }
+                &Step::ProceduralMacro { name, def, ref vis } => {
+                    let vis: Vis = self.visibility(&place, piece.written(vis));
+                    self.procedural_macro(&place, name, def, vis);
+                }
+                Step::Attribute(name) => self.attribute(&place, *name),
+            }
+        }
+        debug_assert!(outside.is_empty(), "everything that was opened is closed");
+        self.end(expansion, place);
+        calls.first().copied()
+    }
+}

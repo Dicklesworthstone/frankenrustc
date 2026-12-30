@@ -72,7 +72,8 @@ pub enum NodeKind {
     /// [Generics], [path, if there is [`OF_TRAIT`]], type, [where], inner attributes, items. With [`CONST`], [`UNSAFE`],
     /// [`DEFAULT`], [`NEGATIVE`].
     Impl,
-    /// `path!(…)` everywhere: path, group. The token is the `!`.
+    /// `path!(…)` everywhere: path, group. The token is the `!`. With [`MACRO_STATEMENT`] if it makes statements, as it does
+    /// unless it is the value of a block.
     MacroCall,
     /// `macro_rules! name { … }`: a group.
     MacroRules,
@@ -318,6 +319,8 @@ pub const GUARD: u16 = 1;
 pub const INIT: u16 = 1;
 pub const ELSE: u16 = 1 << 1;
 pub const SUPER: u16 = 1 << 2;
+
+pub const MACRO_STATEMENT: u16 = 1;
 
 /// A `;` follows the statement.
 pub const SEMI: u16 = 1 << 14;

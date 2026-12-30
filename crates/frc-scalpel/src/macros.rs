@@ -340,7 +340,7 @@ pub struct Call<'c> {
 }
 
 /// The name in a name or lifetime, without `r#` and the like.
-fn bare(text: &str) -> &str {
+pub(crate) fn bare(text: &str) -> &str {
     let text = text.strip_prefix('\'').unwrap_or(text);
     text.strip_prefix("r#").or_else(|| text.strip_prefix("k#")).unwrap_or(text)
 }
