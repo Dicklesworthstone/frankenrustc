@@ -1,0 +1,467 @@
+//! Whole programs, with the standard library, have to do the same in Sinew's interpreter as when they run by themselves.
+//!
+//! `cargo` builds them through Igor, so the program that runs and the bodies that are carried out come from one
+//! compilation. The library has to be built as well, because its export is the only place with the bodies of functions
+//! that are not generic. That needs a toolchain with the sources of the library, and Linux on x86-64.
+//!
+//! The programs of `rustc`'s own tests are compared in the same way if `FRC_UI` names the folder `tests/ui` of its
+//! sources: `FRC_UI=... cargo test --release --test programs -- --ignored --nocapture`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::ExitStatusExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+use frc_export as x;
+use frc_sinew::import::Program;
+use frc_sinew::interpret::Limits;
+use frc_sinew::run::{Ended, run};
+
+const IGOR: &str = env!("CARGO_BIN_EXE_frc-igor");
+const TARGET: &str = "x86_64-unknown-linux-gnu";
+const LIMITS: Limits = Limits { memory: 1 << 30, steps: 1 << 32, depth: 4000 };
+
+struct Built {
+    /// Where the finished programs are.
+    folder: PathBuf,
+    /// The standard library and what it needs: the files, without their endings, and the exports.
+    files: BTreeSet<PathBuf>,
+    library: Vec<Program<'static>>,
+}
+
+fn open(path: &Path) -> Program<'static> {
+    // These live as long as the tests.
+    let file = Vec::leak(std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display())));
+    Program::new(x::Export::open(file).expect("Igor writes this version")).unwrap()
+}
+
+fn age(path: &Path) -> SystemTime {
+    path.metadata().unwrap().modified().unwrap()
+}
+
+/// The programs of `tests/run`, built once for all tests. `lines` is missing: it asks for the lines that debuggers see,
+/// and bodies know nothing of them.
+static BUILT: LazyLock<Built> = LazyLock::new(|| {
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("programs");
+    std::fs::create_dir_all(home.join(".rch")).unwrap();
+    // Igor exists only on this machine.
+    std::fs::write(home.join(".rch/config.toml"), "[general]\nforce_local = true\n").unwrap();
+    let mut manifest = String::from("[package]\nname = \"programs\"\nedition = \"2024\"\n\n[workspace]\n");
+    for name in ["data", "ends", "floats", "ints", "maps", "packed", "panics", "places", "shared"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run").join(name).with_extension("rs");
+        manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = {path:?}\n");
+    }
+    std::fs::write(home.join("Cargo.toml"), manifest).unwrap();
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into())); // ubs:ignore - Cargo's own
+    cargo.current_dir(&home).args(["build", "-Zbuild-std=std,panic_unwind", "--target", TARGET]);
+    cargo.arg("--message-format=json-render-diagnostics");
+    cargo.env("RUSTC", IGOR).env("FRC_IGOR_PHASES", "runtime").env("RUSTC_ICE", "0").env("CARGO_INCREMENTAL", "0");
+    // To cargo every Igor is the same compiler. Only another flag makes it use a new one, and this one does nothing.
+    let stamp = age(Path::new(IGOR)).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    cargo.env("RUSTFLAGS", format!("--cap-lints=warn --remap-path-prefix=/igor/{stamp}=/igor"));
+    let done = cargo.env("CARGO_TARGET_DIR", home.join("target")).output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    // Exports of earlier builds may still be there, so cargo has to say which libraries belong to this one. The export
+    // stands beside each.
+    let messages = String::from_utf8(done.stdout).unwrap();
+    let files = messages.split('"').filter_map(|text| text.strip_suffix(".rlib")).map(PathBuf::from);
+    let files: BTreeSet<_> = files.collect();
+    assert!(files.len() > 5, "the library is missing: {files:?}");
+    let export = |file: &PathBuf| {
+        let name = file.file_name().unwrap().to_str().unwrap().strip_prefix("lib").unwrap();
+        open(&file.with_file_name(format!("{name}.frcx")))
+    };
+    let library = files.iter().map(export).collect();
+    Built { folder: home.join("target").join(TARGET).join("debug"), files, library }
+});
+
+/// The export of one of the programs.
+fn program(name: &str) -> Program<'static> {
+    let folders = std::fs::read_dir(BUILT.folder.join("build/programs")).unwrap();
+    let files = folders.map(|folder| folder.unwrap().path().join("out").join(name).with_extension("frcx"));
+    // Another compiler or another package would leave a second one here.
+    open(&files.filter(|file| file.exists()).max_by_key(|file| age(file)).expect("Igor writes one for each program"))
+}
+
+/// Leaves out what can never be the same: the number of the thread that panics, and the frames in a backtrace, which are
+/// addresses of machine code. Only panics that must not unwind print one here.
+fn comparable(text: &[u8]) -> String {
+    let mut out = String::new();
+    for line in String::from_utf8_lossy(text).split_inclusive('\n') {
+        let frame = line.strip_prefix("  ").map(str::trim_start);
+        if frame.is_some_and(|line| line.starts_with("at ") || line.starts_with(|first: char| first.is_ascii_digit())) {
+            continue;
+        }
+        let number = line.starts_with("thread '").then(|| line.split_once("' (")).flatten();
+        match number.and_then(|(name, rest)| Some((name, rest.split_once(')')?.1))) {
+            Some((name, rest)) => out += &format!("{name}'{rest}"),
+            None => out += line,
+        }
+    }
+    out
+}
+
+/// What the comparison of the two ways to run a program says.
+#[derive(Debug)]
+enum Verdict {
+    /// They do the same. This is all that the program writes.
+    Same(String),
+    /// The interpreter says that it cannot do this.
+    Unknown(String),
+    Different(String),
+}
+
+/// Stands between the output of a program and its errors.
+const BETWEEN: &str = "\n--- errors\n";
+
+/// Runs a program in both ways, in a folder where it may leave files. The exports are those of its own crates.
+fn compare(path: &Path, exports: &[Program<'_>], args: &[&str], folder: &Path, limits: Limits) -> Verdict {
+    // No program here takes long by itself.
+    let mut native = Command::new("timeout"); // ubs:ignore - runs what was built above
+    native.args(["-s", "KILL", "20"]).arg(path).args(args).env_clear().current_dir(folder);
+    let native = native.output().unwrap();
+    let programs: Vec<_> = BUILT.library.iter().chain(exports).collect();
+    let mut all = vec![path.to_str().unwrap()];
+    all.extend(args);
+    let ran = match run(&programs, &all, limits) {
+        Ok(ran) => ran,
+        Err(fault) => return Verdict::Different(format!("an export is wrong: {fault}")),
+    };
+    println!("{} {args:?}: {} functions, {} instructions, {:?}", path.display(), ran.functions, ran.steps, ran.ended);
+    let calls = ran.calls.join("\n  ");
+    let expected = match (native.status.code(), native.status.signal()) {
+        (Some(137), _) => return Verdict::Unknown("the program itself takes too long".into()),
+        (Some(code), _) => Ended::Exited(code),
+        (None, Some(6)) => Ended::Aborted,
+        (None, signal) => return Verdict::Unknown(format!("the program itself ends with signal {signal:?}")),
+    };
+    match &ran.ended {
+        // A limit, or something that nobody here knows.
+        Ended::Stopped(stop) if !stop.is_undefined() => return Verdict::Unknown(stop.to_string()),
+        Ended::Stopped(stop) => {
+            return Verdict::Different(format!("{stop} in\n  {calls}\n{}", String::from_utf8_lossy(&ran.err)));
+        }
+        Ended::Exited(_) | Ended::Aborted => {}
+    }
+    let [ours, theirs] = [(&ran.out, &ran.err), (&native.stdout, &native.stderr)]
+        .map(|(out, err)| String::from_utf8_lossy(out).into_owned() + BETWEEN + &comparable(err));
+    let mut lines = ours.lines().zip(theirs.lines()).enumerate();
+    if let Some((n, (ours, theirs))) = lines.find(|(_, (ours, theirs))| ours != theirs) {
+        return Verdict::Different(format!("line {} is\n{ours}\nand should be\n{theirs}", n + 1));
+    }
+    if ours != theirs {
+        let ours_is_longer = ours.len() > theirs.len();
+        let (more, less) = if ours_is_longer { (&ours, &theirs) } else { (&theirs, &ours) };
+        let rest: Vec<_> = more.lines().skip(less.lines().count()).collect();
+        let what = if ours_is_longer { "too much" } else { "missing" };
+        return Verdict::Different(format!("{what} at the end:\n{}", rest.join("\n")));
+    }
+    if ran.ended != expected {
+        return Verdict::Different(format!("{:?} instead of {expected:?} in\n  {calls}", ran.ended));
+    }
+    Verdict::Same(ours)
+}
+
+fn same(name: &str, args: &[&str]) {
+    match compare(&BUILT.folder.join(name), &[program(name)], args, &BUILT.folder, LIMITS) {
+        Verdict::Same(text) => assert_ne!(text, BETWEEN, "{name} {args:?} writes nothing, so this says little"),
+        other => panic!("{name} {args:?}: {other:?}"),
+    }
+}
+
+#[test]
+fn structs_enums_and_closures() {
+    same("data", &["without threads"]);
+}
+
+#[test]
+fn floats() {
+    same("floats", &[]);
+}
+
+#[test]
+fn integers() {
+    same("ints", &[]);
+}
+
+#[test]
+fn maps() {
+    same("maps", &[]);
+}
+
+#[test]
+fn packed() {
+    same("packed", &[]);
+}
+
+#[test]
+fn places() {
+    same("places", &[]);
+    same("places", &["a panic in a function that must not unwind"]);
+}
+
+/// All but the one that runs out of stack.
+#[test]
+fn every_end_of_a_program() {
+    for which in (0..=22).filter(|which| *which != 19) {
+        same("ends", &[&which.to_string()]);
+    }
+}
+
+/// A panic at every call in turn has to drop the same things in the same order.
+#[test]
+fn panics_drop_the_same() {
+    same("panics", &["0"]);
+}
+
+#[test]
+fn panics_that_nobody_catches() {
+    for which in ["1", "2", "3", "5", "6", "7"] {
+        same("panics", &[which]);
+    }
+}
+
+/// The interpreter has one thread, and knows only the functions of the system that it has been taught. It has to say so,
+/// and not do something else.
+#[test]
+fn what_is_missing_is_refused() {
+    for (name, missing) in [("data", "another thread"), ("shared", "the function shared_seven")] {
+        let verdict = compare(&BUILT.folder.join(name), &[program(name)], &[], &BUILT.folder, LIMITS);
+        assert!(matches!(&verdict, Verdict::Unknown(why) if why.ends_with(missing)), "{name}: {verdict:?}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------- the programs of rustc
+
+/// Programs that depend on something that Rust leaves open. Two correct runs of them can differ.
+const OPEN: [(&str, &str); 9] = [
+    ("allocator/xcrate-use2.rs", "it counts allocations, and an optimizer may leave out those that nobody needs"),
+    ("binop/binops.rs", "it prints an address"),
+    ("cast/cast-region-to-uint.rs", "it prints an address"),
+    ("codegen/equal-pointers-unequal/", "it asks whether two variables that are gone have had the same address"),
+    ("collections/hashmap/hashmap-debug-format.rs", "it prints a map, whose order is random"),
+    ("lto/thin-lto-inlines.rs", "it reads the machine code of functions"),
+    ("mir/mir_raw_fat_ptr.rs", "it asks whether two equal constants have the same address"),
+    ("statics/const_generics.rs", "it asks whether two equal constants have the same address"),
+    // `std` calls it as a function of C, so this is undefined behaviour, and the interpreter says so.
+    ("std/linux-getrandom-fallback.rs", "it defines `getrandom` as a function of Rust"),
+];
+
+/// All files with programs below a folder.
+fn sources(folder: &Path, files: &mut Vec<PathBuf>) {
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|name| name != "auxiliary") {
+                sources(&path, files);
+            }
+        } else if path.extension().is_some_and(|ending| ending == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// How to compile a program.
+struct Wished {
+    flags: Vec<String>,
+    /// The files of other crates that it needs, perhaps with a name and `=` in front.
+    others: Vec<String>,
+}
+
+/// The lines of a file that say what it wants. `[one, two] wish` is for these two revisions only.
+fn wishes<'s>(source: &'s str, revision: &str) -> Vec<&'s str> {
+    let lines = source.lines().filter_map(|line| line.strip_prefix("//@"));
+    let wishes = lines.filter_map(|line| match line.strip_prefix('[').and_then(|line| line.split_once(']')) {
+        None => Some(line.trim()),
+        Some((names, wish)) => names.split(',').any(|name| name.trim() == revision).then(|| wish.trim()),
+    });
+    wishes.collect()
+}
+
+/// What these lines ask for, or something among it that we do not have.
+fn wished(wishes: &[&str], revision: &str) -> Result<Wished, String> {
+    let mut wished = Wished { flags: vec!["--edition=2015".into()], others: Vec::new() };
+    if !revision.is_empty() {
+        wished.flags.push(format!("--cfg={}", revision.replace('-', "_")));
+    }
+    for wish in wishes {
+        let (name, value) = wish.split_once(':').map_or((*wish, ""), |(name, value)| (name, value.trim()));
+        let name = name.split(' ').next().unwrap();
+        match name {
+            "edition" => wished.flags[0] = format!("--edition={}", value.split("..").next().unwrap()),
+            // The braces stand for folders of the program that runs these tests elsewhere.
+            "compile-flags" if value.contains("{{") => return Err("it wants a folder".into()),
+            "compile-flags" => wished.flags.extend(value.split_whitespace().map(str::to_owned)),
+            "aux-build" | "aux-crate" => wished.others.push(value.to_owned()),
+            "aux-bin"
+            | "aux-codegen-backend"
+            | "proc-macro"
+            | "rustc-env"
+            | "exec-env"
+            | "run-flags"
+            | "needs-asm-support"
+            | "needs-sanitizer-support" => return Err(format!("it wants `{name}`")),
+            "only-linux"
+            | "only-unix"
+            | "only-x86_64"
+            | "only-64bit"
+            | "only-gnu"
+            | "only-x86_64-unknown-linux-gnu" => {}
+            _ if name.starts_with("only-") => return Err("it is for another system".into()),
+            "ignore-linux" | "ignore-unix" | "ignore-x86_64" | "ignore-64bit" | "ignore-test" | "ignore-auxiliary" => {
+                return Err("it is for another system".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(wished)
+}
+
+/// Compiles a file into a folder and returns its export, or why there is none.
+fn compiled(file: &Path, flags: &[String], output: &[String], folder: &Path) -> Result<Vec<u8>, String> {
+    let mut igor = Command::new(IGOR);
+    igor.env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "runtime").arg(file).args(flags).args(output);
+    igor.args(["-Zunstable-options", "-Awarnings", "-Ccodegen-units=1", "--error-format=short", "--target", TARGET]);
+    igor.arg("-L").arg(folder);
+    for file in &BUILT.files {
+        let name = file.file_name().unwrap().to_str().unwrap().strip_prefix("lib").unwrap().split('-').next().unwrap();
+        igor.arg("-L").arg(format!("dependency={}", file.parent().unwrap().display()));
+        if ["alloc", "compiler_builtins", "core", "libc", "panic_unwind", "std"].contains(&name) {
+            // Cargo keeps the metadata apart from the machine code.
+            for ending in ["rlib", "rmeta"] {
+                igor.arg("--extern").arg(format!("noprelude,nounused:{name}={}.{ending}", file.display()));
+            }
+        }
+    }
+    // An export is named after its crate, which can name itself, so only its age tells which one is new. A program that
+    // does not compile leaves one as well.
+    let new = || {
+        let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path());
+        let exports = files.filter(|path| path.extension().is_some_and(|ending| ending == "frcx"));
+        exports.filter(|path| age(path) != SystemTime::UNIX_EPOCH).collect::<Vec<_>>()
+    };
+    for path in new() {
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    }
+    let done = igor.output().unwrap();
+    if !done.status.success() {
+        let errors = String::from_utf8_lossy(&done.stderr);
+        let error = errors.lines().find(|line| line.contains("error")).unwrap_or("").rsplit("error").next().unwrap();
+        return Err(format!("it does not compile here: {}", error.chars().take(80).collect::<String>()));
+    }
+    let exports = new();
+    let [path] = &exports[..] else { panic!("Igor writes one export for a crate, and not {exports:?}") };
+    Ok(std::fs::read(path).unwrap())
+}
+
+/// Compiles a program and all crates that it needs, and compares. An error says why it is left out.
+fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<Verdict, String> {
+    let ask =
+        |file: &Path| wished(&wishes(&String::from_utf8_lossy(&std::fs::read(file).unwrap()), revision), revision);
+    let mut program = ask(file)?;
+    let mut exports = Vec::new();
+    for other in &program.others {
+        let (name, other) = other.split_once('=').map_or((None, &other[..]), |(name, other)| (Some(name), other));
+        let path = file.with_file_name("auxiliary").join(other);
+        if !path.exists() {
+            return Err("it wants a crate from another folder".into());
+        }
+        let own = ask(&path)?;
+        if !own.others.is_empty() {
+            return Err("it wants a crate that wants others".into());
+        }
+        let output = ["--crate-type=lib".into(), format!("--out-dir={}", folder.display())];
+        exports.push(compiled(&path, &[&own.flags, more].concat(), &output, folder)?);
+        if let Some(name) = name {
+            let library = path.file_stem().unwrap().to_str().unwrap().replace('-', "_");
+            program.flags.push(format!("--extern={name}={}", folder.join(format!("lib{library}.rlib")).display()));
+        }
+    }
+    let binary = folder.join("program");
+    let output = [format!("-o{}", binary.display())];
+    exports.push(compiled(file, &[&program.flags, more].concat(), &output, folder)?);
+    let mut programs = Vec::new();
+    for export in &exports {
+        match x::Export::open(export).map(Program::new) {
+            Ok(Ok(export)) => {
+                // A crate that is the same to `rustc` has replaced the file of the one before.
+                programs.retain(|other: &Program<'_>| other.export().crate_id != export.export().crate_id);
+                programs.push(export);
+            }
+            Ok(Err(fault)) | Err(fault) => return Ok(Verdict::Different(format!("an export is wrong: {fault}"))),
+        }
+    }
+    let limits = Limits { memory: 1 << 28, steps: 1 << 28, ..LIMITS };
+    // A crash of the interpreter must not take the others along.
+    let verdict = catch_unwind(AssertUnwindSafe(|| compare(&binary, &programs, &[], folder, limits)));
+    Ok(verdict.unwrap_or_else(|_| Verdict::Different("the interpreter crashes".into())))
+}
+
+/// All programs that have to run. `FRC_ONLY` is a part of the path of those that are wanted, and `FRC_FLAGS` has more
+/// flags for the compiler, such as `-Copt-level=3`.
+#[test]
+#[ignore = "needs the folder tests/ui of rustc's sources, in FRC_UI"]
+fn programs_of_rustc() {
+    let ui = PathBuf::from(std::env::var_os("FRC_UI").expect("FRC_UI names the folder tests/ui"));
+    let only = std::env::var("FRC_ONLY").unwrap_or_default();
+    let more = std::env::var("FRC_FLAGS").unwrap_or_default();
+    let more: Vec<_> = more.split_whitespace().map(str::to_owned).collect();
+    let mut files = Vec::new();
+    sources(&ui, &mut files);
+    files.retain(|file| file.to_str().is_some_and(|name| name.contains(&only)));
+    files.sort();
+    let (next, results) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+    let work = |folder: PathBuf| {
+        std::fs::create_dir_all(&folder).unwrap();
+        while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let source = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
+            let name = file.strip_prefix(&ui).unwrap().to_str().unwrap();
+            let open = OPEN.iter().find(|(start, _)| name.starts_with(start));
+            let revisions = source.lines().find_map(|line| line.strip_prefix("//@")?.trim().strip_prefix("revisions:"));
+            for revision in revisions.map_or(vec![""], |names| names.split_whitespace().collect()) {
+                if !wishes(&source, revision).contains(&"run-pass") {
+                    continue;
+                }
+                let verdict = match open {
+                    Some((_, why)) => Err((*why).to_owned()),
+                    None => check(file, revision, &more, &folder),
+                };
+                let verdict = verdict.unwrap_or_else(Verdict::Unknown);
+                results.lock().unwrap().insert(format!("{name} {revision}"), verdict);
+            }
+        }
+    };
+    let threads = std::thread::available_parallelism().unwrap().get() / 2;
+    std::thread::scope(|scope| {
+        for n in 0..threads.min(32) {
+            let (work, folder) = (&work, Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rustc-{n}")));
+            scope.spawn(move || work(folder));
+        }
+    });
+    let results = results.into_inner().unwrap();
+    let mut left_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let (mut same, mut different) = (0, 0);
+    for (name, verdict) in &results {
+        match verdict {
+            Verdict::Same(_) => same += 1,
+            Verdict::Unknown(why) => left_out.entry(why).or_default().push(name),
+            Verdict::Different(what) => {
+                different += 1;
+                println!("DIFFERENT {name}: {}", what.lines().take(8).collect::<Vec<_>>().join("\n    "));
+            }
+        }
+    }
+    let mut left_out: Vec<_> = left_out.into_iter().collect();
+    left_out.sort_by_key(|(_, files)| std::cmp::Reverse(files.len()));
+    for (why, files) in &left_out {
+        println!("LEFT OUT {:>5} {why}: {}", files.len(), files[0]);
+    }
+    let left_out: usize = left_out.iter().map(|(_, files)| files.len()).sum();
+    println!("{} programs: {same} do the same, {different} do not, {left_out} left out", results.len());
+    assert!(same > 0 && different == 0);
+}
