@@ -34,8 +34,11 @@ impl Slot {
 pub(super) struct EntryId(pub u32);
 
 /// A name in a module.
+#[derive(Clone)]
 pub(super) struct Entry {
     pub slot: Slot,
+    /// The entry before it with the same name, in any module.
+    before: Option<EntryId>,
     /// What an item or an import by name declares.
     pub explicit: Option<DeclId>,
     /// What a glob brings.
@@ -55,15 +58,58 @@ impl Entry {
     }
 }
 
-/// The entries of all modules.
-#[derive(Default)]
+/// What belongs to a name in all modules together.
+#[derive(Clone, Copy, Default)]
+struct OfName {
+    last: Option<EntryId>,
+    /// How many of the noted globs have brought the name, or do not have it.
+    brought: u32,
+}
+
+/// The entries of all modules of the crate.
+#[derive(Clone, Default)]
 pub(super) struct Table {
     pub entries: Vec<Entry>,
     /// Numbers of entries plus one, at the place that the hash says or behind it. 0 is free.
     index: Vec<u32>,
+    /// By the number of the name.
+    names: Vec<OfName>,
 }
 
 impl Table {
+    pub fn brought(&self, name: Name) -> usize {
+        self.names.get(name.0 as usize).map_or(0, |of_name| of_name.brought as usize)
+    }
+
+    pub fn set_brought(&mut self, name: Name, brought: usize) {
+        self.of_name(name).brought = brought as u32;
+    }
+
+    fn of_name(&mut self, name: Name) -> &mut OfName {
+        let at = name.0 as usize;
+        if self.names.len() <= at {
+            self.names.resize((at + 1).next_power_of_two(), OfName::default());
+        }
+        &mut self.names[at]
+    }
+
+    /// Everything with this name in a module that no import can change now, in the order in which it came.
+    pub fn certain_named(&self, module: ModuleId, name: Name) -> Vec<(DeclId, Key, Space)> {
+        let mut all = Vec::new();
+        let mut next = self.names.get(name.0 as usize).and_then(|of_name| of_name.last);
+        while let Some(id) = next {
+            let entry = self.entry(id);
+            if entry.slot.module == module
+                && let Some(decl) = entry.certain()
+            {
+                all.push((decl, entry.slot.key, entry.slot.space));
+            }
+            next = entry.before;
+        }
+        all.reverse();
+        all
+    }
+
     pub fn get(&self, slot: Slot) -> Option<EntryId> {
         let mask = self.index.len().checked_sub(1)?;
         let mut at = slot.hash() as usize & mask;
@@ -90,7 +136,8 @@ impl Table {
             }
         }
         let id = EntryId(self.entries.len() as u32);
-        self.entries.push(Entry { slot, explicit: None, glob: None, singles: Vec::new() });
+        let before = self.of_name(slot.key.name).last.replace(id);
+        self.entries.push(Entry { slot, before, explicit: None, glob: None, singles: Vec::new() });
         self.enter(id);
         (id, true)
     }

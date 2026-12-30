@@ -25,9 +25,10 @@ impl World for Other {
         ForeignModule { parent: None, seen_in: None, expansion: Expansion::ROOT, context: Context::ROOT }
     }
 
-    fn children(&mut self, _: Def, _: &mut Contexts) -> Vec<Child> {
+    fn children(&mut self, _: Def, contexts: &mut Contexts) -> Arc<Children> {
         let name = Ident { name: self.words.add("far"), context: Context::ROOT };
-        vec![Child { name, space: Space::Values, def: FAR, seen_in: None, rival: None }]
+        let far = Child { name, space: Space::Values, def: FAR, seen_in: None, rival: None };
+        Arc::new(Children::new(vec![far], &contexts.hygiene))
     }
 
     fn home_of(&mut self, _: Def) -> Def {

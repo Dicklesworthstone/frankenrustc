@@ -16,6 +16,8 @@ mod build;
 mod calls;
 mod contexts;
 mod finish;
+mod foreign;
+mod globs;
 mod imports;
 mod lookup;
 mod table;
@@ -24,11 +26,15 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 pub use self::build::{Constructor, Tree, TreeKind, WrittenVis};
 pub use self::calls::Answer;
 pub use self::contexts::{Contexts, Home, Origin};
 pub use self::finish::{Link, Meaning, Named};
+pub use self::foreign::Children;
+use self::foreign::Foreign;
+use self::globs::Globs;
 pub use self::table::Key;
 use self::table::{EntryId, Slot, Table};
 use crate::hygiene::{Context, Expansion};
@@ -245,6 +251,7 @@ enum ModuleKind {
 }
 
 /// Anything with names in it.
+#[derive(Clone)]
 struct Module {
     kind: ModuleKind,
     /// [`Def::ERROR`] for a block.
@@ -259,9 +266,12 @@ struct Module {
     context: Context,
     no_prelude: bool,
     is_local: bool,
-    /// Modules of other crates get their names when somebody asks for one.
-    is_loaded: bool,
+    /// The names of a module of another crate, as soon as somebody asks for one.
+    foreign: Option<Foreign>,
+    /// The names of a module of this crate.
     entries: Vec<EntryId>,
+    /// Whether [`Names::globs`] may still bring names here.
+    has_noted: bool,
     /// The globs in it, and the globs that import it.
     globs: Vec<ImportId>,
     importers: Vec<ImportId>,
@@ -286,8 +296,9 @@ impl Module {
             context: Context::ROOT,
             no_prelude: false,
             is_local: true,
-            is_loaded: true,
+            foreign: None,
             entries: Vec::new(),
+            has_noted: false,
             globs: Vec::new(),
             importers: Vec::new(),
             open_calls: 0,
@@ -351,6 +362,8 @@ struct Import {
     path: Range<u32>,
     /// What the path stands for.
     within: Option<Within>,
+    /// The round in which that was found out.
+    round: u32,
     /// Declarations for the spaces of a single import.
     found: [Found; 3],
     vis: Vis,
@@ -487,8 +500,8 @@ pub trait World {
     /// The name `outer::inner`, for crates that are given like this.
     fn joined(&mut self, outer: Name, inner: Name) -> Name;
     fn module(&mut self, module: Def, contexts: &mut Contexts) -> ForeignModule;
-    /// What stands in a module, an enum or a trait of another crate.
-    fn children(&mut self, module: Def, contexts: &mut Contexts) -> Vec<Child>;
+    /// What stands in a module, an enum or a trait of another crate. All crates of a build can share it.
+    fn children(&mut self, module: Def, contexts: &mut Contexts) -> Arc<Children>;
     /// The module that a macro of another crate is defined in.
     fn home_of(&mut self, of_macro: Def) -> Def;
     /// The attributes that belong to a derive.
@@ -547,8 +560,11 @@ pub struct Names<W> {
     /// Those of [`Names::modules`] that have a definition.
     known: HashMap<Def, ModuleId>,
     table: Table,
+    globs: Globs,
     decls: Vec<Decl>,
     imports: Vec<Import>,
+    /// The number of the last round that looked at them.
+    round: u32,
     paths: Vec<Ident>,
     rules: Vec<Rules>,
     /// By the number of the expansion.
@@ -599,8 +615,10 @@ impl<W: World> Names<W> {
             modules: Vec::new(),
             known: HashMap::new(),
             table: Table::default(),
+            globs: Globs::default(),
             decls: Vec::new(),
             imports: Vec::new(),
+            round: 0,
             paths: Vec::new(),
             rules: vec![Rules::Nothing],
             calls: Vec::new(),
@@ -804,35 +822,15 @@ impl<W: World> Names<W> {
             expansion: foreign.expansion,
             context: self.contexts.hygiene.of_macros(foreign.context),
             is_local: false,
-            is_loaded: false,
             ..Module::new(kind, def, parent, nearest)
         });
         self.known.insert(def, id);
         id
     }
 
-    /// Gets the names of a module of another crate, once.
-    fn load(&mut self, module: ModuleId) {
-        if self.module(module).is_loaded {
-            return;
-        }
-        self.module_mut(module).is_loaded = true;
-        let children = self.world.children(self.module(module).def, &mut self.contexts);
-        for child in children {
-            let vis = child.seen_in.map_or(Vis::Public, |seen_in| Vis::In(self.module_of(seen_in)));
-            let decl = self.add_decl(child.def, vis, Some(module), Expansion::ROOT);
-            if let Some((rival, seen_in)) = child.rival {
-                let vis = seen_in.map_or(Vis::Public, |seen_in| Vis::In(self.module_of(seen_in)));
-                let rival = self.add_decl(rival, vis, Some(module), Expansion::ROOT);
-                self.decl_mut(decl).rival = Some((rival, true));
-            }
-            let entry = self.new_entry(module, self.key(child.name), child.space);
-            self.table.entry_mut(entry).explicit = Some(decl);
-        }
-    }
-
     /// The entry for something that is declared. Each `_` gets one of its own.
     fn new_entry(&mut self, module: ModuleId, key: Key, space: Space) -> EntryId {
+        self.bring(key.name);
         let mut number = 0;
         if key.name == Name::UNDERSCORE {
             let data = self.module_mut(module);

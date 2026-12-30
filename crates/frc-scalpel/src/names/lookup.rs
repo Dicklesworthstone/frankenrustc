@@ -417,10 +417,15 @@ impl<W: World> Names<W> {
         is_restricted: bool,
         how: How,
     ) -> Result<DeclId, Next> {
-        self.load(module);
         let slot = Self::slot(module, key, space);
-        let entry = self.table.get(slot);
-        let decl = entry.and_then(|entry| self.table.entry(entry).explicit).filter(|&decl| Some(decl) != how.but_not);
+        let (entry, decl) = if self.module(module).is_local {
+            self.bring(key.name);
+            let entry = self.table.get(slot);
+            (entry, entry.and_then(|entry| self.table.entry(entry).explicit))
+        } else {
+            (None, self.foreign(module, key, space))
+        };
+        let decl = decl.filter(|&decl| Some(decl) != how.but_not);
         if let Some(check) = how.check {
             return self.checked(decl, key, place, is_restricted, check);
         }
@@ -454,6 +459,7 @@ impl<W: World> Names<W> {
         is_restricted: bool,
         how: How,
     ) -> Result<DeclId, Next> {
+        self.bring(key.name);
         let slot = Self::slot(module, key, space);
         let entry = self.table.get(slot);
         let decl = entry.and_then(|entry| self.table.entry(entry).glob).filter(|&decl| Some(decl) != how.but_not);

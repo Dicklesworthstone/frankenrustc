@@ -302,6 +302,7 @@ impl<W: World> Names<W> {
             place: *place,
             path: start..self.paths.len() as u32,
             within: None,
+            round: 0,
             found: [Found::NotYet; 3],
             vis,
             context: tree.context,
@@ -364,6 +365,7 @@ impl<W: World> Names<W> {
             place: *place,
             path: 0..0,
             within: module.map(Within::Module),
+            round: 0,
             found: [Found::NotYet; 3],
             vis,
             context: Context::ROOT,
@@ -400,17 +402,12 @@ impl<W: World> Names<W> {
                     Err(_) => self.fault(What::Crate, name.name),
                 }
             }
-        } else {
-            self.load(module);
-            for at in 0..self.module(module).entries.len() {
-                let entry = self.table.entry(self.module(module).entries[at]);
-                if let (Space::Macros, Some(decl)) = (entry.slot.space, entry.best()) {
-                    let name = entry.slot.key.name;
-                    let is_private = !self.can_see(self.vis(decl), place.module);
-                    // Those that cannot be seen count only where nothing else has the name.
-                    if !(is_private && self.macro_use.contains_key(&name)) {
-                        found.push((name, decl, is_private));
-                    }
+        } else if !self.module(module).is_local {
+            for (decl, Key { name, .. }, _) in self.foreign_macros(module) {
+                let is_private = !self.can_see(self.vis(decl), place.module);
+                // Those that cannot be seen count only where nothing else has the name.
+                if !(is_private && self.macro_use.contains_key(&name)) {
+                    found.push((name, decl, is_private));
                 }
             }
         }
@@ -420,6 +417,7 @@ impl<W: World> Names<W> {
                 place: *place,
                 path: 0..0,
                 within: Some(Within::Module(module)),
+                round: 0,
                 found: [Found::NotYet; 3],
                 vis: Vis::In(ModuleId::ROOT),
                 context: Context::ROOT,
@@ -444,6 +442,7 @@ impl<W: World> Names<W> {
                 place: Place { module: ModuleId::ROOT, ..*place },
                 path: 0..0,
                 within: None,
+                round: 0,
                 found: [Found::NotYet; 3],
                 vis,
                 context: Context::ROOT,

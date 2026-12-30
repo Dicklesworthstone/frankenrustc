@@ -5,8 +5,8 @@
 
 use super::lookup::{Check, How, Path, Range};
 use super::{
-    DeclId, Def, DefKind, Found, ImportId, ImportKind, Key, Lint, ModuleId, ModuleKind, Name, Names, Space, Use, Vis,
-    What, Within, World,
+    DeclId, Def, DefKind, Found, ImportId, ImportKind, Key, Lint, Module, ModuleId, ModuleKind, Name, Names, Space,
+    Use, Vis, What, Within, World,
 };
 
 /// A name in a module of the crate.
@@ -40,18 +40,22 @@ pub enum Link {
 const CHECK: Check = Check { says_private: true, import: None };
 
 impl<W: World> Names<W> {
-    /// The modules, enums and traits of the crate, with what is in each. Ask before [`Names::finish`].
-    pub fn modules(&self) -> Vec<(Def, Vec<Named>)> {
+    /// The modules, enums and traits of the crate, with what is in each. That is for comparisons: it also brings all that
+    /// nobody asked for, so later questions take longer.
+    pub fn modules(&mut self) -> Vec<(Def, Vec<Named>)> {
+        self.bring_all();
         let own = self.modules.iter().enumerate().filter(|&(at, module)| {
             module.is_local && module.kind != ModuleKind::Block && at != ModuleId::EMPTY.0 as usize
         });
-        own.map(|(_, module)| (module.def, module.entries.iter().filter_map(|&entry| self.named(entry)).collect()))
-            .collect()
+        let named = |module: &Module| module.entries.iter().filter_map(|&entry| self.named(entry)).collect();
+        own.map(|(_, module)| (module.def, named(module))).collect()
     }
 
     fn named(&self, entry: super::EntryId) -> Option<Named> {
         let entry = self.table.entry(entry);
-        let best = entry.best().filter(|&best| self.decl(best).def != Def::ERROR)?;
+        // What [`Names::finish`] puts where an import failed hides nothing here.
+        let best =
+            [entry.explicit, entry.glob].into_iter().flatten().find(|&decl| self.decl(decl).def != Def::ERROR)?;
         let slot = entry.slot;
         let mut meaning = self.meaning(best);
         if self.is_embed_exception(slot.module, best) {

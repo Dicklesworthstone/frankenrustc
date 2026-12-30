@@ -17,8 +17,11 @@ enum Answer {
     /// Its path leads nowhere.
     Nothing,
     Single(Within, [Found; 3]),
-    Glob(Within, Vec<(DeclId, Key, Space)>),
+    Glob(Within, Vec<Brought>),
 }
+
+/// A declaration that a glob imports, and the name that it gets where the glob stands.
+pub(super) type Brought = (DeclId, Key, Space);
 
 impl Answer {
     /// How much of it is open.
@@ -39,18 +42,56 @@ impl<W: World> Names<W> {
         while now < before {
             before = now;
             now = 0;
+            self.round += 1;
             let imports = std::mem::take(&mut self.open);
-            let answers: Vec<Answer> = imports.iter().map(|&import| self.look_at(import)).collect();
+            let mut answers: Vec<Answer> = imports.iter().map(|&import| self.look_at(import)).collect();
+            self.look_at_globs(&imports, &mut answers);
             for (&import, answer) in imports.iter().zip(&answers) {
                 self.enter_module(import, answer);
             }
+            self.mark_noted();
             for (import, answer) in imports.into_iter().zip(answers) {
                 let open = answer.open();
                 now += open;
                 if open > 0 { &mut self.open } else { &mut self.done }.push(import);
                 self.write(import, answer);
             }
+            // These two are wrong even if nobody uses them.
+            self.bring(Name::CFG);
+            self.bring(Name::CFG_ATTR);
         }
+    }
+
+    /// Finds out what the globs of a round bring, as far as that is not left for later.
+    fn look_at_globs(&mut self, imports: &[ImportId], answers: &mut [Answer]) {
+        let mut changed = Vec::new();
+        let mut globs = Vec::new();
+        for (&import, answer) in imports.iter().zip(answers) {
+            match answer {
+                Answer::Single(..) => {
+                    let ImportKind::Single { target, .. } = self.import(import).kind else { unreachable!("it is one") };
+                    changed.push(target.name);
+                }
+                &mut Answer::Glob(Within::Module(module), ref mut brought)
+                    if module != self.import(import).place.module =>
+                {
+                    let entries = self.module(module).entries.iter();
+                    changed.extend(entries.map(|&entry| self.table.entry(entry).slot.key.name));
+                    globs.push((import, module, brought));
+                }
+                _ => {}
+            }
+        }
+        if globs.is_empty() {
+            return;
+        }
+        for &name in &changed {
+            self.bring(name);
+        }
+        for (import, module, brought) in &mut globs {
+            **brought = self.all_in(*import, *module);
+        }
+        self.note(&mut globs, &changed);
     }
 
     /// Finds out about one import, without changing any names.
@@ -70,7 +111,7 @@ impl<W: World> Names<W> {
                 }
             }
         };
-        let ImportKind::Single { source, .. } = kind else { return Answer::Glob(within, self.all_in(id, within)) };
+        let ImportKind::Single { source, .. } = kind else { return Answer::Glob(within, Vec::new()) };
         for space in Space::ALL {
             if found[space as usize] == Found::NotYet {
                 found[space as usize] = match self.in_module(within, source, space, &place, how) {
@@ -83,26 +124,20 @@ impl<W: World> Names<W> {
         Answer::Single(within, found)
     }
 
-    /// Everything that a glob brings from a module, as far as it is certain.
-    fn all_in(&mut self, id: ImportId, within: Within) -> Vec<(DeclId, Key, Space)> {
-        let Within::Module(module) = within else { return Vec::new() };
+    /// Everything that a glob brings from a module of this crate, as far as it is certain.
+    fn all_in(&mut self, id: ImportId, module: ModuleId) -> Vec<Brought> {
+        let entries = self.module(module).entries.iter().map(|&entry| self.table.entry(entry));
+        let all = entries.filter_map(|entry| Some((entry.certain()?, entry.slot.key, entry.slot.space))).collect();
+        self.all_through(id, module, all)
+    }
+
+    /// Those of the declarations in a module that can be seen through a glob.
+    pub(super) fn all_through(&mut self, id: ImportId, module: ModuleId, all: Vec<Brought>) -> Vec<Brought> {
         let glob = self.import(id);
         let (importer, context) = (glob.place.module, glob.context);
-        if module == importer {
-            return Vec::new();
-        }
-        self.load(module);
-        let mut all = Vec::new();
-        for at in 0..self.module(module).entries.len() {
-            let entry = self.table.entry(self.module(module).entries[at]);
-            let slot = entry.slot;
-            if let Some(decl) = entry.certain()
-                && let Some(key) = self.through_glob(module, slot.key, importer, context, decl)
-            {
-                all.push((decl, key, slot.space));
-            }
-        }
-        all
+        let through =
+            |(decl, key, space)| Some((decl, self.through_glob(module, key, importer, context, decl)?, space));
+        all.into_iter().filter_map(through).collect()
     }
 
     /// The name that a declaration in a module gets where a glob imports it. `None` if it cannot be seen there.
@@ -125,7 +160,9 @@ impl<W: World> Names<W> {
     /// Writes down what the path of an import stands for.
     fn enter_module(&mut self, id: ImportId, answer: &Answer) {
         let &(Answer::Single(within, _) | Answer::Glob(within, _)) = answer else { return };
-        self.import_mut(id).within = Some(within);
+        let round = self.round;
+        let import = self.import_mut(id);
+        (import.within, import.round) = (Some(within), round);
         if matches!(answer, Answer::Glob(..))
             && let Within::Module(module) = within
             && module != self.import(id).place.module
@@ -168,13 +205,17 @@ impl<W: World> Names<W> {
                 if self.module(module).kind == super::ModuleKind::Trait && !self.imports_members {
                     self.fault(What::Unstable, Name::ROOT);
                 }
-                for (source, key, space) in all {
-                    let decl = self.import_decl(source, id);
-                    self.try_plant(key, space, decl);
-                }
+                self.write_glob(id, all);
             }
             // `use ::*` does not bring all crates.
             Answer::Glob(..) => self.fault(What::Import, Name::ROOT),
+        }
+    }
+
+    pub(super) fn write_glob(&mut self, id: ImportId, all: Vec<Brought>) {
+        for (source, key, space) in all {
+            let decl = self.import_decl(source, id);
+            self.try_plant(key, space, decl);
         }
     }
 
@@ -259,6 +300,11 @@ impl<W: World> Names<W> {
             for at in 0..self.module(module).importers.len() {
                 let id = self.module(module).importers[at];
                 let glob = self.import(id);
+                // A name that is brought late does not go through globs that came after the one that brings it. Those are
+                // noted too.
+                if glob.round > self.round {
+                    continue;
+                }
                 let (importer, context) = (glob.place.module, glob.context);
                 if let Some(key) = self.through_glob(module, key, importer, context, decl) {
                     let decl = self.import_decl(decl, id);
