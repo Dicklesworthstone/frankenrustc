@@ -728,7 +728,7 @@ impl Verifier<'_> {
             }
             Op::Assembly | Op::Machine => Ok(()),
             Op::Catch => {
-                need([a, b, c].into_iter().all(|word| address(of(word))) && ty == Type::I32, "addresses, and an i32")
+                need([a, b, c].into_iter().all(|word| address(of(word))) && ty == Type::BOOL, "addresses, and a bool")
             }
 
             Op::Assume => {
@@ -736,7 +736,7 @@ impl Verifier<'_> {
                 none()
             }
             Op::Opaque => need(whole(ty) && of(a) == ty, "values of one type"),
-            Op::Breakpoint => none(),
+            Op::Breakpoint | Op::Pause => none(),
 
             Op::Splat => need(
                 ty.lanes().is_some() && ty.lane().is_some() && ty.lane() == of(a).as_scalar(),

@@ -529,7 +529,7 @@ operations! {
     Assembly "assembly" [Link List No Cold] Call Calls Both;
     /// An instruction of the processor, number `a` in the table of those.
     Machine "machine" [Number List No No] None Calls Both;
-    /// Calls `a` with `b`. If that panics, calls `c` with `b` and the exception, and the result is 1, else 0.
+    /// Calls `a` with `b`. If that panics, calls `c` with `b` and the exception. The result says whether it did.
     Catch "catch" [Value Value Value No] None Calls Both;
 
     // ---------------------------------------------------------------- hints
@@ -540,6 +540,8 @@ operations! {
     Opaque "opaque" [Value No No No] None Writes Both;
     /// Stops in a debugger.
     Breakpoint "breakpoint" [No No No No] None Writes Both;
+    /// The program waits for another thread in a loop: `pause` on x86-64, `isb sy` on AArch64.
+    Pause "pause" [No No No No] None Writes Both;
 
     // ---------------------------------------------------------------- vectors
 

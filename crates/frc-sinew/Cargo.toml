@@ -7,5 +7,8 @@ license-file.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+frc-export = { path = "../frc-export" }
+
 [lints]
 workspace = true
