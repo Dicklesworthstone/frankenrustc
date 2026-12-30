@@ -19,7 +19,8 @@
 //!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`. `names`
 //!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items` leaves
 //!   one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one ending in
-//!   `.built`, with a comparison of the bodies that Custody and rustc build.
+//!   `.built`, with a comparison of the bodies that Custody and rustc build. `macros` leaves one ending in `.macros`,
+//!   with a comparison of what each `macro_rules!` call expands to in Scalpel and in rustc.
 //! - `FRC_IGOR_ALL_FEATURES`: set to compare the checks of `items` also in crates with unstable features that Cortex does
 //!   not know. That says something about crates without errors, such as the standard library.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
@@ -43,20 +44,27 @@
 extern crate rustc_abi;
 extern crate rustc_arena;
 extern crate rustc_ast;
+extern crate rustc_ast_passes;
 extern crate rustc_attr_ir;
 extern crate rustc_borrowck;
+extern crate rustc_builtin_macros;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_errors;
+extern crate rustc_expand;
+extern crate rustc_feature;
 extern crate rustc_hir;
 extern crate rustc_hir_typeck;
 extern crate rustc_index;
 extern crate rustc_infer;
 extern crate rustc_interface;
+extern crate rustc_lint;
+extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_pattern_analysis;
+extern crate rustc_resolve;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
@@ -70,6 +78,7 @@ mod bodies;
 mod borrows;
 mod clock;
 mod collect;
+mod expand;
 mod facts;
 mod goals;
 mod items;
@@ -135,6 +144,12 @@ fn main() -> ExitCode {
         // Also for a rejected crate. In others, hardly a goal fails.
         write(&path.with_extension("goals"), goals::text(&igor.crate_name).as_bytes());
     }
+    if let Some(path) = &igor.path
+        && phases().macros
+    {
+        // Also for a rejected crate, because an error in a macro ends rustc before any other comparison could be written.
+        write(&path.with_extension("macros"), expand::text(&igor.crate_name).as_bytes());
+    }
     if let Some(path) = igor.path.filter(|_| exit != ExitCode::SUCCESS && phases().bodies()) {
         write_rejection(&path, &igor.crate_name);
     }
@@ -171,6 +186,7 @@ struct Phases {
     names: bool,
     items: bool,
     built: bool,
+    macros: bool,
 }
 
 impl Phases {
@@ -179,7 +195,8 @@ impl Phases {
     }
 
     fn any(self) -> bool {
-        self.bodies() || self.goals || self.types || self.borrows || self.names || self.items || self.built
+        let compares = self.types || self.borrows || self.names || self.items || self.built || self.macros;
+        self.bodies() || self.goals || compares
     }
 }
 
@@ -199,6 +216,7 @@ fn phases() -> Phases {
             names: has("names"),
             items: has("items"),
             built: has("built"),
+            macros: has("macros"),
         }
     })
 }
@@ -264,6 +282,9 @@ fn override_queries(_: &Session, providers: &mut Providers) {
     }
     if phases().built {
         bodies::install(providers);
+    }
+    if phases().macros {
+        expand::install(providers);
     }
 }
 

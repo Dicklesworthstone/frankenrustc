@@ -202,13 +202,19 @@ fn channels() {
 
     // Nobody can send a second one before the first is taken.
     let (to, from) = mpsc::sync_channel(1);
+    let (tried, was_tried) = mpsc::channel();
     let sender = thread::spawn(move || {
         to.send(1).unwrap();
         println!("{:?}", matches!(to.try_send(2), Err(TrySendError::Full(2))));
+        tried.send(()).unwrap();
         to.send(3).unwrap();
-        to.send(4).is_err()
+        // Nobody takes this one, if it still finds a receiver. So there is no room for the next, which waits until the
+        // receiver is gone.
+        let _ = to.send(4);
+        to.send(5).is_err()
     });
-    // By then the sender waits, however long that takes.
+    was_tried.recv().unwrap();
+    // By then the sender most likely waits, but the output is the same if it does not.
     thread::sleep(SOON * 10);
     println!("{:?} {:?}", from.recv(), from.recv_timeout(Duration::from_secs(100)));
     drop(from);

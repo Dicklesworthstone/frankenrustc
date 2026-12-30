@@ -6,6 +6,7 @@
 use frc_scalpel::token::{Kind, Tokens, Word};
 use frc_scalpel::tree::{self, Node, NodeKind};
 use rustc_ast::ast;
+use rustc_ast::visit::{self, Visitor};
 use rustc_span::{BytePos, Span, Symbol, kw};
 
 /// The token at a place, and whether the place is behind the first sign of it.
@@ -23,7 +24,22 @@ pub fn nodes(tokens: &Tokens, file: &ast::Crate) -> Vec<Node> {
         this.inner(&file.attrs);
         file.items.iter().for_each(|item| this.module_item(item));
     });
+    // Outer and inner attributes are in one list, and each place takes only those that it expects.
+    let mut all = Attributes(0);
+    visit::walk_crate(&mut all, file);
+    let ours = this.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Attr | NodeKind::Doc)).count();
+    assert_eq!(ours, all.0, "attributes of rustc are missing");
     this.nodes
+}
+
+/// Counts them.
+struct Attributes(usize);
+
+impl<'a> Visitor<'a> for Attributes {
+    fn visit_attribute(&mut self, attribute: &'a ast::Attribute) {
+        self.0 += 1;
+        visit::walk_attribute(self, attribute);
+    }
 }
 
 fn when(is_so: bool, flag: u16) -> u16 {

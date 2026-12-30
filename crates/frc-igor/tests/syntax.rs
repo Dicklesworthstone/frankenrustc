@@ -307,6 +307,7 @@ fn odd_texts_are_read_as_rustc_reads_them() {
         (false, "fn f() { a.use() }"),
         (false, "fn f() { a.await() }"),
         (false, "fn f() { a--_ }"),
+        (false, "fn f() { a--/** a */ a }"),
         (false, "fn f() { !..{} as u8 }"),
         (false, "fn f() { a as unsafe<> &u8 += b }"),
         (false, "fn f() { match a { b if c as fn() => 1 } }"),
@@ -330,9 +331,20 @@ fn odd_texts_are_read_as_rustc_reads_them() {
                     wrong.push(format!("{edition:?}: {text}: {verdict:?}"));
                 }
             }
-            for text in ["impl A for .. {}", "reuse a::b;", "fn f() { while (let 2 = .. .match {}) {} }"] {
+            for text in [
+                "impl A for .. {}",
+                "reuse a::b;",
+                "fn f() { while (let 2 = .. .match {}) {} }",
+                "extern { pub (in b) extern \"C\" k#fn a(b: _); }",
+            ] {
                 let verdict = compare(text, edition);
-                if !matches!(verdict, Ok(Verdict::Unknown)) {
+                let is_no_token = edition < Edition::E2021 && text.contains("k#");
+                let is_right = match verdict {
+                    Ok(Verdict::Unknown) => !is_no_token,
+                    Ok(Verdict::Rejected) => is_no_token,
+                    _ => false,
+                };
+                if !is_right {
                     wrong.push(format!("{edition:?}: {text}: {verdict:?}, and it should be left to rustc"));
                 }
             }
