@@ -11,7 +11,9 @@
 //! Where an operation leaves something open, this is what happens here:
 //! - A NaN that is computed has always the same bits, and -0 is less than 0 where `min` may choose.
 //! - An exchange that may fail without a reason does not.
-//! - There is one thread, so atomic operations are ordinary ones, and a fence does nothing.
+//! - Threads take turns, always in the same order. A turn ends after a fixed number of instructions, or when a thread
+//!   waits. So atomic operations are ordinary ones, a fence does nothing, and all threads see all writes in one order.
+//!   Two threads that race for the same bytes have undefined behaviour, but **nobody notices that here**.
 //! - Floats are computed in the order that is written down, also where any other is allowed.
 
 pub mod floats;
@@ -20,6 +22,7 @@ pub mod memory;
 mod values;
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
 
@@ -52,6 +55,8 @@ pub enum Stop {
     TooLong,
     /// More functions called each other than allowed.
     TooDeep,
+    /// Every thread waits for another one.
+    Stuck,
     /// The program needs something that nobody here knows. This says nothing about the program.
     Unknown(Cow<'static, str>),
 }
@@ -62,9 +67,8 @@ impl Stop {
         match self {
             Stop::Memory(error) => !matches!(error, Error::HiddenNumber | Error::TooMuch),
             Stop::Undefined(_) | Stop::NoValue => true,
-            Stop::Aborted | Stop::Exited(_) | Stop::Breakpoint | Stop::TooLong | Stop::TooDeep | Stop::Unknown(_) => {
-                false
-            }
+            Stop::Aborted | Stop::Exited(_) | Stop::Breakpoint => false,
+            Stop::TooLong | Stop::TooDeep | Stop::Stuck | Stop::Unknown(_) => false,
         }
     }
 }
@@ -86,6 +90,7 @@ impl fmt::Display for Stop {
             Stop::Breakpoint => f.write_str("a breakpoint"),
             Stop::TooLong => f.write_str("the program takes too many steps"),
             Stop::TooDeep => f.write_str("too many functions call each other"),
+            Stop::Stuck => f.write_str("every thread waits for another one"),
             Stop::Unknown(what) => write!(f, "unknown here: {what}"),
         }
     }
@@ -117,14 +122,28 @@ pub enum End {
     Unwound(Piece),
 }
 
+/// A function that a thread has to call by itself, and no body does.
+pub struct Work {
+    pub function: Address,
+    pub args: Vec<Piece>,
+    /// Those of the arguments.
+    pub types: Vec<Type>,
+}
+
 /// What a function without a body does.
 pub enum Outcome {
     Ends(End),
-    /// The same as another function, with these arguments, whose types stand beside them.
-    Calls(Address, Vec<Piece>, Vec<Type>),
+    /// Nothing yet, because it waits for something. The world is asked the same again when the others had their turn.
+    Waits,
+    /// It returns `result`, and from now on there is another thread, which begins with this.
+    Starts {
+        result: Vec<Piece>,
+        thread: u32,
+        work: Work,
+    },
 }
 
-/// What bodies refer to. A function is a number that the world gives out.
+/// What bodies refer to. A function is a number that the world gives out, and so is a thread. The first one is 0.
 pub trait World {
     /// The body of a function. Without one, [`World::call`] is asked every time.
     fn body(&mut self, function: u32) -> Result<Option<Rc<Body>>>;
@@ -165,7 +184,24 @@ pub trait World {
     fn abort(&mut self, _function: u32) -> Option<u32> {
         None
     }
+
+    /// Everything from now on is about this thread.
+    fn turn(&mut self, _thread: u32) {}
+
+    /// What the present thread still has to call, now that the function that it began with has ended, or what this
+    /// function said the last time. With nothing, the thread is over.
+    fn leaves(&mut self, _memory: &mut Memory) -> Result<Option<Work>> {
+        Ok(None)
+    }
+
+    /// Lets time pass until one of the threads can go on, all of which wait. Returns `false` if that never happens.
+    fn idle(&mut self) -> bool {
+        false
+    }
 }
+
+/// How many instructions a thread carries out before the next one has its turn.
+const TURN: u64 = 1_000;
 
 /// How much a run may use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -275,7 +311,31 @@ enum Then {
     Handles(Value),
     /// It says why the program ends.
     Aborts,
+    /// The run ends.
     Ends,
+    /// The thread ends.
+    Leaves,
+}
+
+/// A call that has not begun yet.
+struct Call {
+    function: u32,
+    args: Vec<Piece>,
+    belief: Belief,
+    then: Then,
+}
+
+/// What each thread has for itself. One without functions and without a call is over.
+#[derive(Default)]
+struct Thread {
+    number: u32,
+    frames: Vec<Frame>,
+    pieces: Vec<Piece>,
+    /// The objects of slots, as soon as somebody asks for them. Behind those of a frame stand the arguments that lie on
+    /// the stack.
+    rooms: Vec<Option<Object>>,
+    /// What it tries at its next turn before it goes on.
+    call: Option<Call>,
 }
 
 /// A program that runs.
@@ -284,12 +344,15 @@ pub struct Machine<W> {
     pub memory: Memory,
     limits: Limits,
     steps: u64,
+    /// The number of steps at which the turn of the present thread ends, and that at which the run has to end.
+    turn: u64,
+    limit: u64,
     functions: Vec<Function>,
-    frames: Vec<Frame>,
-    pieces: Vec<Piece>,
-    /// The objects of slots, as soon as somebody asks for them. Behind those of a frame stand the arguments that lie on
-    /// the stack.
-    rooms: Vec<Option<Object>>,
+    thread: Thread,
+    /// The one that has waited longest for its turn comes first.
+    others: VecDeque<Thread>,
+    /// How many threads in a row could not go on.
+    idle: usize,
 }
 
 impl<W: World> Machine<W> {
@@ -299,10 +362,12 @@ impl<W: World> Machine<W> {
             memory: Memory::new(numbers, limits.memory),
             limits,
             steps: 0,
+            turn: 0,
+            limit: 0,
             functions: Vec::new(),
-            frames: Vec::new(),
-            pieces: Vec::new(),
-            rooms: Vec::new(),
+            thread: Thread::default(),
+            others: VecDeque::new(),
+            idle: 0,
         }
     }
 
@@ -311,19 +376,30 @@ impl<W: World> Machine<W> {
         self.steps
     }
 
-    /// Calls a function from outside. What it changes in memory stays.
+    /// Calls a function from outside, in the thread that had the last turn. The run ends with this function, or when a
+    /// thread cannot go on, and then all functions of these two threads end. What was changed in memory stays. The other
+    /// threads go on in the next run.
     pub fn run(&mut self, function: u32, args: &[Piece]) -> std::result::Result<End, Failure> {
-        let limit = self.steps.saturating_add(self.limits.steps);
+        self.limit = self.steps.saturating_add(self.limits.steps);
+        self.turn = self.limit.min(self.steps.saturating_add(TURN));
+        self.idle = 0;
+        let own = self.thread.number;
         let result = self.begin(function, args.to_vec()).and_then(|end| match end {
             Some(end) => Ok(end),
-            None => self.go(limit),
+            None => self.go(),
         });
         result.map_err(|stop| {
+            let number = self.thread.number;
+            let failed = std::mem::replace(&mut self.thread, Thread { number, ..Thread::default() });
+            let own = self.others.iter().position(|thread| thread.number == own).and_then(|at| self.others.remove(at));
             // The next instruction is set before one is carried out.
             let place = |frame: &Frame| (frame.function, Value(frame.next.0.saturating_sub(1)));
-            let calls = self.frames.iter().rev().take(64).map(place).collect();
-            while !self.frames.is_empty() {
-                self.leave();
+            let calls = failed.frames.iter().rev().take(64).map(place).collect();
+            // Nobody returns from a function that calls `exit`, so its room stays for those threads that still use it.
+            if !matches!(stop, Stop::Exited(_)) {
+                for room in [Some(failed), own].into_iter().flatten().flat_map(|thread| thread.rooms).flatten() {
+                    self.memory.sleep(room);
+                }
             }
             Failure { stop, calls }
         })
@@ -337,19 +413,68 @@ impl<W: World> Machine<W> {
         self.enter(function, args, Belief::params(params), Then::Ends)
     }
 
-    fn go(&mut self, limit: u64) -> Result<End> {
+    fn go(&mut self) -> Result<End> {
         loop {
-            let frame = self.frames.last_mut().expect("a run ends with its last frame");
-            let (code, at) = (Rc::clone(&frame.code), frame.next);
-            frame.next = Value(at.0 + 1);
-            if self.steps == limit {
-                return Err(Stop::TooLong);
-            }
-            self.steps += 1;
-            if let Some(end) = self.step(&code, at)? {
+            let end = if self.steps == self.turn {
+                self.next_turn()?
+            } else {
+                let frame = self.thread.frames.last_mut().expect("a thread ends with its last frame");
+                let (code, at) = (Rc::clone(&frame.code), frame.next);
+                frame.next = Value(at.0 + 1);
+                self.steps += 1;
+                self.step(&code, at)?
+            };
+            if let Some(end) = end {
                 return Ok(end);
             }
         }
+    }
+
+    // -------------------------------------------------------------------------------- threads
+
+    /// The next thread goes on, or finds out that it still has to wait.
+    fn next_turn(&mut self) -> Result<Option<End>> {
+        if self.steps == self.limit {
+            // The report is about the instruction before the next one, and this one was not carried out.
+            if let (None, Some(frame)) = (&self.thread.call, self.thread.frames.last_mut()) {
+                frame.next.0 += 1;
+            }
+            return Err(Stop::TooLong);
+        }
+        if let Some(next) = self.others.pop_front() {
+            let last = std::mem::replace(&mut self.thread, next);
+            if last.call.is_some() || !last.frames.is_empty() {
+                self.others.push_back(last);
+            }
+            self.world.turn(self.thread.number);
+        }
+        self.turn = self.limit.min(self.steps.saturating_add(TURN));
+        let Some(Call { function, args, belief, then }) = self.thread.call.take() else {
+            self.idle = 0;
+            return Ok(None);
+        };
+        let end = self.enter(function, args, belief, then)?;
+        if self.thread.call.is_none() {
+            self.idle = 0;
+            return Ok(end);
+        }
+        self.idle += 1;
+        if self.idle > self.others.len() {
+            self.idle = 0;
+            if !self.world.idle() {
+                return Err(Stop::Stuck);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The present thread has done all that it began with. It may still have something to call.
+    fn leaves(&mut self) -> Result<Option<End>> {
+        if let Some(Work { function, args, types }) = self.world.leaves(&mut self.memory)? {
+            return self.call(function, args, Belief::params(types), Then::Leaves);
+        }
+        self.turn = self.steps;
+        Ok(None)
     }
 
     // -------------------------------------------------------------------------------- functions
@@ -373,7 +498,7 @@ impl<W: World> Machine<W> {
 
     /// The address of a link in the present body.
     fn link(&mut self, link: u32) -> Result<Address> {
-        let frame = self.frames.last().expect("somebody asks");
+        let frame = self.thread.frames.last().expect("somebody asks");
         let Function::Body { code, links } = &mut self.functions[frame.function as usize] else {
             unreachable!("a frame has a body")
         };
@@ -395,37 +520,44 @@ impl<W: World> Machine<W> {
         let Some(code) = self.code(function)? else {
             let result = belief.result.unwrap_or_default();
             let outcome = self.world.call(function, &args, result, &mut self.memory)?;
-            return self.follow(outcome, belief.result, then);
+            if let Outcome::Waits = outcome {
+                self.thread.call = Some(Call { function, args, belief, then });
+                self.turn = self.steps;
+                return Ok(None);
+            }
+            return self.follow(outcome, then);
         };
-        if self.frames.len() >= self.limits.depth {
+        let thread = &mut self.thread;
+        if thread.frames.len() >= self.limits.depth {
             return Err(Stop::TooDeep);
         }
         if !belief.is_right(&code) || args.len() != belief.params.iter().map(|ty| count(*ty)).sum::<usize>() {
             return Err(Stop::Undefined("a call of a function as something that it is not"));
         }
-        let (pieces, rooms) = (self.pieces.len(), self.rooms.len());
-        self.pieces.extend(args);
+        let (pieces, rooms) = (thread.pieces.len(), thread.rooms.len());
+        thread.pieces.extend(args);
         // Nobody reads them before they are written.
-        self.pieces.resize(pieces + code.pieces as usize, Piece::number(0));
-        self.rooms.resize(rooms + code.body.slots.len(), None);
+        thread.pieces.resize(pieces + code.pieces as usize, Piece::number(0));
+        thread.rooms.resize(rooms + code.body.slots.len(), None);
         let first = code.body.blocks[0].first;
         let frame = Frame { code, function, pieces, rooms, next: Value(first), exception: None, then };
-        self.frames.push(frame);
+        thread.frames.push(frame);
         self.take_from_stack()
     }
 
     /// Copies the arguments that the callee finds on its stack.
     fn take_from_stack(&mut self) -> Result<Option<End>> {
-        let frame = self.frames.last().expect("just pushed");
+        let Thread { frames, pieces, rooms, .. } = &mut self.thread;
+        let frame = frames.last().expect("just pushed");
         let mut at = frame.pieces;
         for (ty, pass) in &frame.code.params {
             if let Pass::Stack { size, align } = *pass {
                 let (size, align) = (size.into(), align.into());
-                let given = self.pieces[at].datum(Scalar::Address.bytes()).ok_or(Stop::NoValue)?.address();
+                let given = pieces[at].datum(Scalar::Address.bytes()).ok_or(Stop::NoValue)?.address();
                 let copy = self.memory.allocate(size, align, Kind::Frame)?;
-                self.rooms.push(copy.object);
+                rooms.push(copy.object);
                 self.memory.copy(copy, given, size, true)?;
-                self.pieces[at] = copy.into();
+                pieces[at] = copy.into();
             }
             at += count(*ty);
         }
@@ -434,20 +566,28 @@ impl<W: World> Machine<W> {
 
     /// Ends the present function. Its room is gone.
     fn leave(&mut self) -> Then {
-        let frame = self.frames.pop().expect("a function that has begun");
-        for room in self.rooms.drain(frame.rooms..).flatten() {
+        let Thread { frames, pieces, rooms, .. } = &mut self.thread;
+        let frame = frames.pop().expect("a function that has begun");
+        for room in rooms.drain(frame.rooms..).flatten() {
             self.memory.sleep(room);
         }
-        self.pieces.truncate(frame.pieces);
+        pieces.truncate(frame.pieces);
         frame.then
     }
 
     /// Goes on after a function without a body.
-    fn follow(&mut self, outcome: Outcome, result: Option<Type>, then: Then) -> Result<Option<End>> {
+    fn follow(&mut self, outcome: Outcome, then: Then) -> Result<Option<End>> {
         match outcome {
             Outcome::Ends(End::Returned(pieces)) => self.returned(pieces, then),
             Outcome::Ends(End::Unwound(exception)) => self.unwind(exception, then),
-            Outcome::Calls(to, args, types) => self.call(to, args, Belief { result, ..Belief::params(types) }, then),
+            Outcome::Waits => Err(Stop::Unknown("assembly that waits".into())),
+            Outcome::Starts { result, thread, work: Work { function, args, types } } => {
+                let function = self.memory.function_at(function);
+                let function = function.ok_or(Stop::Undefined("a thread that begins with something else than code"))?;
+                let call = Call { function, args, belief: Belief::params(types), then: Then::Leaves };
+                self.others.push_back(Thread { number: thread, call: Some(call), ..Thread::default() });
+                self.returned(result, then)
+            }
         }
     }
 
@@ -459,8 +599,9 @@ impl<W: World> Machine<W> {
             Then::Handles(at) => (at, vec![Piece::number(1)]),
             Then::Aborts => return Err(Stop::Aborted),
             Then::Ends => return Ok(Some(End::Returned(pieces))),
+            Then::Leaves => return self.leaves(),
         };
-        let frame = self.frames.last_mut().expect("the caller waits");
+        let frame = self.thread.frames.last_mut().expect("the caller waits");
         let inst = frame.code.body.inst(at);
         let is_check = inst.op.row().effect == Effect::Checks;
         if is_check || inst.op != Op::Catch && inst.flags.has(Flags::NO_RETURN) {
@@ -470,7 +611,7 @@ impl<W: World> Machine<W> {
             return Err(Stop::Undefined("a function gives another result than its caller expects"));
         }
         let first = frame.pieces + frame.code.first[at.index()] as usize;
-        for (to, piece) in self.pieces[first..].iter_mut().zip(pieces) {
+        for (to, piece) in self.thread.pieces[first..].iter_mut().zip(pieces) {
             *to = piece;
         }
         frame.next = Value(at.0 + 1);
@@ -483,7 +624,7 @@ impl<W: World> Machine<W> {
             let at = match then {
                 Then::Returns(at) => at,
                 Then::Tries(at) => {
-                    let code = Rc::clone(&self.frames.last().expect("the caller waits").code);
+                    let code = Rc::clone(&self.thread.frames.last().expect("the caller waits").code);
                     let view = self.view(&code, at);
                     let [_, data, handler, _] = view.inst().words;
                     let (data, handler) = (view.all(data)[0].clone(), view.address(handler, 0)?);
@@ -493,8 +634,9 @@ impl<W: World> Machine<W> {
                 Then::Handles(_) => return Err(Stop::Undefined("a panic in the function that gets the exception")),
                 Then::Aborts => return Err(Stop::Aborted),
                 Then::Ends => return Ok(Some(End::Unwound(exception))),
+                Then::Leaves => return Err(Stop::Undefined("a panic that leaves the first function of a thread")),
             };
-            let frame = self.frames.last_mut().expect("the caller waits");
+            let frame = self.thread.frames.last_mut().expect("the caller waits");
             let inst = frame.code.body.inst(at);
             match inst.flags.only(Flags::UNWIND) {
                 Flags::LEAVES => then = self.leave(),
@@ -517,8 +659,8 @@ impl<W: World> Machine<W> {
     // -------------------------------------------------------------------------------- inside a function
 
     fn view<'m>(&'m mut self, code: &'m Code, at: Value) -> View<'m> {
-        let frame = self.frames.last().expect("a function runs");
-        let pieces = &mut self.pieces[frame.pieces..frame.pieces + code.pieces as usize];
+        let frame = self.thread.frames.last().expect("a function runs");
+        let pieces = &mut self.thread.pieces[frame.pieces..frame.pieces + code.pieces as usize];
         View { memory: &mut self.memory, pieces, code, at }
     }
 
@@ -533,15 +675,15 @@ impl<W: World> Machine<W> {
         for (to, piece) in view.pieces[first..].iter_mut().zip(args) {
             *to = piece;
         }
-        self.frames.last_mut().expect("a function runs").next = Value(begin);
+        self.thread.frames.last_mut().expect("a function runs").next = Value(begin);
     }
 
     /// The object of a slot.
     fn room(&mut self, Slot(slot): Slot) -> Result<(Address, Object)> {
-        let frame = self.frames.last().expect("a function runs");
+        let frame = self.thread.frames.last().expect("a function runs");
         let data = frame.code.body.slots[slot as usize];
         let place = frame.rooms + slot as usize;
-        if let Some(object) = self.rooms[place] {
+        if let Some(object) = self.thread.rooms[place] {
             return Ok((self.memory.begin(object), object));
         }
         let at = self.memory.allocate(data.size, data.align, Kind::Frame)?;
@@ -549,7 +691,7 @@ impl<W: World> Machine<W> {
         if frame.code.waits[slot as usize] {
             self.memory.sleep(object);
         }
-        self.rooms[place] = Some(object);
+        self.thread.rooms[place] = Some(object);
         Ok((at, object))
     }
 
@@ -638,7 +780,7 @@ impl<W: World> Machine<W> {
                 self.view(code, at).put(0, address);
             }
             Op::ThreadLocal => {
-                let function = self.frames.last().expect("a function runs").function;
+                let function = self.thread.frames.last().expect("a function runs").function;
                 let link = code.body.links[a as usize];
                 let address = self.world.thread_local(function, link, &mut self.memory)?;
                 self.view(code, at).put(0, address);
@@ -913,10 +1055,10 @@ impl<W: World> Machine<W> {
             }
             Op::Assembly => {
                 let args = v.list(List(b));
-                let function = self.frames.last().expect("a function runs").function;
+                let function = self.thread.frames.last().expect("a function runs").function;
                 let link = code.body.links[a as usize];
                 let outcome = self.world.assembly(function, link, &args, inst.ty, &mut self.memory)?;
-                return self.follow(outcome, Some(inst.ty), Then::Returns(at));
+                return self.follow(outcome, Then::Returns(at));
             }
             Op::Machine => {
                 let args = v.list(List(b));
@@ -935,7 +1077,8 @@ impl<W: World> Machine<W> {
             }
             Op::Opaque => v.each(|v, n| Ok(v.all(a)[n].clone()))?,
             Op::Breakpoint => return Err(Stop::Breakpoint),
-            Op::Pause => {}
+            // A loop that waits for another thread says so with this.
+            Op::Pause => self.turn = self.steps,
 
             Op::Splat => v.each(|v, _| Ok(v.all(a)[0].clone()))?,
             Op::Lane => v.each(|v, _| Ok(v.all(a)[b as usize].clone()))?,
@@ -1045,7 +1188,7 @@ impl<W: World> Machine<W> {
                 return self.call(to, args, belief, then);
             }
             Op::Resume => {
-                let frame = self.frames.last_mut().expect("a function runs");
+                let frame = self.thread.frames.last_mut().expect("a function runs");
                 let exception = frame.exception.take().expect("only an exception leads to a cleanup");
                 let then = self.leave();
                 return self.unwind(exception, then);

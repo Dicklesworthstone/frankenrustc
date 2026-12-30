@@ -371,10 +371,7 @@ fn main() {
     print!("{}", &(&m * &m) * &m);
     statics();
     collections();
-    // An argument leaves them out, for the interpreter, which has one thread.
-    if std::env::args().len() == 1 {
-        threads();
-    }
+    threads();
     println!("{} {:?} {:?}", fib(20), result(1), result(5));
     let text = "Ünï cödé 日本 🦀";
     println!("{} {:?}", text.len(), text.char_indices().rev().take(3).collect::<Vec<_>>());

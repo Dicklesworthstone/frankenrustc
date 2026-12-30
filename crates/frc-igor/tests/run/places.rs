@@ -165,6 +165,7 @@ type Action = [usize; 19];
 unsafe extern "C" {
     fn signal(number: i32, handler: usize) -> usize;
     fn sigaction(number: i32, new: *const Action, old: *mut Action) -> i32;
+    fn getcwd(to: *mut u8, size: usize) -> *mut u8;
     fn __cxa_thread_atexit_impl(run: extern "C" fn(usize), with: usize, library: *const u8) -> i32;
 }
 
@@ -189,6 +190,21 @@ fn signals() {
     }
 }
 
+/// The interpreter is another processor than the one of this machine, so only what is true for all can be shown.
+fn processor() {
+    let has_more = black_box(is_x86_feature_detected!("avx2"));
+    println!("{}", is_x86_feature_detected!("sse2") >= has_more);
+}
+
+/// Where the program was started, and what happens if there is no room for the answer.
+fn folder() {
+    println!("{}", std::env::current_dir().unwrap().display());
+    let mut small = [1_u8; 2];
+    // SAFETY: the buffer has the size that the function hears.
+    let is_there = unsafe { !getcwd(small.as_mut_ptr(), small.len()).is_null() };
+    println!("{is_there} {:?}", std::io::Error::last_os_error().raw_os_error());
+}
+
 fn panics() {
     panic!("no way out"); // ubs:ignore - the test wants to see this panic
 }
@@ -201,8 +217,10 @@ extern "C" fn closed() {
 
 fn main() {
     let _loud = Loud("at the end of main");
-    if std::env::args().len() > 1 {
-        closed();
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("file") => println!("{}", std::fs::File::open("/").is_ok()),
+        Some(_) => closed(),
     }
     parts();
     let table = Table { head: 5, rows: [(1, 100), (2, 200), (3, 300)] };
@@ -212,6 +230,8 @@ fn main() {
     wide();
     functions();
     signals();
+    processor();
+    folder();
     for number in [1, 2] {
         // When the thread ends, after `main`, the last one is called first.
         // SAFETY: a number goes in place of an address, and `over` knows that. `FIRST` is something of this program.

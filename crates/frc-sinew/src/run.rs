@@ -2,7 +2,8 @@
 //!
 //! Crates know each other's functions and statics by their symbols, as for a linker. A function that no crate has the
 //! code of belongs to the C library or to Linux, and a small stand-in for both does what `std` needs for memory, output,
-//! panics, and the begin and end of a program. There is one thread, no input, and no files.
+//! panics, threads, and the begin and end of a program. There is no input, there are no files, and the time is one that
+//! only the program itself lets pass, so that every run of it is the same.
 
 mod system;
 
@@ -15,7 +16,7 @@ use frc_export::{AllocId, DefId, InstId, SpanId, StrId};
 use crate::body::{Body, Builder, Convention, SignatureData, State};
 use crate::import::{Import, Importer, LIBRARY, Program, Target};
 use crate::interpret::memory::{Address, Kind, Memory, Numbers, Piece};
-use crate::interpret::{End, Failure, Limits, Machine, Outcome, Result, Stop, World};
+use crate::interpret::{End, Failure, Limits, Machine, Outcome, Result, Stop, Work, World};
 use crate::types::Type;
 use crate::verify::verify;
 use system::{Native, System};
@@ -44,25 +45,32 @@ pub struct Ran {
     pub functions: usize,
 }
 
-/// Runs the function `main` of the crate that has one. The first argument is the name of the program.
+/// Runs the function `main` of the crate that has one, as if it was started in this folder. The first argument is the name
+/// of the program.
 ///
 /// There may be more crates than the program knows. They are left out, and they have to be: of the crates that say what
 /// a panic does, for example, `rustc` has chosen one for the program, and the library is built with all of them.
-pub fn run(programs: &[&Program<'_>], args: &[&str], limits: Limits) -> std::result::Result<Ran, x::Fault> {
+pub fn run(
+    programs: &[&Program<'_>],
+    args: &[&str],
+    folder: &str,
+    limits: Limits,
+) -> std::result::Result<Ran, x::Fault> {
     let mut programs = programs.to_vec();
     if let Some(first) = programs.iter().find(|program| program.meta().entry.is_some()).copied() {
         let is_known = |id: u64| first.meta().externs.iter().any(|one| one.id == id);
         programs.retain(|program| std::ptr::eq(*program, first) || is_known(program.export().crate_id));
     }
     let mut machine = Machine::new(Linked::new(&programs)?, Numbers::Visible, limits);
+    machine.world.system.folder = folder.to_owned();
     let mut failed = None;
     let mut ended = match begin(&mut machine, args) {
         Ok(code) => Ended::Exited(code),
         Err(failure) => Ended::by(failed.insert(failure)),
     };
-    // `exit` still ends the thread-local variables of its thread.
+    // `exit` still ends the thread-local variables of the thread that calls it, and only of this one.
     while let Ended::Exited(_) = ended
-        && let Some((function, argument)) = machine.world.system.destructors.pop()
+        && let Some((function, argument)) = machine.world.system.destructor()
     {
         let function = machine.memory.function_at(function);
         let function = function.ok_or(Stop::Undefined("a destructor that is no function"));
@@ -175,8 +183,10 @@ struct Linked<'p, 'a> {
     places: HashMap<u32, Address>,
     /// What the links of each crate stand for, as far as somebody asked.
     known: HashMap<(u32, Target), Address>,
-    /// Constant memory that has an address, but nothing in it yet.
+    /// Memory of a crate that has an address, but nothing in it yet.
     empty: Vec<(u32, AllocId, Address)>,
+    /// The thread-local variables of each thread that has used them.
+    locals: HashMap<(u32, u32, AllocId), Address>,
     /// What to call if a panic in a function must not go on.
     aborts: HashMap<u32, u32>,
     system: System,
@@ -198,8 +208,9 @@ impl<'p, 'a> Linked<'p, 'a> {
             places: HashMap::new(),
             known: HashMap::new(),
             empty: Vec::new(),
+            locals: HashMap::new(),
             aborts: HashMap::new(),
-            system: System::default(),
+            system: System::new(),
         };
         for (at, program) in (0..).zip(programs) {
             for inst in program.here() {
@@ -260,9 +271,10 @@ impl<'p, 'a> Linked<'p, 'a> {
             return Ok(*known);
         }
         let instance = self.programs[program as usize].instance(inst);
-        let number = match instance.symbol {
+        let number = match instance.symbol.map(|symbol| self.str(program, symbol)) {
+            Some(name) if name.contains(system::CPUID) => self.add(Function::Native(name, Some(system::processor))),
             _ if instance.filled.is_some() => self.here(program, inst, false),
-            Some(symbol) => self.named(self.str(program, symbol))?,
+            Some(name) => self.named(name)?,
             None => return Err(Stop::Unknown("a function without code and without a symbol".into())),
         };
         self.instances.insert((program, inst), number);
@@ -321,18 +333,21 @@ impl<'p, 'a> Linked<'p, 'a> {
                 let function = self.named(LIBRARY[id as usize / 2][id as usize % 2])?;
                 self.place_of(function, memory)?
             }
-            Target::Memory(id) => {
-                let x::Alloc::Memory { data, align, .. } = self.programs[program as usize].alloc(id) else {
-                    return Err(Stop::Unknown("a constant that is no memory".into()));
-                };
-                let at = memory.allocate(data.len, *align, Kind::Static)?;
-                self.empty.push((program, id, at));
-                at
-            }
+            Target::Memory(id) => self.room(program, id, memory)?,
             Target::Static(def) => self.variable(program, def, memory)?,
             Target::Place(span) => self.location(program, span, memory)?,
         };
         self.known.insert((program, target), at);
+        Ok(at)
+    }
+
+    /// New memory for something that a crate has written down.
+    fn room(&mut self, program: u32, id: AllocId, memory: &mut Memory) -> Result<Address> {
+        let x::Alloc::Memory { data, align, .. } = self.programs[program as usize].alloc(id) else {
+            return Err(Stop::Unknown("a constant that is no memory".into()));
+        };
+        let at = memory.allocate(data.len, *align, Kind::Static)?;
+        self.empty.push((program, id, at));
         Ok(at)
     }
 
@@ -407,10 +422,15 @@ impl<'p, 'a> Linked<'p, 'a> {
     /// The address of something that a crate refers to, with its contents.
     fn address_of(&mut self, program: u32, target: Target, memory: &mut Memory) -> Result<Address> {
         let at = self.find(program, target, memory)?;
+        self.fill_all(memory)?;
+        Ok(at)
+    }
+
+    fn fill_all(&mut self, memory: &mut Memory) -> Result {
         while let Some((program, id, at)) = self.empty.pop() {
             self.fill(program, id, at, memory)?;
         }
-        Ok(at)
+        Ok(())
     }
 
     /// A `core::panic::Location`.
@@ -507,9 +527,27 @@ impl World for Linked<'_, '_> {
         self.address_of(program, Target::of(link).expect("the importer made it"), memory)
     }
 
-    /// With one thread, every variable is there once.
+    /// Each thread has its own, made when it first asks.
     fn thread_local(&mut self, function: u32, link: u32, memory: &mut Memory) -> Result<Address> {
-        self.address(function, link, memory)
+        let (Function::Here { program, .. }, Some(Target::Static(def))) =
+            (self.functions[function as usize], Target::of(link))
+        else {
+            return Err(Stop::Unknown("a thread-local variable that is no static".into()));
+        };
+        let Some(one) = self.statics[program as usize].get(&def) else {
+            return Err(Stop::Unknown("a static that nobody describes".into()));
+        };
+        let name = self.str(program, one.symbol);
+        let found = one.memory.map(|id| (program, id)).or_else(|| self.memory.get(name).copied());
+        let (program, id) = found.ok_or_else(|| Stop::Unknown(format!("the static {name}").into()))?;
+        let key = (self.system.present, program, id);
+        if let Some(known) = self.locals.get(&key) {
+            return Ok(*known);
+        }
+        let at = self.room(program, id, memory)?;
+        self.fill_all(memory)?;
+        self.locals.insert(key, at);
+        Ok(at)
     }
 
     fn call(&mut self, function: u32, args: &[Piece], _: Type, memory: &mut Memory) -> Result<Outcome> {
@@ -521,5 +559,25 @@ impl World for Linked<'_, '_> {
 
     fn abort(&mut self, function: u32) -> Option<u32> {
         self.aborts.get(&function).copied()
+    }
+
+    fn turn(&mut self, thread: u32) {
+        self.system.turn(thread);
+    }
+
+    /// First come the destructors, then the thread-local variables are gone.
+    fn leaves(&mut self, memory: &mut Memory) -> Result<Option<Work>> {
+        if let Some((function, argument)) = self.system.last_call() {
+            return Ok(Some(Work { function, args: vec![argument], types: vec![Type::ADDRESS] }));
+        }
+        let present = self.system.present;
+        for (_, at) in self.locals.extract_if(|(thread, ..), _| *thread == present) {
+            memory.sleep(at.object.expect("a static has memory"));
+        }
+        Ok(None)
+    }
+
+    fn idle(&mut self) -> bool {
+        self.system.idle()
     }
 }

@@ -4,13 +4,21 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use frc_sinew::interpret::memory::{Address, Kind, Memory, Numbers, Piece};
-use frc_sinew::interpret::{End, Limits, Machine, Outcome, Result, Stop, World};
+use frc_sinew::interpret::{End, Limits, Machine, Outcome, Result, Stop, Work, World};
 use frc_sinew::*;
 
 /// Notes what it gets, and returns zeros.
 pub const NOTES: u32 = 100;
 /// Notes what it gets, and panics.
 pub const PANICS: u32 = 101;
+/// Starts a thread with the function whose address it gets, and hands it the number behind it.
+pub const STARTS: u32 = 102;
+/// Waits until the address that it gets holds something else than zero, and returns that.
+pub const WAITS: u32 = 103;
+/// Waits until it is that late. Every time when all threads wait, it gets later by one.
+pub const SLEEPS: u32 = 104;
+/// Ends the program with code 3.
+pub const EXITS: u32 = 105;
 /// What the panic hands on. No object has this address.
 pub const EXCEPTION: u128 = 0x77;
 
@@ -31,6 +39,16 @@ pub struct Few {
     pub noted: Vec<(u32, Vec<Piece>)>,
     /// What to call when a panic must not go on.
     pub last: Option<u32>,
+    /// What each thread calls at its end, with a number. The last one comes first.
+    pub ends: Vec<(u32, u128)>,
+    pub time: u128,
+    /// The latest time that anybody has waited for.
+    until: u128,
+    /// How many threads were started, and which one has its turn.
+    threads: u32,
+    present: u32,
+    /// Which of its functions at the end each thread calls next.
+    left: HashMap<u32, usize>,
     known: HashMap<u32, Address>,
 }
 
@@ -75,11 +93,33 @@ impl World for Few {
         self.address(function, link, memory)
     }
 
-    fn call(&mut self, function: u32, args: &[Piece], result: Type, _: &mut Memory) -> Result<Outcome> {
-        self.noted.push((function, args.to_vec()));
+    fn call(&mut self, function: u32, args: &[Piece], result: Type, memory: &mut Memory) -> Result<Outcome> {
+        let returns = |pieces| Ok(Outcome::Ends(End::Returned(pieces)));
         match function {
-            NOTES => Ok(Outcome::Ends(End::Returned(zeros(result)))),
-            PANICS => Ok(Outcome::Ends(End::Unwound(Piece::number(EXCEPTION)))),
+            NOTES => {
+                self.noted.push((function, args.to_vec()));
+                returns(zeros(result))
+            }
+            PANICS => {
+                self.noted.push((function, args.to_vec()));
+                Ok(Outcome::Ends(End::Unwound(Piece::number(EXCEPTION))))
+            }
+            STARTS => {
+                self.threads += 1;
+                let work =
+                    Work { function: args[0].as_address()?, args: vec![args[1].clone()], types: vec![Type::I64] };
+                Ok(Outcome::Starts { result: vec![Piece::number(self.threads.into())], thread: self.threads, work })
+            }
+            WAITS => {
+                let piece = memory.read_piece(args[0].as_address()?, 8)?;
+                if piece.as_number(8)? == 0 { Ok(Outcome::Waits) } else { returns(vec![piece]) }
+            }
+            SLEEPS => {
+                let until = args[0].as_number(8)?;
+                self.until = self.until.max(until);
+                if self.time < until { Ok(Outcome::Waits) } else { returns(zeros(result)) }
+            }
+            EXITS => Err(Stop::Exited(3)),
             _ => Err(Stop::Unknown(format!("function {function}").into())),
         }
     }
@@ -96,6 +136,26 @@ impl World for Few {
 
     fn abort(&mut self, _: u32) -> Option<u32> {
         self.last
+    }
+
+    fn turn(&mut self, thread: u32) {
+        self.present = thread;
+    }
+
+    fn leaves(&mut self, memory: &mut Memory) -> Result<Option<Work>> {
+        let left = self.left.entry(self.present).or_insert(self.ends.len());
+        if *left == 0 {
+            return Ok(None);
+        }
+        *left -= 1;
+        let (function, arg) = self.ends[*left];
+        let function = self.address(0, function, memory)?;
+        Ok(Some(Work { function, args: vec![Piece::number(arg)], types: vec![Type::I64] }))
+    }
+
+    fn idle(&mut self) -> bool {
+        self.time += 1;
+        self.time <= self.until
     }
 }
 
@@ -115,7 +175,7 @@ pub const LIMITS: Limits = Limits { memory: 1 << 20, steps: 100_000, depth: 100 
 pub fn machine(bodies: impl IntoIterator<Item = Body>, numbers: Numbers) -> Machine<Few> {
     let sound = |body: Body| {
         if let Err(flaw) = verify(&body) {
-            panic!("{flaw} in\n{}", print(&body, &Numbered));
+            panic!("{flaw} in\n{}", print(&body, &Numbered)); // ubs:ignore - a test fails here
         }
         Rc::new(body)
     };
