@@ -1,7 +1,11 @@
 //! Text and verifier, on written bodies and on random ones.
 
 mod support;
+#[path = "support/world.rs"]
+mod world;
 
+use frc_sinew::interpret::memory::{Numbers, Piece};
+use frc_sinew::interpret::{End, Stop, World};
 use frc_sinew::ops::{Effect, FlagSet, Flags, Op, Word};
 use frc_sinew::*;
 use support::{Random, seeds};
@@ -812,6 +816,40 @@ fn random_bodies_are_sound_and_survive_the_text() {
     }
     // Otherwise this would say little.
     assert!(blocks > 5000 && cold > 500, "{blocks} blocks, {cold} for unwinding");
+}
+
+/// Whatever a sound body does, the interpreter comes to an end with it, and to the same one after its way through text.
+#[test]
+fn random_bodies_can_be_carried_out() {
+    let (mut returned, mut unwound, mut undefined, mut endless) = (0, 0, 0, 0);
+    for seed in seeds(3000) {
+        let mut body = random_body(seed);
+        // Some of the functions that it calls return, and the others panic.
+        for link in &mut body.links {
+            *link = if link.is_multiple_of(2) { world::NOTES } else { world::PANICS };
+        }
+        let params = body.signature(body.signature.expect("written above")).params;
+        let [end, again] = [read(&print(&body, &Numbered)), body].map(|body| {
+            let mut machine = world::machine([body], Numbers::Visible);
+            let room = machine.world.address(0, world::ROOM, &mut machine.memory).expect("there is room");
+            let room = machine.memory.offset(room, 24, true).expect("this is inside");
+            let number = |ty: Type| Piece::number(seed as u128 >> 20 & mask(ty.as_scalar().expect("a scalar")));
+            let args: Vec<_> =
+                params.iter().map(|(ty, _)| if *ty == Type::ADDRESS { room.into() } else { number(*ty) }).collect();
+            machine.run(0, &args)
+        });
+        assert_eq!(end, again, "seed {seed:#x}");
+        match end {
+            Ok(End::Returned(_)) => returned += 1,
+            Ok(End::Unwound(_)) => unwound += 1,
+            Err(failure) if failure.stop.is_undefined() => undefined += 1,
+            Err(failure) if matches!(failure.stop, Stop::TooLong | Stop::Aborted) => endless += 1,
+            Err(failure) => panic!("seed {seed:#x}: {failure}"),
+        }
+    }
+    // Otherwise this would say little.
+    let counts = [returned, unwound, undefined, endless];
+    assert!(counts.iter().all(|count| *count > 50), "returned, unwound, undefined, endless: {counts:?}");
 }
 
 /// Damages a body so that it is certainly unsound. Says no if there is nothing to damage in this way.

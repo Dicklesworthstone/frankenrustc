@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
+use std::rc::Rc;
 
 /// An object, by its number. Numbers are given out in a row, and never a second time.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -54,6 +55,102 @@ impl Datum {
 impl From<Address> for Datum {
     fn from(address: Address) -> Datum {
         Datum { bits: address.number.into(), object: address.object }
+    }
+}
+
+/// A number, address or lane while it is in no memory. Nobody looks at it when it is only copied, so it keeps all that was
+/// known about its bytes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Piece {
+    /// All bytes have a value. They belong to no address, or make up one.
+    Whole(Datum),
+    /// Any others. Those that the type does not have are without a value.
+    Bytes(Rc<[Byte; LARGEST]>),
+}
+
+/// How many bytes the largest number has.
+const LARGEST: usize = 16;
+
+/// One byte of a [`Piece`].
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Byte {
+    value: Option<u8>,
+    of: Option<Part>,
+}
+
+impl From<Datum> for Piece {
+    fn from(datum: Datum) -> Piece {
+        Piece::Whole(datum)
+    }
+}
+
+impl From<Address> for Piece {
+    fn from(address: Address) -> Piece {
+        Piece::Whole(address.into())
+    }
+}
+
+impl Piece {
+    pub fn number(bits: u128) -> Piece {
+        Piece::Whole(Datum::number(bits))
+    }
+
+    /// No byte has a value.
+    pub fn nothing() -> Piece {
+        Piece::Bytes(Rc::new([Byte::default(); LARGEST]))
+    }
+
+    /// The bytes, of which there are `size`.
+    pub fn bytes(&self, size: u64) -> [Byte; LARGEST] {
+        let datum = match self {
+            Piece::Bytes(bytes) => return **bytes,
+            Piece::Whole(datum) => datum,
+        };
+        let mut bytes = [Byte::default(); LARGEST];
+        for (n, value) in datum.bits.to_le_bytes().into_iter().enumerate().take(size as usize) {
+            let part = |object| Part { index: n as u8, number: datum.bits as u64, object };
+            bytes[n] = Byte { value: Some(value), of: datum.object.map(part) };
+        }
+        bytes
+    }
+
+    /// What `size` bytes make up.
+    pub fn of(bytes: [Byte; LARGEST], size: u64) -> Piece {
+        let used = &bytes[..size as usize];
+        if used.iter().any(|byte| byte.value.is_none()) {
+            return Piece::Bytes(Rc::new(bytes));
+        }
+        let bits = used.iter().rev().fold(0, |bits, byte| bits << 8 | u128::from(byte.value.unwrap_or(0)));
+        let Some(first) = used.iter().find_map(|byte| byte.of) else { return Piece::number(bits) };
+        let together = (0..ADDRESS).map(|n| Some(Part { index: n as u8, ..first }));
+        if used.iter().map(|byte| byte.of).eq(together) {
+            return Piece::Whole(Datum { bits, object: Some(first.object) });
+        }
+        Piece::Bytes(Rc::new(bytes))
+    }
+
+    /// The number that `size` bytes are, and the object if it is an address. Nothing if one of them has no value.
+    pub fn datum(&self, size: u64) -> Option<Datum> {
+        match self {
+            Piece::Whole(datum) => Some(*datum),
+            Piece::Bytes(bytes) => bytes[..size as usize]
+                .iter()
+                .rev()
+                .try_fold(0, |bits, byte| Some(bits << 8 | u128::from(byte.value?)))
+                .map(Datum::number),
+        }
+    }
+
+    /// The same bytes in pieces of another size.
+    pub fn regroup(pieces: &[Piece], from: u64, to: u64) -> Vec<Piece> {
+        let bytes: Vec<Byte> =
+            pieces.iter().flat_map(|piece| piece.bytes(from).into_iter().take(from as usize)).collect();
+        let piece = |some: &[Byte]| {
+            let mut all = [Byte::default(); LARGEST];
+            all[..some.len()].copy_from_slice(some);
+            Piece::of(all, to)
+        };
+        bytes.chunks(to as usize).map(piece).collect()
     }
 }
 
@@ -231,6 +328,33 @@ impl Memory {
         Ok(())
     }
 
+    /// Where an object begins.
+    pub fn begin(&self, object: Object) -> Address {
+        Address { number: self.data(object).base, object: Some(object) }
+    }
+
+    /// Takes the room of an object away, and all that is in it. Its address stays the same, and [`Memory::wake`] gives it
+    /// room again.
+    pub fn sleep(&mut self, object: Object) {
+        let data = &mut self.objects[object.0 as usize];
+        if data.live {
+            (data.live, data.bytes, data.valued, data.origins) = (false, Vec::new(), Bits::new(0), Origins::default());
+            self.left += data.size;
+        }
+    }
+
+    /// Gives an object room. No byte has a value, whether there was room before or not.
+    pub fn wake(&mut self, object: Object) -> Result {
+        self.sleep(object);
+        let data = &mut self.objects[object.0 as usize];
+        if data.size > self.left {
+            return Err(Error::TooMuch);
+        }
+        self.left -= data.size;
+        (data.live, data.bytes, data.valued) = (true, vec![0; data.size as usize], Bits::new(data.size));
+        Ok(())
+    }
+
     /// From now on the object never changes.
     pub fn seal(&mut self, object: Object) {
         self.objects[object.0 as usize].read_only = true;
@@ -323,6 +447,24 @@ impl Memory {
         }
     }
 
+    /// Reads up to 16 bytes with all that is known about them, whether they have a value or not.
+    pub fn read_piece(&self, at: Address, size: u64) -> Result<Piece> {
+        let (object, range) = self.access(at, size)?.expect("a piece has bytes");
+        let data = self.data(object);
+        let values = &data.bytes[range.start as usize..range.end as usize];
+        if data.valued.find(range.clone(), false) == range.end && data.origins.is_empty(&range) {
+            return Ok(Piece::number(assemble(values)));
+        }
+        let mut bytes = [Byte::default(); LARGEST];
+        for ((byte, value), at) in bytes.iter_mut().zip(values).zip(range.clone()) {
+            byte.value = (data.valued.find(at..at + 1, true) == at).then_some(*value);
+        }
+        for (at, part) in data.origins.parts(&range, &data.bytes) {
+            bytes[(at - range.start) as usize].of = Some(part);
+        }
+        Ok(Piece::of(bytes, size))
+    }
+
     /// An object that may change, and the range of an access to it.
     fn change(&mut self, at: Address, size: u64) -> Result<Option<(&mut Data, Range<u64>)>> {
         let Some((object, range)) = self.access(at, size)? else { return Ok(None) };
@@ -339,6 +481,26 @@ impl Memory {
             data.overwrite(range.clone()).copy_from_slice(&datum.bits.to_le_bytes()[..size as usize]);
             if let Some(object) = datum.object {
                 data.origins.whole.insert(range.start, object);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the lowest bytes with all that is known about them.
+    pub fn write_piece(&mut self, at: Address, size: u64, piece: &Piece) -> Result {
+        let bytes = match piece {
+            Piece::Whole(datum) => return self.write(at, size, *datum),
+            Piece::Bytes(bytes) => &bytes[..size as usize],
+        };
+        if let Some((data, range)) = self.change(at, size)? {
+            for (to, byte) in data.overwrite(range.clone()).iter_mut().zip(bytes) {
+                *to = byte.value.unwrap_or(0);
+            }
+            for (at, byte) in range.zip(bytes) {
+                if byte.value.is_none() {
+                    data.valued.set(at..at + 1, false);
+                }
+                data.origins.parts.extend(byte.of.map(|part| (at, part)));
             }
         }
         Ok(())
@@ -439,6 +601,16 @@ impl Memory {
         }
     }
 
+    /// A piece whose bytes belong to no address any more. Some may still have no value.
+    pub fn number_piece(&self, piece: &Piece, size: u64) -> Result<Piece> {
+        let mut bytes = piece.bytes(size);
+        if self.numbers == Numbers::Hidden && bytes.iter().any(|byte| byte.of.is_some()) {
+            return Err(Error::HiddenNumber);
+        }
+        bytes.iter_mut().for_each(|byte| byte.of = None);
+        Ok(Piece::of(bytes, size))
+    }
+
     /// The same, and lets [`Memory::from_number`] find its object.
     pub fn expose(&mut self, at: Address) -> Result<u64> {
         let number = self.number(at)?;
@@ -467,6 +639,19 @@ impl Memory {
                 offset > data.size && offset.is_multiple_of(data.align)
             }
             _ => at.number == 0,
+        }
+    }
+
+    /// Whether the number of an address can be one of these. They go on from zero if the last one is less than the first.
+    /// Of a hidden number, only whether it could be null is known.
+    pub fn is_one_of(&self, at: Address, (first, last): (u128, u128)) -> bool {
+        let has = |number: u128| {
+            let (after, before) = (first <= number, number <= last);
+            if first <= last { after && before } else { after || before }
+        };
+        match (self.numbers, at.object) {
+            (Numbers::Hidden, Some(_)) => has(0) || !self.may_be_null(at),
+            _ => has(at.number.into()),
         }
     }
 
@@ -567,7 +752,7 @@ struct Origins {
 }
 
 /// One byte of an address.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Part {
     index: u8,
     /// The whole address. Only parts of the same one belong together.
@@ -587,6 +772,14 @@ impl Origins {
 
     fn is_empty(&self, range: &Range<u64>) -> bool {
         self.touched(range).next().is_none() && self.parts.range(range.clone()).next().is_none()
+    }
+
+    /// All bytes in a range that belong to an address, one by one.
+    fn parts(&self, range: &Range<u64>, bytes: &[u8]) -> impl Iterator<Item = (u64, Part)> {
+        let whole = self.touched(range).flat_map(move |(at, object)| parts(at, object, bytes));
+        let inside = range.clone();
+        let single = self.parts.range(range.clone()).map(|(at, part)| (*at, *part));
+        whole.filter(move |(at, _)| inside.contains(at)).chain(single)
     }
 
     /// The object of the address that begins here, if any of its bytes belongs to one.

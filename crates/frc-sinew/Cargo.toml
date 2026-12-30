@@ -1,6 +1,6 @@
 [package]
 name = "frc-sinew"
-description = "The form that function bodies have between checking and machine code: instructions, builder, verifier and text"
+description = "The form that function bodies have between checking and machine code: instructions, builder, verifier, text and interpreter"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
