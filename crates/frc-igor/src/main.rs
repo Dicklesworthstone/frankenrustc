@@ -26,6 +26,8 @@
 //!   caches of rustc's solver as empty as rustc finds them otherwise. `FRC_IGOR_BUILT_FIRST` does the same for `built`.
 //! - `FRC_IGOR_CODEGEN`: set to generate code with Reflex where it can, see [`backend`]. There is no export then unless
 //!   `FRC_IGOR_PHASES` asks for one. Cargo does not notice that this changes, so use a target folder of its own.
+//! - `FRC_IGOR_ITEMS_FIRST`: set to let Cortex judge the items before rustc does, for `items`. The file then has its
+//!   verdicts and no comparison. Some errors, such as a type of infinite size, end rustc before it has judged all items.
 //! - `FRC_IGOR_OWN_BODIES`: set to let Custody check the borrows of bodies that it has built itself, for `borrows`.
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
 //!   workers.

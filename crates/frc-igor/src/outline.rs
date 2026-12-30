@@ -583,7 +583,7 @@ fn has_wrong_body(tcx: TyCtxt<'_>, item: LocalDefId) -> bool {
 }
 
 /// Features that change which items are right. rustc decides about crates that use one of them.
-const FEATURES: [&str; 46] = [
+const FEATURES: [&str; 47] = [
     "adt_const_params",
     "arbitrary_self_types",
     "arbitrary_self_types_pointers",
@@ -623,6 +623,7 @@ const FEATURES: [&str; 46] = [
     "specialization",
     "splat",
     "supertrait_item_shadowing",
+    "trait_alias",
     "transparent_unions",
     "trivial_bounds",
     "type_alias_impl_trait",
@@ -632,8 +633,9 @@ const FEATURES: [&str; 46] = [
     "with_negative_coherence",
 ];
 
-/// `rejected` are the items with errors.
-pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
+/// `rejected` are the items with errors. Without it rustc has not looked at the items yet, so there is nothing to compare,
+/// and what is found are the verdicts of Cortex.
+pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Found {
     let mut found = Found::default();
     let terms = Terms::new(None);
     let items = Items::new(tcx, &terms);
@@ -670,9 +672,19 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
     for (&item, failed) in defs.iter().zip(&failed) {
         let result = match *failed {
             Some(why) => Err(format!("left out: {why}")),
+            None if rejected.is_none() => Ok(()),
             None => comparison.item(&outline, item),
         };
         found.signatures.add(tcx, item, result);
+    }
+    let feature = FEATURES.iter().find(|&&name| tcx.features().enabled(Symbol::intern(name)));
+    let feature = feature.filter(|_| std::env::var_os("FRC_IGOR_ALL_FEATURES").is_none());
+    if rejected.is_none() && (feature.is_some() || failed.iter().any(Option::is_some)) {
+        // rustc gets such a crate. Checking the others here would ask it about what is missing, and that may end it.
+        if let Some(feature) = feature {
+            found.checks.reasons.insert(format!("left out: the feature `{feature}`"), vec![String::new()]);
+        }
+        return found;
     }
 
     let all_known: Vec<_> = Known::ALL.iter().map(|&one| trait_of(one)).collect();
@@ -700,11 +712,21 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
         });
         *time = ((all - outline.abroad.spent.get()) as f64 * share) as u64;
     }
+    let say = |(stop, refused): (Stop, Option<Term>)| {
+        let what = refused.map_or_else(String::new, |term| items.show(&types, term));
+        match stop {
+            Stop::Mismatch(why) => format!("refused, {why}: {what}"),
+            Stop::Unknown(why) => format!("unknown, {why}: {what}"),
+            Stop::Unsupported(why) => format!("unsupported, {why}: {what}"),
+        }
+    };
+    let Some(rejected) = rejected else {
+        defs.iter().zip(results).for_each(|(&item, result)| found.checks.add(tcx, item, result.map_err(say)));
+        return found;
+    };
     for (&item, failed) in defs.iter().zip(&mut failed) {
         *failed = failed.or_else(|| written::unchecked(tcx, item));
     }
-    let feature = FEATURES.iter().find(|&&name| tcx.features().enabled(Symbol::intern(name)));
-    let feature = feature.filter(|_| std::env::var_os("FRC_IGOR_ALL_FEATURES").is_none());
     // rustc reports what is wrong with an item of an `impl` when it checks the `impl`, and rejects all implementations of a
     // trait if one is wrong.
     let is_refused = |place: usize| results[place].is_err() || failed[place].is_some();
@@ -739,14 +761,7 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: &FxHashSet<LocalDefId>) -> Found {
             (Ok(()), None) => Err("accepted, and not by rustc, as everything in the crate".to_owned()),
             // rustc decides about it, and so it is rejected for the right reason.
             (Err(_), None) if !is_right => Ok(()),
-            (Err((stop, refused)), None) => {
-                let what = refused.map_or_else(String::new, |term| items.show(&types, term));
-                Err(match stop {
-                    Stop::Mismatch(why) => format!("refused, {why}: {what}"),
-                    Stop::Unknown(why) => format!("unknown, {why}: {what}"),
-                    Stop::Unsupported(why) => format!("unsupported, {why}: {what}"),
-                })
-            }
+            (&Err(why), None) => Err(say(why)),
         };
         found.checks.add(tcx, item, result);
     }

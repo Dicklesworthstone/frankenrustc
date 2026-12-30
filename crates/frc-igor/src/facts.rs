@@ -589,6 +589,11 @@ impl Loader for Items<'_, '_> {
                 && !adt.has_dtor(tcx)
                 && !adt.variants().iter().any(ty::VariantDef::field_list_has_applicable_non_exhaustive),
             sized_if: constraint.map(|ty| self.ty(ty.instantiate_identity().skip_norm_wip(), Aliases::Open)),
+            inside: if adt.did().is_local() {
+                None
+            } else {
+                tcx.params_in_repr(adt.did()).iter().try_fold(0, |all, param| Some(all | 1u64.checked_shl(param)?))
+            },
         }
     }
 

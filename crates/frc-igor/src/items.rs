@@ -81,6 +81,12 @@ fn add(to: &mut Spent, what: Spent) {
 /// nanoseconds, with empty and with full caches. The lines are for signatures, for each kind of item, and for the search for
 /// overlapping `impl`s.
 pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
+    if std::env::var_os("FRC_IGOR_ITEMS_FIRST").is_some() {
+        clock::calibrate();
+        let mut out = String::new();
+        outline::collect(tcx, None).write(&mut out);
+        return out;
+    }
     let items = tcx.hir_crate_items(());
     // Cortex does not have hidden types yet, so whatever declares one is left out on both sides.
     let hidden = items.opaques().map(|of| match tcx.local_opaque_ty_origin(of) {
@@ -121,7 +127,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         line(&format!("{:?}", Sort::ALL[n]), row);
     }
     line("Overlap", &coherence);
-    outline::collect(tcx, &rejected).write(&mut out);
+    outline::collect(tcx, Some(&rejected)).write(&mut out);
     out
 }
 

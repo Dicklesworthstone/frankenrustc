@@ -67,6 +67,46 @@ fn a_wrong_type_and_a_wrong_lifetime_are_noticed() {
     }
 }
 
+/// The sorted names of items, which all have to be there for the same reason.
+fn names(others: &[String], why: &str) -> Vec<String> {
+    let name = |line: &String| {
+        assert!(line.contains(&format!("{why}\t")), "{others:#?}");
+        line.rsplit('\t').next().unwrap().split(' ').next().unwrap().to_owned()
+    };
+    let mut names: Vec<_> = others.iter().map(name).collect();
+    names.sort();
+    names
+}
+
+/// The program names those that rustc rejects. It stops at the first one, so its own answer does not say more.
+#[test]
+fn a_type_inside_of_itself_is_refused() {
+    let run = run("endless", "endless", &[("FRC_IGOR_ITEMS_FIRST", "1")]);
+    assert!(run.messages.contains("E0072"), "{}", run.messages);
+    let all = ["Around", "Direct", "Either", "Empty", "First", "Growing", "List", "Second", "Through"];
+    let refused = names(&run.checks.others, "checks: refused, a type inside of itself");
+    assert_eq!(refused, all.map(|name| format!("wrong::{name}")));
+}
+
+/// The same for items that need themselves in another way.
+#[test]
+fn an_item_that_needs_itself_is_left_out() {
+    let run = run("circular", "circular", &[("FRC_IGOR_ITEMS_FIRST", "1")]);
+    assert!(run.messages.contains("E0391"), "{}", run.messages);
+    let all = ["Default", "Item", "Loop", "Lower", "Own", "Upper", "argument", "bound", "clause", "crossed"];
+    let refused = names(&run.signatures.others, "signatures: left out: it needs itself");
+    assert_eq!(refused, all.map(|name| format!("wrong::{name}")));
+}
+
+/// Cortex once ran out of stack here.
+#[test]
+fn a_clause_about_its_own_associated_type_comes_to_an_end() {
+    let run = run("deep", "deep", &[("FRC_IGOR_ITEMS_FIRST", "1")]);
+    assert!(run.messages.contains("E0277"), "{}", run.messages);
+    let others = &run.checks.others;
+    assert!(others.iter().any(|line| line.contains("associated types that are nested too deeply")), "{others:#?}");
+}
+
 /// rustc rejects each of these, so that none counts as equal because Cortex and rustc both accept it.
 #[test]
 fn what_rustc_rejects_is_not_accepted() {

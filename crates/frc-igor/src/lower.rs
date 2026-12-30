@@ -552,15 +552,18 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     fn place(&mut self, place: &mir::Place<'tcx>) -> x::Place {
-        for (pointer, step) in place.iter_projections() {
-            if step == mir::ProjectionElem::Deref {
-                self.slots.pointers.insert(pointer.ty(&self.body.local_decls, self.tcx).ty);
+        let steps = place.iter_projections().map(|(before, step)| match step {
+            mir::ProjectionElem::Deref => {
+                self.slots.pointers.insert(before.ty(&self.body.local_decls, self.tcx).ty);
+                x::Projection::Deref
             }
-        }
-        x::Place {
-            local: local(place.local),
-            projection: place.projection.iter().map(|step| self.projection(&step)).collect(),
-        }
+            mir::ProjectionElem::Subslice { from, to, from_end } => {
+                let ty = before.ty(&self.body.local_decls, self.tcx).projection_ty(self.tcx, step).ty;
+                x::Projection::Subslice { from, to, from_end, ty: self.ty(ty) }
+            }
+            _ => self.projection(&step),
+        });
+        x::Place { projection: steps.collect(), local: local(place.local) }
     }
 
     fn projection(&mut self, step: &mir::PlaceElem<'tcx>) -> x::Projection {
@@ -571,7 +574,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             mir::ProjectionElem::ConstantIndex { offset, min_length, from_end } => {
                 x::Projection::ConstantIndex { offset, min_length, from_end }
             }
-            mir::ProjectionElem::Subslice { from, to, from_end } => x::Projection::Subslice { from, to, from_end },
+            mir::ProjectionElem::Subslice { .. } => unreachable!("a variable is made of fields, and places are above"),
             mir::ProjectionElem::Downcast(_, variant) => x::Projection::Downcast { variant: variant.as_u32() },
             mir::ProjectionElem::OpaqueCast(ty) => x::Projection::OpaqueCast { ty: self.ty(ty) },
             mir::ProjectionElem::UnwrapUnsafeBinder(ty) => x::Projection::UnwrapBinder { ty: self.ty(ty) },
