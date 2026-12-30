@@ -1,11 +1,15 @@
 //! What the crate's `macro_rules!` macros expand to, call by call, in rustc and in Scalpel (`SCL.03`).
 //!
 //! rustc keeps the tokens that a macro makes to itself. So this module takes the place of the driver around rustc's
-//! expander, which is small and made of public parts (`configure_and_expand` in `rustc_interface/src/passes.rs` at
-//! 6f5af70d5, MIT or Apache-2.0), and stands between the expander and the resolver. Whenever a macro is resolved, the
-//! expander gets a [`Recorder`] in its place. This one has a second macro with the same rules, but with
+//! expander, which is small and made of public parts, and stands between the expander and the resolver. That is after
+//! `configure_and_expand` in `rustc_interface/src/passes.rs` at 6f5af70d5 (MIT or Apache-2.0). Whenever a macro is resolved,
+//! the expander gets a [`Recorder`] in its place. This one has a second macro with the same rules, but with
 //! `__capture! { number { … } }` around what each rule makes. Read as an item, that is a call whose input is what the rule
 //! made, token by token with places and hygiene, because rustc itself does not look into the input of a call.
+//!
+//! [`ours`] gives Scalpel the same definitions and the same calls, and compares.
+
+mod ours;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -14,6 +18,7 @@ use rustc_ast::token::{Delimiter, IdentKind, LitKind, Token, TokenKind};
 use rustc_ast::tokenstream::{DelimSpacing, DelimSpan, Spacing, TokenStream, TokenTree};
 use rustc_ast::visit::{self, Visitor};
 use rustc_ast::{self as ast, NodeId};
+use rustc_attr_ir::{Attribute, AttributeKind, find_attr};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::steal::Steal;
 use rustc_data_structures::sync::WorkerLocal;
@@ -33,9 +38,12 @@ use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
 use rustc_resolve::Resolver;
 use rustc_session::Session;
-use rustc_span::hygiene::{AstPass, LocalExpnId};
+use rustc_span::edition::Edition;
+use rustc_span::hygiene::{AstPass, LocalExpnId, Transparency};
 use rustc_span::{DUMMY_SP, Ident, Span, Symbol, sym};
 use rustc_structures::CrateType;
+
+use self::ours::{OurMacro, Ours, Verdict};
 
 pub fn install(providers: &mut Providers) {
     providers.queries.resolver_for_lowering_raw = resolver_for_lowering;
@@ -49,8 +57,75 @@ struct Seen {
     calls: u64,
     failed: u64,
     unknown: FxHashMap<&'static str, u64>,
-    spent: Duration,
     tokens: [u64; 2],
+    /// Of the calls that Scalpel made as well.
+    spent: Duration,
+    our_spent: Duration,
+    /// The same for reading definitions.
+    defined: u64,
+    define_spent: Duration,
+    our_define_spent: Duration,
+    ours: Option<Ours>,
+    same: u64,
+    left: u64,
+    /// Tokens that stand at another place than in rustc.
+    moved: u64,
+    /// The calls that both made and the times, by the macro's name.
+    costs: FxHashMap<String, (u64, Duration, Duration)>,
+    /// What is different.
+    findings: Vec<String>,
+}
+
+/// So many findings are written down for one crate.
+const MOST_FINDINGS: usize = 400;
+
+impl Seen {
+    fn find(&mut self, class: &str, name: Symbol, place: String, what: &str) {
+        if self.findings.len() < MOST_FINDINGS {
+            self.findings.push(format!("{class}\t{name}\t{place}\t{}", what.replace('\n', "\\n")));
+        }
+    }
+
+    /// Reads a definition with Scalpel.
+    fn define(
+        &mut self,
+        sess: &Session,
+        definition: &ast::MacroDef,
+        edition: Edition,
+        how: Option<Transparency>,
+    ) -> Result<(OurMacro, Duration), Option<&'static str>> {
+        let how = how.unwrap_or(Transparency::fallback(definition.macro_rules));
+        self.ours.get_or_insert_with(|| Ours::new(sess.edition())).define(definition, edition, how)
+    }
+
+    /// Does the same and compares. rustc needed `theirs` for it, or it is `None` if it found an error.
+    fn define_and_compare(
+        &mut self,
+        sess: &Session,
+        name: Symbol,
+        definition: &ast::MacroDef,
+        edition: Edition,
+        how: Option<Transparency>,
+        theirs: Option<Duration>,
+    ) -> Option<OurMacro> {
+        let made = self.define(sess, definition, edition, how);
+        let place = || sess.source_map().span_to_diagnostic_string(definition.body.dspan.entire());
+        match (made, theirs) {
+            (Ok((made, our_spent)), Some(spent)) => {
+                self.defined += 1;
+                self.define_spent += spent;
+                self.our_define_spent += our_spent;
+                return Some(made);
+            }
+            (Err(Some(why)), _) => *self.unknown.entry(why).or_default() += 1,
+            // Whether the crate may use them is another question.
+            (Ok((made, _)), None) if made.has_gates() => {}
+            (Ok(_), None) => self.find("only rustc refuses the definition", name, place(), ""),
+            (Err(None), Some(_)) => self.find("only Scalpel refuses the definition", name, place(), ""),
+            (Err(None), None) => {}
+        }
+        None
+    }
 }
 
 fn with_seen<T>(part: impl FnOnce(&mut Seen) -> T) -> T {
@@ -61,17 +136,32 @@ fn with_seen<T>(part: impl FnOnce(&mut Seen) -> T) -> T {
 pub fn text(crate_name: &str) -> String {
     with_seen(|seen| {
         let mut text = format!(
-            "{crate_name}\tcalls {}\tfailed {}\ttokens in {}\ttokens out {}\tns {}",
+            "{crate_name}\tcalls {}\tfailed {}\ttokens in {}\ttokens out {}\tsame {}\tleft {}\tmoved {}\tns {}\tour ns {}\t\
+             defined {}\tdefine ns {}\tour define ns {}",
             seen.calls,
             seen.failed,
             seen.tokens[0],
             seen.tokens[1],
+            seen.same,
+            seen.left,
+            seen.moved,
             seen.spent.as_nanos(),
+            seen.our_spent.as_nanos(),
+            seen.defined,
+            seen.define_spent.as_nanos(),
+            seen.our_define_spent.as_nanos(),
         );
         for (why, count) in &seen.unknown {
             text += &format!("\tunknown: {why} {count}");
         }
-        text + "\n"
+        text.push('\n');
+        let mut costs: Vec<_> = seen.costs.iter().collect();
+        costs.sort_by_key(|&(name, cost)| (std::cmp::Reverse(cost.2), name));
+        for (name, (calls, theirs, ours)) in costs {
+            text += &format!("cost\t{name}\t{calls}\t{}\t{}\n", theirs.as_nanos(), ours.as_nanos());
+        }
+        seen.findings.iter().for_each(|finding| text += &format!("{finding}\n"));
+        text
     })
 }
 
@@ -187,30 +277,71 @@ struct Watcher<'r, 'ra, 'tcx> {
     inner: &'r mut Resolver<'ra, 'tcx>,
     /// The macros defined in this crate, by the place of the definition. `None` if two of them share it: a macro can make
     /// more than one with a repetition.
-    local: FxHashMap<(Span, Symbol), Option<ast::MacroDef>>,
+    local: FxHashMap<(Span, Symbol), Option<Local>>,
     /// By the address of the extension that they stand for, which they keep alive.
     recorders: FxHashMap<usize, Option<Arc<SyntaxExtension>>>,
 }
 
-/// Collects the definitions of macros in a piece of a crate.
-struct Finder<'w> {
-    found: &'w mut FxHashMap<(Span, Symbol), Option<ast::MacroDef>>,
+#[derive(Clone)]
+struct Local {
+    definition: ast::MacroDef,
+    /// If an attribute says it.
+    how: Option<Transparency>,
 }
 
-impl<'ast> Visitor<'ast> for Finder<'_> {
+/// Collects the definitions of macros in a piece of a crate.
+struct Finder<'w, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    found: &'w mut FxHashMap<(Span, Symbol), Option<Local>>,
+}
+
+impl<'ast> Visitor<'ast> for Finder<'_, '_> {
     fn visit_item(&mut self, item: &'ast ast::Item) {
         if let ast::ItemKind::MacroDef(name, definition) = &item.kind {
             let key = (item.span, name.name);
             let is_new = !self.found.contains_key(&key);
-            self.found.insert(key, is_new.then(|| definition.clone()));
+            let how = item.attrs.iter().filter(|attribute| attribute.has_name(sym::rustc_macro_transparency));
+            let how = how.filter_map(|attribute| attribute.value_str()).next().map(|how| match how.as_str() {
+                "transparent" => Transparency::Transparent,
+                "semiopaque" => Transparency::SemiOpaque,
+                _ => Transparency::Opaque,
+            });
+            let local = Local { definition: definition.clone(), how };
+            self.compare(name.name, item.span, &local);
+            self.found.insert(key, is_new.then_some(local));
         }
         visit::walk_item(self, item);
     }
 }
 
+impl Finder<'_, '_> {
+    /// Reads a definition in both ways. Those that are never called count as well.
+    fn compare(&self, name: Symbol, span: Span, local: &Local) {
+        let sess = self.tcx.sess;
+        let errors = sess.dcx().err_count();
+        let start = Instant::now();
+        let made = rustc_expand::compile_declarative_macro(
+            sess,
+            self.tcx.features(),
+            &local.definition,
+            Ident::new(name, DUMMY_SP),
+            &[],
+            span,
+            // Without a node, rustc takes it for a macro of another crate, and leaves most checks out.
+            ast::CRATE_NODE_ID,
+            sess.edition(),
+        );
+        let spent = start.elapsed();
+        // Some errors do not keep rustc from using the macro.
+        let is_right = matches!(made.kind, SyntaxExtensionKind::MacroRules(_)) && sess.dcx().err_count() == errors;
+        let theirs = is_right.then_some(spent);
+        with_seen(|seen| seen.define_and_compare(sess, name, &local.definition, sess.edition(), local.how, theirs));
+    }
+}
+
 impl Watcher<'_, '_, '_> {
-    fn find_definitions(&mut self, walk: impl FnOnce(&mut Finder<'_>)) {
-        walk(&mut Finder { found: &mut self.local });
+    fn find_definitions(&mut self, walk: impl FnOnce(&mut Finder<'_, '_>)) {
+        walk(&mut Finder { tcx: self.tcx, found: &mut self.local });
     }
 
     /// What the expander is to use instead of this macro, if it has rules.
@@ -240,17 +371,22 @@ impl Watcher<'_, '_, '_> {
             return Err("rules for attributes");
         }
         let def = def.ok_or("without a definition")?;
-        let (name, definition, attributes) = if def.is_local() {
+        let (name, definition, attributes, how) = if def.is_local() {
             let name = self.tcx.item_name(def);
             let found = self.local.get(&(original.span, name)).ok_or("definition not seen")?;
-            let definition = found.clone().ok_or("definitions at one place")?;
-            (Ident::new(name, DUMMY_SP), definition, Vec::new())
+            let Local { definition, how } = found.clone().ok_or("definitions at one place")?;
+            let attributes = how.map(|how| Attribute::Parsed(AttributeKind::RustcMacroTransparency(how)));
+            (Ident::new(name, DUMMY_SP), definition, Vec::from_iter(attributes), how)
         } else {
             match CStore::from_tcx(self.tcx).load_macro_untracked(self.tcx, def) {
-                LoadedMacro::MacroDef { def, ident, attrs, .. } => (ident, def, attrs),
+                LoadedMacro::MacroDef { def, ident, attrs, .. } => {
+                    let how = find_attr!(&attrs, RustcMacroTransparency(how) => *how);
+                    (ident, def, attrs, how)
+                }
                 LoadedMacro::ProcMacro(_) => return Err("no rules"),
             }
         };
+        let start = Instant::now();
         let capture = rustc_expand::compile_declarative_macro(
             self.tcx.sess,
             self.tcx.features(),
@@ -261,10 +397,21 @@ impl Watcher<'_, '_, '_> {
             ast::DUMMY_NODE_ID,
             original.edition,
         );
+        let spent = start.elapsed();
         let SyntaxExtensionKind::MacroRules(_) = capture.kind else { return Err("not taken again") };
-        let recorder = Recorder { original: original.clone(), capture };
+        let (sess, edition) = (self.tcx.sess, original.edition);
+        let ours = with_seen(|seen| {
+            if def.is_local() {
+                // It was compared when it was found.
+                seen.define(sess, &definition, edition, how).ok().map(|(made, _)| made)
+            } else {
+                seen.define_and_compare(sess, name.name, &definition, edition, how, Some(spent))
+            }
+        });
+        #[expect(clippy::arc_with_non_send_sync, reason = "rustc wants an `Arc` here, and expands on one thread")]
+        let recorder = Arc::new(Recorder { name: name.name, original: original.clone(), capture, ours });
         Ok(SyntaxExtension {
-            kind: SyntaxExtensionKind::AstBang(Arc::new(recorder)),
+            kind: SyntaxExtensionKind::AstBang(recorder),
             span: original.span,
             allow_internal_unstable: original.allow_internal_unstable.clone(),
             stability: original.stability,
@@ -313,13 +460,16 @@ fn capturing(definition: &ast::MacroDef) -> ast::MacroDef {
 
 /// Stands in for one macro.
 struct Recorder {
+    name: Symbol,
     original: Arc<SyntaxExtension>,
     capture: SyntaxExtension,
+    /// The same macro in Scalpel, if it takes it.
+    ours: Option<OurMacro>,
 }
 
 /// What a rule made of a call.
 struct Made {
-    rule: usize,
+    rule: u32,
     tokens: TokenStream,
 }
 
@@ -348,18 +498,55 @@ impl TTMacroExpander for Recorder {
         span: Span,
         input: TokenStream,
     ) -> MacroExpanderResult<'cx> {
+        let errors = ecx.dcx().err_count();
         let made = self.capture(ecx, span, input.clone());
-        let expander = self.original.kind.as_ast_bang().expect("it has such rules");
-        let start = Instant::now();
-        let result = expander.expand(ecx, span, input.clone());
-        let spent = start.elapsed();
-        with_seen(|seen| {
+        let has_errors = ecx.dcx().err_count() > errors;
+        let call = ecx.current_expansion.id.to_expn_id();
+        let place = || ecx.source_map().span_to_diagnostic_string(span);
+        let tries = with_seen(|seen| {
             seen.calls += 1;
             seen.failed += u64::from(made.is_none());
-            seen.spent += spent;
             seen.tokens[0] += count(&input);
             seen.tokens[1] += made.as_ref().map_or(0, |made| count(&made.tokens));
-            _ = made.as_ref().map(|made| made.rule);
+            let ours = self.ours.as_ref()?;
+            let tokens = made.as_ref().map(|made| (made.rule, &made.tokens));
+            let scalpel = seen.ours.as_mut().expect("it read the definition");
+            let tries = scalpel.tries;
+            let (verdict, spent) = scalpel.call(ours, call, &input, tokens, has_errors);
+            match verdict {
+                Verdict::Same { moved } => {
+                    seen.same += 1;
+                    seen.moved += u64::from(moved);
+                    // What an error costs does not count.
+                    return made.is_some().then_some((tries, spent));
+                }
+                Verdict::Left(call) => {
+                    seen.left += 1;
+                    if seen.left <= MOST_FINDINGS as u64 / 8 {
+                        seen.find("left to rustc", self.name, place(), &call);
+                    }
+                }
+                Verdict::Different { class, what } => seen.find(class, self.name, place(), &what),
+            }
+            None
+        });
+        let expander = self.original.kind.as_ast_bang().expect("it has such rules");
+        let Some((tries, our_spent)) = tries else { return expander.expand(ecx, span, input) };
+        let mut spent = Duration::MAX;
+        for _ in 1..tries {
+            let input = input.clone();
+            let start = Instant::now();
+            drop(expander.expand(ecx, span, input));
+            spent = spent.min(start.elapsed());
+        }
+        let start = Instant::now();
+        let result = expander.expand(ecx, span, input);
+        let spent = spent.min(start.elapsed());
+        with_seen(|seen| {
+            seen.spent += spent;
+            seen.our_spent += our_spent;
+            let cost = seen.costs.entry(self.name.to_string()).or_default();
+            *cost = (cost.0 + 1, cost.1 + spent, cost.2 + our_spent);
         });
         result
     }

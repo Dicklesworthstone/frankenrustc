@@ -984,7 +984,8 @@ impl Theirs<'_> {
             Theirs::Yield(ast::YieldKind::Prefix(None)) => node!(Yield, at, 0),
             Theirs::Yield(ast::YieldKind::Prefix(Some(value))) => node!(Yield, at, 0, value),
             Theirs::Yield(ast::YieldKind::Postfix(base)) => {
-                node!(Yield, (self.next(base.span.hi()) + 1, 0), tree::POSTFIX, base)
+                // The dot before it can belong to a number, as in `a.1.yield`.
+                node!(Yield, (self.find(self.next(base.span.hi()), Word::Yield), 0), tree::POSTFIX, base)
             }
             Theirs::Ret(value) => self.jump(NodeKind::Return, expr, None, value),
             Theirs::Yeet(value) => self.jump(NodeKind::Yeet, expr, None, value),

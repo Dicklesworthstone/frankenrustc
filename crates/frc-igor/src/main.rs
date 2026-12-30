@@ -33,11 +33,14 @@
 //! - `FRC_IGOR_REPLAY`: a number of rounds. With `types`, also checks the bodies on the compute lane with 1, 8, 36 and 64
 //!   workers.
 //! - `FRC_IGOR_TIME`: set to print the time spent on the export or on code.
-//! - `FRC_IGOR_TRIES`: how often `types` measures each body. The default is 5, and 0 only compares.
+//! - `FRC_IGOR_TRIES`: how often `types` measures each body. The default is 5, and 0 only compares. `macros` measures each
+//!   call 3 times, and at least once.
 //! - `FRC_IGOR_WRONG_BODIES`: `drop`, `edge`, `move` or `mut`. With `built`, spoils one such thing in every body of ours
 //!   before the comparison, which has to notice it. With `written`, places where the same type is written share an entry.
 //!   With `arm` or `guard`, Custody does not see the last arm of a `match` or its guards as it checks patterns. With
 //!   `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
+//! - `FRC_IGOR_WRONG_MACROS`: `edition`, `hygiene`, `name` or `spacing`. With `macros`, tells Scalpel something wrong of
+//!   that kind about the macros or their calls. The comparison has to notice it.
 
 #![feature(rustc_private)]
 
@@ -45,6 +48,7 @@ extern crate rustc_abi;
 extern crate rustc_arena;
 extern crate rustc_ast;
 extern crate rustc_ast_passes;
+extern crate rustc_ast_pretty;
 extern crate rustc_attr_ir;
 extern crate rustc_borrowck;
 extern crate rustc_builtin_macros;
