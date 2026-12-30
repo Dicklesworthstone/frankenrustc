@@ -153,6 +153,7 @@ crates/frc-cortex/src/wellformed.rs
     from compiler/rustc_hir_analysis/src/impl_wf_check.rs
     from compiler/rustc_trait_selection/src/traits/dyn_compatibility.rs
     from compiler/rustc_trait_selection/src/traits/wf.rs
+    from compiler/rustc_ty_utils/src/representability.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What has to hold for an item, and what an item of an `impl` may differ in from the trait's.
     Works on our own types and solver, without lifetimes and messages, and leaves to rustc what it
