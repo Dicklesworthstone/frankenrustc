@@ -321,6 +321,68 @@ crates/frc-scalpel/src/text.rs
     What happens to a byte-order mark and to line ends, from `normalize_src`. Adds zero bytes after
     the text.
 
+crates/frc-sinew/src/import.rs
+    from compiler/rustc_codegen_llvm/src/intrinsic.rs
+    from compiler/rustc_codegen_ssa/src/mir/analyze.rs
+    from compiler/rustc_codegen_ssa/src/mir/block.rs
+    from compiler/rustc_codegen_ssa/src/mir/intrinsic.rs
+    from compiler/rustc_codegen_ssa/src/mir/mod.rs
+    from compiler/rustc_codegen_ssa/src/mir/operand.rs
+    from compiler/rustc_codegen_ssa/src/mir/place.rs
+    from compiler/rustc_codegen_ssa/src/mir/rvalue.rs
+    from compiler/rustc_codegen_ssa/src/mir/statement.rs
+    from compiler/rustc_codegen_ssa/src/size_of_val.rs
+    from compiler/rustc_const_eval/src/util/check_validity_requirement.rs
+    from compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What each construct of a final body means, for the files below `import/`, whose rows say more.
+    Reads Igor's export and writes instructions of Sinew, not of LLVM.
+
+crates/frc-sinew/src/import/calls.rs
+    from compiler/rustc_codegen_ssa/src/mir/block.rs
+    from compiler/rustc_codegen_ssa/src/mir/mod.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    How arguments and results travel, what a call, a drop and a check do, and where they go when
+    they unwind. A call does not end its block. Tail calls and most inline assembly are refused by
+    name.
+
+crates/frc-sinew/src/import/flow.rs
+    from compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which cleanups do nothing. Without recursion, and without changing the body.
+
+crates/frc-sinew/src/import/function.rs
+    from compiler/rustc_codegen_ssa/src/mir/mod.rs
+    from compiler/rustc_codegen_ssa/src/mir/operand.rs
+    from compiler/rustc_codegen_ssa/src/mir/place.rs
+    from compiler/rustc_codegen_ssa/src/mir/rvalue.rs
+    from compiler/rustc_codegen_ssa/src/mir/statement.rs
+    from compiler/rustc_codegen_ssa/src/size_of_val.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Places, operands, constants, casts, arithmetic, aggregates, discriminants and the size of a
+    value. Takes layouts from the export. Without variables for debuggers and without facts about
+    aliases.
+
+crates/frc-sinew/src/import/intrinsics.rs
+    from compiler/rustc_codegen_llvm/src/intrinsic.rs
+    from compiler/rustc_codegen_ssa/src/mir/intrinsic.rs
+    from compiler/rustc_const_eval/src/util/check_validity_requirement.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What intrinsics mean, which of them are functions of the C library, and which types refuse to be
+    zero or without a value. Intrinsics of LLVM itself are refused by name, except for the one
+    behind `spin_loop`.
+
+crates/frc-sinew/src/import/locals.rs
+    from compiler/rustc_codegen_ssa/src/mir/analyze.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which locals become values and which need memory.
+
+crates/frc-sinew/src/import/vectors.rs
+    from compiler/rustc_codegen_llvm/src/intrinsic.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What the intrinsics `simd_*` mean, from `generic_simd_intrinsic`. Without vectors whose size
+    only the processor knows.
+
 crates/frc-sinew/src/interpret/memory.rs
     from compiler/rustc_const_eval/src/const_eval/machine.rs
     from compiler/rustc_const_eval/src/interpret/intrinsics.rs

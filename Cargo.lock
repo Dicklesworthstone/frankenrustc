@@ -593,6 +593,9 @@ dependencies = [
 [[package]]
 name = "frc-sinew"
 version = "0.0.0"
+dependencies = [
+ "frc-export",
+]
 
 [[package]]
 name = "frc-spark"
