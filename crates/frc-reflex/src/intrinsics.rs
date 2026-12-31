@@ -221,21 +221,10 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
                 self.m.load(a, Mem { base: a, offset }, 8, false)?;
                 self.store(result, word)
             }
-            (Known::AssertValid, _) => {
-                let layout = self.of(inst).and_then(|of| self.layout(of))?;
-                // A range that wraps around contains zero.
-                let zero_fits =
-                    |scalar: &Scalar| scalar.valid.is_none_or(|valid| valid.start == 0 || valid.start > valid.end);
-                let valid = !layout.uninhabited
-                    && match &layout.repr {
-                        _ if self.asks_only_for_a_value(inst) => true,
-                        AbiRepr::Scalar { value } => zero_fits(value),
-                        AbiRepr::Pair { a, b, .. } => zero_fits(a) && zero_fits(b),
-                        _ => true,
-                    };
-                // rustc would also print a message.
-                if valid { Ok(()) } else { self.m.trap() }
-            }
+            (Known::AssertValid, _) => match self.p.instances[inst.index()].objection {
+                Some(_) => Err(Skip("the message of a type that does not allow such bytes")),
+                None => Ok(()),
+            },
             (Known::BlackBox, [value]) => self.move_to(result, value),
             (Known::VolatileLoad, [pointer]) => {
                 self.first(pointer, M::FROM[0])?;
@@ -510,15 +499,6 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
             }
             _ => Err(COUNT),
         }
-    }
-
-    /// `assert_inhabited` accepts every type that has a value. The others also ask whether zeros are one.
-    fn asks_only_for_a_value(&self, inst: InstId) -> bool {
-        let (Code::Intrinsic { def } | Code::LlvmIntrinsic { def }) = self.p.instances[inst.index()].code else {
-            return false;
-        };
-        let path = self.p.export.table::<Def>().get(def.0).map(|def| self.p.str(def.path));
-        path.is_ok_and(|path| path.ends_with("assert_inhabited"))
     }
 
     /// The type that an atomic operation works on, as an integer.

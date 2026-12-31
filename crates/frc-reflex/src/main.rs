@@ -21,7 +21,7 @@ use frc_reflex::program::{Callee, Program};
 use frc_reflex::sinew::functions::Functions;
 use frc_reflex::x64::X64;
 use frc_reflex::{Text, conventions, generate};
-use frc_sinew::import::{self, Import, Importer};
+use frc_sinew::import::{Import, Importer};
 
 type Outcome<T = ()> = Result<T, String>;
 
@@ -113,7 +113,7 @@ fn spread(mut times: Vec<(Duration, u32, String)>) {
 fn write_object(file: &str, out: &str) -> Outcome {
     let bytes = read(file)?;
     let p = open(file, &bytes)?;
-    let (text, object) = frc_reflex::object(&p, None, |_| false).map_err(|e| format!("{file}: {e}"))?;
+    let (text, object) = frc_reflex::object(&p, false, |_| false).map_err(|e| format!("{file}: {e}"))?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why);
@@ -165,18 +165,17 @@ fn sinew(files: &[&str]) -> Outcome {
         if target(&p)? != Target::X64 {
             return Err(format!("{file}: no code from Sinew for {}", p.str(p.meta.target)));
         }
-        let source = import::Program::new(p.export).map_err(|e| format!("{file}: {e}"))?;
         let here: Vec<InstId> = p.here().collect();
         let mut best = [Duration::MAX; 2];
         for round in 0..3 {
-            let (mut importer, mut old) = (Importer::new(&source), Import::default());
+            let (mut importer, mut old) = (Importer::new(&p.source), Import::default());
             let start = Instant::now();
             for inst in &here {
                 old = importer.import(*inst, old).unwrap_or_default();
             }
             best[0] = best[0].min(start.elapsed());
 
-            let mut functions = Functions::new(&p, &source);
+            let mut functions = Functions::new(&p);
             let start = Instant::now();
             let made: Vec<_> = here.iter().map(|inst| functions.code(*inst).map(|code| code.bytes.len())).collect();
             best[1] = best[1].min(start.elapsed());

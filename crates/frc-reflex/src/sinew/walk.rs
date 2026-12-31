@@ -317,6 +317,11 @@ impl<'b, T: Target> Walk<'b, T> {
         Ok(to)
     }
 
+    /// The registers that hold a piece.
+    pub fn taken(&self) -> Set {
+        self.taken
+    }
+
     /// Takes a certain register for the present instruction, whatever is in it now. An instruction claims registers
     /// before it needs any others.
     pub fn claim(&mut self, register: Register) -> Result {

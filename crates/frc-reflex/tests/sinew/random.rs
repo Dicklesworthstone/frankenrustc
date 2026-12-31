@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
+use crate::assembly::{ASSEMBLY, TEXTS};
 use crate::support::Random;
 use crate::world::{ALWAYS, CALLED, ENDS, FIXED, PANICS, THROWS};
 
@@ -34,7 +35,7 @@ const TYPES: [Type; 11] = [
 /// The size of a slot, and the largest distance from its beginning where 16 bytes still fit.
 const ROOM: u64 = 64;
 const LAST: u32 = 48;
-/// The slots with numbers. Behind them are one with addresses and one that ends all loops.
+/// The slots with numbers. Behind them are one with addresses, one that ends all loops, and one for the results of assembly.
 const NUMBERS: u32 = 3;
 /// How many blocks clean up after panics at most.
 const CLEANUPS: usize = 6;
@@ -229,6 +230,7 @@ fn body(mut random: Random, others: &Others, signature: &SignatureData, is_locat
         builder.slot(SlotData { ty: Type::NOTHING, size: ROOM, align: 16 });
     }
     builder.slot(SlotData { ty: Type::I32, size: 4, align: 4 });
+    builder.slot(SlotData { ty: Type::NOTHING, size: 16, align: 8 });
     builder.called_as(signature, is_located);
     let blocks: Vec<Block> = (0..count).map(|_| builder.block(false)).collect();
     let cleans = random.below(3) != 0;
@@ -450,6 +452,24 @@ impl Writer<'_> {
         }
     }
 
+    /// Some assembly, whose results go to a slot of their own first.
+    fn assembly(&mut self) {
+        let n = self.random.below(TEXTS.len());
+        let text = &TEXTS[n];
+        let mut args: Vec<Value> = text.takes.iter().map(|ty| self.some(*ty)).collect();
+        let mut places = Vec::new();
+        for (n, ty) in (0..).zip(text.the.operands.iter().filter_map(|operand| operand.gives)) {
+            let at = self.builder.push(Op::Slot, Flags::NONE, Type::ADDRESS, [NUMBERS + 2, 8 * n, 0, 0]);
+            places.push((ty, at));
+        }
+        args.extend(places.iter().map(|(_, at)| *at));
+        let (link, list) = (self.builder.link(ASSEMBLY + n as u32), self.builder.list(&args));
+        self.builder.push(Op::Assembly, Flags::NEVER, Type::NOTHING, [link.0, list.0, 0, NONE]);
+        for (ty, at) in places {
+            self.load(ty, at, 0);
+        }
+    }
+
     /// Where a panic goes that comes from here: as flags, and as a word for an edge.
     fn unwinding(&mut self) -> (Flags, u32) {
         if self.present.is_some() {
@@ -572,7 +592,7 @@ impl Writer<'_> {
         let int = self.random.one(&INTS);
         let any_int = self.random.one(&ALL_INTS);
         let signed = self.random.one(&[Flags::NONE, Flags::SIGNED]);
-        match self.random.below(38) {
+        match self.random.below(40) {
             0..=2 => {
                 let (a, b) = (self.some(any_int), self.some(any_int));
                 let op = self.random.one(&[Op::Add, Op::Sub, Op::And, Op::Or, Op::Xor]);
@@ -674,6 +694,7 @@ impl Writer<'_> {
             20..=25 => self.number_work(int, signed),
             26..=31 => self.float_work(int, signed),
             32..=34 => self.check(int, signed),
+            35 | 36 => self.assembly(),
             _ => self.memory(),
         }
     }

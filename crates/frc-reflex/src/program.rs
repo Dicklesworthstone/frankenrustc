@@ -1,8 +1,10 @@
 //! One crate's export, decoded, with the answers that code generation asks for all the time in dense tables.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 
 use frc_export::*;
+use frc_sinew::import;
 
 use crate::intrinsics::Known;
 use crate::machine::Distance;
@@ -90,18 +92,9 @@ pub struct Shown {
 }
 
 pub struct Program<'a> {
-    pub export: Export<'a>,
-    pub meta: Meta,
-    pub types: Vec<Type>,
+    /// The same crate, as Sinew's importer sees it. It has the tables.
+    pub source: import::Program<'a>,
     classes: Vec<Option<Class>>,
-    layouts: Vec<Option<Layout>>,
-    adts: HashMap<DefId, Adt>,
-    pub consts: Vec<Const>,
-    pub allocs: Vec<Alloc>,
-    pub abis: Vec<Abi>,
-    /// Only bodies in their final form. The others leave a gap.
-    bodies: Vec<Option<Body>>,
-    pub instances: Vec<Instance>,
     pub callees: Vec<Callee>,
     pub statics: HashMap<DefId, Static>,
     open: Open,
@@ -109,6 +102,14 @@ pub struct Program<'a> {
     /// These two are empty if there is no debug information to write.
     pub files: Vec<File>,
     spans: Vec<Span>,
+}
+
+impl<'a> Deref for Program<'a> {
+    type Target = Tables<'a>;
+
+    fn deref(&self) -> &Tables<'a> {
+        &self.source
+    }
 }
 
 /// What this crate defines and the linker or the loader may still take from somewhere else, so that its address has to come
@@ -123,7 +124,7 @@ struct Open {
 impl Open {
     fn new(x: &Export<'_>, is_program: bool) -> Result<Self, Fault> {
         let mut open = Open::default();
-        for item in all::<Unit>(x)?.into_iter().flat_map(|unit| unit.items) {
+        for item in x.all::<Unit>()?.into_iter().flat_map(|unit| unit.items) {
             let is_open = match item.linkage {
                 Linkage::Internal => false,
                 Linkage::AvailableExternally | Linkage::ExternalWeak => true,
@@ -143,88 +144,29 @@ fn is_program(x: &Export<'_>, meta: &Meta) -> bool {
     meta.crate_types.iter().all(|kind| x.str(*kind) == Ok("bin"))
 }
 
-fn all<T: Record>(x: &Export<'_>) -> Result<Vec<T>, Fault> {
-    x.table::<T>().iter().collect()
-}
-
 impl<'a> Program<'a> {
     pub fn new(export: Export<'a>) -> Result<Self, Fault> {
-        let types = all::<Type>(&export)?;
-        let mut layouts = Vec::new();
-        layouts.resize_with(types.len(), || None);
-        for layout in all::<Layout>(&export)? {
-            let at = layout.ty.index();
-            layouts[at] = Some(layout);
-        }
-        let instances = all::<Instance>(&export)?;
-        let callees = instances.iter().map(|instance| callee(&export, instance)).collect::<Result<_, _>>()?;
-        let bodies = all::<Body>(&export)?.into_iter().map(|body| (body.phase == Phase::Runtime).then_some(body));
-        let meta = export.meta()?;
-        let (files, spans) = match meta.debug {
-            Some(_) => (all(&export)?, all(&export)?),
+        let source = import::Program::new(export)?;
+        let callees = source.instances.iter().map(|instance| callee(&export, instance)).collect::<Result<_, _>>()?;
+        let types = (0..source.types.len() as u32).map(TyId);
+        let (files, spans) = match source.meta.debug {
+            Some(_) => (export.all()?, export.all()?),
             None => (Vec::new(), Vec::new()),
         };
         Ok(Program {
-            open: Open::new(&export, is_program(&export, &meta))?,
-            meta,
+            open: Open::new(&export, is_program(&export, &source.meta))?,
             files,
             spans,
-            classes: layouts.iter().map(|layout| layout.as_ref().map(class)).collect(),
-            layouts,
-            adts: all::<Adt>(&export)?.into_iter().map(|adt| (adt.def, adt)).collect(),
-            consts: all(&export)?,
-            allocs: all(&export)?,
-            abis: all(&export)?,
-            bodies: bodies.collect(),
+            classes: types.map(|ty| Tables::layout(&source, ty).map(class)).collect(),
             callees,
-            statics: all::<Static>(&export)?.into_iter().map(|one| (one.def, one)).collect(),
-            callers: all::<Caller>(&export)?.into_iter().map(|caller| (caller.span, caller.at)).collect(),
-            types,
-            instances,
-            export,
+            statics: export.all::<Static>()?.into_iter().map(|one| (one.def, one)).collect(),
+            callers: export.all::<Caller>()?.into_iter().map(|caller| (caller.span, caller.at)).collect(),
+            source,
         })
-    }
-
-    pub fn body(&self, id: BodyId) -> Option<&Body> {
-        self.bodies.get(id.index())?.as_ref()
     }
 
     pub fn class(&self, ty: TyId) -> Option<Class> {
         self.classes[ty.index()]
-    }
-
-    pub fn layout(&self, ty: TyId) -> Option<&Layout> {
-        self.layouts[ty.index()].as_ref()
-    }
-
-    /// The alignment that no field of a `repr(packed)` struct exceeds.
-    pub fn pack(&self, ty: TyId) -> Option<u64> {
-        match &self.types[ty.index()] {
-            Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.repr.pack),
-            _ => None,
-        }
-    }
-
-    /// What a reference or raw pointer points to.
-    pub fn pointee(&self, ty: TyId) -> Option<TyId> {
-        match self.types[ty.index()] {
-            Type::Ref { to, .. } | Type::RawPtr { to, .. } => Some(to),
-            _ => None,
-        }
-    }
-
-    /// The discriminant that the only possible variant of a type has.
-    pub fn only_discriminant(&self, ty: TyId, variant: u32) -> u128 {
-        match &self.types[ty.index()] {
-            Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.variants.get(variant as usize)),
-            _ => None,
-        }
-        .map_or(0, |variant| variant.discriminant)
-    }
-
-    /// Whether a panic unwinds. Otherwise it ends the program.
-    pub fn unwinds(&self) -> bool {
-        self.meta.personality.is_some()
     }
 
     /// Whether this crate's code ends up in a program, where the thread-locals of all libraries lie at fixed distances.
@@ -243,17 +185,6 @@ impl<'a> Program<'a> {
         let is_defined = self.statics.get(&def).is_some_and(|one| one.memory.is_some());
         let is_here = is_defined && !self.open.statics.contains(&def);
         if is_here { Distance::Here } else { Distance::Elsewhere }
-    }
-
-    /// The name of an instance's or static's symbol.
-    pub fn str(&self, id: StrId) -> &'a str {
-        self.export.str(id).unwrap_or("")
-    }
-
-    /// The name of a function for the linker. A mark at the start only tells LLVM that the name is complete.
-    pub fn symbol(&self, id: StrId) -> &'a str {
-        let name = self.str(id);
-        name.strip_prefix('\u{1}').unwrap_or(name)
     }
 
     /// The path of an item, starting with the crate.
@@ -291,11 +222,6 @@ impl<'a> Program<'a> {
         let line = file.lines.partition_point(|line| *line <= start);
         let column = line.checked_sub(1).map_or(0, |before| start - file.lines[before] + 1);
         Shown { file: Some(id), line: line as u32, column }
-    }
-
-    /// The instances that this crate generates code for.
-    pub fn here(&self) -> impl Iterator<Item = InstId> {
-        (0..).map(InstId).zip(&self.instances).filter(|(_, instance)| instance.filled.is_some()).map(|(id, _)| id)
     }
 }
 

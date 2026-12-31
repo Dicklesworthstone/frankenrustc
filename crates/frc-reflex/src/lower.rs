@@ -131,7 +131,8 @@ pub fn function<'p, M: Machine>(
 ) -> Result {
     let instance = &p.instances[inst.index()];
     let filled = instance.filled.as_ref().ok_or(Skip("no code here"))?;
-    let body = p.body(filled.body).ok_or(Skip("no final body"))?;
+    let body = p.body(filled.body).map_err(|_| Skip("a body that is damaged"))?;
+    let body = &body.ok_or(Skip("no final body"))?;
     if instance.attributes.naked {
         return Err(Skip("a naked function"));
     }
@@ -1397,7 +1398,7 @@ impl<'p, M: Machine> Walk<'_, 'p, M> {
         let result = M::A.ints[0];
         match &self.layout(at.ty)?.variants {
             Variants::None => self.m.constant(result, 0),
-            Variants::One { index } => self.m.constant(result, self.p.only_discriminant(at.ty, *index) as u64),
+            Variants::One { index } => self.m.constant(result, self.p.declared(at.ty, *index).unwrap_or(0) as u64),
             Variants::Many { tag, tag_offset, encoding, .. } => {
                 let prim = tag_prim(tag);
                 let from = at.mem.plus(*tag_offset as i64)?;

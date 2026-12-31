@@ -37,9 +37,15 @@ use sinew::functions::{Functions, Why};
 use unwind::Frame;
 use x64::X64;
 
+/// Whether a function has to be in a section of its own, and not with all others.
+fn is_apart(p: &Program<'_>, inst: InstId) -> bool {
+    p.instances[inst.index()].attributes.section.is_some()
+}
+
 /// The code of all functions of a crate.
 #[derive(Default)]
 pub struct Text {
+    /// Functions with a section of their own come last.
     pub code: Vec<u8>,
     /// What the function with the largest alignment needs. For most of them 16 is enough.
     pub align: u64,
@@ -153,20 +159,19 @@ fn extra<M: Machine>(p: &Program<'_>, text: &Text, shared: bool, machine: &mut M
 }
 
 /// The object file with everything that this crate defines, except for the functions in [`Text::skipped`]. LLVM generates
-/// those if `may_share` says so for the text. The code comes from [`sinew`] if there is a `source`, which is the same crate
-/// as the importer sees it.
+/// those if `may_share` says so for the text. With `by_sinew` the code comes from [`sinew`].
 pub fn object<'p>(
     p: &'p Program<'p>,
-    source: Option<&frc_sinew::import::Program<'p>>,
+    by_sinew: bool,
     may_share: impl Fn(&Text) -> bool,
 ) -> Result<(Text, Vec<u8>), String> {
     fn with<'p, M: Machine + Default>(
         p: &'p Program<'p>,
-        source: Option<&frc_sinew::import::Program<'p>>,
+        by_sinew: bool,
         target: Target,
         may_share: impl Fn(&Text) -> bool,
     ) -> Result<(Text, Vec<u8>), String> {
-        let mut sinew = source.map(|source| Functions::new(p, source));
+        let mut sinew = by_sinew.then(|| Functions::new(p));
         let mut text = generate(p, &conventions::<M>(p), &mut M::default(), sinew.as_mut(), p.here());
         let shared = may_share(&text);
         let extra = extra(p, &text, shared, &mut M::default()).map_err(|why| why.0)?;
@@ -175,9 +180,9 @@ pub fn object<'p>(
     }
     let triple = p.str(p.meta.target);
     match Target::of(triple) {
-        Some(target @ Target::X64) => with::<X64>(p, source, target, may_share),
-        Some(Target::A64) if source.is_some() => Err(format!("no code from Sinew for {triple}")),
-        Some(target @ Target::A64) => with::<A64>(p, None, target, may_share),
+        Some(target @ Target::X64) => with::<X64>(p, by_sinew, target, may_share),
+        Some(Target::A64) if by_sinew => Err(format!("no code from Sinew for {triple}")),
+        Some(target @ Target::A64) => with::<A64>(p, false, target, may_share),
         None => Err(format!("no code for {triple}")),
     }
 }
@@ -187,7 +192,8 @@ pub fn object<'p>(
 /// same function, only one has to bring it. With the crate of `main` comes what `rustc` adds to a program.
 pub fn part<'p>(p: &'p Program<'p>, functions: &[Made], statics: &HashSet<DefId>) -> Result<Vec<u8>, String> {
     let mut text = Text { debug: p.meta.debug.as_ref().map(|about| Debug::new(p, about)), ..Text::default() };
-    functions.iter().for_each(|one| text.take(p, one.inst, &one.code, &one.rows));
+    let (apart, others): (Vec<&Made>, Vec<&Made>) = functions.iter().partition(|one| is_apart(p, one.inst));
+    others.into_iter().chain(apart).for_each(|one| text.take(p, one.inst, &one.code, &one.rows));
     let extra = extra(p, &text, false, &mut X64::default()).map_err(|why| why.0)?;
     object::write(p, Target::X64, &mut text, &extra, true, Some(statics)).map_err(|why| why.to_string())
 }
@@ -203,12 +209,13 @@ pub fn generate<'p, M: Machine>(
     p: &'p Program<'p>,
     conventions: &'p [Convention],
     machine: &mut M,
-    mut sinew: Option<&mut Functions<'_, 'p>>,
+    mut sinew: Option<&mut Functions<'p>>,
     instances: impl IntoIterator<Item = InstId>,
 ) -> Text {
     let mut text = Text { debug: p.meta.debug.as_ref().map(|about| Debug::new(p, about)), ..Text::default() };
     let mut buffers = Buffers::default();
-    for inst in instances {
+    let (apart, others): (Vec<InstId>, Vec<InstId>) = instances.into_iter().partition(|inst| is_apart(p, *inst));
+    for inst in others.into_iter().chain(apart) {
         let done = match &mut sinew {
             Some(sinew) => sinew.code(inst).map(|code| text.take(p, inst, &code, &sinew.rows)),
             None => {

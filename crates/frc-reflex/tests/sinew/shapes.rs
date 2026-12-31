@@ -3,6 +3,7 @@
 use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
+use crate::assembly::{ASSEMBLY, Does, TEXTS};
 use crate::world::{CALLED, FIXED, PANICS, THROWS};
 
 const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15;
@@ -387,6 +388,61 @@ fn products(b: &mut Builder, from: Value, count: usize) -> Vec<Value> {
         b.two(Op::Mul, Flags::NONE, Type::I64, from, factor)
     };
     (0..count).map(product).collect()
+}
+
+/// Gives some [assembly](crate::assembly::TEXTS) its arguments while so many other values are known, and adds up all of
+/// them. What lies in memory is read before that and after it. If asked, all arguments of a type are the same value.
+pub fn assembly(n: usize, busy: usize, is_same: bool) -> (Body, SignatureData) {
+    let text = &TEXTS[n];
+    let is_memory = matches!(text.does, Does::Memory(_));
+    let params: Vec<Type> = text.takes.iter().map(|ty| if is_memory { Type::I64 } else { *ty }).collect();
+    let (mut b, signature, params) = begin(&[&params[..], &[Type::I64]].concat());
+    let (args, seed) = params.split_at(params.len() - 1);
+    let mut sum = seed[0];
+    let others = products(&mut b, seed[0], busy);
+
+    let mut args = args.to_vec();
+    if is_same {
+        let first = |ty: &Type| text.takes.iter().position(|other| other == ty).expect("one of them");
+        args = text.takes.iter().map(|ty| args[first(ty)]).collect();
+    }
+    let mut places: Vec<(Type, Value)> = Vec::new();
+    let mut place = |b: &mut Builder, ty: Type| {
+        let slot = b.slot(SlotData { ty: Type::I64, size: 8, align: 8 });
+        let at = b.push(Op::Slot, Flags::NONE, Type::ADDRESS, [slot.0, 0, 0, 0]);
+        places.push((ty, at));
+        at
+    };
+    let load = |b: &mut Builder, ty: Type, at: Value| b.push(Op::Load, Flags::align(8), ty, [at.0, 0, 0, NONE]);
+    if is_memory {
+        let at = place(&mut b, Type::I64);
+        b.push(Op::Store, Flags::align(8), Type::NOTHING, [at.0, args[0].0, 0, 0]);
+        let before = load(&mut b, Type::I64, at);
+        sum = add(&mut b, sum, before);
+        args = vec![at];
+    }
+    for ty in text.the.operands.iter().filter_map(|operand| operand.gives) {
+        let at = place(&mut b, ty);
+        args.push(at);
+    }
+    let (link, list) = (b.link(ASSEMBLY + n as u32), b.list(&args));
+    b.push(Op::Assembly, Flags::NEVER, Type::NOTHING, [link.0, list.0, 0, NONE]);
+    for (ty, at) in places {
+        let value = load(&mut b, ty, at);
+        let value = match ty {
+            Type::F32 => b.one(Op::Bits, Flags::NONE, Type::I32, value),
+            Type::F64 => b.one(Op::Bits, Flags::NONE, Type::I64, value),
+            _ => value,
+        };
+        let is_whole = matches!(ty, Type::I64 | Type::F64);
+        let value = if is_whole { value } else { b.one(Op::Extend, Flags::NONE, Type::I64, value) };
+        sum = add(&mut b, sum, value);
+    }
+    for other in others {
+        sum = add(&mut b, sum, other);
+    }
+    b.give_back(Some(sum));
+    (b.finish(), signature)
 }
 
 fn choose(b: &mut Builder, whether: Value, yes: (Block, &[Value]), no: (Block, &[Value])) {

@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use frc_export::*;
 
-use crate::Text;
 use crate::debug::{self, Debug};
 use crate::machine::{Relocation, RelocationKind, Symbol};
 use crate::program::Program;
 use crate::unwind::{self, Frame, To};
+use crate::{Text, is_apart};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -242,6 +242,14 @@ impl<'p> Writer<'p> {
             let mut offset = [0; 8];
             offset.copy_from_slice(&bytes[*at as usize..][..8]);
             let symbol = match self.p.allocs[to.index()] {
+                // Memory without a single byte is nowhere. `rustc` takes its alignment for the address, and programs can
+                // see that.
+                Alloc::Memory { data: Bytes { len: 0, .. }, align, .. } => {
+                    let number = u64::from_le_bytes(offset).wrapping_add(align).to_le_bytes();
+                    let data = &mut self.sections[usize::from(section)].data;
+                    data[start + *at as usize..][..8].copy_from_slice(&number);
+                    continue;
+                }
                 Alloc::Memory { .. } => Symbol::Memory(*to),
                 Alloc::Vtable { memory, .. } => Symbol::Memory(memory),
                 Alloc::Function { inst } => Symbol::Function(inst),
@@ -358,8 +366,7 @@ impl<'p> Writer<'p> {
     }
 
     /// Tells an unwinder about all functions.
-    fn frames(&mut self, code: u16, tables: &[u8], all: &[Frame]) {
-        let start = self.start(code);
+    fn frames(&mut self, pieces: &Pieces, tables: &[u8], all: &[Frame]) {
         let (mut table, mut personality) = (0, 0);
         if let (false, Some(name)) = (tables.is_empty(), self.p.meta.personality) {
             let section = self.section(".gcc_except_table", ALLOC);
@@ -383,17 +390,17 @@ impl<'p> Writer<'p> {
         let section = &mut self.sections[usize::from(section)];
         (section.data, section.align) = (bytes, 8);
         section.relocations.extend(fields.into_iter().map(|(at, to, offset)| {
-            let symbol = match to {
-                To::Code => start,
-                To::Table => table,
-                To::Personality => personality,
+            let (symbol, offset) = match to {
+                To::Code => pieces.named(offset),
+                To::Table => (table, offset.into()),
+                To::Personality => (personality, offset.into()),
             };
-            (at.into(), kind, symbol, offset.into())
+            (at.into(), kind, symbol, offset)
         }));
     }
 
-    /// Tells debuggers where the code comes from. The functions that they know have this size together.
-    fn debug(&mut self, code: u16, size: u32, debug: Debug) {
+    /// Tells debuggers where the code comes from. All of it that is in `.text` has this size.
+    fn debug(&mut self, pieces: &Pieces, size: u32, debug: Debug) {
         let parts = debug.finish(self.p, size);
         let mut add = |name: &str, flags: u64, data: Vec<u8>| {
             let section = self.section(name, flags);
@@ -403,20 +410,20 @@ impl<'p> Writer<'p> {
         let (info, _) = add(".debug_info", 0, parts.info);
         let (lines, to_lines) = add(".debug_line", 0, parts.lines);
         let (_, to_kinds) = add(".debug_abbrev", 0, parts.kinds);
-        let (_, to_ranges) = add(".debug_ranges", 0, parts.ranges);
+        let (ranges, to_ranges) = add(".debug_ranges", 0, parts.ranges);
         let (_, to_texts) = add(".debug_str", TEXTS, parts.texts);
-        let to_code = self.start(code);
         let (short, long) = (self.target.short(), self.target.absolute());
-        for (section, fields) in [(info, parts.info_fields), (lines, parts.lines_fields)] {
+        let fields = [(info, parts.info_fields), (lines, parts.lines_fields), (ranges, parts.ranges_fields)];
+        for (section, fields) in fields {
             self.sections[usize::from(section)].relocations.extend(fields.into_iter().map(|(at, to)| {
-                let (kind, symbol, offset) = match to {
-                    debug::To::Code(offset) => (long, to_code, offset),
-                    debug::To::Text(offset) => (short, to_texts, offset),
-                    debug::To::Ranges(offset) => (short, to_ranges, offset),
-                    debug::To::Lines => (short, to_lines, 0),
-                    debug::To::Kinds => (short, to_kinds, 0),
+                let (kind, (symbol, offset)) = match to {
+                    debug::To::Code(offset) => (long, pieces.named(offset)),
+                    debug::To::Text(offset) => (short, (to_texts, offset.into())),
+                    debug::To::Ranges(offset) => (short, (to_ranges, offset.into())),
+                    debug::To::Lines => (short, (to_lines, 0)),
+                    debug::To::Kinds => (short, (to_kinds, 0)),
                 };
-                (at.into(), kind, symbol, offset.into())
+                (at.into(), kind, symbol, offset)
             }));
         }
     }
@@ -462,6 +469,39 @@ impl<'p> Writer<'p> {
     }
 }
 
+/// Where the code of a [`Text`] is in the object file, in the order of the text. What `rustc` adds to a program counts as
+/// if it stood at the end of the text.
+struct Pieces(Vec<Piece>);
+
+struct Piece {
+    /// Its place in the text.
+    start: u32,
+    /// Its place in the file.
+    section: u16,
+    at: u64,
+    /// Stands for the start of the section.
+    symbol: u32,
+}
+
+impl Pieces {
+    fn find(&self, place: u32) -> (&Piece, u64) {
+        let piece = &self.0[self.0.partition_point(|piece| piece.start <= place) - 1];
+        (piece, piece.at + u64::from(place - piece.start))
+    }
+
+    /// The section that a place of the text has gone to, and the place there.
+    fn place(&self, place: u32) -> (u16, u64) {
+        let (piece, at) = self.find(place);
+        (piece.section, at)
+    }
+
+    /// The same as a symbol and the distance from it, which is how relocations name a place.
+    fn named(&self, place: u32) -> (u32, i64) {
+        let (piece, at) = self.find(place);
+        (piece.symbol, at as i64)
+    }
+}
+
 /// Machine code beside the instances: what rustc adds to a program.
 pub struct Extra {
     pub symbol: String,
@@ -483,45 +523,62 @@ pub fn write<'p>(
 ) -> Result<Vec<u8>, Fault> {
     let mut w = Writer::new(p, target);
     let code = w.section(".text", ALLOC | EXECUTE);
-    w.sections[usize::from(code)].data = text.code.clone();
+    let apart = text.functions.iter().filter(|one| is_apart(p, one.inst));
+    let size = apart.clone().next().map_or(text.code.len(), |first| first.frame.start as usize);
+    w.sections[usize::from(code)].data = text.code[..size].to_vec();
     w.sections[usize::from(code)].align = text.align.max(16);
+    let of_code = w.start(code);
+    let mut pieces = Pieces(vec![Piece { start: 0, section: code, at: 0, symbol: of_code }]);
+    for one in apart {
+        let attributes = &p.instances[one.inst.index()].attributes;
+        let section = w.section(attributes.section.map_or(".text", |name| p.str(name)), ALLOC | EXECUTE);
+        let to = &mut w.sections[usize::from(section)];
+        let at = to.end(attributes.align.unwrap_or(1).max(16)) as u64;
+        to.data.extend_from_slice(&text.code[one.frame.start as usize..][..one.frame.size as usize]);
+        let symbol = w.start(section);
+        pieces.0.push(Piece { start: one.frame.start, section, at, symbol });
+    }
     for function in &text.functions {
         let id = w.symbol(Symbol::Function(function.inst));
-        w.define(id, code, function.frame.start.into(), function.frame.size.into());
+        let (section, at) = pieces.place(function.frame.start);
+        w.define(id, section, at, function.frame.size.into());
         w.names[id as usize].function = true;
     }
     let mut frames: Vec<Frame> = text.functions.iter().map(|one| one.frame).collect();
     for one in &text.relocations {
         let id = w.symbol(one.to);
-        w.sections[usize::from(code)].relocations.push((one.at.into(), number(one.kind), id, one.addend));
+        let (section, at) = pieces.place(one.at);
+        w.sections[usize::from(section)].relocations.push((at, number(one.kind), id, one.addend));
     }
+    let mut start = text.code.len() as u32;
     for one in extra {
-        let data = &mut w.sections[usize::from(code)].data;
-        let start = data.len().next_multiple_of(16);
-        data.resize(start, 0);
-        data.extend_from_slice(&one.code);
-        let (start, size) = (start as u32, one.code.len() as u32);
+        let to = &mut w.sections[usize::from(code)];
+        let at = to.end(16) as u64;
+        to.data.extend_from_slice(&one.code);
+        pieces.0.push(Piece { start, section: code, at, symbol: of_code });
+        let size = one.code.len() as u32;
         frames.push(Frame { start, size, above: one.above, table: None, saved: None });
+        start += size;
         w.names.push(Name {
             name: one.symbol.clone(),
-            at: Some((code, start as u64)),
-            size: one.code.len() as u64,
+            at: Some((code, at)),
+            size: size.into(),
             binding: GLOBAL,
             function: true,
             ..Name::default()
         });
         for relocation in &one.relocations {
             let id = w.symbol(relocation.to);
-            let place = start as u64 + u64::from(relocation.at);
+            let place = at + u64::from(relocation.at);
             w.sections[usize::from(code)].relocations.push((place, number(relocation.kind), id, relocation.addend));
         }
     }
     w.statics(needed);
-    w.frames(code, &text.tables, &frames);
+    w.frames(&pieces, &text.tables, &frames);
     w.constants();
     w.bind(shared)?;
     if let Some(debug) = text.debug.take() {
-        w.debug(code, text.code.len() as u32, debug);
+        w.debug(&pieces, size as u32, debug);
     }
     // Says that the stack needs no permission to execute.
     w.section(".note.GNU-stack", 0);

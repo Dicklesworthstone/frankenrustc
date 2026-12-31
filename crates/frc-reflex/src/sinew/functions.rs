@@ -2,10 +2,12 @@
 
 use std::borrow::Cow;
 
-use frc_export::{Alloc, InstId, Scope};
-use frc_sinew::import::{Import, Importer, LIBRARY, Program as Source, Target};
+use frc_export::{Alloc, InstId};
+use frc_sinew::assembly::Assembly;
+use frc_sinew::import::{Import, Importer, LIBRARY, Target};
 use frc_sinew::{Body, Link, verify};
 
+use super::x64::assembly::{TEXT, why_not};
 use super::{Code, Generator, Links};
 use crate::debug::Row;
 use crate::machine::{Distance, Symbol};
@@ -15,9 +17,9 @@ use crate::program::Program;
 pub type Why = Cow<'static, str>;
 
 /// Makes one function after the other, and keeps the memory that this takes.
-pub struct Functions<'s, 'p> {
+pub struct Functions<'p> {
     p: &'p Program<'p>,
-    importer: Importer<'s, 'p>,
+    importer: Importer<'p, 'p>,
     generator: Generator,
     import: Import,
     /// Where the code of the last function comes from.
@@ -29,6 +31,7 @@ struct ToExport<'f> {
     p: &'f Program<'f>,
     body: &'f Body,
     abort: Option<InstId>,
+    assembly: &'f [Assembly],
 }
 
 impl Links for ToExport<'_> {
@@ -47,7 +50,13 @@ impl Links for ToExport<'_> {
             Target::Static(def) => a_static(def),
             Target::Place(span) => (Symbol::Caller(span), Distance::Here),
             Target::Library(row) => (Symbol::Runtime(LIBRARY[row as usize / 2][row as usize % 2]), Distance::Elsewhere),
+            Target::Assembly(_) => unreachable!("the importer never asks where a piece of assembly is"),
         }
+    }
+
+    fn assembly(&self, link: Link) -> Option<&Assembly> {
+        let Some(Target::Assembly(at)) = Target::of(self.body.links[link.index()]) else { return None };
+        self.assembly.get(at as usize)
     }
 
     fn thread_local(&self, link: Link) -> (Symbol, Distance) {
@@ -60,22 +69,17 @@ impl Links for ToExport<'_> {
     }
 }
 
-impl<'s, 'p> Functions<'s, 'p> {
-    /// `source` is the same crate, as the importer sees it.
-    pub fn new(p: &'p Program<'p>, source: &'s Source<'p>) -> Self {
-        let (importer, generator, import) = (Importer::new(source), Generator::default(), Import::default());
+impl<'p> Functions<'p> {
+    pub fn new(p: &'p Program<'p>) -> Self {
+        let (importer, generator, import) = (Importer::new(&p.source), Generator::default(), Import::default());
         Functions { p, importer, generator, import, rows: Vec::new() }
     }
 
     /// The code of a function for x86-64.
     pub fn code(&mut self, inst: InstId) -> Result<Code, Why> {
         let instance = &self.p.instances[inst.index()];
-        let attributes = &instance.attributes;
-        if attributes.naked {
+        if instance.attributes.naked {
             return Err("a naked function".into());
-        }
-        if attributes.section.is_some() {
-            return Err("a function in a section of its own".into());
         }
         let old = std::mem::take(&mut self.import);
         self.import = self.importer.import(inst, old).map_err(|missing| missing.0)?;
@@ -83,17 +87,17 @@ impl<'s, 'p> Functions<'s, 'p> {
         if let Err(flaw) = verify(body) {
             return Err(format!("a body that the verifier refuses: {flaw:?}").into());
         }
-        let links = ToExport { p: self.p, body, abort: self.import.abort };
-        let code = self.generator.x64(body, &links).map_err(|skip| skip.0)?;
+        let Import { abort, assembly, .. } = &self.import;
+        let links = ToExport { p: self.p, body, abort: *abort, assembly };
+        let code = self.generator.x64(body, &links).map_err(|skip| {
+            let of_text = if skip == TEXT { assembly.iter().find_map(why_not) } else { None };
+            of_text.map_or(Why::from(skip.0), Why::from)
+        })?;
 
         self.rows.clear();
-        let whole = instance.filled.as_ref().and_then(|filled| self.p.body(filled.body)).map(|body| body.span);
-        let whole = whole.ok_or("a function without a body")?;
         self.rows.extend(code.places.iter().map(|&(at, place)| {
-            let (span, scope) = match place.checked_sub(1) {
-                Some(place) => self.import.places[place as usize],
-                None => (whole, Scope(0)),
-            };
+            // What comes from no place belongs to the function itself.
+            let (span, scope) = self.import.places[place.saturating_sub(1) as usize];
             Row { at, span, scope }
         }));
         Ok(code)

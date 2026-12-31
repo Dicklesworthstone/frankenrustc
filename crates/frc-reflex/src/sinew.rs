@@ -12,6 +12,7 @@ mod plan;
 mod walk;
 mod x64;
 
+use frc_sinew::assembly::Assembly;
 use frc_sinew::{Body, Link, by_lane};
 
 use crate::machine::{Distance, Relocation, Result, Symbol};
@@ -26,6 +27,9 @@ pub trait Links {
 
     /// The function that ends the program if a call unwinds that [must not](frc_sinew::ops::Flags::ABORTS).
     fn abort(&self) -> Option<Symbol>;
+
+    /// What the link of an [assembly](frc_sinew::ops::Op::Assembly) stands for.
+    fn assembly(&self, link: Link) -> Option<&Assembly>;
 }
 
 /// The code of a function.

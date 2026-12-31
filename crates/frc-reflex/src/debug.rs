@@ -8,6 +8,7 @@ use std::collections::hash_map::Entry;
 
 use frc_export::*;
 
+use crate::is_apart;
 use crate::program::{Program, Shown};
 use crate::unwind::{Frame, uleb};
 
@@ -30,22 +31,26 @@ pub enum To {
     Kinds,
 }
 
-/// The contents of the five sections, and the places of the fields in two of them.
+/// The contents of the five sections, and the places of the fields in three of them.
 pub struct Sections {
     pub info: Vec<u8>,
     pub info_fields: Vec<(u32, To)>,
     pub lines: Vec<u8>,
     pub lines_fields: Vec<(u32, To)>,
     pub ranges: Vec<u8>,
+    pub ranges_fields: Vec<(u32, To)>,
     pub texts: Vec<u8>,
     pub kinds: Vec<u8>,
 }
 
-/// The descriptions of functions, in the order of their code.
+/// The descriptions of functions, in the order of their code. Those in a section of their own come after all others.
 pub struct Debug {
     info: Vec<u8>,
     fields: Vec<(u32, To)>,
     ranges: Vec<u8>,
+    ranges_fields: Vec<(u32, To)>,
+    /// Where the functions with a section of their own are, and their sizes.
+    apart: Vec<(u32, u32)>,
     texts: Vec<u8>,
     /// Where the symbols and names of functions are in `texts`.
     symbols: HashMap<StrId, u32>,
@@ -59,8 +64,11 @@ pub struct Debug {
 }
 
 /// The line program, and what it has set so far.
+#[derive(Default)]
 struct Lines {
     program: Vec<u8>,
+    /// Where it has addresses, and which.
+    addresses: Vec<(u32, u32)>,
     address: u32,
     file: u32,
     line: u32,
@@ -79,6 +87,8 @@ struct Calls {
 }
 
 const UNIT: u8 = 1;
+/// A unit that is not in one piece.
+const UNIT_IN_PIECES: u8 = 11;
 const INLINED_FUNCTION: u8 = 2;
 /// Without and with inlined calls. The second pair is for the main function.
 const FUNCTION: [[u8; 2]; 2] = [[3, 4], [5, 6]];
@@ -112,8 +122,9 @@ fn kinds() -> Vec<u8> {
     let main = [START, SIZE, SYMBOL, NAME, FILE, LINE, IS_MAIN];
     let whole = [OF, START, SIZE, CALL_FILE, CALL_LINE, CALL_COLUMN];
     let pieces = [OF, PIECES, CALL_FILE, CALL_LINE, CALL_COLUMN];
-    let all: [(u8, u8, bool, &[Attribute]); 10] = [
+    let all: [(u8, u8, bool, &[Attribute]); 11] = [
         (UNIT, unit, true, &[MAKER, LANGUAGE, NAME, LINES, FOLDER, START, SIZE]),
+        (UNIT_IN_PIECES, unit, true, &[MAKER, LANGUAGE, NAME, LINES, FOLDER, START, PIECES]),
         (INLINED_FUNCTION, function, false, &[SYMBOL, NAME, IS_INLINED]),
         (FUNCTION[0][0], function, false, &main[..6]),
         (FUNCTION[0][1], function, true, &main[..6]),
@@ -134,29 +145,35 @@ fn kinds() -> Vec<u8> {
     out
 }
 
-/// The place of the unit's size in `info`.
+/// The place of the unit's kind in `info`.
+const UNIT_KIND: usize = 11;
+/// The place of the unit's size in `info`, or of the number of its ranges.
 const UNIT_SIZE: usize = 38;
 
 impl Debug {
     pub fn new(p: &Program<'_>, about: &frc_export::Debug) -> Debug {
-        let start = Lines { program: vec![0, 9, 2, 0, 0, 0, 0, 0, 0, 0, 0], address: 0, file: 1, line: 1, column: 0 };
         let mut new = Debug {
             info: Vec::new(),
             fields: Vec::new(),
             ranges: Vec::new(),
+            ranges_fields: Vec::new(),
+            apart: Vec::new(),
             texts: vec![0],
             symbols: HashMap::new(),
             items: HashMap::new(),
             inlined: HashMap::new(),
-            lines: start,
+            lines: Lines::default(),
             files: Vec::new(),
             by_file: HashMap::new(),
             calls: Calls::default(),
         };
+        new.lines.begin(0);
         // The length comes at the end.
         new.info.extend([0, 0, 0, 0, 4, 0]);
         new.field(To::Kinds);
-        new.info.extend([8, UNIT]);
+        new.info.push(8);
+        debug_assert_eq!(new.info.len(), UNIT_KIND);
+        new.info.push(UNIT);
         // gdb trusts the line table to say where the arguments are in place only if the compiler's name starts like this.
         // rustc has the same reason to call itself `clang`.
         let maker = new.text(&format!("clang LLVM (rustc version {}, code from frc-reflex)", p.str(p.meta.rustc)));
@@ -218,7 +235,15 @@ impl Debug {
     /// Describes the next function. The first row stands for its prologue.
     pub fn function(&mut self, p: &Program<'_>, inst: InstId, frame: &Frame, rows: &[Row]) {
         let instance = &p.instances[inst.index()];
-        let Some((filled, body)) = instance.filled.as_ref().and_then(|it| Some((it, p.body(it.body)?))) else { return };
+        if is_apart(p, inst) {
+            // The code before the first one is all in one section.
+            self.lines.end(self.apart.last().map_or(frame.start, |(start, size)| start + size));
+            self.lines.begin(frame.start);
+            self.apart.push((frame.start, frame.size));
+        }
+        let Some(filled) = &instance.filled else { return };
+        // Whoever made the code has read the body before.
+        let Ok(Some(body)) = &p.body(filled.body) else { return };
         for (index, row) in rows.iter().enumerate() {
             let shown = p.shown(row.span, body.span);
             let file = shown.file.map_or(self.lines.file, |file| self.file(file));
@@ -311,11 +336,11 @@ impl Debug {
                 self.info.extend((end - start).to_le_bytes());
             } else {
                 self.field(To::Ranges(self.ranges.len() as u32));
-                // They count from the start of the unit.
-                for (_, start, end) in pieces.iter().chain([&(*call, 0, 0)]) {
-                    self.ranges.extend(u64::from(*start).to_le_bytes());
-                    self.ranges.extend(u64::from(*end).to_le_bytes());
+                let base = self.apart.last().copied().map_or(0, |(start, _)| self.count_from(start));
+                for (_, start, end) in pieces {
+                    self.range(start - base, end - base);
                 }
+                self.range(0, 0);
             }
             let shown = p.shown(data.call, body.span);
             let file = shown.file.map_or(0, |file| self.file(file));
@@ -329,15 +354,42 @@ impl Debug {
         self.info.push(0);
     }
 
-    /// Ends the unit, whose code has this size.
+    /// Adds a range to a list. Two zeros end the list.
+    fn range(&mut self, start: u32, end: u32) {
+        self.ranges.extend(u64::from(start).to_le_bytes());
+        self.ranges.extend(u64::from(end).to_le_bytes());
+    }
+
+    /// The ranges after this one in the list count from this place, and not from the start of the unit.
+    fn count_from(&mut self, start: u32) -> u32 {
+        self.ranges.extend([0xFF; 8]);
+        self.ranges_fields.push((self.ranges.len() as u32, To::Code(start)));
+        self.ranges.extend([0; 8]);
+        start
+    }
+
+    /// Ends the unit. This is the size of its code without the functions that have a section of their own.
     pub fn finish(mut self, p: &Program<'_>, size: u32) -> Sections {
         self.info.push(0);
-        self.info[UNIT_SIZE..][..4].copy_from_slice(&size.to_le_bytes());
+        let apart = std::mem::take(&mut self.apart);
+        if apart.is_empty() {
+            self.info[UNIT_SIZE..][..4].copy_from_slice(&size.to_le_bytes());
+        } else {
+            self.info[UNIT_KIND] = UNIT_IN_PIECES;
+            self.fields.push((UNIT_SIZE as u32, To::Ranges(self.ranges.len() as u32)));
+            if size > 0 {
+                self.range(0, size);
+            }
+            for (start, size) in &apart {
+                self.count_from(*start);
+                self.range(0, *size);
+            }
+            self.range(0, 0);
+        }
         let length = self.info.len() as u32 - 4;
         self.info[..4].copy_from_slice(&length.to_le_bytes());
 
-        self.lines.advance(size);
-        self.lines.program.extend([0, 1, 1]);
+        self.lines.end(apart.last().map_or(size, |(start, size)| start + size));
         // The lengths come at the end. An instruction can start at every byte, and every row is a place to stop at.
         let mut lines = vec![0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 1, 1, 1];
         lines.extend([LINE_BASE as u8, LINE_RANGE as u8, FIRST_SPECIAL as u8]);
@@ -357,8 +409,9 @@ impl Debug {
             info: self.info,
             info_fields: self.fields,
             lines,
-            lines_fields: vec![(start + 3, To::Code(0))],
+            lines_fields: self.lines.addresses.iter().map(|&(at, to)| (start + at, To::Code(to))).collect(),
             ranges: self.ranges,
+            ranges_fields: self.ranges_fields,
             texts: self.texts,
             kinds: kinds(),
         }
@@ -381,6 +434,20 @@ const LINE_RANGE: i32 = 14;
 const FIRST_SPECIAL: i32 = 13;
 
 impl Lines {
+    /// The rows from here on are about the code that starts at this address.
+    fn begin(&mut self, start: u32) {
+        self.program.extend([0, 9, 2]);
+        self.addresses.push((self.program.len() as u32, start));
+        self.program.extend([0; 8]);
+        (self.address, self.file, self.line, self.column) = (start, 1, 1, 0);
+    }
+
+    /// The code ends at this address.
+    fn end(&mut self, address: u32) {
+        self.advance(address);
+        self.program.extend([0, 1, 1]);
+    }
+
     fn advance(&mut self, address: u32) {
         if address != self.address {
             self.program.push(2);

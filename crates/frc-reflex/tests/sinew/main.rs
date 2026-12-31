@@ -3,6 +3,8 @@
 //!
 //! `FRC_ROUNDS` sets how many random functions there are, `FRC_SEED` which one comes first.
 
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+mod assembly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod limits;
 mod random;
@@ -25,6 +27,8 @@ mod world;
 use frc_export::StrId;
 use frc_reflex::machine::{Distance, RelocationKind, Symbol};
 use frc_reflex::sinew::{Code, Generator, Links};
+use frc_sinew::assembly::Assembly;
+use frc_sinew::ops::{Flags, Op};
 use frc_sinew::*;
 
 /// The links of a body lead to what has the same number in the world of the interpreter.
@@ -45,6 +49,11 @@ impl Links for ToWorld<'_> {
 
     fn abort(&self) -> Option<Symbol> {
         Some(Symbol::Named(StrId(world::ENDS)))
+    }
+
+    fn assembly(&self, link: Link) -> Option<&Assembly> {
+        let n = self.body.links[link.index()].checked_sub(assembly::ASSEMBLY)?;
+        assembly::TEXTS.get(n as usize).map(|text| &text.the)
     }
 }
 
@@ -98,6 +107,32 @@ fn the_same_function_gets_the_same_code() {
     }
 }
 
+/// Memory that is wanted soon. No result tells which instruction asked for it.
+#[test]
+fn memory_is_fetched_before_it_is_used() {
+    let fetches = |what: u32, near: u32, registers: &[u8]| {
+        let mut b = Builder::new(State::Concrete);
+        let params = vec![(Type::ADDRESS, Pass::Plain)];
+        let result = (Type::NOTHING, Pass::Plain);
+        b.called_as(&SignatureData { convention: Convention::Rust, variadic: None, result, params }, false);
+        let start = b.block(false);
+        b.enter(start);
+        let at = b.param(Type::ADDRESS);
+        b.push(Op::Prefetch, Flags::NONE, Type::NOTHING, [at.0, what, near, 0]);
+        b.give_back(None);
+        let code = code(&mut Generator::default(), &b.finish(), registers);
+        let start = code.bytes.windows(2).position(|two| two == [0x0f, 0x18]);
+        start.map(|start| code.bytes[start + 2] >> 3 & 7)
+    };
+    for (_, registers) in SETS {
+        for what in [0, 1] {
+            let numbers = [0, 1, 2, 3].map(|near| fetches(what, near, registers));
+            assert_eq!(numbers, [Some(0), Some(3), Some(2), Some(1)], "{registers:?}");
+        }
+        assert_eq!(fetches(2, 3, registers), None);
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod for_real {
     use std::os::unix::process::ExitStatusExt;
@@ -106,7 +141,6 @@ mod for_real {
     use frc_reflex::unwind::Action;
     use frc_sinew::interpret::memory::{Kind as MemoryKind, Numbers, Piece};
     use frc_sinew::interpret::{End, Machine, Stop, World};
-    use frc_sinew::ops::Op;
 
     use super::support::{Random, seeds};
     use super::*;
@@ -143,6 +177,7 @@ mod for_real {
             machine.world.called = self.called.clone();
             machine.world.throws = self.throws;
             machine.world.last = Some(ENDS);
+            machine.world.assembly = Some(assembly::carry_out);
             machine
         }
     }
@@ -607,6 +642,29 @@ mod for_real {
             }
         }
         compare_all("switches", &cases);
+    }
+
+    /// Its operands are where it wants them, its results arrive, and all other values are still there. What it changes in
+    /// memory is seen behind it.
+    #[test]
+    fn assembly_gets_its_operands_and_destroys_no_other_value() {
+        let mut random = Random(0x1234_5678_9abc_def1);
+        let mut cases = Vec::new();
+        for n in 0..assembly::TEXTS.len() {
+            for busy in 0..=16 {
+                for is_same in [false, true] {
+                    let (body, signature) = shapes::assembly(n, busy, is_same);
+                    let args = (0..5).map(|_| some_args(&signature, &mut random)).collect();
+                    let how = if is_same { "the same" } else { "other" };
+                    cases.push(Case::alone(
+                        format!("text {n} of {how} values with {busy} more"),
+                        (body, signature),
+                        args,
+                    ));
+                }
+            }
+        }
+        compare_all("assembly", &cases);
     }
 
     /// A value may be in the frame on one way into a loop, and only in a register on the other one.

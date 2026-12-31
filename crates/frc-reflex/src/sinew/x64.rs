@@ -15,6 +15,7 @@ use super::walk::{Move, Place, Reached, Register, Set, Start, Target, Walk, bit}
 use crate::machine::{Distance, Relocation, RelocationKind, Result, Skip, Symbol};
 use crate::unwind::{Action, Call, Saved};
 
+pub mod assembly;
 mod atomics;
 mod calls;
 mod floats;
@@ -812,6 +813,17 @@ impl Walk64<'_, '_> {
             Op::AtomicCompareSwap => self.atomic_compare_swap(result, inst),
             Op::Fence => self.fence(inst),
             Op::Pause => ok(isa::pause(self.target.code())),
+            // Nobody notices whether code was fetched before.
+            Op::Prefetch if b == 2 => Ok(()),
+            Op::Prefetch => {
+                let at = self.reach(self.one(a), 0)?;
+                self.target.access(at, |c, at| match inst.words[2] {
+                    0 => isa::prefetchnta_m8(c, at),
+                    1 => isa::prefetcht2_m8(c, at),
+                    2 => isa::prefetcht1_m8(c, at),
+                    _ => isa::prefetcht0_m8(c, at),
+                })
+            }
 
             Op::Jump => {
                 let (to, args) = self.edge(Edge(a));
@@ -827,6 +839,7 @@ impl Walk64<'_, '_> {
             Op::Switch => self.switch(inst),
             Op::Return => self.give_back(inst),
             Op::Call | Op::CallAddress => self.call(inst, result),
+            Op::Assembly => self.assembly(inst),
             Op::Catch => self.catch(inst, result),
             Op::Resume => self.resume(),
             Op::Abort | Op::Unreachable => ok(isa::ud2(self.target.code())),
