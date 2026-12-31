@@ -4,7 +4,7 @@
 //! `/digit`, and `ib iw id io cb cd` for what follows. `VEX.66.0F38.W1` stands for a VEX prefix with 128-bit length.
 
 use crate::table::{self, RawRow, TableError, fail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 const FLAGS: &str = "oszapc";
@@ -386,20 +386,42 @@ fn write_info(out: &mut String, rows: &[Row]) {
     writeln!(out, "];\n").unwrap();
 }
 
+/// The type of an operand, and the function of `Operands` that takes it out.
+fn argument(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::R(_) => ("Gpr", "gpr"),
+        Kind::X => ("Xmm", "xmm"),
+        Kind::M(_) | Kind::Address => ("Mem", "mem"),
+        Kind::Imm(_) => ("i64", "imm"),
+        Kind::Cond => ("Cond", "cond"),
+    }
+}
+
+/// A `match` with an arm for each row would need half a megabyte on the stack if nobody optimizes it. So the rows are in a
+/// table, and only those with different types of operands get an arm.
 fn write_dispatch(out: &mut String, rows: &[Row]) {
-    writeln!(out, "/// Encodes any row from operands that are only known at run time.").unwrap();
-    writeln!(out, "pub fn encode(c: &mut Code, row: Row, operands: &[Operand]) -> Result<(), Refused> {{").unwrap();
-    writeln!(out, "    let o = Operands {{ row, operands }};\n    match row {{").unwrap();
+    let arguments = |row: &Row| row.operands.iter().map(|o| argument(o.kind)).collect::<Vec<_>>();
+    let name = |arguments: &[(&str, &str)]| {
+        let names = arguments.iter().map(|(ty, _)| ty.replace("i64", "Imm"));
+        format!("Takes{}", names.collect::<String>())
+    };
+    let shapes: BTreeSet<_> = rows.iter().map(arguments).collect();
+    writeln!(out, "/// The encoder of a row, by the types of its operands.\n#[derive(Clone, Copy)]\nenum Encoder {{")
+        .unwrap();
+    for shape in &shapes {
+        let types: String = shape.iter().map(|(ty, _)| format!(", {ty}")).collect();
+        writeln!(out, "    {}(fn(&mut Code{types}) -> Result<(), Refused>),", name(shape)).unwrap();
+    }
+    writeln!(out, "}}\n\nstatic ENCODERS: [Encoder; {}] = [", rows.len()).unwrap();
     for row in rows {
-        write!(out, "        Row::{0} => {{ o.count({1})?; {0}(c", row.name, row.operands.len()).unwrap();
-        for (i, operand) in row.operands.iter().enumerate() {
-            let get = match operand.kind {
-                Kind::R(_) => "gpr",
-                Kind::X => "xmm",
-                Kind::M(_) | Kind::Address => "mem",
-                Kind::Imm(_) => "imm",
-                Kind::Cond => "cond",
-            };
+        writeln!(out, "    Encoder::{}({}),", name(&arguments(row)), row.name).unwrap();
+    }
+    writeln!(out, "];\n\n/// Encodes any row from operands that are only known at run time.").unwrap();
+    writeln!(out, "pub fn encode(c: &mut Code, row: Row, operands: &[Operand]) -> Result<(), Refused> {{").unwrap();
+    writeln!(out, "    let o = Operands {{ row, operands }};\n    match ENCODERS[row as usize] {{").unwrap();
+    for shape in &shapes {
+        write!(out, "        Encoder::{}(encode) => {{ o.count({})?; encode(c", name(shape), shape.len()).unwrap();
+        for (i, (_, get)) in shape.iter().enumerate() {
             write!(out, ", o.{get}({i})?").unwrap();
         }
         writeln!(out, ") }}").unwrap();
@@ -416,14 +438,7 @@ fn write_function(out: &mut String, row: &Row) {
     writeln!(out, "/// `{}`, encoded as `{}`.\n#[inline]", row.template, row.raw.encoding).unwrap();
     write!(out, "pub fn {name}(c: &mut Code").unwrap();
     for (i, operand) in row.operands.iter().enumerate() {
-        let ty = match operand.kind {
-            Kind::R(_) => "Gpr",
-            Kind::X => "Xmm",
-            Kind::M(_) | Kind::Address => "Mem",
-            Kind::Imm(_) => "i64",
-            Kind::Cond => "Cond",
-        };
-        write!(out, ", a{i}: {ty}").unwrap();
+        write!(out, ", a{i}: {}", argument(operand.kind).0).unwrap();
     }
     writeln!(out, ") -> Result<(), Refused> {{").unwrap();
     writeln!(

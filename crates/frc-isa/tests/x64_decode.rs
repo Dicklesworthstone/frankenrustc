@@ -243,9 +243,24 @@ fn cases() -> Vec<Case> {
     cases
 }
 
+/// The decoder has a name for each comparison of floating-point numbers, as in `cmpltps xmm1, xmm2`. This gives back the
+/// form with a number.
+fn with_number(decoded: String) -> String {
+    const NAMES: &str = "eq lt le unord neq nlt nle ord eq_uq nge ngt false neq_oq ge gt true eq_os lt_oq le_oq unord_s \
+        neq_us nlt_uq nle_uq ord_s eq_us nge_uq ngt_uq false_os neq_os ge_oq gt_oq true_us";
+    let Some((instruction, operands)) = decoded.split_once(' ') else { return decoded };
+    let start = if instruction.starts_with('v') { "vcmp" } else { "cmp" };
+    let Some(name) = instruction.strip_prefix(start) else { return decoded };
+    let Some((name, of)) = name.len().checked_sub(2).and_then(|at| name.split_at_checked(at)) else { return decoded };
+    match NAMES.split_whitespace().position(|one| one == name) {
+        Some(number) => format!("{start}{of} {operands}, {number:#x}"),
+        None => decoded,
+    }
+}
+
 fn check(name: &str, cases: Vec<Case>) -> Vec<support::Mismatch> {
     let decoded = decode(name, "elf64-x86-64", &["--x86-asm-syntax=intel"], "#", &cases);
-    compare(cases, decoded)
+    compare(cases, decoded.into_iter().map(with_number).collect())
 }
 
 #[test]
@@ -335,6 +350,8 @@ fn other_spellings_give_the_bytes_of_rustc() {
         "movsd xmm0, [rdi]",
         "movups xmm0, [rdi]",
         "lock xadd [rdi], eax",
+        "lock not qword ptr [rax]",
+        "lock dec byte ptr [r9 + 1]",
         // Numbers.
         "add rax, -1",
         "add rax, 0xffffffffffffffff",
@@ -390,7 +407,11 @@ fn other_spellings_give_the_bytes_of_rustc() {
     const CONDITIONS: &str = "o no b c nae ae nc nb e z ne nz be na a nbe s ns p pe np po l nge ge nl le ng g nle";
     let of_conditions =
         CONDITIONS.split(' ').flat_map(|name| [format!("set{name} al"), format!("cmov{name} rcx, [rbx]")]);
-    let texts: Vec<String> = TEXTS.iter().map(|text| (*text).to_owned()).chain(of_conditions).collect();
+    // In some of these comparisons the operands may change places, which saves a byte.
+    let comparisons =
+        (0..32).flat_map(|n| ["ps", "pd", "ss", "sd"].map(|of| format!("vcmp{of} xmm1, xmm2, xmm11, {n}")));
+    let texts = TEXTS.iter().map(|text| (*text).to_owned());
+    let texts: Vec<String> = texts.chain(of_conditions).chain(comparisons).collect();
     let mut wrong = String::new();
     for (text, theirs) in texts.iter().zip(by_rustc("x64_spellings", &texts, 64).expect("rustc knows all of these")) {
         let ours = assembled(text).map(|code| filled(code, 64));

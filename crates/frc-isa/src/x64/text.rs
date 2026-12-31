@@ -130,7 +130,17 @@ fn instruction(c: &mut Code, text: &str) -> Result<(), String> {
             continue;
         }
         sizes |= row.operands.iter().filter_map(|operand| memory_bits(operand.kind)).sum::<u32>();
-        if let (true, [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_)]) = (row.either, &mut operands[..]) {
+        let pair = match &mut operands[..] {
+            [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_)] if row.either => Some((one, other)),
+            // These comparisons do not ask which number is larger: equal, not equal, and whether one is not a number.
+            [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_), Operand::Imm(which)]
+                if matches!(name.as_str(), "vcmpps" | "vcmppd") && matches!(*which & 7, 0 | 3 | 4 | 7) =>
+            {
+                Some((one, other))
+            }
+            _ => None,
+        };
+        if let Some((one, other)) = pair {
             // The prefix can be shorter the other way round.
             core::mem::swap(one, other);
             take(&operands);
