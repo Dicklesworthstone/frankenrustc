@@ -1767,18 +1767,22 @@ fn backtraces_name_the_same_lines_on_aarch64() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trace_the_same(runner: Runner) {
     std::thread::scope(|scope| {
-        for panic in ["abort", "unwind"] {
+        // A dev build inlines only functions of the standard library, and none into a function in a section of its own.
+        for (panic, inlines) in [("abort", "-Zinline-mir=no"), ("unwind", "-Zinline-mir=yes")] {
             scope.spawn(move || {
                 let ours = generators(runner).iter().map(|by| {
                     let mut igor = igor_program();
-                    igor.env("FRC_IGOR_CODEGEN", by).arg("-Cdebuginfo=2");
+                    igor.env("FRC_IGOR_CODEGEN", by).args(["-Cdebuginfo=2", inlines]);
                     let (ours, messages) = built(igor, runner, "lines", panic, &format!("reflex-{by}-{panic}"));
-                    assert!(messages.contains("llvm 0, debug information without variables and types"), "{messages}");
+                    // The older one has no code for functions in sections of their own.
+                    let left = if *by == "1" { 3 } else { 0 };
+                    let expected = format!("llvm {left}, debug information without variables and types");
+                    assert!(messages.contains(&expected), "{messages}");
                     ours
                 });
                 let ours: Vec<PathBuf> = ours.collect();
                 let mut rustc = plain_rustc();
-                rustc.arg("-Cdebuginfo=2");
+                rustc.args(["-Cdebuginfo=2", inlines]);
                 let (theirs, _) = built(rustc, runner, "lines", panic, &format!("rustc-{panic}"));
                 for_each(&numbers(7), 2, |_, ending| {
                     let theirs = traces(runner, &theirs, ending);
@@ -1807,17 +1811,19 @@ fn numbers(last: u32) -> Vec<String> {
 fn run_the_same(runner: Runner) {
     std::thread::scope(|scope| {
         // The last numbers say how many functions LLVM generates at least, for each of the generators. The older one has
-        // no code that makes an enum from 128 bits.
+        // no code that makes an enum from 128 bits, none for inline assembly, and no message for types without values.
         let programs = [
+            ("assembly", 2, [13, 0]),
             ("atomics", 0, [0, 0]),
             ("data", 0, [0, 0]),
             ("floats", 0, [0, 0]),
             ("ints", 0, [2, 0]),
             ("maps", 0, [0, 0]),
             ("packed", 0, [0, 0]),
-            ("ends", 21, [0, 0]),
+            ("ends", 29, [6, 0]),
             ("panics", 9, [0, 0]),
-            ("shared", 1, [3, 3]),
+            ("processor", 0, [100, 0]),
+            ("shared", 1, [3, 1]),
             ("weak", 0, [0, 0]),
         ];
         for (program, endings, left) in programs {

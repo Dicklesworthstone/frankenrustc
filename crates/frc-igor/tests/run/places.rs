@@ -152,6 +152,8 @@ extern "C" fn first(count: i32, args: *const *const u8, environment: *const *con
     println!("first {count} {} {}", unsafe { !(*args).is_null() }, unsafe { (*environment).is_null() });
 }
 
+/// The crate `ctor` puts such functions into this section.
+#[unsafe(link_section = ".text.startup")]
 extern "C" fn next() {
     println!("next");
 }

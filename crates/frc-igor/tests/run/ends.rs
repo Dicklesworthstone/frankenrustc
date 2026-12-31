@@ -61,6 +61,36 @@ fn main() {
         19 => println!("{}", endless(0)),
         20 => println!("{:?}", "x".parse::<i32>().expect("a number")),
         21 => println!("{}", usize::MAX - black_box(usize::MAX - 1) - black_box(2)),
-        _ => println!("nothing"),
+        22 => println!("nothing"),
+        _ => bytes(which),
+    }
+}
+
+/// Makes values out of bytes that nobody chose. `rustc` knows which types do not allow that, and these end the program with
+/// a message that names the type, with the path of its definition.
+#[allow(deprecated, invalid_value, unreachable_code)]
+fn bytes(which: u32) {
+    use std::convert::Infallible as Never;
+    use std::mem::{MaybeUninit, uninitialized, zeroed};
+    // SAFETY: for the types in the first case all of these are values. The others never come back.
+    unsafe {
+        match which {
+            23 => {
+                let none: (u8, Option<&str>, u64) = zeroed();
+                let ones: (bool, i32) = uninitialized();
+                println!("{none:?} {:?} {ones:?}", zeroed::<Option<Box<i32>>>());
+                println!("{:?} {:?}", zeroed::<char>(), zeroed::<[&str; 0]>());
+                MaybeUninit::<()>::uninit().assume_init();
+            }
+            24 => println!("{:p}", zeroed::<&u8>()),
+            // This one is no scalar, and only a field of a field does not allow zeros.
+            25 => println!("{:?}", zeroed::<(u64, (u8, &str), u64)>().0),
+            26 => match zeroed::<Never>() {},
+            27 => println!("{:?}", uninitialized::<char>()),
+            28 => match MaybeUninit::<Never>::uninit().assume_init() {},
+            // The bytes are no zeros, so this is about the alignment of what the reference leads to.
+            29 => println!("{:?}", uninitialized::<(u64, (u8, &u64), u64)>().0),
+            _ => println!("nothing either"),
+        }
     }
 }

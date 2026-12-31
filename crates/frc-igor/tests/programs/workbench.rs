@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
+use frc_export::Export;
 use frc_reflex::machine::Symbol;
 use frc_spark::{Config, Worker, session};
 use frc_workbench::{Crates, build, discover, link, objects};
@@ -32,9 +33,7 @@ impl Build {
         // It has functions that are written in assembly, so it is linked as rustc made it.
         let finished = files.iter().filter(|file| is(file, "libcompiler_builtins-"));
         let finished = finished.map(|file| format!("{}.rlib", file.display()));
-        // Two crates say what a panic does. rustc leaves out the one that the program does not want.
-        let left_out = ["libcompiler_builtins-", "libpanic_abort-"];
-        let ours = files.iter().filter(|file| !left_out.iter().any(|name| is(file, name)));
+        let ours = files.iter().filter(|file| !is(file, "libcompiler_builtins-"));
         Build {
             package,
             folder,
@@ -59,7 +58,8 @@ impl Build {
     fn make(&self, name: &str, folder: &str, workers: Option<usize>) -> (PathBuf, Vec<String>, Vec<String>) {
         let order = self.order(name, folder);
         let mut lines = Vec::new();
-        let functions = in_session(workers, |w| build(w, &order, &mut |line| lines.push(line)));
+        let mut says = |line| lines.push(line);
+        let functions = in_session(workers, |w| build(w, &order, &mut says, |crates, parts| crates.list(parts)));
         let functions = functions.unwrap_or_else(|why| panic!("{name}: {why}")); // ubs:ignore - a test fails like this
         println!("{name}\n  {}", lines.join("\n  "));
         (order.output, lines, functions)
@@ -108,7 +108,8 @@ fn in_session<R: Send>(workers: Option<usize>, work: impl FnOnce(&Worker) -> R +
 fn outcome(program: &Path, args: &[&str]) -> (String, String) {
     let mut run = Command::new("timeout"); // ubs:ignore - runs what was built above
     run.args(["-s", "KILL", "20", "prlimit", "--core=1"]).arg(program).args(args).env_clear();
-    let run = run.current_dir(program.parent().unwrap()).output().unwrap();
+    // Some programs say where they were started.
+    let run = run.current_dir("/").output().unwrap();
     assert_ne!(run.status.code(), Some(137), "{} {args:?} takes too long", program.display());
     (run.status.to_string(), written(&run.stdout, &run.stderr, Order::Fixed))
 }
@@ -157,14 +158,15 @@ fn one_function() {
     assert_eq!(outcome(&BARE.folder.join("lonely"), &[]).0, "exit status: 7");
 }
 
-/// Two programs of `tests/run` are missing: `places` asks which processor this is, and `shared` has inline assembly.
+/// One program of `tests/run` is missing: `shared` has assembly outside of functions.
 #[test]
 fn programs_with_all_of_std() {
     let numbers = |range: std::ops::RangeInclusive<u32>| range.map(|n| n.to_string()).collect::<Vec<_>>();
     // One of the ends is a stack that is too small, and how far that gets is up to the code.
-    let ends = numbers(0..=22).into_iter().filter(|end| end != "19").collect();
+    let ends = numbers(0..=29).into_iter().filter(|end| end != "19").collect();
     let threads = ["exit", "abort", "destructor"].map(String::from).to_vec();
     let programs = [
+        ("assembly", numbers(0..=2)),
         ("atomics", numbers(20..=20)),
         ("data", numbers(0..=0)),
         ("ends", ends),
@@ -173,6 +175,8 @@ fn programs_with_all_of_std() {
         ("maps", numbers(0..=0)),
         ("packed", numbers(0..=0)),
         ("panics", numbers(0..=9)),
+        ("places", vec!["file".into()]),
+        ("processor", vec!["prefetches".into()]),
         ("threads", threads),
     ];
     for (name, args) in programs {
@@ -181,6 +185,39 @@ fn programs_with_all_of_std() {
             WHOLE.same(name, &ours, &[&arg]);
         }
     }
+}
+
+/// `rustc` makes instructions of these that this processor may not have, so its program cannot be asked. Ours does without
+/// them, and compares each result with what a loop finds.
+#[test]
+fn permutations_need_no_large_registers() {
+    let (ours, ..) = WHOLE.make("processor", "permutations", None);
+    let right = format!("{}{}", "true\n".repeat(18), crate::BETWEEN);
+    assert_eq!(outcome(&ours, &["permutations"]), ("exit status: 0".into(), right));
+}
+
+/// Whoever calls the driver need not know what belongs to the program. Here it gets everything that a build has made: other
+/// programs, the build script, the macro, and all crates of the library once more.
+#[test]
+fn the_driver_finds_the_crates_of_a_program() {
+    let mut order = WHOLE.order("derived", "everything");
+    let own = std::fs::read(&order.exports[0]).unwrap();
+    let own = Export::open(&own).unwrap();
+    let known: Vec<_> = own.meta().unwrap().externs.iter().map(|one| own.str(one.name).unwrap()).collect();
+    // The program names both, so its list alone says too much.
+    assert!(known.contains(&"macros") && known.contains(&"std"), "{known:?}");
+    let is = |file: &Path, name: &str| file.file_name().unwrap().to_str().unwrap().starts_with(name);
+    for name in ["macros", "build_script_build", "threads", "std", "panic_abort", "panic_unwind"] {
+        assert!(BUILT.everything.iter().any(|file| is(file, name)), "{name} is not in {:?}", BUILT.everything);
+    }
+    // Its archive is linked instead.
+    order.exports.extend(BUILT.everything.iter().filter(|file| !is(file, "compiler_builtins")).cloned());
+
+    let (alone, _, expected) = WHOLE.make("derived", "ours", None);
+    let functions = in_session(None, |w| build(w, &order, &mut |_| {}, |crates, parts| crates.list(parts))).unwrap();
+    assert_eq!(functions, expected);
+    assert!(std::fs::read(&order.output).unwrap() == std::fs::read(alone).unwrap());
+    WHOLE.same("derived", &order.output, &[]);
 }
 
 #[test]
@@ -200,12 +237,12 @@ fn an_operation_without_code_stops_the_driver() {
     let order = BARE.order("assembly", "refused");
     std::fs::write(&order.output, "an older program").unwrap();
     let mut lines = Vec::new();
-    let error = in_session(None, |w| build(w, &order, &mut |line| lines.push(line))).unwrap_err();
+    let error = in_session(None, |w| build(w, &order, &mut |line| lines.push(line), |_, _| {})).unwrap_err();
     let (before, function) = error.split_once("\n  ").unwrap();
     assert_eq!(before, "no code for 1 functions:");
     let (symbol, why) = function.split_once(": ").unwrap();
     assert!(symbol.contains("8assembly4spin"), "{symbol}");
-    assert_eq!(why, "inline assembly");
+    assert_eq!(why, "inline assembly: the instruction `fninit`");
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(!order.output.exists());
 }
@@ -233,7 +270,7 @@ fn swapped_calls_are_noticed() {
             if swaps {
                 std::mem::swap(first, second);
             }
-            link(w, &objects(w, &crates, &parts).unwrap(), &order.output, &order.others).unwrap();
+            link(w, &objects(w, &crates, &parts).unwrap(), &order.output, &order.others, || {}).unwrap();
         });
         let ours = outcome(&order.output, &[]);
         assert_eq!((&ours.0, &ours.1), (&theirs.0, expected));

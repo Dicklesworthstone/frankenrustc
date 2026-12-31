@@ -16,7 +16,6 @@ use frc_export::{Export, InstId};
 use frc_reflex::Text;
 use frc_reflex::program::Program;
 use frc_reflex::sinew::functions::Why;
-use frc_sinew::import;
 use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
@@ -191,11 +190,9 @@ fn code(tcx: TyCtxt<'_>) -> Result<Made, String> {
     let export = with_no_trimmed_paths!(crate::export(tcx, runtime));
     let program = Export::open(&export).and_then(Program::new).map_err(|fault| fault.to_string())?;
     let by_sinew = std::env::var_os("FRC_IGOR_CODEGEN").is_some_and(|value| value == "sinew");
-    let source =
-        by_sinew.then(|| import::Program::new(program.export)).transpose().map_err(|fault| fault.to_string())?;
     let has_asm = has_asm(tcx);
     let may_share = |text: &Text| has_asm || !text.skipped.is_empty();
-    let (text, object) = frc_reflex::object(&program, source.as_ref(), may_share)?;
+    let (text, object) = frc_reflex::object(&program, by_sinew, may_share)?;
     let name = |inst: InstId| program.instances[inst.index()].symbol.map_or("", |name| program.str(name)).to_string();
     let shared = may_share(&text);
     let left = text.skipped.into_iter().map(|(inst, why)| (name(inst), why)).collect();

@@ -14,6 +14,13 @@ mod inner {
         }
     }
 
+    /// Where it is inlined, its code is in two pieces: what to do about an overflow comes after everything else.
+    #[inline(always)]
+    pub fn more(number: i32) -> i32 {
+        super::here("in two pieces");
+        number + 1
+    }
+
     pub struct Pair<T>(pub T, pub T);
 
     impl<T: Copy + std::ops::Add<Output = T>> Pair<T> {
@@ -119,8 +126,43 @@ fn fails(which: u32) -> i32 {
     }
 }
 
+/// The crate `ctor` puts its functions into this section, away from all others.
+#[unsafe(link_section = ".text.startup")]
+#[inline(never)]
+fn early(numbers: &inner::Pair<i32>) -> i32 {
+    let _end = Dropped("the end of a function in a section of its own");
+    let sum = inner::more(numbers.always());
+    here("a section of its own");
+    sum
+}
+
+/// Panics leave through this one.
+#[unsafe(link_section = "apart")]
+#[inline(never)]
+fn apart(which: u32) -> i32 {
+    let _end = Dropped("the end of a second one");
+    fails(which)
+}
+
+unsafe extern "C" {
+    /// The linker makes these two names for the start and the end of a section, if its name could be one in C.
+    #[link_name = "__start_apart"]
+    static START: u8;
+    #[link_name = "__stop_apart"]
+    static END: u8;
+}
+
+/// This one shares the section with [`early`].
+#[unsafe(link_section = ".text.startup")]
+#[inline(never)]
+fn beside(which: u32) -> u32 {
+    here("a section with two functions");
+    which * 2
+}
+
 fn main() {
     let which = std::env::args().nth(1).map_or(0, |a| a.parse().unwrap());
+    println!("{} {}", beside(which), early(&inner::Pair(3, 4)));
     inner::called(2);
     println!("{}", inner::Pair(1, 2).always());
     twice!(inner::Pair(1.5, 2.5).sum());
@@ -132,5 +174,8 @@ fn main() {
     println!("{Shown}");
     println!("{}", chain(&[1, 2, 3]));
     std::thread::spawn(|| here("another thread")).join().unwrap();
-    println!("{}", fails(which));
+    let section = (&raw const START).addr()..(&raw const END).addr();
+    let places = [apart as *const (), beside as *const (), main as *const ()];
+    println!("{:?}", places.map(|function| section.contains(&function.addr())));
+    println!("{}", apart(which));
 }

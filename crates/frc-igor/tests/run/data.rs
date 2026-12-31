@@ -1,9 +1,13 @@
 //! Enums in all encodings, slices, trait objects, closures, drops, threads and collections.
 
+#![feature(layout_for_ptr)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::convert::Infallible;
 use std::fmt::{self, Debug, Display};
 use std::hint::black_box;
+use std::mem::size_of_val_raw;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -308,6 +312,11 @@ static NONE_EITHER: AtomicU32 = AtomicU32::new(0);
 static mut FIRST: &mut [u32] = &mut [5, 6];
 static mut SECOND: &mut [u32] = &mut [5, 6];
 
+#[repr(align(64))]
+struct Aligned;
+
+static NOWHERE: [(&Aligned, &[u64]); 1] = [(&Aligned, &[])];
+
 struct Quiet;
 
 impl Wake for Quiet {
@@ -332,9 +341,37 @@ fn addresses() {
         (FIRST[black_box(0)], SECOND[black_box(0)])
     };
     println!("{first} {second}");
+    // What has no bytes is at an address that only its type decides about.
+    println!("{:?}", black_box(&NOWHERE).map(|(none, empty)| (none as *const Aligned, empty.as_ptr())));
     // It compares the addresses of two lists of functions, which are constants.
     let waker = Waker::from(Arc::new(Quiet));
     println!("{}", waker.will_wake(&waker.clone()));
+}
+
+/// No value has the type of these arrays. Only the pointers' types say how large they are.
+fn sizes() {
+    let mut numbers = vec![7_u16; 1000];
+    unsafe {
+        numbers.as_mut_ptr().cast::<[u16; 123]>().add(1).write_bytes(1, 2);
+        numbers.as_mut_ptr().cast::<[u16; 77]>().copy_from(numbers.as_ptr().add(200).cast(), 1);
+    }
+    let sums = [&numbers[..100], &numbers[100..200], &numbers[200..400]].map(|part| {
+        let all: u32 = part.iter().map(|n| u32::from(*n)).sum();
+        all
+    });
+    println!("{sums:?}");
+    let row = std::ptr::slice_from_raw_parts(std::ptr::null::<(u32, u8)>(), black_box(5));
+    let shown: *const dyn Debug = std::ptr::null::<[u64; 9]>();
+    // Nothing is read there.
+    println!("{} {}", unsafe { size_of_val_raw(row) }, unsafe { size_of_val_raw(shown) });
+}
+
+/// Functions that nobody can call. Nothing at all is left of the second one, and `rustc` leaves out its last passes then.
+fn never() {
+    let fine: Result<u32, Infallible> = Ok(black_box(3));
+    let nothing: Option<Infallible> = black_box(None);
+    println!("{}", fine.unwrap_or_else(|never| match never {}));
+    println!("{}", nothing.map(|never| -> ! { match never {} }).is_none());
 }
 
 fn collections() {
@@ -420,6 +457,8 @@ fn main() {
     print!("{}", &(&m * &m) * &m);
     statics();
     addresses();
+    sizes();
+    never();
     collections();
     threads();
     println!("{} {:?} {:?}", fib(20), result(1), result(5));

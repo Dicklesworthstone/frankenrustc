@@ -36,7 +36,7 @@ impl Count {
         let mut old = Import::default();
         for inst in program.here() {
             self.functions += 1;
-            let symbol = program.instance(inst).symbol.map(|symbol| program.export().str(symbol).unwrap());
+            let symbol = program.instance(inst).symbol.map(|symbol| program.export.str(symbol).unwrap());
             let symbol = symbol.unwrap_or("a function without a symbol");
             let begin = Instant::now();
             let result = importer.import(inst, std::mem::take(&mut old));
@@ -94,7 +94,7 @@ struct Links<'p, 'a>(&'p Program<'a>);
 
 impl Names for Links<'_, '_> {
     fn name(&self, what: Named, number: u32) -> String {
-        let symbol = |inst| self.0.instance(inst).symbol.map(|symbol| self.0.export().str(symbol).unwrap());
+        let symbol = |inst| self.0.instance(inst).symbol.map(|symbol| self.0.export.str(symbol).unwrap());
         match Target::of(number) {
             Some(Target::Instance(inst)) if what == Named::Link => symbol(inst).unwrap_or("nameless").to_owned(),
             Some(target) if what == Named::Link => format!("{target:?}").replace(['(', ')'], "_"),
@@ -159,7 +159,8 @@ fn every_function_is_imported_or_says_why_not() {
     assert!(all.flaws.is_empty(), "{:#?}", all.flaws);
     // What the programs contain on purpose and the importer does not know yet.
     let refused: Vec<_> = all.refused.keys().map(String::as_str).collect();
-    assert_eq!(refused, ["a counter of test coverage", "a tail call", "inline assembly"], "{}", all.report());
+    let jumps = "inline assembly that jumps to a block of Rust";
+    assert_eq!(refused, ["a counter of test coverage", "a naked function", "a tail call", jumps], "{}", all.report());
 }
 
 /// Somebody who forgets where a call goes when it unwinds also forgets what has to be dropped there.

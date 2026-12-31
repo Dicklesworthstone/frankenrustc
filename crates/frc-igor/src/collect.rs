@@ -18,7 +18,7 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{self, interpret};
 use rustc_middle::mono::{MonoItem, Visibility};
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout, ValidityRequirement};
-use rustc_middle::ty::print::with_no_trimmed_paths;
+use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_session::config::{DebugInfo, EntryFnType};
 use rustc_span::{DUMMY_SP, RemapPathScopeComponents, Span, sym};
@@ -163,6 +163,10 @@ impl<'tcx> Collect<'tcx> {
         let tcx = self.tcx;
         let intrinsic = matches!(instance.def, ty::InstanceKind::Intrinsic(_) | ty::InstanceKind::LlvmIntrinsic(_));
         let no_code = intrinsic || matches!(instance.def, ty::InstanceKind::Virtual(..));
+        if intrinsic {
+            // Many are about a type that no value here has: how large it is, for example.
+            self.layouts.extend(instance.args.types());
+        }
         let here = self.here.contains(&instance);
         if !here && !no_code && tcx.should_codegen_locally(instance) {
             self.tables.omit("code of instances that a call needs and rustc did not collect", 1);
@@ -193,8 +197,11 @@ impl<'tcx> Collect<'tcx> {
         x::Instance {
             code: self.tables.code(instance.def),
             args: self.tables.args(instance.args),
-            symbol: (!no_code).then(|| self.tables.str(tcx.symbol_name(instance).name)),
+            // The name of a function of LLVM's says what it does.
+            symbol: (!no_code || matches!(instance.def, ty::InstanceKind::LlvmIntrinsic(_)))
+                .then(|| self.tables.str(tcx.symbol_name(instance).name)),
             behind: self.behind(instance),
+            objection: self.objection(instance),
             here,
             track_caller: self.takes_location(instance),
             abi: if intrinsic { None } else { self.abi_of(instance, ty::List::empty()) },
@@ -222,13 +229,43 @@ impl<'tcx> Collect<'tcx> {
         (!intrinsic.must_be_overridden).then(|| self.inst(Instance::new_raw(def, instance.args)))
     }
 
+    /// What an assertion about a type reports, if it does not hold. Ported from `codegen_panic_intrinsic` in
+    /// `compiler/rustc_codegen_ssa/src/mir/block.rs` of rustc 6f5af70d5, which is available under MIT or Apache-2.0.
+    fn objection(&mut self, instance: Instance<'tcx>) -> Option<x::ConstId> {
+        let tcx = self.tcx;
+        let ty::InstanceKind::Intrinsic(def) = instance.def else { return None };
+        let ty::Intrinsic::Rustc(name) = tcx.intrinsic(def)?.name else { return None };
+        let requirement = ValidityRequirement::from_rustc_intrinsic(name)?;
+        let ty = instance.args.type_at(0);
+        let holds = tcx.check_validity_requirement((requirement, self.env.as_query_input(ty)));
+        if holds.expect("types have a layout when code is generated") {
+            return None;
+        }
+        let layout = tcx.layout_of(self.env.as_query_input(ty)).expect("the check has asked for it");
+        let text = with_no_visible_paths!(with_no_trimmed_paths!(if layout.is_uninhabited() {
+            format!("attempted to instantiate uninhabited type `{ty}`")
+        } else if requirement == ValidityRequirement::Zero {
+            format!("attempted to zero-initialize type `{ty}`, which is invalid")
+        } else {
+            format!("attempted to leave type `{ty}` uninitialized, which is invalid")
+        }));
+        let alloc_id = tcx.allocate_bytes_dedup(text.as_bytes(), interpret::CTFE_ALLOC_SALT);
+        let value = mir::ConstValue::Slice { alloc_id, meta: text.len() as u64 };
+        // Layouts belong to types without lifetimes.
+        let ty = tcx.erase_and_anonymize_regions(Ty::new_static_str(tcx));
+        self.layouts.insert(ty);
+        Some(self.tables.value(value, ty))
+    }
+
     /// Exports a body in its final form, once. Returns its position in `slots`.
     pub fn body(&mut self, def: ty::InstanceKind<'tcx>) -> usize {
         if let Some(&index) = self.bodies.get(&def) {
             return index;
         }
         let body = self.tcx.instance_mir(def);
-        let (record, slots) = lower::body(self.tcx, &mut self.tables, body);
+        let (mut record, slots) = lower::body(self.tcx, &mut self.tables, body);
+        // The last passes leave out a body that is nothing but `unreachable`, and it still says so.
+        record.phase = x::Phase::Runtime;
         let id = BodyId(self.tables.out.push(&record));
         self.slots.push((id, body, slots));
         self.bodies.insert(def, self.slots.len() - 1);

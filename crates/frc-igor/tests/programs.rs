@@ -37,6 +37,8 @@ struct Built {
     /// The standard library and what it needs: the files, without their endings, and the exports.
     files: BTreeSet<PathBuf>,
     library: Vec<Program<'static>>,
+    /// The exports of everything that was built, also of what no program needs.
+    everything: BTreeSet<PathBuf>,
 }
 
 fn open(path: &Path) -> Program<'static> {
@@ -49,21 +51,50 @@ fn age(path: &Path) -> SystemTime {
     path.metadata().unwrap().modified().unwrap()
 }
 
-/// The programs of `tests/run`, built once for all tests. `lines` is missing: it asks for the lines that debuggers see,
-/// and bodies know nothing of them.
+/// The programs of `tests/run` and the one of `tests/derived`, built once for all tests. `lines` is missing: it asks for the
+/// lines that debuggers see, and bodies know nothing of them.
 static BUILT: LazyLock<Built> = LazyLock::new(|| {
-    let mut manifest = String::from("[package]\nname = \"programs\"\nedition = \"2024\"\n\n[workspace]\n");
-    for name in ["atomics", "data", "ends", "floats", "ints", "maps", "packed", "panics", "places", "shared", "threads"]
-    {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run").join(name).with_extension("rs");
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let [derived, macros, build] = ["program", "macros", "build"].map(|name| tests.join(format!("derived/{name}.rs")));
+    let package = |name: &str| format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n");
+    let mut manifest = package("programs");
+    manifest += &format!("build = {build:?}\n\n[workspace]\n\n[dependencies]\nmacros = {{ path = \"macros\" }}\n");
+    manifest += &format!("\n[[bin]]\nname = \"derived\"\npath = {derived:?}\n");
+    let names = [
+        "assembly",
+        "atomics",
+        "data",
+        "ends",
+        "floats",
+        "ints",
+        "maps",
+        "packed",
+        "panics",
+        "places",
+        "processor",
+        "shared",
+        "threads",
+    ];
+    for name in names {
+        let path = tests.join("run").join(name).with_extension("rs");
         manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = {path:?}\n");
     }
     let home = home("programs", &manifest);
+    std::fs::create_dir_all(home.join("macros")).unwrap();
+    let manifest = package("macros") + &format!("\n[lib]\nproc-macro = true\npath = {macros:?}\n");
+    std::fs::write(home.join("macros/Cargo.toml"), manifest).unwrap();
     let target = home.join("target");
     let messages = cargo(&home, &["build", "-Zbuild-std=std,panic_unwind"], &target);
     let files = files(&messages, &target);
     let library = files.iter().map(|file| open(&export(file))).collect();
-    Built { folder: target.join(TARGET).join("debug"), files, library }
+    let folder = target.join(TARGET).join("debug");
+    // Each crate has a folder of its own, except that finished programs get a second name in another one.
+    let made = messages.split('"').map(Path::new).filter(|file| file.starts_with(&target) && file.is_file());
+    let folders: BTreeSet<_> = made.filter_map(Path::parent).filter(|folder| folder.ends_with("out")).collect();
+    let written = folders.into_iter().flat_map(|folder| folder.read_dir().unwrap()).map(|file| file.unwrap().path());
+    let written = written.filter(|file| file.extension().is_some_and(|ending| ending == "frcx"));
+    let everything = written.chain(names.map(|name| export_of(&folder, "programs", name))).collect();
+    Built { folder, files, library, everything }
 });
 
 /// A folder with a package for `cargo`.
@@ -299,7 +330,7 @@ fn places() {
 /// All but the one that runs out of stack.
 #[test]
 fn every_end_of_a_program() {
-    for which in (0..=22).filter(|which| *which != 19) {
+    for which in (0..=29).filter(|which| *which != 19) {
         same("ends", &[&which.to_string()]);
     }
 }
@@ -352,7 +383,12 @@ fn mistakes_with_threads() {
 /// else.
 #[test]
 fn what_is_missing_is_refused() {
-    for (name, args, what) in [("shared", &[][..], "the function shared_seven"), ("places", &["file"], "a file")] {
+    let missing = [
+        ("shared", &[][..], "the function shared_seven"),
+        ("places", &["file"], "a file"),
+        ("assembly", &[], "the assembly `add {0}, {1}`"),
+    ];
+    for (name, args, what) in missing {
         let exports: [&[_]; 2] = [&BUILT.library, &[program(name)]];
         let verdict = compare(&BUILT.folder.join(name), exports, args, &BUILT.folder, LIMITS, Order::Fixed);
         let Verdict::Unknown(why) = &verdict else { panic!("{name}: {verdict:?}") };
@@ -563,7 +599,7 @@ fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<
         match x::Export::open(export).map(Program::new) {
             Ok(Ok(export)) => {
                 // A crate that is the same to `rustc` has replaced the file of the one before.
-                programs.retain(|other: &Program<'_>| other.export().crate_id != export.export().crate_id);
+                programs.retain(|other: &Program<'_>| other.export.crate_id != export.export.crate_id);
                 programs.push(export);
             }
             Ok(Err(fault)) | Err(fault) => return Ok(Verdict::Different(format!("an export is wrong: {fault}"))),

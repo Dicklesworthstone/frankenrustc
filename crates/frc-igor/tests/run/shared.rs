@@ -84,13 +84,14 @@ impl Drop for Noisy {
     }
 }
 
-/// LLVM's, because of the assembly. It calls a private function, reads a static and has something to drop.
+/// LLVM's, because of the assembly, which is in a syntax that neither generator knows. It calls a private function, reads a
+/// static and has something to drop.
 fn sum(a: u64, b: u64, then: &dyn Fn(u64) -> u64) -> u64 {
     let _noisy = Noisy("the guard in sum");
     let mut sum = a;
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        asm!("add {0}, {1}", inout(reg) sum, in(reg) b)
+        asm!("add {1}, {0}", inout(reg) sum, in(reg) b, options(att_syntax))
     };
     #[cfg(target_arch = "aarch64")]
     unsafe {

@@ -5,8 +5,8 @@
 mod support;
 
 fn spin() {
-    // SAFETY: This instruction only waits a little.
-    unsafe { core::arch::asm!("pause") };
+    // SAFETY: These instructions wait a little and reset the old floating-point unit, which nothing here uses.
+    unsafe { core::arch::asm!("pause", "fninit") };
 }
 
 #[unsafe(no_mangle)]
