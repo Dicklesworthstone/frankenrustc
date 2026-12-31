@@ -22,14 +22,17 @@ pub mod sinew;
 pub mod unwind;
 pub mod x64;
 
+use std::collections::HashSet;
+
 use a64::A64;
 use convention::{Convention, Rules};
 use debug::{Debug, Row};
-use frc_export::InstId;
+use frc_export::{DefId, InstId};
 use lower::Buffers;
 use machine::{Distance, Machine, Relocation, Symbol};
 use object::{Extra, Target};
 use program::Program;
+use sinew::Code;
 use sinew::functions::{Functions, Why};
 use unwind::Frame;
 use x64::X64;
@@ -76,6 +79,24 @@ impl Text {
         }
         self.functions.push(one);
     }
+
+    /// Adds a function that comes from [`sinew`].
+    fn take(&mut self, p: &Program<'_>, inst: InstId, code: &Code, rows: &[Row]) {
+        let table = code.calls.iter().any(|call| call.pad.is_some()).then(|| {
+            let start = self.tables.len() as u32;
+            unwind::calls(code.calls.iter().copied(), &mut self.tables);
+            start
+        });
+        let one = Function { inst, frame: Frame { saved: code.saved, table, ..Frame::default() } };
+        self.add(p, one, &code.bytes, &code.relocations, rows, X64::FILLER);
+    }
+}
+
+/// A function that [`Functions`] has made, and where its code comes from.
+pub struct Made {
+    pub inst: InstId,
+    pub code: Code,
+    pub rows: Vec<Row>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +170,7 @@ pub fn object<'p>(
         let mut text = generate(p, &conventions::<M>(p), &mut M::default(), sinew.as_mut(), p.here());
         let shared = may_share(&text);
         let extra = extra(p, &text, shared, &mut M::default()).map_err(|why| why.0)?;
-        let object = object::write(p, target, &mut text, &extra, shared).map_err(|why| why.to_string())?;
+        let object = object::write(p, target, &mut text, &extra, shared, None).map_err(|why| why.to_string())?;
         Ok((text, object))
     }
     let triple = p.str(p.meta.target);
@@ -159,6 +180,16 @@ pub fn object<'p>(
         Some(target @ Target::A64) => with::<A64>(p, None, target, may_share),
         None => Err(format!("no code for {triple}")),
     }
+}
+
+/// The object file for a part of a crate, from functions that are finished: for whoever knows what a program needs. Other
+/// objects of the program can use all of it, also what the crate would keep for itself. So of the crates that have the
+/// same function, only one has to bring it. With the crate of `main` comes what `rustc` adds to a program.
+pub fn part<'p>(p: &'p Program<'p>, functions: &[Made], statics: &HashSet<DefId>) -> Result<Vec<u8>, String> {
+    let mut text = Text { debug: p.meta.debug.as_ref().map(|about| Debug::new(p, about)), ..Text::default() };
+    functions.iter().for_each(|one| text.take(p, one.inst, &one.code, &one.rows));
+    let extra = extra(p, &text, false, &mut X64::default()).map_err(|why| why.0)?;
+    object::write(p, Target::X64, &mut text, &extra, true, Some(statics)).map_err(|why| why.to_string())
 }
 
 fn added<M: Machine>(symbol: &str, machine: &M) -> Extra {
@@ -179,15 +210,7 @@ pub fn generate<'p, M: Machine>(
     let mut buffers = Buffers::default();
     for inst in instances {
         let done = match &mut sinew {
-            Some(sinew) => sinew.code(inst).map(|code| {
-                let table = code.calls.iter().any(|call| call.pad.is_some()).then(|| {
-                    let start = text.tables.len() as u32;
-                    unwind::calls(code.calls.iter().copied(), &mut text.tables);
-                    start
-                });
-                let one = Function { inst, frame: Frame { saved: code.saved, table, ..Frame::default() } };
-                text.add(p, one, &code.bytes, &code.relocations, &sinew.rows, M::FILLER);
-            }),
+            Some(sinew) => sinew.code(inst).map(|code| text.take(p, inst, &code, &sinew.rows)),
             None => {
                 lower::function(p, machine, conventions, &mut buffers, inst).map_err(|why| why.0.into()).map(|()| {
                     let table = buffers.table(&mut text.tables);

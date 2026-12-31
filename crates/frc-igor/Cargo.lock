@@ -550,6 +550,7 @@ dependencies = [
  "frc-scalpel",
  "frc-sinew",
  "frc-spark",
+ "frc-workbench",
  "rustix",
 ]
 
@@ -590,12 +591,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "frc-suture"
+version = "0.0.0"
+dependencies = [
+ "asupersync",
+ "frc-spark",
+ "frc-unsafe-map",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "frc-unsafe-map"
+version = "0.0.0"
+
+[[package]]
 name = "frc-unsafe-sync"
 version = "0.0.0"
 
 [[package]]
 name = "frc-unsafe-sys"
 version = "0.0.0"
+
+[[package]]
+name = "frc-workbench"
+version = "0.0.0"
+dependencies = [
+ "asupersync",
+ "frc-export",
+ "frc-reflex",
+ "frc-sinew",
+ "frc-spark",
+ "frc-suture",
+]
 
 [[package]]
 name = "futures-core"

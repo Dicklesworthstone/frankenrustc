@@ -10,7 +10,7 @@
 
 </div>
 
-> **Status: there is no compiler here yet.** This repository holds the [plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md), the task graph, the [rules for contributors](./AGENTS.md) and the first working parts: Igor, the bridge to `rustc`, and the machine-code encoders. Every speed below is a target. None has been measured.
+> **Status: there is no compiler here yet.** This repository holds the [plan](./COMPREHENSIVE_PLAN_FOR_FRANKENRUSTC.md), the task graph, the [rules for contributors](./AGENTS.md) and the first working parts. `rustc` still has to read and check every program. From what it found out, our own parts then make small programs, with all of the standard library, on x86-64 Linux. Every speed below is a target. None has been measured.
 
 ## The goal
 
@@ -149,6 +149,7 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-sinew/`](./crates/frc-sinew/) | The form that a function's body gets between checking and machine code: its instructions, a verifier and a text form, an importer that makes it from Igor's exports, and an interpreter that carries out single functions and, on x86-64 Linux, whole programs. Reflex's second generator makes code from it |
 | [`crates/frc-spark/`](./crates/frc-spark/) | The compute lane: compile tasks on every core, inside one CPU scope of asupersync |
 | [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, reads ELF objects and archives, and links them. Its command `frc-ld` stands in for `ld` in an ordinary `cargo build` on x86-64 Linux, and hands over to the system's linker what it cannot do. It is not faster than `lld` yet |
+| [`crates/frc-workbench/`](./crates/frc-workbench/) | A tool for trying the parts together, not for users. From Igor's exports it makes a program for x86-64 Linux in one process, without `rustc`'s back end and without another linker: it finds what the program needs, generates the code and links it |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
 | [`scripts/check.py`](./scripts/check.py) | Runs every check on an exported commit and says for each whether it passed, failed or did not run |
 | [`registries/`](./registries/) | The projects frc is measured on, the crates that may contain `unsafe`, outside dependencies with their reasons, and the files that follow code of other projects. [`scripts/registry_check.py`](./scripts/registry_check.py) compares them with the workspace |

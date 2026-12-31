@@ -642,6 +642,18 @@ name = "frc-unsafe-sys"
 version = "0.0.0"
 
 [[package]]
+name = "frc-workbench"
+version = "0.0.0"
+dependencies = [
+ "asupersync",
+ "frc-export",
+ "frc-reflex",
+ "frc-sinew",
+ "frc-spark",
+ "frc-suture",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

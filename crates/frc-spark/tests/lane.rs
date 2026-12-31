@@ -476,7 +476,7 @@ fn small_jobs_start_one_thread_and_large_ones_more() {
         println!("only one core here, so the second half of this test did not run");
         return;
     }
-    let (most, report) = with_workers(8, |w| {
+    let ((most, team), report) = with_workers(8, |w| {
         let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         par_map(
             w,
@@ -488,9 +488,14 @@ fn small_jobs_start_one_thread_and_large_ones_more() {
                 running.fetch_sub(1, Ordering::Relaxed);
             },
         );
-        most.into_inner()
+        assert_eq!(
+            par_map(w, &[(); 64], |_| 1_000_000, |w, _| w.index()).iter().find(|index| **index >= w.team()),
+            None
+        );
+        (most.into_inner(), w.team())
     })
     .unwrap();
+    assert_eq!(team, report.limit);
     assert_eq!(most, report.limit, "64 long items keep every worker busy: {report:?}");
     assert_eq!(report.workers.len(), report.limit);
     assert!(report.workers.iter().skip(1).all(|worker| worker.stolen > 0), "{report:?}");

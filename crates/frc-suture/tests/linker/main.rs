@@ -126,23 +126,45 @@ fn agree(theirs: &Result<Names, String>, ours: &Result<Names, String>) -> Option
     let kinds = [("is defined twice", "twice"), ("is hidden", "hidden"), ("nobody defines", "undefined")];
     let (_, kind) = *kinds.iter().find(|(text, _)| error.contains(text))?;
     let name = error.split('`').nth(1)?;
-    let problems = problems(errors);
-    let (_, _, lines) = problems.iter().find(|(one, its, _)| *one == kind && its == name)?;
-    if kind == "twice" {
-        // Both files. What we call `a.a(b.o)` is `b.o:(section) in archive a.a` there.
-        for file in error.split_once(" in ")?.1.trim().split(" and in ") {
-            let file = Path::new(file).file_name()?.to_string_lossy();
-            let is_there = match file.strip_suffix(')').and_then(|file| file.split_once('(')) {
+    // Both files, if there are two. What we call `a.a(b.o)` is `b.o:(section) in archive a.a` there.
+    let files = if kind == "twice" { error.split_once(" in ")?.1.trim() } else { "" };
+    let names_all = |lines: &str| {
+        files.split(" and in ").filter_map(|file| Path::new(file).file_name()?.to_str()).all(|file| {
+            match file.strip_suffix(')').and_then(|file| file.split_once('(')) {
                 Some((archive, member)) => {
                     let (archive, member) = (format!("/{archive}"), format!(" {member}:("));
                     lines.lines().any(|line| line.contains(&member) && line.ends_with(&archive))
                 }
                 None => lines.contains(&format!("/{file}:(")),
-            };
-            is_there.then_some(())?;
-        }
+            }
+        })
+    };
+    // Of a name that three files define, they report two pairs.
+    let is_theirs = |(one, its, lines): &(&str, String, String)| *one == kind && its == name && names_all(lines);
+    problems(errors).iter().any(is_theirs).then_some(kind)
+}
+
+/// Both files of a problem have to be those of one that `ld.lld` reports, but not of its first one with that name.
+#[test]
+fn a_name_that_three_files_define() {
+    let pair = |one: &str, other: &str| {
+        format!(
+            "rust-lld: error: duplicate symbol: s9\n>>> defined at x\n>>>  {one}\n>>> defined at y\n>>>  {other}\n\n"
+        )
+    };
+    let (first, second, third) =
+        ("f11.o:(s9) in archive /t/a10.a", "/t/f24.o:(.bss.s9+0x0)", "f13.o:(s9) in archive /t/a10.a");
+    let theirs = Err(pair(first, second) + &pair(first, third));
+    let ours = |one, other| Err(format!("frc-ld: error: `s9` is defined twice: in /t/{one} and in /t/{other}\n"));
+    for (one, other, expected) in [
+        ("a10.a(f11.o)", "f24.o", Some("twice")),
+        ("a10.a(f11.o)", "a10.a(f13.o)", Some("twice")),
+        ("f24.o", "a10.a(f13.o)", None),
+        ("a10.a(f11.o)", "a11.a(f13.o)", None),
+        ("a10.a(f11.o)", "f25.o", None),
+    ] {
+        assert_eq!(agree(&theirs, &ours(one, other)), expected, "{one} {other}");
     }
-    Some(kind)
 }
 
 /// Compiles the files, and makes archives of those with the given numbers.
@@ -249,7 +271,7 @@ fn the_same_definitions_as_lld() {
             args.push(format!("--undefined=s{}", random.below(NAMES)).into());
         }
         let link = |program: &Path, first: &[&str], output: &Path, args: &[PathBuf]| {
-            let mut command = Command::new(program);
+            let mut command = Command::new(program); // ubs:ignore - only names from this file get here
             command.args(first).args(["-pie", "-dynamic-linker", "/lib64/ld-linux-x86-64.so.2"]);
             command.arg("-o").arg(output).args(args).env("FRC_LD_OTHER", "");
             let Output { status, stderr, .. } = command.output().unwrap();
@@ -550,7 +572,7 @@ fn libraries_are_like_those_of_lld() {
     let lld = tool("rust-lld");
     let link = |program: &Path, first: &[&str], folder_name: &str, options: &[&str]| {
         let output = folder(&format!("linker/library/{folder_name}")).join("libshown.so");
-        let mut command = Command::new(program);
+        let mut command = Command::new(program); // ubs:ignore - only names from this file get here
         command.args(first).args(["-shared", "-z", "now", "--hash-style=gnu", "--gc-sections"]).args(options);
         command.arg("-o").arg(&output).arg(&library).env("FRC_LD_OTHER", "");
         let Output { status, stderr, .. } = command.output().unwrap();

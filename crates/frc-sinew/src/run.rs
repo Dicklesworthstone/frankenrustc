@@ -14,7 +14,7 @@ use frc_export as x;
 use frc_export::{AllocId, DefId, InstId, SpanId, StrId};
 
 use crate::body::{Body, Builder, Convention, SignatureData, State};
-use crate::import::{Import, Importer, LIBRARY, Program, Target};
+use crate::import::{Import, Importer, LIBRARY, Owner, Program, Symbols, Target};
 use crate::interpret::memory::{Address, Kind, Memory, Numbers, Piece};
 use crate::interpret::{End, Failure, Limits, Machine, Outcome, Result, Stop, Work, World};
 use crate::types::Type;
@@ -170,11 +170,7 @@ struct Linked<'p, 'a> {
     importers: Vec<Importer<'p, 'a>>,
     statics: Vec<HashMap<DefId, x::Static>>,
     callers: Vec<HashMap<SpanId, x::Point>>,
-    /// Who has the code of a symbol, and who has its memory.
-    code: HashMap<&'p str, (u32, InstId)>,
-    memory: HashMap<&'p str, (u32, AllocId)>,
-    /// Symbols that stand for another one, or for a function that does nothing.
-    shims: HashMap<&'p str, Option<&'p str>>,
+    symbols: Symbols<'a>,
 
     functions: Vec<Function<'p>>,
     /// The numbers and addresses of functions that somebody asked for.
@@ -201,9 +197,7 @@ impl<'p, 'a> Linked<'p, 'a> {
             importers: programs.iter().map(|program| Importer::new(program)).collect(),
             statics: Vec::new(),
             callers: Vec::new(),
-            code: HashMap::new(),
-            memory: HashMap::new(),
-            shims: HashMap::new(),
+            symbols: Symbols::new(programs.iter().copied())?,
             functions: Vec::new(),
             instances: HashMap::new(),
             names: HashMap::new(),
@@ -215,35 +209,25 @@ impl<'p, 'a> Linked<'p, 'a> {
             aborts: HashMap::new(),
             system: System::new(),
         };
-        for (at, program) in (0..).zip(programs) {
-            for inst in program.here() {
-                if let Some(symbol) = program.instance(inst).symbol {
-                    linked.code.entry(linked.str(at, symbol)).or_insert((at, inst));
-                }
-            }
-            let mut statics = HashMap::new();
-            for one in program.export().table::<x::Static>().iter() {
-                let one = one?;
-                if let Some(memory) = one.memory {
-                    linked.memory.entry(linked.str(at, one.symbol)).or_insert((at, memory));
-                }
-                statics.insert(one.def, one);
-            }
-            linked.statics.push(statics);
+        for program in programs {
+            let statics = program.export().table::<x::Static>();
+            let statics = statics.iter().map(|one| one.map(|one| (one.def, one)));
+            linked.statics.push(statics.collect::<std::result::Result<_, _>>()?);
             let callers = program.export().table::<x::Caller>();
             let callers = callers.iter().map(|caller| caller.map(|caller| (caller.span, caller.at)));
             linked.callers.push(callers.collect::<std::result::Result<_, _>>()?);
-            for shim in &program.meta().shims {
-                linked.shims.insert(linked.str(at, shim.symbol), shim.to.map(|to| linked.str(at, to)));
-            }
         }
         Ok(linked)
     }
 
     fn str(&self, program: u32, id: StrId) -> &'p str {
-        let name = self.programs[program as usize].export().str(id).unwrap_or("");
-        // For LLVM this says that the name is complete.
-        name.strip_prefix('\u{1}').unwrap_or(name)
+        self.programs[program as usize].symbol(id)
+    }
+
+    /// The memory of the static that has this symbol.
+    fn memory_of(&self, name: &str) -> Option<(u32, AllocId)> {
+        let Owner::Memory(program, def) = self.symbols.find(name) else { return None };
+        Some((program, self.statics[program as usize].get(&def)?.memory?))
     }
 
     /// The symbol of a function.
@@ -289,16 +273,14 @@ impl<'p, 'a> Linked<'p, 'a> {
         if let Some(known) = self.names.get(name) {
             return Ok(*known);
         }
-        let number = match self.shims.get(name) {
-            Some(Some(to)) => match self.code.get(to) {
-                Some((program, inst)) => self.here(*program, *inst, true),
-                None => self.named(to)?,
+        let number = match self.symbols.find(name) {
+            Owner::Shim(Some(to)) => match self.symbols.find(to) {
+                Owner::Code(program, inst) => self.here(program, inst, true),
+                _ => self.named(to)?,
             },
-            Some(None) => self.add(Function::Native(name, Some(system::nothing))),
-            None => match self.code.get(name) {
-                Some((program, inst)) => self.function(*program, *inst)?,
-                None => self.add(Function::Native(name, system::find(name))),
-            },
+            Owner::Shim(None) => self.add(Function::Native(name, Some(system::nothing))),
+            Owner::Code(program, inst) => self.function(program, inst)?,
+            Owner::Memory(..) | Owner::Outside => self.add(Function::Native(name, system::find(name))),
         };
         self.names.insert(name, number);
         Ok(number)
@@ -375,10 +357,10 @@ impl<'p, 'a> Linked<'p, 'a> {
         let name = self.str(program, one.symbol);
         if one.linkage.is_some() {
             // The value of this static is the address of what has the name, or null if nothing has.
-            let to = if self.code.contains_key(name) || system::find(name).is_some() {
+            let to = if matches!(self.symbols.find(name), Owner::Code(..)) || system::find(name).is_some() {
                 self.named(name).and_then(|to| self.place_of(to, memory))?
-            } else if let Some((program, id)) = self.memory.get(name) {
-                self.find_exactly(*program, Target::Memory(*id), memory)?
+            } else if let Some((program, id)) = self.memory_of(name) {
+                self.find_exactly(program, Target::Memory(id), memory)?
             } else if name == "__dso_handle" {
                 // Only its address counts: it says which library a destructor belongs to.
                 memory.allocate(8, 8, Kind::Static)?
@@ -389,8 +371,8 @@ impl<'p, 'a> Linked<'p, 'a> {
             memory.write_piece(at, 8, &to.into())?;
             return Ok(at);
         }
-        match self.memory.get(name) {
-            Some((program, id)) => self.find_exactly(*program, Target::Memory(*id), memory),
+        match self.memory_of(name) {
+            Some((program, id)) => self.find_exactly(program, Target::Memory(id), memory),
             None => Err(Stop::Unknown(format!("the static {name}").into())),
         }
     }
@@ -551,7 +533,7 @@ impl World for Linked<'_, '_> {
             return Err(Stop::Unknown("a static that nobody describes".into()));
         };
         let name = self.str(program, one.symbol);
-        let found = one.memory.map(|id| (program, id)).or_else(|| self.memory.get(name).copied());
+        let found = one.memory.map(|id| (program, id)).or_else(|| self.memory_of(name));
         let (program, id) = found.ok_or_else(|| Stop::Unknown(format!("the static {name}").into()))?;
         let key = (self.system.present, program, id);
         if let Some(known) = self.locals.get(&key) {

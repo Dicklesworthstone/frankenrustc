@@ -190,10 +190,6 @@ fn code(tcx: TyCtxt<'_>) -> Result<Made, String> {
     let runtime = Phases { runtime: true, ..Phases::default() };
     let export = with_no_trimmed_paths!(crate::export(tcx, runtime));
     let program = Export::open(&export).and_then(Program::new).map_err(|fault| fault.to_string())?;
-    // rustc makes a variable for such an item, with the address of what the other library has under that name, or zero.
-    if program.statics.values().any(|one| one.memory.is_none() && one.linkage.is_some()) {
-        return Err("an item of another library with a linkage of its own".into());
-    }
     let by_sinew = std::env::var_os("FRC_IGOR_CODEGEN").is_some_and(|value| value == "sinew");
     let source =
         by_sinew.then(|| import::Program::new(program.export)).transpose().map_err(|fault| fault.to_string())?;

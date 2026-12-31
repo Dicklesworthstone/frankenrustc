@@ -1818,6 +1818,7 @@ fn run_the_same(runner: Runner) {
             ("ends", 21, [0, 0]),
             ("panics", 9, [0, 0]),
             ("shared", 1, [3, 3]),
+            ("weak", 0, [0, 0]),
         ];
         for (program, endings, left) in programs {
             for panic in ["abort", "unwind"] {
@@ -1925,20 +1926,15 @@ fn llvm_makes_the_code_that_reflex_cannot() {
     assert!(messages.contains("igor: ends llvm because of optimization"), "{messages}");
     assert_eq!(outcome(HERE, &program, &["17".into()]).0, [Some(3), None]);
 
-    let wholes = [
-        ("weak", "an item of another library with a linkage of its own"),
-        ("replaceable", "an item that other crates know by a second name"),
-    ];
-    for (name, why) in wholes {
-        let theirs = outcome(HERE, &built(plain_rustc(), HERE, name, "unwind", "rustc-unwind").0, &[]);
-        assert_eq!((theirs.0, theirs.1.lines().count()), ([Some(0), None], 1), "{theirs:?}");
-        for by in generators(HERE) {
-            let mut igor = igor_program();
-            igor.env("FRC_IGOR_CODEGEN", by);
-            let (ours, messages) = built(igor, HERE, name, "unwind", &format!("reflex-{by}-unwind"));
-            assert!(messages.contains(&format!("igor: {name} llvm because of {why}\n")), "{messages}");
-            assert_eq!(outcome(HERE, &ours, &[]), theirs, "{name} {by}");
-        }
+    let theirs = outcome(HERE, &built(plain_rustc(), HERE, "replaceable", "unwind", "rustc-unwind").0, &[]);
+    assert_eq!((theirs.0, theirs.1.lines().count()), ([Some(0), None], 1), "{theirs:?}");
+    for by in generators(HERE) {
+        let mut igor = igor_program();
+        igor.env("FRC_IGOR_CODEGEN", by);
+        let (ours, messages) = built(igor, HERE, "replaceable", "unwind", &format!("reflex-{by}-unwind"));
+        let why = "an item that other crates know by a second name";
+        assert!(messages.contains(&format!("igor: replaceable llvm because of {why}\n")), "{messages}");
+        assert_eq!(outcome(HERE, &ours, &[]), theirs, "{by}");
     }
 }
 

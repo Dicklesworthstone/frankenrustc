@@ -24,6 +24,9 @@ use frc_sinew::import::Program;
 use frc_sinew::interpret::Limits;
 use frc_sinew::run::{Ended, run};
 
+#[path = "programs/workbench.rs"]
+mod workbench;
+
 const IGOR: &str = env!("CARGO_BIN_EXE_frc-igor");
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const LIMITS: Limits = Limits { memory: 1 << 30, steps: 1 << 32, depth: 4000 };
@@ -49,22 +52,29 @@ fn age(path: &Path) -> SystemTime {
 /// The programs of `tests/run`, built once for all tests. `lines` is missing: it asks for the lines that debuggers see,
 /// and bodies know nothing of them.
 static BUILT: LazyLock<Built> = LazyLock::new(|| {
-    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("programs");
-    std::fs::create_dir_all(home.join(".rch")).unwrap();
-    // Igor exists only on this machine.
-    std::fs::write(home.join(".rch/config.toml"), "[general]\nforce_local = true\n").unwrap();
     let mut manifest = String::from("[package]\nname = \"programs\"\nedition = \"2024\"\n\n[workspace]\n");
     for name in ["atomics", "data", "ends", "floats", "ints", "maps", "packed", "panics", "places", "shared", "threads"]
     {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run").join(name).with_extension("rs");
         manifest += &format!("\n[[bin]]\nname = \"{name}\"\npath = {path:?}\n");
     }
-    std::fs::write(home.join("Cargo.toml"), manifest).unwrap();
+    let home = home("programs", &manifest);
     let target = home.join("target");
     let messages = cargo(&home, &["build", "-Zbuild-std=std,panic_unwind"], &target);
-    let (files, library) = libraries(&messages, &target);
+    let files = files(&messages, &target);
+    let library = files.iter().map(|file| open(&export(file))).collect();
     Built { folder: target.join(TARGET).join("debug"), files, library }
 });
+
+/// A folder with a package for `cargo`.
+fn home(name: &str, manifest: &str) -> PathBuf {
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(home.join(".rch")).unwrap();
+    // Igor exists only on this machine.
+    std::fs::write(home.join(".rch/config.toml"), "[general]\nforce_local = true\n").unwrap();
+    std::fs::write(home.join("Cargo.toml"), manifest).unwrap();
+    home
+}
 
 /// Lets `cargo` build something through Igor. Returns what it says about the files that it made.
 fn cargo(home: &Path, args: &[&str], target: &Path) -> String {
@@ -79,27 +89,31 @@ fn cargo(home: &Path, args: &[&str], target: &Path) -> String {
     String::from_utf8(done.stdout).unwrap()
 }
 
-/// All libraries of a build, without the endings of their files, and their exports. Those of earlier builds may still be
-/// there, so cargo has to say which belong to this one. What only build scripts and macros need is not for programs.
-fn libraries(messages: &str, target: &Path) -> (BTreeSet<PathBuf>, Vec<Program<'static>>) {
+/// All libraries of a build, without the endings of their files. Those of earlier builds may still be there, so cargo has
+/// to say which belong to this one. What only build scripts and macros need is not for programs.
+fn files(messages: &str, target: &Path) -> BTreeSet<PathBuf> {
     let files = messages.split('"').filter_map(|text| text.strip_suffix(".rlib")).map(PathBuf::from);
     let files: BTreeSet<_> = files.filter(|file| file.starts_with(target.join(TARGET))).collect();
-    assert!(files.len() > 5, "the library is missing: {files:?}");
-    // The export stands beside each.
-    let export = |file: &PathBuf| {
-        let name = file.file_name().unwrap().to_str().unwrap().strip_prefix("lib").unwrap();
-        open(&file.with_file_name(format!("{name}.frcx")))
-    };
-    let exports = files.iter().map(export).collect();
-    (files, exports)
+    assert!(!files.is_empty(), "the library is missing: {messages}");
+    files
 }
 
-/// The export of one of the programs.
-fn program(name: &str) -> Program<'static> {
-    let folders = std::fs::read_dir(BUILT.folder.join("build/programs")).unwrap();
+/// The export of a library, which stands beside it.
+fn export(file: &Path) -> PathBuf {
+    let name = file.file_name().unwrap().to_str().unwrap().strip_prefix("lib").unwrap();
+    file.with_file_name(format!("{name}.frcx"))
+}
+
+/// The export of one of the programs in a package.
+fn export_of(folder: &Path, package: &str, name: &str) -> PathBuf {
+    let folders = std::fs::read_dir(folder.join("build").join(package)).unwrap();
     let files = folders.map(|folder| folder.unwrap().path().join("out").join(name).with_extension("frcx"));
     // Another compiler or another package would leave a second one here.
-    open(&files.filter(|file| file.exists()).max_by_key(|file| age(file)).expect("Igor writes one for each program"))
+    files.filter(|file| file.exists()).max_by_key(|file| age(file)).expect("Igor writes one for each program")
+}
+
+fn program(name: &str) -> Program<'static> {
+    open(&export_of(&BUILT.folder, "programs", name))
 }
 
 /// Leaves out what can never be the same: the number of the thread that panics, how long tests took, and the frames in a
@@ -684,7 +698,7 @@ fn units_of_a_project() {
         build.push("--lib");
     }
     let messages = cargo(&project, &build, &target);
-    let (_, library) = libraries(&messages, &target);
+    let library: Vec<_> = files(&messages, &target).iter().map(|file| open(&export(file))).collect();
     let programs = messages.lines().filter_map(|line| line.split_once("\"executable\":\"")?.1.split('"').next());
     let programs: BTreeSet<_> = programs.map(PathBuf::from).collect();
     let programs: Vec<_> = programs.iter().map(|path| (path, open(&path.with_extension("frcx")))).collect();

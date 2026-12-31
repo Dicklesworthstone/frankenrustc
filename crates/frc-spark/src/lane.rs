@@ -130,9 +130,15 @@ fn victims(cores: &[Core], thief: usize) -> Vec<usize> {
 }
 
 impl Worker {
-    /// The number of this worker in the session. For statistics only: no result may depend on it.
+    /// The number of this worker in the session. It is for statistics, and for memory that each worker keeps from one task
+    /// to the next. No result may depend on it.
     pub fn index(&self) -> usize {
         self.index
+    }
+
+    /// How many workers the session can have. Every [`index`](Self::index) is below this.
+    pub fn team(&self) -> usize {
+        self.lane.thieves.len()
     }
 
     /// The priority of the running task. [`join`], [`par_map`](crate::par_map) and [`OpenSet`](crate::OpenSet) use it for

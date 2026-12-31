@@ -1,7 +1,7 @@
 //! Object files in the ELF format, with the functions, statics and constants of one crate.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use frc_export::*;
 
@@ -199,12 +199,17 @@ impl<'p> Writer<'p> {
             Symbol::Function(inst) => {
                 new.name = self.p.instances[inst.index()].symbol.map_or("", |name| self.p.str(name)).to_string();
             }
-            Symbol::Static(def) => {
-                if let Some(found) = self.p.statics.get(&def) {
+            Symbol::Static(def) => match self.p.statics.get(&def) {
+                Some(Static { memory: None, linkage: Some(_), .. }) => {
+                    new.binding = LOCAL;
+                    self.waiting.push((symbol, id));
+                }
+                Some(found) => {
                     new.name = self.p.str(found.symbol).to_string();
                     new.thread_local = found.thread_local;
                 }
-            }
+                None => {}
+            },
             Symbol::Named(name) => new.name = self.p.str(name).to_string(),
             Symbol::Runtime(name) => new.name = name.to_string(),
             Symbol::Memory(_) | Symbol::Caller(_) => {
@@ -251,9 +256,10 @@ impl<'p> Writer<'p> {
         (start as u64, bytes.len() as u64)
     }
 
-    fn statics(&mut self) {
+    fn statics(&mut self, needed: Option<&HashSet<DefId>>) {
         let p = self.p;
-        let mut all: Vec<&Static> = p.statics.values().filter(|one| one.memory.is_some()).collect();
+        let is_needed = |one: &&Static| one.memory.is_some() && needed.is_none_or(|needed| needed.contains(&one.def));
+        let mut all: Vec<&Static> = p.statics.values().filter(is_needed).collect();
         all.sort_by_key(|one| one.def);
         for one in all {
             let Some(alloc) = one.memory.map(|id| &p.allocs[id.index()]) else { continue };
@@ -432,9 +438,27 @@ impl<'p> Writer<'p> {
                     self.define(id, section, at, size);
                 }
                 Symbol::Caller(span) => self.caller(span, id),
+                Symbol::Static(def) => self.import(def, id),
                 _ => {}
             }
         }
+    }
+
+    /// The variable for an item of another library that has a linkage of its own. Its value is where that item is, or zero if
+    /// the linkage is weak and nobody has the item.
+    fn import(&mut self, def: DefId, id: u32) {
+        let Some(one) = self.p.statics.get(&def) else { return };
+        let name = self.p.symbol(one.symbol).to_string();
+        let binding = if one.linkage == Some(Linkage::External) { GLOBAL } else { WEAK };
+        let item = self.names.len() as u32;
+        self.names.push(Name { name, binding, ..Name::default() });
+        let section = self.section(".data.rel.ro", ALLOC | WRITE);
+        let kind = self.target.absolute();
+        let target = &mut self.sections[usize::from(section)];
+        let at = target.end(8);
+        target.data.resize(at + 8, 0);
+        target.relocations.push((at as u64, kind, item, 0));
+        self.define(id, section, at as u64, 8);
     }
 }
 
@@ -447,13 +471,15 @@ pub struct Extra {
     pub above: u32,
 }
 
-/// Writes a relocatable object file. It is `shared` if another one has the functions that were left out.
+/// Writes a relocatable object file. It is `shared` if another one has the functions that were left out. If somebody
+/// knows which statics are `needed`, it has no others.
 pub fn write<'p>(
     p: &'p Program<'p>,
     target: Target,
     text: &mut Text,
     extra: &[Extra],
     shared: bool,
+    needed: Option<&HashSet<DefId>>,
 ) -> Result<Vec<u8>, Fault> {
     let mut w = Writer::new(p, target);
     let code = w.section(".text", ALLOC | EXECUTE);
@@ -490,7 +516,7 @@ pub fn write<'p>(
             w.sections[usize::from(code)].relocations.push((place, number(relocation.kind), id, relocation.addend));
         }
     }
-    w.statics();
+    w.statics(needed);
     w.frames(code, &text.tables, &frames);
     w.constants();
     w.bind(shared)?;

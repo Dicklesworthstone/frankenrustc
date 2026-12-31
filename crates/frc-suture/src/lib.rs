@@ -10,9 +10,11 @@
 //!
 //! For what other compilers made there is a linker, so far for x86-64 Linux. [`object`], [`archive`], [`shared`] and
 //! [`script`] read the files, [`resolve()`] decides which of them a program needs, and [`link()`] makes a [`Program`] or
-//! a shared library, which [`write()`] writes. The command `frc-ld` takes the arguments of `ld`.
+//! a shared library, which [`write()`] writes. The command `frc-ld` takes the arguments of `ld`, and [`command`] does the
+//! same for a caller with objects that are not on the disk.
 
 pub mod archive;
+pub mod command;
 pub mod elf;
 mod image;
 mod layout;

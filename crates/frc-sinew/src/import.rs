@@ -27,6 +27,7 @@ mod function;
 mod intrinsics;
 mod locals;
 mod program;
+mod symbols;
 mod vectors;
 
 use std::borrow::Cow;
@@ -42,6 +43,7 @@ use flow::Flow;
 use function::{Held, Home};
 use locals::Kind;
 pub use program::Program;
+pub use symbols::{Owner, Symbols};
 
 /// Something that the importer does not know, by its name.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
