@@ -1,9 +1,11 @@
-//! System calls that the standard library does not offer. So far: where a thread runs, and how often memory was missing.
+//! System calls that the standard library does not offer. So far: where a thread runs, how often memory was missing, and
+//! two files that change their names.
 //!
-//! asupersync has thread pinning in its source, but not in a published version (0.7.0). When it is published, the Linux
-//! half of this file goes.
+//! asupersync has thread pinning in its source, but not in a published version (0.7.0). When it is published, ours for Linux
+//! goes.
 
 use std::io;
+use std::path::Path;
 
 /// Asks Linux to run the calling thread on one CPU only.
 ///
@@ -84,6 +86,35 @@ pub fn fastest_cores() -> Option<usize> {
     }
 }
 
+/// Gives each of two files the name of the other, in one step. Both have to exist, in the same file system.
+///
+/// Not every file system can do it. Nothing has happened if it fails.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_long};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+    // `renameat2`, which not every C library has. Paths start at the current folder, `AT_FDCWD`.
+    const NUMBER: c_long = if cfg!(target_arch = "x86_64") { 316 } else { 276 };
+    const HERE: c_long = -100;
+    const EXCHANGE: c_long = 2;
+    let one = CString::new(one.as_os_str().as_bytes())?;
+    let other = CString::new(other.as_os_str().as_bytes())?;
+    let (from, to): (*const c_char, *const c_char) = (one.as_ptr(), other.as_ptr());
+    // SAFETY: the kernel reads five words for this call. Two of them are pointers to texts that end with a zero byte and
+    // live until it returns.
+    let result = unsafe { syscall(NUMBER, HERE, from, HERE, to, EXCHANGE) };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Not here yet: it always fails.
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// How many page faults this process has had, with and without a read from disk.
 #[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
 pub fn page_faults() -> io::Result<u64> {
@@ -125,6 +156,25 @@ mod tests {
         // Both beyond the mask and inside it.
         assert_eq!(pin_current_thread(1 << 20).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(pin_current_thread(8191).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn two_files_change_their_names() {
+        let folder = std::env::temp_dir().join(format!("frc-exchange-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [one, other, missing] = ["one", "other", "missing"].map(|name| folder.join(name));
+        std::fs::write(&one, "1").unwrap();
+        std::fs::write(&other, "2").unwrap();
+        let contents = || [&one, &other].map(|file| std::fs::read_to_string(file).unwrap());
+        exchange(&one, &other).unwrap();
+        assert_eq!(contents(), ["2", "1"]);
+        for (from, to) in [(&one, &missing), (&missing, &one)] {
+            assert_eq!(exchange(from, to).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        assert_eq!(contents(), ["2", "1"]);
+        assert!(!missing.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[cfg(target_os = "macos")]
