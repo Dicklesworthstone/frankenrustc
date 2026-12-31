@@ -245,6 +245,40 @@ fn a_failure_leaves_the_old_program() {
     assert!(matches!(&nowhere, Error::Io { error, .. } if error.kind() == ErrorKind::NotFound), "{nowhere}");
 }
 
+/// Who has the old file open, or another name for it, keeps the old contents.
+#[test]
+fn a_new_program_takes_the_place_of_an_old_one() {
+    let _alone = alone();
+    let folder = folder("replace");
+    let (path, kept) = (folder.join("chain"), folder.join("kept"));
+    let [old, new] = [6, 7].map(|seed| Program::new(system(), 100, 300, seed));
+    assert_ne!(old.exit_code(), new.exit_code());
+    let codes = |programs: [&Program; 2]| programs.map(|program| Some(program.exit_code()));
+    for way in [Way::Write, Way::Map] {
+        write_program(&old, &path, way, 2).unwrap();
+        fs::hard_link(&path, &kept).unwrap();
+        write_program(&new, &path, way, 2).unwrap();
+        assert_eq!(names_in(&folder), ["chain", "kept"]);
+        assert_eq!([&path, &kept].map(|program| run(program).code()), codes([&new, &old]), "{way:?}");
+
+        // A link gives its place away. What it leads to stays as it is.
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        write_program(&new, &path, way, 2).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(names_in(&folder), ["chain", "kept"]);
+        assert_eq!([&path, &kept].map(|program| run(program).code()), codes([&new, &old]), "{way:?}");
+        fs::remove_file(&kept).unwrap();
+
+        // A folder keeps its name, and that is an error.
+        fs::create_dir(&kept).unwrap();
+        write_program(&new, &kept, way, 2).unwrap_err();
+        assert_eq!(names_in(&folder), ["chain", "kept"]);
+        assert!(kept.is_dir());
+        fs::remove_dir(&kept).unwrap();
+    }
+}
+
 const SMALL_DISK: &str = "FRC_SMALL_DISK";
 
 /// Writes a program that does not fit on the disk where a smaller one is.

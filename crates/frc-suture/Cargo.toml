@@ -12,11 +12,9 @@ publish.workspace = true
 asupersync = { version = "0.7.0", default-features = false, features = ["proc-macros"] }
 frc-spark = { path = "../frc-spark" }
 frc-unsafe-map = { path = "../frc-unsafe-map" }
+frc-unsafe-sys = { path = "../frc-unsafe-sys" }
 # The version that asupersync uses. macOS demands SHA-256 for every page of a program.
 sha2 = { version = "0.11", default-features = false }
-
-[dev-dependencies]
-frc-unsafe-sys = { path = "../frc-unsafe-sys" }
 
 [lints]
 workspace = true

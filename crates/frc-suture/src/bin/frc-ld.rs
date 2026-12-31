@@ -15,6 +15,7 @@ use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
 use frc_spark::{Config, session};
 use frc_suture::command::{Arguments, words};
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -26,19 +27,22 @@ fn main() -> ExitCode {
     let given: Vec<OsString> = std::env::args_os().skip(1).collect();
     let words = words(&given);
     let program = words.as_ref().ok().and_then(|words| words.iter().skip_while(|word| *word != "-o").nth(1).cloned());
-    let result = words.and_then(Arguments::parse).and_then(|arguments| run(&arguments));
+    let log = |who: &str, why: &str| log(start, who, program.as_deref().unwrap_or_default(), why);
+    let Err(why) = words.and_then(Arguments::parse).and_then(|arguments| {
+        // The system takes the memory back faster than we could free it.
+        run(&arguments, || std::process::exit(if log("frc-ld", "") { 0 } else { 1 }))
+    });
 
     let other = match std::env::var_os("FRC_LD_OTHER") {
         Some(path) => Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty()),
         None => next_linker(),
     };
-    let (who, is_linked) = match (&result, &other) {
-        (Ok(()), _) => ("frc-ld".to_owned(), true),
-        (Err(why), None) => {
+    let (who, is_linked) = match &other {
+        None => {
             eprintln!("frc-ld: error: {why}");
             ("nobody".to_owned(), false)
         }
-        (Err(why), Some(other)) => {
+        Some(other) => {
             eprintln!("frc-ld: {} links this program, because: {why}", other.display());
             // If that is another copy of this linker, it is the last one.
             let status = Command::new(other).args(&given).env("FRC_LD_OTHER", "").status();
@@ -48,26 +52,30 @@ fn main() -> ExitCode {
             (other.display().to_string(), status.is_ok_and(|status| status.success()))
         }
     };
-    if let Some(log) = std::env::var_os("FRC_LD_LOG") {
-        let time = start.elapsed().as_secs_f64() * 1000.0;
-        let (program, why) = (program.unwrap_or_default(), result.err().unwrap_or_default());
-        let line = format!("{who}\t{time:.1}\t{program}\t{why:?}\n");
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&log);
-        // Links that run at the same time do not mix their lines, because each is written at once.
-        if let Err(error) = file.and_then(|mut file| file.write_all(line.as_bytes())) {
-            eprintln!("frc-ld: error: {}: {error}", log.display());
-            return ExitCode::FAILURE;
-        }
-    }
-    if is_linked { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if log(&who, &why) && is_linked { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-fn run(arguments: &Arguments) -> Result<(), String> {
+/// Adds a line to the file in `FRC_LD_LOG`, if there is one. False if that failed.
+fn log(start: Instant, who: &str, program: &str, why: &str) -> bool {
+    let Some(log) = std::env::var_os("FRC_LD_LOG") else { return true };
+    let time = start.elapsed().as_secs_f64() * 1000.0;
+    let line = format!("{who}\t{time:.1}\t{program}\t{why:?}\n");
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log);
+    // Links that run at the same time do not mix their lines, because each is written at once.
+    let result = file.and_then(|mut file| file.write_all(line.as_bytes()));
+    if let Err(error) = &result {
+        eprintln!("frc-ld: error: {}: {error}", log.display());
+    }
+    result.is_ok()
+}
+
+/// Links, and calls `end` when the program is there. It returns only if something went wrong.
+fn run(arguments: &Arguments, end: impl FnOnce() -> Infallible + Send) -> Result<Infallible, String> {
     let runtime = RuntimeBuilder::new().worker_threads(1).enable_platform_reactor(false).build();
     let runtime = runtime.map_err(|error| format!("cannot start: {error}"))?;
     let cx = runtime.handle().request_cx_with_budget(Budget::INFINITE);
     let config = Config { workers: arguments.workers, unpinned: false };
-    session(&cx, &config, |w| arguments.link(w, &[])).map_err(|error| error.to_string())?.0
+    session(&cx, &config, |w| arguments.link(w, &[], end)).map_err(|error| error.to_string())?.0
 }
 
 /// The first `ld` in `PATH` that is not this program.

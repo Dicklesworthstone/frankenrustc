@@ -7,11 +7,14 @@ use crate::object::{Fault, Object};
 use crate::resolve::{File, Input};
 use crate::shared::Library;
 use crate::{Options, Product, Seal, Strip, Way, link, resolve, script, write};
-use frc_spark::{Worker, par_map};
+use frc_spark::{Priority, Worker, par_map, scope};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt::Display;
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The arguments, with those from files in the places of the files.
 pub fn words(given: &[OsString]) -> Result<Vec<String>, String> {
@@ -191,14 +194,17 @@ impl Arguments {
     }
 
     /// Reads all files that are not `ready`, and writes the program or the library.
-    pub fn link(&self, w: &Worker, ready: &[Ready]) -> Result<(), String> {
-        let open = |request: &Request| match ready.iter().find(|ready| ready.name == request.name) {
+    ///
+    /// `end` is called when that is there, and before the memory is freed. For a large program this takes longer than most
+    /// steps before it, so a process that has nothing else to do can end there.
+    pub fn link<R>(&self, w: &Worker, ready: &[Ready], end: impl FnOnce() -> R) -> Result<R, String> {
+        let open = |w: &Worker, request: &Request| match ready.iter().find(|ready| ready.name == request.name) {
             Some(Ready { name, bytes }) => {
                 Ok(vec![Opened { path: name.into(), bytes: bytes.into(), how: request.how, is_searched: false }])
             }
-            None => self.open(&request.name, request.how, 0),
+            None => self.open(w, &request.name, request.how, 0),
         };
-        let files = par_map(w, &self.files, |_| 100_000, |_, request| open(request));
+        let files = par_map(w, &self.files, |_| 100_000, open);
         let files = files.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Vec<_>>();
         let borrowed: Vec<&Opened<'_>> = files.iter().collect();
         let parts = par_map(w, &borrowed, |_| 10_000, |_, file| file.parts());
@@ -232,15 +238,13 @@ impl Arguments {
         let program = link(w, &inputs, &names, &options).map_err(|problem| problem.to_string())?;
         let seal = program.identifier.map_or(Seal::None, Seal::Identifier);
         write(w, &self.output, &program, seal, Way::Write).map_err(|error| text(self.output.display(), error))?;
-        Ok(())
+        Ok(end())
     }
 
     /// Reads a file, or the files that a linker script names.
-    ///
-    /// These are plain calls of `std::fs`: the worker that reads a file looks into it next, while it is in its cache.
-    fn open(&self, name: &str, how: How, depth: u32) -> Result<Vec<Opened<'static>>, String> {
+    fn open(&self, w: &Worker, name: &str, how: How, depth: u32) -> Result<Vec<Opened<'static>>, String> {
         let path = self.find(name, how.is_static)?;
-        let bytes = std::fs::read(&path).map_err(|error| text(path.display(), error))?;
+        let bytes = read(w, &path).map_err(|error| text(path.display(), error))?;
         if matches!(bytes.first_chunk(), Some(b"\x7fELF" | b"!<ar" | b"!<th" | b"BC\xc0\xde")) {
             let is_searched = name.starts_with("-l");
             return Ok(vec![Opened { path, bytes: bytes.into(), how, is_searched }]);
@@ -251,7 +255,7 @@ impl Arguments {
         let mut files = Vec::new();
         for named in script::read(&bytes).map_err(|fault| text(path.display(), fault))? {
             let how = How { as_needed: how.as_needed || named.as_needed, ..how };
-            files.extend(self.open(&named.name, how, depth + 1)?);
+            files.extend(self.open(w, &named.name, how, depth + 1)?);
         }
         Ok(files)
     }
@@ -272,6 +276,39 @@ impl Arguments {
         let mut places = self.folders.iter().flat_map(|folder| names.iter().map(move |name| folder.join(name)));
         places.find(|place| place.is_file()).ok_or_else(|| format!("no folder has the library `{name}`"))
     }
+}
+
+/// How much of a large file one task reads.
+const PART: usize = 1 << 20;
+
+/// The contents of a file. Several workers share a large one: a link is not faster than its slowest file, and that is often
+/// the standard library.
+///
+/// These are plain calls of `std::fs`. The files are nearly always in the memory of the system, so there is nothing to wait
+/// for, and the work is to copy them.
+fn read(w: &Worker, path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let about = file.metadata()?;
+    let mut bytes = Vec::new();
+    // What is not a file has no length to rely on.
+    if !about.is_file() || about.len() < 2 * PART as u64 {
+        file.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    }
+    bytes.resize(usize::try_from(about.len()).map_err(|_| io::ErrorKind::FileTooLarge)?, 0);
+    let result = Mutex::new(Ok(()));
+    scope(w, Priority::Bulk, |s| {
+        for (part, at) in bytes.chunks_mut(PART).zip((0..).step_by(PART)) {
+            let (file, result) = (&file, &result);
+            s.spawn(w, move |_| {
+                if let Err(error) = file.read_exact_at(part, at) {
+                    *result.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Err(error);
+                }
+            });
+        }
+    });
+    result.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())?;
+    Ok(bytes)
 }
 
 /// A file in memory.

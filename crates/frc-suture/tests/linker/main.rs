@@ -141,7 +141,33 @@ fn agree(theirs: &Result<Names, String>, ours: &Result<Names, String>) -> Option
     };
     // Of a name that three files define, they report two pairs.
     let is_theirs = |(one, its, lines): &(&str, String, String)| *one == kind && its == name && names_all(lines);
-    problems(errors).iter().any(is_theirs).then_some(kind)
+    // With `--gc-sections`, a hidden definition that no object needs is gone by the time that they ask what the libraries
+    // need. Then all that they say is that this library needs something that is not there.
+    let library = error.split_once(", and ").and_then(|(_, rest)| rest.trim_end().strip_suffix(" needs it"));
+    let is_gone = |(one, its, lines): &(&str, String, String)| {
+        let by = |library: &str| lines.contains(&format!(">>> referenced by {library} (disallowed by"));
+        (kind, *one) == ("hidden", "undefined") && its == name && library.is_some_and(by)
+    };
+    problems(errors).iter().any(|one| is_theirs(one) || is_gone(one)).then_some(kind)
+}
+
+/// A name that a file hides and a library needs. `ld.lld` has two ways to say so.
+#[test]
+fn a_hidden_name_that_a_library_needs() {
+    let hidden =
+        Err("rust-lld: error: non-exported symbol 's1' in '/t/f9.o' is referenced by DSO '/t/lib4.so'\n".into());
+    let gone = Err("rust-lld: error: undefined reference: s1\n>>> referenced by /t/lib4.so (disallowed by \
+                    --no-allow-shlib-undefined)\n"
+        .into());
+    let ours =
+        |name, library| Err(format!("frc-ld: error: `{name}` is hidden in /t/f9.o, and /t/{library} needs it\n"));
+    for theirs in [&hidden, &gone] {
+        assert_eq!(agree(theirs, &ours("s1", "lib4.so")), Some("hidden"));
+        assert_eq!(agree(theirs, &ours("s2", "lib4.so")), None);
+    }
+    assert_eq!(agree(&gone, &ours("s1", "lib5.so")), None);
+    let undefined = Err("frc-ld: error: nobody defines `s1`, which /t/lib4.so needs\n".into());
+    assert_eq!(agree(&hidden, &undefined), None);
 }
 
 /// Both files of a problem have to be those of one that `ld.lld` reports, but not of its first one with that name.

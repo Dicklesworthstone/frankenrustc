@@ -217,7 +217,16 @@ impl Unfinished {
         Ok(Unfinished { path: path.with_file_name(temporary) })
     }
 
+    /// A file that has the name already keeps it until this one is complete.
+    ///
+    /// The two change their names if they can. If a new file takes the place of an old one, btrfs writes it to the disk
+    /// first, which took longer than all the rest of a link.
     fn publish(self, path: &Path) -> Result<(), Error> {
+        let has_old = fs::symlink_metadata(path).is_ok_and(|old| old.is_file());
+        if has_old && frc_unsafe_sys::exchange(&self.path, path).is_ok() {
+            // Now the old one has the temporary name, and goes with `self`.
+            return Ok(());
+        }
         fs::rename(&self.path, path).trying_to("give the output its name")?;
         // There is nothing left to remove.
         std::mem::forget(self);
