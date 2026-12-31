@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) use self::walk::both;
-pub use self::walk::{Input, Rules, Walk, Wrong};
+pub use self::walk::{Input, Rules, Told, Walk, Wrong};
 use crate::files::Directory;
 use crate::hygiene::{Context, Expansion, Transparency};
 use crate::lex::Edition;
@@ -192,6 +192,43 @@ impl Call {
     }
 }
 
+/// What became of a node that is not there as it is written, or that says something to what comes behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fate {
+    /// A condition took it away.
+    Gone,
+    /// This call of the piece takes its place.
+    Call(u32),
+    /// It is a module, and what comes behind it can use its `macro_rules!`.
+    Open,
+}
+
+/// Something that a piece was made of: what stands in the place of its call, or in the crate.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Grown {
+    /// Nodes of a text, one behind the other.
+    Nodes {
+        text: u32,
+        nodes: Range<usize>,
+    },
+    /// What another call of the piece made.
+    Call(u32),
+    /// The value of a `const` or the path of a `sym` in `asm!`.
+    Constant {
+        text: u32,
+        node: usize,
+    },
+    Symbol {
+        text: u32,
+        node: usize,
+    },
+    /// The paths of `#[define_opaque(…)]`, which stands before the item that comes next.
+    Opaque {
+        text: u32,
+        nodes: Vec<usize>,
+    },
+}
+
 /// A macro that the piece defines.
 #[derive(Clone, Debug)]
 pub struct Defined {
@@ -231,6 +268,9 @@ pub struct Piece {
     pub mixed: Vec<(u32, [Context; 2])>,
     /// What rustc would complain about. The crate goes to it if there is anything.
     pub wrong: Vec<Wrong>,
+    /// By the numbers of the nodes, see [`walk::Input::first_node`].
+    fates: Vec<(u32, Fate)>,
+    pub grown: Vec<Grown>,
 }
 
 impl Piece {
@@ -245,7 +285,14 @@ impl Piece {
         self.idents.extend_from_slice(path);
         self.steps.push(Step::ItemCall(self.calls.len() as u32));
         let path = first..self.idents.len() as u32;
+        self.grown.push(Grown::Call(self.calls.len() as u32));
         self.calls.push(Call { what: Called::Derive { node }, path, writers, ..of.clone() });
+    }
+
+    /// What became of the node with this number, if it is not just there.
+    pub fn fate(&self, node: u32) -> Option<Fate> {
+        let at = self.fates.binary_search_by_key(&node, |&(node, _)| node).ok()?;
+        Some(self.fates[at].1)
     }
 
     /// The same with its path.
@@ -289,8 +336,9 @@ impl<W: World> Names<W> {
                     let inside = self.open_module(&place, name, def, vis, context, no_prelude);
                     outside.push(std::mem::replace(&mut place, inside));
                 }
-                &Step::OpenBlock(context, _) => {
+                &Step::OpenBlock(context, number) => {
                     let inside = self.open_block(&place, context);
+                    self.blocks.insert(number, inside.module);
                     outside.push(std::mem::replace(&mut place, inside));
                 }
                 Step::Close => place = outside.pop().expect("something was opened"),

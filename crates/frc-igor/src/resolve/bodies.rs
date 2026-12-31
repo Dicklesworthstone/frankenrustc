@@ -5,6 +5,7 @@
 //! at 6f5af70d5 (MIT or Apache-2.0). Then [`Events::run`] says it to Scalpel, which can be measured without the walk.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use frc_scalpel::names::{Def, DefKind, Ident, Name, Names, PathUse, Resolved, Scope, Scopes, Space, World};
 use rustc_ast::visit::{self, AssocCtxt, BoundKind, FnKind, Visitor};
@@ -15,6 +16,8 @@ use rustc_ast::{
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def::Res;
 use rustc_middle::middle::resolve::ResolverAstLowering;
+use rustc_middle::ty::TyCtxt;
+use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
 use rustc_span::{Span, sym};
 
 use super::outside::local;
@@ -67,6 +70,9 @@ pub enum Event {
     StartInput(u32, bool),
     EndInput,
     EndCall,
+    /// Around what Scalpel does not write yet when it expands the crate by itself.
+    StartUnwritten,
+    EndUnwritten,
 }
 
 #[derive(Clone, Copy)]
@@ -95,12 +101,15 @@ pub struct Meanings {
     pub paths: Vec<(u32, Resolved)>,
     /// The loop or block for each jump out of it.
     pub labels: Vec<(u32, Option<u32>)>,
+    /// Which of the paths, labels, faults and lints belong to what Scalpel does not write yet.
+    pub unwritten: Vec<[Range<usize>; 4]>,
 }
 
 impl Events {
     pub fn run<W: World>(&self, names: &mut Names<W>) -> Meanings {
         let mut scopes = Scopes::new(names);
-        let mut meanings = Meanings { paths: Vec::with_capacity(self.said.len()), labels: Vec::new() };
+        let paths = Vec::with_capacity(self.said.len());
+        let mut meanings = Meanings { paths, labels: Vec::new(), unwritten: Vec::new() };
         let mut alternatives = Vec::new();
         // The arguments of each open call that have to be constants, and whether an open argument is one.
         let (mut calls, mut inputs): (Vec<Vec<u32>>, Vec<bool>) = (Vec::new(), Vec::new());
@@ -175,6 +184,16 @@ impl Events {
                             }
                         }
                         Event::EndCall => drop(calls.pop()),
+                        Event::StartUnwritten | Event::EndUnwritten => {
+                            let Names { faults, lints, .. } = &*scopes.names;
+                            let now = [meanings.paths.len(), meanings.labels.len(), faults.len(), lints.len()];
+                            if matches!(event, Event::StartUnwritten) {
+                                meanings.unwritten.push(now.map(|now| now..now));
+                            } else {
+                                let last = meanings.unwritten.last_mut().expect("it was started");
+                                last.iter_mut().zip(now).for_each(|(part, now)| part.end = now);
+                            }
+                        }
                         _ => unreachable!("those with an answer come first"),
                     }
                     continue;
@@ -187,6 +206,14 @@ impl Events {
 
     fn words(&self, Words(start, end): Words) -> &[Ident] {
         &self.words[start as usize..end as usize]
+    }
+
+    /// What is written at a node, and where.
+    pub fn text_of(&self, tcx: TyCtxt<'_>, node: u32) -> String {
+        let Some(&span) = self.spans.get(&node) else { return format!("node {node}") };
+        let map = tcx.sess.source_map();
+        let text = map.span_to_snippet(span).unwrap_or_default();
+        format!("{} at {}", text.replace(['\n', '\t'], " "), map.span_to_diagnostic_string(span))
     }
 }
 
@@ -542,6 +569,24 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
     }
 }
 
+/// Whether Scalpel does not write this yet when it expands the crate by itself: the `impl` of a derive of the compiler, and
+/// the list of functions behind a macro crate.
+fn is_unwritten(names: &mut Told<'_>, item: &ast::Item) -> bool {
+    let data = item.span.ctxt().outer_expn_data();
+    match data.kind {
+        ExpnKind::AstPass(AstPass::ProcMacroHarness) => true,
+        // No crate can use the derives that are functions in it.
+        ExpnKind::Macro(MacroKind::Derive, _) => data.macro_def_id.is_some_and(|of_macro| {
+            let world = &mut names.world;
+            of_macro.is_local() || {
+                let of_macro = world.def(of_macro);
+                world.facts(of_macro).builtin.is_some()
+            }
+        }),
+        _ => false,
+    }
+}
+
 /// Whether a pattern matches nothing, because `!` is in it.
 fn is_never(pattern: &ast::Pat) -> bool {
     let mut is_never = false;
@@ -580,6 +625,10 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
     }
 
     fn visit_item(&mut self, item: &'ast ast::Item) {
+        let is_unwritten = is_unwritten(self.names, item);
+        if is_unwritten {
+            self.say(Event::StartUnwritten);
+        }
         self.visit_vis(&item.vis);
         match &item.kind {
             ItemKind::TyAlias(alias) => {
@@ -663,6 +712,9 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                 visit::walk_item(&mut Nodes(&mut self.events.left), item);
             }
             ItemKind::MacCall(_) | ItemKind::DelegationMac(_) => unreachable!("rustc has expanded it"),
+        }
+        if is_unwritten {
+            self.say(Event::EndUnwritten);
         }
     }
 
@@ -1046,7 +1098,7 @@ impl Resolve<'_> {
         let theirs = nodes.partial_res_map.items().map(|(node, found)| (node.as_u32(), *found));
         let theirs = theirs.into_sorted_stable_ord_by_key(|(node, _)| node);
         let mut theirs: BTreeMap<u32, _> = theirs.into_iter().collect();
-        let Meanings { paths, labels } = std::mem::take(&mut self.meanings);
+        let Meanings { paths, labels, .. } = std::mem::take(&mut self.meanings);
         let mut counts = [0; 3];
         for (node, ours) in paths {
             let found = theirs.remove(&node);
@@ -1098,11 +1150,7 @@ impl Resolve<'_> {
         Def { kind, number: world.number(def) }
     }
 
-    /// What is written at a node, and where.
     fn text_of(&self, node: u32) -> String {
-        let Some(&span) = self.events.spans.get(&node) else { return format!("node {node}") };
-        let map = self.tcx.sess.source_map();
-        let text = map.span_to_snippet(span).unwrap_or_default();
-        format!("{} at {}", text.replace(['\n', '\t'], " "), map.span_to_diagnostic_string(span))
+        self.events.text_of(self.tcx, node)
     }
 }

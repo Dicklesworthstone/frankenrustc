@@ -243,19 +243,27 @@ pub fn expression(text: &Text, tokens: &Tokens, edition: Edition) -> Parsed<Tree
     if parser.kind == Kind::Eof { Ok(parser.tree) } else { parser.fail() }
 }
 
+/// An argument of a macro of the compiler: the token of its name, if it has one, and its value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Argument {
+    pub name: Option<u32>,
+    pub node: usize,
+}
+
 /// Parses the arguments of a macro of the compiler, from its bracket on: expressions with `,` between them. With
-/// `has_names`, there can be `name =` before one. Returns their nodes, which stand one behind the other.
-pub fn arguments(tokens: View, edition: Edition, group: u32, has_names: bool) -> Parsed<(Tree, Vec<usize>)> {
+/// `has_names`, there can be `name =` before one. Their nodes stand one behind the other.
+pub fn arguments(tokens: View, edition: Edition, group: u32, has_names: bool) -> Parsed<(Tree, Vec<Argument>)> {
     let end = tokens.partner(group);
     let mut parser = Parser::new(tokens, edition, group, Tree::default());
     parser.bump();
     let mut found = Vec::new();
     while parser.at != end {
-        if has_names && parser.at_name() && parser.ahead(1).kind == Kind::Eq {
+        let name = (has_names && parser.at_name() && parser.ahead(1).kind == Kind::Eq).then_some(parser.at);
+        if name.is_some() {
             parser.bump();
             parser.bump();
         }
-        found.push(parser.here());
+        found.push(Argument { name, node: parser.here() });
         parser.expr()?;
         if !parser.eat(Kind::Comma) {
             break;
@@ -274,9 +282,19 @@ pub struct Assembly {
 pub struct AssemblyArgument {
     /// The nodes of its attributes, one behind the other. They can only be conditions.
     pub attributes: Range<usize>,
-    pub is_text: bool,
-    /// The text, or the values, constants, paths and blocks.
+    pub what: Operand,
     pub nodes: Vec<usize>,
+}
+
+/// What the nodes of an [`AssemblyArgument`] are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Operand {
+    Text,
+    /// What goes in or comes out, or the block of a `label`. There is nothing for `_` and for options.
+    Value,
+    Constant,
+    /// The path of a function or `static`.
+    Symbol,
 }
 
 /// Parses the arguments of `asm!` and its relatives, from its bracket on. With `is_global`, there are no registers.
@@ -292,16 +310,16 @@ pub fn assembly(tokens: View, edition: Edition, group: u32, is_global: bool) -> 
         parser.outer_attributes()?;
         let attributes = first..parser.here();
         let mut nodes = Vec::new();
-        let is_text = arguments.is_empty() || !parser.asm_operand(is_global, &mut nodes)?;
-        if is_text {
+        let what = if arguments.is_empty() { Operand::Text } else { parser.asm_operand(is_global, &mut nodes)? };
+        if what == Operand::Text {
             // After the first of the others, no text can come.
-            if arguments.last().is_some_and(|last| !last.is_text) {
+            if arguments.last().is_some_and(|last| last.what != Operand::Text) {
                 return parser.fail();
             }
             nodes.push(parser.here());
             parser.expr()?;
         }
-        arguments.push(AssemblyArgument { attributes, is_text, nodes });
+        arguments.push(AssemblyArgument { attributes, what, nodes });
         if !parser.eat(Kind::Comma) {
             break;
         }
@@ -737,8 +755,8 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// An argument of `asm!` that is no text. Returns whether there is one.
-    fn asm_operand(&mut self, is_global: bool, found: &mut Vec<usize>) -> Parsed<bool> {
+    /// An argument of `asm!` that is no text. If there is none, it returns [`Operand::Text`].
+    fn asm_operand(&mut self, is_global: bool, found: &mut Vec<usize>) -> Parsed<Operand> {
         let tokens = self.tokens;
         let word = |this: &Self| if this.kind == Kind::Ident { tokens.text(this.at) } else { "" };
         if matches!(word(self), "options" | "clobber_abi") {
@@ -747,7 +765,7 @@ impl<'t> Parser<'t> {
                 return self.fail();
             }
             self.go_to(tokens.partner(self.at) + 1);
-            return Ok(true);
+            return Ok(Operand::Value);
         }
         let has_name = matches!(self.kind, Kind::Ident | Kind::RawIdent) && self.ahead(1).kind == Kind::Eq;
         if has_name {
@@ -791,11 +809,12 @@ impl<'t> Parser<'t> {
                 if what == "sym" && !matches!(self.kind_of(node), NodeKind::Path | NodeKind::QPath) {
                     return self.fail();
                 }
+                return Ok(if what == "sym" { Operand::Symbol } else { Operand::Constant });
             }
             _ if has_name => return self.fail(),
-            _ => return Ok(false),
+            _ => return Ok(Operand::Text),
         }
-        Ok(true)
+        Ok(Operand::Value)
     }
 
     // Nodes.

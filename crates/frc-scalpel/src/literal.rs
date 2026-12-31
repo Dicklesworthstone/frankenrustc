@@ -1,4 +1,7 @@
 //! What literals stand for.
+//!
+//! Which suffixes are right, and how `concat!` writes a literal: after `rustc_ast/src/literal.rs` and
+//! `rustc_builtin_macros/src/concat.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use std::borrow::Cow;
 
@@ -15,6 +18,39 @@ pub fn string<'t>(tokens: View<'t>, token: u32) -> Option<Cow<'t, str>> {
             Some(Cow::Borrowed(&text[around + 1..text.len() - around]))
         }
         Kind::DocStr => Some(Cow::Borrowed(text)),
+        _ => None,
+    }
+}
+
+/// What `concat!` makes of a literal. `None` if that is wrong, as it is for bytes, or if the suffix is.
+pub fn shown(tokens: View<'_>, token: u32) -> Option<String> {
+    if let Some(text) = string(tokens, token) {
+        return Some(text.into_owned());
+    }
+    let (what, text) = (tokens.list[token as usize], tokens.text(token));
+    let (text, suffix) = text.split_at(text.len() - what.suffix());
+    let is_float = |suffix| matches!(suffix, "f16" | "f32" | "f64" | "f128");
+    match what.kind {
+        Kind::Char if suffix.is_empty() => Some(unescaped(&text[1..text.len() - 1]).into_owned()),
+        Kind::Float => (suffix.is_empty() || is_float(suffix)).then(|| text.replace('_', "")),
+        Kind::Int => {
+            let digits = text.replace('_', "");
+            let (base, start) = match digits.get(..2) {
+                Some("0x") => (16, 2),
+                Some("0o") => (8, 2),
+                Some("0b") => (2, 2),
+                _ => (10, 0),
+            };
+            if is_float(suffix) {
+                return (base == 10).then_some(digits);
+            }
+            let is_int = suffix.strip_prefix(['i', 'u']);
+            let is_right = suffix.is_empty()
+                || is_int.is_some_and(|bits| matches!(bits, "8" | "16" | "32" | "64" | "128" | "size"));
+            let value = u128::from_str_radix(&digits[start..], base).ok()?;
+            is_right.then(|| value.to_string())
+        }
+        Kind::Ident if matches!(text, "true" | "false") => Some(text.to_owned()),
         _ => None,
     }
 }
@@ -78,6 +114,36 @@ mod tests {
             let tokens = lex(&text, Edition::E2021);
             assert!(tokens.faults.is_empty(), "{written}");
             assert_eq!(string(tokens.view(&text), 0).as_deref(), value, "{written}");
+        }
+    }
+
+    #[test]
+    fn literals_are_shown_as_concat_writes_them() {
+        for (written, value) in [
+            ("\"a\\n\"", Some("a\n")),
+            ("'\\''", Some("'")),
+            ("'é'", Some("é")),
+            ("0x_Fe_u8", Some("254")),
+            ("0b1_01", Some("5")),
+            ("0o17usize", Some("15")),
+            ("007", Some("7")),
+            ("340282366920938463463374607431768211455", Some("340282366920938463463374607431768211455")),
+            ("340282366920938463463374607431768211456", None),
+            ("1_0f32", Some("10")),
+            ("1_0.50e1_0", Some("10.50e10")),
+            ("1.0f64", Some("1.0")),
+            ("1u7", None),
+            ("1.0u8", None),
+            ("'a'x", None),
+            ("true", Some("true")),
+            ("truth", None),
+            ("b'a'", None),
+            ("b\"a\"", None),
+            ("c\"a\"", None),
+        ] {
+            let text = Text::from_str(written);
+            let tokens = lex(&text, Edition::E2021);
+            assert_eq!(shown(tokens.view(&text), 0).as_deref(), value, "{written}");
         }
     }
 }

@@ -59,7 +59,9 @@ pub fn rules(
     }
     let edition: Edition = crate::expand::edition(tcx.sess.edition());
     let attributes = rustc_feature::BUILTIN_ATTRIBUTES.iter().map(|name| words.add(name.as_str())).collect();
-    Ok((path.clone(), Rules { config, is_test: tcx.sess.is_test_crate(), attributes, builtins, edition }))
+    let is_test = tcx.sess.is_test_crate();
+    let aborts_tests = !tcx.sess.panic_strategy().unwinds() && tcx.sess.opts.unstable_opts.panic_abort_tests;
+    Ok((path.clone(), Rules { config, is_test, aborts_tests, attributes, builtins, edition }))
 }
 
 /// The files of the crate.

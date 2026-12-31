@@ -116,6 +116,11 @@ impl Files {
         self.source.exists(path)
     }
 
+    /// What a file says that is no program. `None` if it cannot be read, or is not UTF-8.
+    pub fn text(&self, path: &Path) -> Option<String> {
+        String::from_utf8(self.source.read(path).ok()?).ok()
+    }
+
     fn add(
         &mut self,
         path: &Path,
@@ -171,6 +176,11 @@ impl Files {
         let file = self.open(path)?;
         self.known.insert(node, (file.number, inside.clone()));
         Ok((file, inside))
+    }
+
+    /// The same once it is known, or `None` if nobody asked for it.
+    pub(crate) fn known_module(&self, node: u32) -> Option<&File> {
+        self.known.get(&node).map(|&(file, _)| &*self.list[file as usize])
     }
 }
 

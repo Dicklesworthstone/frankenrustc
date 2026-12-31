@@ -114,7 +114,7 @@ impl Name {
     pub(crate) const EDITION_PANIC: Name = Name(29);
 
     /// Whether it says where a path starts, so that no item can have this name.
-    fn is_path_word(self) -> bool {
+    pub(crate) fn is_path_word(self) -> bool {
         self <= Name::SELF_TYPE
     }
 }
@@ -637,6 +637,8 @@ pub struct Names<W> {
     modules: Vec<Module>,
     /// Those of [`Names::modules`] that have a definition.
     known: HashMap<Def, ModuleId>,
+    /// Those of blocks, by the numbers in [`Step::OpenBlock`](crate::piece::Step::OpenBlock).
+    pub(crate) blocks: HashMap<u32, ModuleId>,
     table: Table,
     globs: Globs,
     decls: Vec<Decl>,
@@ -694,6 +696,7 @@ impl<W: World> Names<W> {
             imports_members: options.imports_members,
             modules: Vec::new(),
             known: HashMap::new(),
+            blocks: HashMap::new(),
             table: Table::default(),
             globs: Globs::default(),
             decls: Vec::new(),
@@ -764,6 +767,21 @@ impl<W: World> Names<W> {
     /// What a module is, or [`DefKind::Error`] for a block.
     pub fn def_of(&self, id: ModuleId) -> Def {
         self.module(id).def
+    }
+
+    /// The `mod`s around a module and itself, from the root on but without it, or `None` if there is a block among them.
+    pub(crate) fn modules_around(&self, id: ModuleId) -> Option<Vec<Def>> {
+        let mut found = Vec::new();
+        let mut next = self.module(id);
+        while let Some(parent) = next.parent {
+            if next.kind != ModuleKind::Module {
+                return None;
+            }
+            found.push(next.def);
+            next = self.module(parent);
+        }
+        found.reverse();
+        Some(found)
     }
 
     /// The module that a definition is, if the walk or a lookup came past it.

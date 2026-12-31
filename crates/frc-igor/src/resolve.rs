@@ -120,8 +120,11 @@ struct Seen {
     /// What Scalpel expanded by itself: pieces and steps as in rustc. Or that it leaves the crate to rustc.
     alone_pieces: usize,
     alone_steps: usize,
+    /// Names in signatures and bodies that mean the same there.
+    alone_names: usize,
     left_alone: u64,
-    alone_time: Duration,
+    /// What the expansion took, and the walk through signatures and bodies.
+    alone_time: [Duration; 2],
     /// Modules of other crates that Scalpel looked into, and the names in them.
     opened: [usize; 2],
     /// What the tables of these modules took.
@@ -200,7 +203,7 @@ pub fn text(crate_name: &str) -> String {
         }
         text += &format!(
             "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}\t\
-             alone pieces {}\talone steps {}\tleft alone {}\talone ns {}",
+             alone pieces {}\talone steps {}\talone names {}\tleft alone {}\talone ns {}\talone body ns {}",
             seen.own_steps,
             seen.own_calls,
             seen.files,
@@ -209,8 +212,10 @@ pub fn text(crate_name: &str) -> String {
             seen.own_time[1].as_nanos(),
             seen.alone_pieces,
             seen.alone_steps,
+            seen.alone_names,
             seen.left_alone,
-            seen.alone_time.as_nanos(),
+            seen.alone_time[0].as_nanos(),
+            seen.alone_time[1].as_nanos(),
         );
         text += "\n";
         for line in seen.findings.iter().chain(&seen.shown) {
@@ -415,18 +420,21 @@ impl<'tcx> Resolve<'tcx> {
                 names: &self.names,
                 pieces: &self.pieces,
                 harness: self.harness.as_ref(),
-                faults: &self.names.faults[..self.complaints[0]],
-                lints: &self.names.lints[..self.complaints[1]],
+                faults: self.names.faults.split_at(self.complaints[0]).into(),
+                lints: self.names.lints.split_at(self.complaints[1]).into(),
                 calls: &self.asked,
                 made: &self.functions.made.lock().unwrap_or_else(PoisonError::into_inner),
                 modules: &self.modules,
                 imports: &self.imports,
+                meanings: &self.meanings,
+                events: &self.events,
             };
             alone::expand(&root, world, &setup, &rules, &theirs)
         });
         with_seen(|seen| {
             let outcome = outcome.unwrap_or_else(|why| alone::Outcome { left: Some(why), ..Default::default() });
             (seen.alone_pieces, seen.alone_steps) = (outcome.pieces, outcome.steps);
+            seen.alone_names = outcome.names;
             seen.alone_time = outcome.spent;
             if let Some(why) = outcome.left {
                 seen.left_alone += 1;

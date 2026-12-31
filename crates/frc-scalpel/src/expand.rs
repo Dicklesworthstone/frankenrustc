@@ -9,6 +9,7 @@
 //!
 //! After `fully_expand_fragment` and `expand_invoc` in `rustc_expand/src/expand.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
+mod bodies;
 mod compiler;
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +17,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use self::compiler::Native;
+pub use self::bodies::Meanings;
+use self::compiler::{Native, Test};
 use crate::files::{Directory, File, Files, Trouble};
 use crate::hygiene::{Context, Expansion, ExpansionData, Transparency};
 use crate::lex::Edition;
@@ -27,6 +29,7 @@ use crate::names::{
 use crate::parse::{self, Gate, Parsed, Slot, Stop, Tree};
 use crate::piece::{self, Call, Called, Input, Piece, Rules, Spot, Walk, Wrong, both};
 use crate::token::{Kind, Source, Texts, View};
+use crate::tree::Node;
 
 /// Why a crate goes to rustc.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -159,6 +162,8 @@ struct Part {
     piece: Piece,
     expansion: Expansion,
     depth: u32,
+    /// The number of the expansion of its first call.
+    first_call: u32,
 }
 
 /// A call that is not done.
@@ -186,6 +191,8 @@ pub struct Crate<'r, W> {
     made: Vec<Made>,
     parts: Vec<Part>,
     known: HashMap<Def, Known>,
+    /// Those that the harness has to list, in a test build.
+    tests: Vec<Test>,
     /// The unstable features that macros may use without the crate, by their calls.
     allowed: HashMap<Expansion, Arc<[Name]>>,
     /// The compiler writes a call with `$crate` in its path as if its caller did. For each such `$crate`, that is who
@@ -215,6 +222,7 @@ impl<'r, W: Others> Crate<'r, W> {
             made: Vec::new(),
             parts: Vec::new(),
             known: HashMap::new(),
+            tests: Vec::new(),
             allowed: HashMap::new(),
             callers: HashMap::new(),
             checked: 0,
@@ -227,7 +235,7 @@ impl<'r, W: Others> Crate<'r, W> {
     /// Expands everything, from the first file on. Afterwards all imports are resolved.
     pub fn expand(&mut self, root: &Path) -> Result<(), Left> {
         // The compiler puts its library in front of the crate.
-        let library = self.of_compiler();
+        let library = self.of_compiler(ModuleId::EMPTY);
         let added = [Transparency::Opaque, Transparency::Transparent]
             .map(|how| self.names.contexts.hygiene.apply(Context::ROOT, library, how));
 
@@ -260,34 +268,11 @@ impl<'r, W: Others> Crate<'r, W> {
         }
     }
 
-    /// A call that nobody wrote, for what the compiler adds.
-    fn of_compiler(&mut self) -> Expansion {
-        let home = Home::Module(ModuleId::EMPTY);
-        let origin = Origin { parent: Expansion::ROOT, how: None, home, is_local_inside: false };
+    /// A call that nobody wrote, for what the compiler adds. What it writes can name what stands in `home`.
+    fn of_compiler(&mut self, home: ModuleId) -> Expansion {
+        let origin = Origin { parent: Expansion::ROOT, how: None, home: Home::Module(home), is_local_inside: false };
         let data = ExpansionData { call: Context::ROOT, edition: self.rules.edition };
         self.names.contexts.add_expansion(data, origin)
-    }
-
-    /// Adds `main` for a test build, behind all else. Its body, with the list of the tests, is not written yet.
-    ///
-    /// After `rustc_builtin_macros/src/test_harness.rs` at 6f5af70d5 (MIT or Apache-2.0).
-    fn harness(&mut self, input: u32, directory: Arc<Directory>) -> Result<(), Left> {
-        let by = self.of_compiler();
-        let tokens = self.write(by, input, "extern crate test; pub fn main() -> test::ExitCode {}");
-        let site = Call {
-            what: Called::Bang { group: 0 },
-            spot: Spot::Items,
-            path: 0..0,
-            writers: [Context::ROOT; 2],
-            input,
-            directory,
-            is_in_block: false,
-        };
-        let text = self.parse(tokens, Slot::Items, &site, by)?;
-        let piece = self.walk(text, &site, false, |walk, on| walk.made(on, Spot::Items))?;
-        self.take(piece, Expansion::ROOT, 0)?;
-        self.names.resolve_imports();
-        Ok(())
     }
 
     /// Takes a piece in. Its calls are next.
@@ -323,7 +308,7 @@ impl<'r, W: Others> Crate<'r, W> {
             self.next.extend(all.clone().rev().filter(|call| !is_derive(call)).map(open));
             self.next.extend(all.rev().filter(is_derive).map(open));
         }
-        self.parts.push(Part { piece, expansion, depth });
+        self.parts.push(Part { piece, expansion, depth, first_call: first.map_or(0, |first| first.0) });
         Ok(())
     }
 
@@ -412,6 +397,25 @@ impl<'r, W: Others> Crate<'r, W> {
         Ok(MADE | (self.made.len() as u32 - 1))
     }
 
+    /// What is written at the token of a node, see [`Input::first_node`].
+    pub fn text_of(&self, node: u32) -> &str {
+        let token = |first: u32, nodes: &[Node]| Some(nodes.get(node.checked_sub(first)? as usize)?.token);
+        for file in &self.files.list {
+            if let Some(token) = token(file.first_node, &file.tree.nodes) {
+                return file.input().tokens.text(token);
+            }
+        }
+        for made in &self.made {
+            if let Some(token) = token(made.first_node, &made.tree.nodes) {
+                return match &made.tokens {
+                    Tokens::File(file) => self.files.list[*file as usize].input().tokens.text(token),
+                    Tokens::Made(range) => self.output.view(range.clone(), Texts::All(&self.files.texts)).text(token),
+                };
+            }
+        }
+        unreachable!("each node belongs to a text")
+    }
+
     /// The file where the outermost call of a text stands.
     fn file_of(&self, text: u32) -> u32 {
         if text & MADE == 0 { text } else { self.made(text).file }
@@ -465,7 +469,7 @@ impl<'r, W: Others> Crate<'r, W> {
     /// Expands a call. Returns whether that was possible now.
     fn make(&mut self, open: &mut Open, force: bool) -> Result<bool, Left> {
         self.last = open.expansion;
-        let Part { ref piece, expansion: parent, depth } = self.parts[open.part as usize];
+        let Part { ref piece, expansion: parent, depth, .. } = self.parts[open.part as usize];
         let call = piece.calls[open.call as usize].clone();
         let how = call.how();
         let def = match open.found {

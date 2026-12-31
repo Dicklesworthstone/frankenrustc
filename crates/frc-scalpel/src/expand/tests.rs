@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::config::Config;
 use crate::files::Memory;
-use crate::names::{Children, ForeignModule, Uses};
+use crate::names::{Children, ForeignModule, Resolved, Uses};
 use crate::piece::Step;
 
 /// No other crate, and a function `twice` that writes what it is called with two times.
@@ -71,7 +71,8 @@ impl Others for Alone {
     }
 
     fn has_feature(&mut self, name: &str) -> bool {
-        name != "generic_assert"
+        // These change what macros write, and what names mean.
+        !name.starts_with("generic_") && !name.starts_with("gca_")
     }
 
     fn taken(&mut self, _: Expansion, _: Option<Expansion>, piece: &Piece, _: &Contexts) {
@@ -94,6 +95,7 @@ mod library {
     #[rustc_builtin_macro] macro_rules! concat { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! env { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! include { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! include_str { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! stringify { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! cfg_select { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! format_args { ($($x:tt)*) => {} }
@@ -123,7 +125,7 @@ fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<C
         [("derive", Uses::ATTRIBUTE), ("test", Uses::ATTRIBUTE), ("Clone", Uses::DERIVE), ("Default", Uses::DERIVE)]
             .into_iter()
             .chain(
-                ["concat", "env", "include", "stringify", "cfg_select", "format_args", "assert"]
+                ["concat", "env", "include", "include_str", "stringify", "cfg_select", "format_args", "assert"]
                     .map(|name| (name, Uses::CALL)),
             )
             .map(|(name, uses)| (add(name, &mut world), uses))
@@ -131,6 +133,7 @@ fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<C
     let rules = Box::leak(Box::new(Rules {
         config,
         is_test,
+        aborts_tests: false,
         attributes: attributes.iter().copied().collect(),
         builtins,
         edition,
@@ -334,5 +337,100 @@ fn what_cannot_be_expanded_is_left() {
     assert_eq!(fails("macro_rules! m { () => { m!(); } } m!();"), Left::TooDeep);
     assert_eq!(fails("macro_rules! m { (a) => {} } m!(b);"), Left::Miss(Miss::NoRule));
     assert_eq!(fails("nothing!();"), Left::NoMacro("nothing".to_owned()));
+    for wrong in
+        ["\"{}\"", "\"{\"", "\"\", 1", "\"{a}\", a = 1, a = 2", "concat!(\"{\", 1, \"}\"), 1", "concat!(\"{a}\")", "1"]
+    {
+        assert!(matches!(fails(&format!("fn f() {{ format_args!({wrong}) }}")), Left::Unknown(_)), "{wrong}");
+    }
     assert!(matches!(fails("macro_rules! m { () => { fn } } m!();"), Left::Syntax(_)));
+}
+
+/// What the names in signatures and bodies mean, in the order of the walk. Each variable and parameter has a number, and `?`
+/// means nothing.
+fn meanings(files: &[(&str, &str)]) -> String {
+    let krate = crate_of(Edition::E2021, false, files);
+    let mut krate = krate.unwrap_or_else(|left| panic!("{files:?}: {left:?}"));
+    krate.names.finish();
+    let found = krate.bodies().expect("all names are plain");
+    let mut numbers = HashMap::new();
+    let shown = found.paths.iter().map(|&(node, Resolved { def, left })| {
+        assert_eq!(left, 0);
+        let next = numbers.len() + 1;
+        let what = match def.kind {
+            DefKind::Error => "?".to_owned(),
+            DefKind::Local | DefKind::TypeParam | DefKind::ConstantParam => {
+                numbers.entry(def.number).or_insert(next).to_string()
+            }
+            kind => format!("={kind:?}"),
+        };
+        format!("{}{what}", krate.text_of(node))
+    });
+    shown.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn names_mean_what_they_mean_where_they_were_written() {
+    for (text, expected) in [
+        // First the arguments, then what the text names.
+        ("fn f(a: S, b: S) { format_args!(\"{a} {} {b:a$} {c}\", b, c = a) }", "a1 b2 S=Struct S=Struct b2 a1 a1 b2"),
+        (
+            "macro_rules! m { ($x:ident) => {{ let x = $x; format_args!(\"{x} {}\", x) }} } fn f(x: S) { m!(x) }",
+            "x1 S=Struct x1 x2 x2 x2",
+        ),
+        // What a format says can come from anywhere, and then it has to fit its arguments.
+        (
+            "macro_rules! m { ($t:ty, $l:literal) => { format_args!(concat!(stringify!($t), \"{}\", -$l, '{', \"0}\"), S) } }
+             fn f() { m!(u8, 1); format_args!(include_str!(\"says.txt\"), a = S) }",
+            "S=UnitConstructor S=UnitConstructor",
+        ),
+        // Here the text is that of the function, and does not see what the macro calls `x`.
+        (
+            "macro_rules! m { ($t:literal) => {{ let x = 1; format_args!($t) }} } fn f(x: S) { m!(\"{x}\") }",
+            "x1 S=Struct x2 x1",
+        ),
+        // The type of an `impl` can be a call, as its members can.
+        (
+            "macro_rules! t { ($t:ident) => { G<$t> } } macro_rules! m { () => { fn m(self) -> G<Self> { G } } }
+             struct G<T>; impl<T> t!(T) { m!(); }",
+            "T1 T2 G=Struct T2 self3 self=SelfType G=Struct Self=SelfType G=UnitConstructor",
+        ),
+        // A constant sees `N` if it says nothing else. What makes nothing does not count, but a `;` does.
+        (
+            "macro_rules! no { () => {} } macro_rules! n { () => { N } } struct L<const N: S>;
+             fn f<const N: S>() -> L<{ no! {} n!() }> {} fn g<const N: S>() -> L<{ no!(); n!() }> {}",
+            "N1 S=Struct N2 S=Struct L=Struct N2 N3 S=Struct L=Struct N?",
+        ),
+        // A pattern can be all that a macro makes. A `$e:expr` in one is no pattern.
+        (
+            "enum E { A } macro_rules! p { () => { E::A } } macro_rules! e { ($e:expr) => { match 1 { $e => 1 } } }
+             fn f(p!(): E, a: S) { e!(a) }",
+            "E=UnitConstructor a1 E=Enum S=Struct a1",
+        ),
+        // What an attribute takes away has no names.
+        (
+            "fn f(#[cfg(no)] a: S, #[cfg(yes)] b: S) { #[cfg(no)] a; #[cfg(yes)] b; g(#[cfg(no)] a, b) } fn g(_: S) {}",
+            "b1 S=Struct b1 g=Function b1 S=Struct",
+        ),
+    ] {
+        let files = [("lib.rs", &*format!("struct S; {text}")), ("says.txt", "{a}")];
+        assert_eq!(meanings(&files), expected, "{text}");
+    }
+    let files = [
+        ("lib.rs", "mod gone; #[path = \"b.rs\"] mod there; fn f() -> there::S {}"),
+        ("gone.rs", "#![cfg(no)] fn f() -> nothing {}"),
+        ("b.rs", "pub struct S; const C: S = S;"),
+    ];
+    assert_eq!(meanings(&files), "S=Struct S=UnitConstructor there=Struct");
+}
+
+#[test]
+fn a_label_leads_to_the_loop_of_who_wrote_it() {
+    let text =
+        "macro_rules! m { ($l:lifetime) => { 'a: loop { break $l; continue 'a; } } } fn f() { 'a: loop { m!('a); } }";
+    let mut krate = crate_of(Edition::E2021, false, &[("lib.rs", text)]).expect("nothing is wrong");
+    krate.names.finish();
+    let found = krate.bodies().expect("all names are plain");
+    let in_file = |node: u32| (node as usize) < krate.files.list[0].tree.nodes.len();
+    let targets: Vec<_> = found.jumps.iter().map(|&(_, target)| in_file(target.expect("there is a loop"))).collect();
+    assert_eq!(targets, [true, false]);
 }

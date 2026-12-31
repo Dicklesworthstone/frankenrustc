@@ -2,7 +2,7 @@
 //!
 //! When rustc is done, Scalpel starts again at the first file. It reads the macros of other crates from their metadata, and
 //! gets what the functions of macro crates made for rustc. Each piece of the crate must say the same as the piece that rustc
-//! made of the same call, and in the end all names must mean the same.
+//! made of the same call, and in the end all names must mean the same, also those in signatures and bodies.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -30,6 +30,7 @@ use rustc_span::Symbol;
 use rustc_span::hygiene::{LocalExpnId, Transparency};
 use rustc_structures::CrateType;
 
+use super::bodies::{Events, Meanings};
 use super::outside::{Facts, Outside};
 use super::own::{Class, Lines, Pairs, compare};
 use super::replay::{Setup, Step};
@@ -42,13 +43,16 @@ pub struct Theirs<'a, 'tcx> {
     pub pieces: &'a FxHashMap<Expansion, (ModuleId, Range<usize>)>,
     /// What the compiler put behind the crate.
     pub harness: Option<&'a (ModuleId, Range<usize>)>,
-    pub faults: &'a [Fault],
-    pub lints: &'a [(Lint, Name)],
+    /// Before the signatures and bodies, and in them.
+    pub faults: [&'a [Fault]; 2],
+    pub lints: [&'a [(Lint, Name)]; 2],
     pub calls: &'a FxHashMap<Expansion, Asked>,
     /// What the functions of macro crates made.
     pub made: &'a FxHashMap<LocalExpnId, TokenStream>,
     pub modules: &'a [(Def, Vec<Named>)],
     pub imports: &'a [(u32, [Option<Def>; 3])],
+    pub meanings: &'a Meanings,
+    pub events: &'a Events,
 }
 
 /// What rustc wanted to know about a call.
@@ -63,7 +67,10 @@ pub struct Asked {
 pub struct Outcome {
     pub pieces: usize,
     pub steps: usize,
-    pub spent: Duration,
+    /// Names in signatures and bodies.
+    pub names: usize,
+    /// What the expansion took, and the walk through signatures and bodies.
+    pub spent: [Duration; 2],
     /// Why Scalpel leaves the crate to rustc.
     pub left: Option<String>,
     pub findings: Vec<(&'static str, String)>,
@@ -107,7 +114,7 @@ pub fn expand<'tcx>(
     let mut krate = Crate::new(alone, &setup.options(), rules, files, deepest);
     let left = krate.expand(root);
     krate.names.finish();
-    let spent = start.elapsed();
+    let mut spent = [start.elapsed(), Duration::ZERO];
     if let Err(left) = left {
         let mut why = format!("{left:?} at {}", krate.names.world.place(krate.last));
         if let Left::Syntax(stop) = left {
@@ -116,6 +123,9 @@ pub fn expand<'tcx>(
         krate.names.world.result.left = Some(why);
     } else if krate.names.world.result.findings.is_empty() {
         compare_all(&mut krate, theirs);
+        if krate.names.world.result.findings.is_empty() {
+            spent[1] = compare_bodies(&mut krate, theirs);
+        }
     }
     Outcome { spent, ..krate.names.world.result }
 }
@@ -409,10 +419,13 @@ impl Shown<'_, '_> {
         all.collect()
     }
 
-    fn complaints(&self, faults: &[Fault], lints: &[(Lint, Name)]) -> BTreeMap<String, Vec<String>> {
-        let mut faults: Vec<_> =
-            faults.iter().map(|fault| format!("{:?} {}", fault.what, self.word(fault.name))).collect();
-        let mut lints: Vec<_> = lints.iter().map(|&(lint, name)| format!("{lint:?} {}", self.word(name))).collect();
+    fn complaints<'f>(
+        &self,
+        faults: impl Iterator<Item = &'f Fault>,
+        lints: impl Iterator<Item = &'f (Lint, Name)>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut faults: Vec<_> = faults.map(|fault| format!("{:?} {}", fault.what, self.word(fault.name))).collect();
+        let mut lints: Vec<_> = lints.map(|&(lint, name)| format!("{lint:?} {}", self.word(name))).collect();
         faults.sort_unstable();
         lints.sort_unstable();
         [("faults".to_owned(), faults), ("lints".to_owned(), lints)].into()
@@ -452,8 +465,8 @@ fn compare_all(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) {
     check("another import alone", ours.imports(imports.into_iter()), others.imports(theirs.imports.iter().copied()));
     check(
         "other complaints alone",
-        ours.complaints(&krate.names.faults, &krate.names.lints),
-        others.complaints(theirs.faults, theirs.lints),
+        ours.complaints(krate.names.faults.iter(), krate.names.lints.iter()),
+        others.complaints(theirs.faults[0].iter(), theirs.lints[0].iter()),
     );
 
     let mut calls: Vec<_> = pairs.there.iter().filter(|((class, _), _)| *class == Class::Call).collect();
@@ -499,4 +512,98 @@ fn compare_all(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) {
     }
     findings.truncate(20);
     krate.names.world.result.findings = findings;
+    krate.names.world.numbers = pairs;
+}
+
+/// Those of a list that do not belong to what Scalpel leaves out for now. `first` is the number of the first one, and
+/// `list` says which of the four lists in [`Meanings::unwritten`] it is.
+fn written<'a, T>(all: &'a [T], first: usize, meanings: &'a Meanings, list: usize) -> impl Iterator<Item = &'a T> {
+    let mut unwritten = meanings.unwritten.iter().map(move |parts| &parts[list]).peekable();
+    all.iter().zip(first..).filter_map(move |(one, at)| {
+        while unwritten.next_if(|part| part.end <= at).is_some() {}
+        (!unwritten.peek().is_some_and(|part| part.contains(&at))).then_some(one)
+    })
+}
+
+/// Compares what each name in a signature or body means, and where each jump leads. Returns what Scalpel took to find out.
+fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) -> Duration {
+    let before = [krate.names.faults.len(), krate.names.lints.len()];
+    let start = Instant::now();
+    let found = krate.bodies();
+    let spent = start.elapsed();
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => {
+            krate.names.world.result.left = Some(format!("{why:?} in a body"));
+            return spent;
+        }
+    };
+    let mut pairs = std::mem::replace(&mut krate.names.world.numbers, Pairs::new([]));
+    let (one, other) = (&krate.names.world.world, &theirs.names.world);
+    let mut is_same = |ours: Def, theirs: Def| {
+        ours.kind == theirs.kind
+            && match ours.kind {
+                DefKind::Primitive | DefKind::Builtin | DefKind::OpenCrate => {
+                    one.words.text(Name(ours.number)) == other.words.text(Name(theirs.number))
+                }
+                DefKind::Tool | DefKind::OfTool | DefKind::Helper | DefKind::EarlyHelper | DefKind::Error => true,
+                _ if one.is_foreign(ours) || other.is_foreign(theirs) => {
+                    one.is_foreign(ours) && other.is_foreign(theirs) && one.def_id(ours) == other.def_id(theirs)
+                }
+                DefKind::UnitConstructor | DefKind::TupleConstructor => {
+                    pairs.are((Class::Constructor, ours.number), (Class::Constructor, theirs.number))
+                }
+                _ => pairs.are((Class::Def, ours.number), (Class::Def, theirs.number)),
+            }
+    };
+    let place = |node| theirs.events.text_of(one.tcx, node);
+    let mut findings = Vec::new();
+    let mut names = 0;
+    let (mut ours, mut others) = (found.paths.iter(), written(&theirs.meanings.paths, 0, theirs.meanings, 0));
+    loop {
+        // After the first difference, nothing says what belongs together.
+        let what = match (ours.next(), others.next()) {
+            (None, None) => break,
+            (Some(&(_, ours)), Some(&(_, theirs))) if ours.left == theirs.left && is_same(ours.def, theirs.def) => {
+                names += 1;
+                continue;
+            }
+            (Some(&(node, ours)), Some(&(there, theirs))) => {
+                let text = krate.text_of(node);
+                format!("{text} is {ours:?}, and {} is {theirs:?} in rustc", place(there))
+            }
+            (Some(&(node, ours)), None) => format!("{} is {ours:?}, and nothing in rustc", krate.text_of(node)),
+            (None, Some(&(there, theirs))) => format!("nothing, and {} is {theirs:?} in rustc", place(there)),
+        };
+        let before = found.paths[..names].iter().rev().take(5).map(|&(node, _)| krate.text_of(node));
+        let before: Vec<_> = before.collect();
+        findings.push(("another name alone", format!("after {names}, the last ones {before:?}: {what}")));
+        break;
+    }
+    let mut targets = Pairs::new([]);
+    let (mut ours, mut others) = (found.jumps.iter(), written(&theirs.meanings.labels, 0, theirs.meanings, 1));
+    loop {
+        let (ours, theirs) = match (ours.next(), others.next()) {
+            (None, None) => break,
+            (Some(&(_, None)), Some(&(_, None))) => continue,
+            (Some(&(_, Some(ours))), Some(&(_, Some(theirs)))) if targets.are(ours, theirs) => continue,
+            different => different,
+        };
+        let [here, there] = [ours.map(|jump| krate.text_of(jump.0).to_owned()), theirs.map(|jump| place(jump.0))];
+        findings.push(("another jump alone", format!("{here:?} is {ours:?}, and {there:?} is {theirs:?} in rustc")));
+        break;
+    }
+    let (faults, lints) = (&krate.names.faults[before[0]..], &krate.names.lints[before[1]..]);
+    let ours = Shown { world: one, pairs: None }.complaints(faults.iter(), lints.iter());
+    let others = Shown { world: other, pairs: None }.complaints(
+        written(theirs.faults[1], theirs.faults[0].len(), theirs.meanings, 2),
+        written(theirs.lints[1], theirs.lints[0].len(), theirs.meanings, 3),
+    );
+    if ours != others && findings.is_empty() {
+        findings.push(("other complaints alone", format!("in bodies {ours:?}, and {others:?} in rustc")));
+    }
+    let result = &mut krate.names.world.result;
+    result.names = names + found.jumps.len();
+    result.findings = findings;
+    spent
 }

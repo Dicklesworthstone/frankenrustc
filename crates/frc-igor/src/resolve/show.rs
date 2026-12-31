@@ -46,7 +46,7 @@ impl Resolve<'_> {
     }
 
     /// The paths and jumps in signatures and bodies. Nobody needs to read what `u8` is, or that a new variable is itself.
-    pub(super) fn show_meanings(&self, Meanings { paths, labels }: &Meanings) -> Vec<String> {
+    pub(super) fn show_meanings(&self, Meanings { paths, labels, .. }: &Meanings) -> Vec<String> {
         let place = |node| self.place(self.events.spans[&node]);
         let paths = paths.iter().filter_map(|&(node, Resolved { def, left })| {
             let meaning = match def.kind {

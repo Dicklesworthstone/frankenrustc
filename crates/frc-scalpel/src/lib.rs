@@ -10,6 +10,7 @@
 pub mod config;
 pub mod expand;
 pub mod files;
+pub mod format;
 pub mod hygiene;
 pub mod item;
 pub mod lex;

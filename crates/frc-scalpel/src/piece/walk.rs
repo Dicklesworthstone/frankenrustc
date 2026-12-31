@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::{Call, Called, Defined, Piece, Seen, Spot, Step};
+use super::{Call, Called, Defined, Fate, Grown, Piece, Seen, Spot, Step};
 use crate::config::Config;
 use crate::files::{Directory, File, Files, MOST_NODES, Trouble};
 use crate::hygiene::{Context, Transparency};
@@ -32,6 +32,8 @@ pub struct Rules {
     pub config: Config,
     /// Whether the crate is built with its tests.
     pub is_test: bool,
+    /// Whether each test runs in a process of its own, because a panic ends it (`-Zpanic-abort-tests`).
+    pub aborts_tests: bool,
     /// The attributes of the compiler.
     pub attributes: HashSet<Name>,
     /// The macros that the compiler expands by itself, for the crates that declare them.
@@ -95,6 +97,17 @@ enum Value {
     Expr(Option<Arc<Tree>>, usize),
 }
 
+/// What an attribute says behind its name.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Told {
+    Nothing,
+    /// `= "…"`.
+    Text(String),
+    /// `(…)`, from this token on.
+    Group(u32),
+    Other,
+}
+
 /// How a node is read that can be one of several things.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -119,6 +132,9 @@ impl Role {
 
 type Walked<T = ()> = Parsed<T>;
 
+/// The number of the first node of a tree that belongs to no text. Two others are taken by what the compiler adds.
+const ASIDE: u32 = MOST_NODES + 2;
+
 impl<'w> Walk<'w> {
     pub fn new(
         rules: &'w Rules,
@@ -138,7 +154,8 @@ impl<'w> Walk<'w> {
         self
     }
 
-    pub fn finish(self) -> Piece {
+    pub fn finish(mut self) -> Piece {
+        self.piece.fates.sort_unstable_by_key(|&(node, _)| node);
         self.piece
     }
 
@@ -169,6 +186,7 @@ impl<'w> Walk<'w> {
         }
         self.library(&attributes, added);
         if is_there {
+            self.grow(on, 1..on.nodes.len());
             self.items(on, 0, Spot::Items)?;
         }
         self.own_attributes(on, &attributes)
@@ -208,11 +226,17 @@ impl<'w> Walk<'w> {
         self.step(Step::UsePrelude(self.piece.uses.len() as u32 - 1));
     }
 
+    /// Writes down that these nodes are in the piece.
+    fn grow(&mut self, on: &Input, nodes: Range<usize>) {
+        self.piece.grown.push(Grown::Nodes { text: on.number, nodes });
+    }
+
     /// What a macro made.
     pub fn made(&mut self, on: &Input, spot: Spot) -> Walked {
+        self.grow(on, 0..on.nodes.len());
         let mut next = 0;
         while next < on.nodes.len() {
-            self.one(on, next, spot)?;
+            self.thing(on, next, spot)?;
             next += on.nodes[next].size as usize;
         }
         Ok(())
@@ -220,6 +244,7 @@ impl<'w> Walk<'w> {
 
     /// What a derive made for something in a block. That can only be items.
     pub fn items_in_block(&mut self, on: &Input) -> Walked {
+        self.grow(on, 0..on.nodes.len());
         let mut next = 0;
         while next < on.nodes.len() {
             self.item(on, next, Spot::Statements)?;
@@ -242,11 +267,17 @@ impl<'w> Walk<'w> {
             // Nothing is there that it could belong to.
             return Err(Stop { why: Why::Token, token: on.nodes[first].token });
         }
+        self.grow(on, 1..on.nodes.len());
         self.items(on, 0, Spot::Items)
     }
 
     /// One thing. For the crate itself, there is [`Walk::krate`].
     pub fn one(&mut self, on: &Input, node: usize, spot: Spot) -> Walked {
+        self.grow(on, node..node + on.nodes[node].size as usize);
+        self.thing(on, node, spot)
+    }
+
+    fn thing(&mut self, on: &Input, node: usize, spot: Spot) -> Walked {
         match spot {
             Spot::Crate | Spot::Items => self.item(on, node, Spot::Items),
             Spot::TraitItems | Spot::ImplItems | Spot::ForeignItems => self.member(on, node, spot),
@@ -400,6 +431,11 @@ impl<'w> Walk<'w> {
         }))
     }
 
+    /// Writes down what became of a node.
+    fn note(&mut self, on: &Input, node: usize, fate: Fate) {
+        self.piece.fates.push((on.first_node + node as u32, fate));
+    }
+
     /// The attributes of a node, or `None` if it is not there or became a call.
     fn settled(&mut self, on: &Input, node: usize, spot: Spot) -> Walked<Option<Vec<Attr>>> {
         let mut list = Vec::new();
@@ -412,6 +448,7 @@ impl<'w> Walk<'w> {
             match on.kind(child) {
                 NodeKind::Attr => {
                     if !self.attribute(on, None, child, &mut list, can_go)? {
+                        self.note(on, node, Fate::Gone);
                         return Ok(None);
                     }
                 }
@@ -419,6 +456,7 @@ impl<'w> Walk<'w> {
                 NodeKind::Block if is_function => {
                     for inner in children(on.nodes, child).filter(|&inner| on.kind(inner) == NodeKind::Attr) {
                         if !self.attribute(on, None, inner, &mut list, can_go)? {
+                            self.note(on, node, Fate::Gone);
                             return Ok(None);
                         }
                     }
@@ -478,8 +516,24 @@ impl<'w> Walk<'w> {
         let Attr { token, is_inner, ref path, .. } = attributes[first];
         let derives = paths..self.piece.paths.len() as u32;
         let what = Called::Attribute { text: on.number, token, node, is_inner, derives };
-        self.call(on, what, path.clone(), [on.tokens.writer(token); 2], spot);
+        self.call(on, node, what, path.clone(), [on.tokens.writer(token); 2], spot);
         Ok(true)
+    }
+
+    /// What an attribute of a node says, once all conditions are decided. `None` if there is none.
+    pub fn said_by(&mut self, on: &Input, node: usize, name: &str) -> Walked<Option<Told>> {
+        let name = self.words.add(name);
+        let mut list = Vec::new();
+        for child in children(on.nodes, node).filter(|&child| on.kind(child) == NodeKind::Attr) {
+            self.attribute(on, None, child, &mut list, true)?;
+        }
+        let found = list.iter().find(|attribute| attribute.is(name));
+        Ok(found.map(|attribute| match (&attribute.value, self.text_of(on, &list, name)) {
+            (Value::Nothing, _) => Told::Nothing,
+            (_, Some(text)) => Told::Text(text),
+            (&Value::Group(group), _) => Told::Group(group),
+            _ => Told::Other,
+        }))
     }
 
     /// The paths in the brackets of `#[derive(…)]`, as [`Piece::paths`]. Returns whether there is nothing else.
@@ -528,9 +582,10 @@ impl<'w> Walk<'w> {
         self.piece.gates.push((gate, on.tokens.writer(on.nodes[node].token)));
     }
 
-    /// Writes a call down.
-    fn call(&mut self, on: &Input, what: Called, path: Range<u32>, writers: [Context; 2], spot: Spot) {
+    /// Writes a call down, which takes the place of a node.
+    fn call(&mut self, on: &Input, node: usize, what: Called, path: Range<u32>, writers: [Context; 2], spot: Spot) {
         let number = self.piece.calls.len() as u32;
+        self.note(on, node, Fate::Call(number));
         self.piece.calls.push(Call {
             what,
             spot,
@@ -560,7 +615,9 @@ impl<'w> Walk<'w> {
                 Value::Nothing | Value::Group(_) => {}
                 Value::Expr(None, value) => self.node(on, *value, Role::Expr)?,
                 Value::Expr(Some(tree), value) => {
-                    self.node(&Input { nodes: &tree.nodes, ..*on }, *value, Role::Expr)?;
+                    // It is no part of the text, so its nodes have numbers that no others have.
+                    let on = &Input { nodes: &tree.nodes, first_node: ASIDE, ..*on };
+                    self.node(on, *value, Role::Expr)?;
                 }
             }
         }
@@ -623,7 +680,7 @@ impl<'w> Walk<'w> {
         }
         let path = path.expect("a call has a path");
         let (writers, path) = (on.writers_of_path(path), self.path(on, path)?);
-        self.call(on, Called::Bang { group: group.expect("a call has brackets") }, path, writers, spot);
+        self.call(on, node, Called::Bang { group: group.expect("a call has brackets") }, path, writers, spot);
         Ok(())
     }
 
@@ -794,10 +851,10 @@ impl<'w> Walk<'w> {
         let name = self.ident(on, on.nodes[node].token)?.name;
         let name = self.words.text(name).to_owned();
         let outside = if self.is_in_block { Arc::new(self.directory.in_block()) } else { self.directory.clone() };
+        let number = on.first_node + node as u32;
         let (file, inside) = if on.nodes[node].has(LOADED) {
             (None, Arc::new(outside.inline(&name, attribute.as_deref())))
         } else {
-            let number = on.first_node + node as u32;
             match self.files.module(number, &name, attribute.as_deref(), &outside) {
                 Ok((file, inside)) => (Some(file), inside),
                 Err(trouble) => {
@@ -812,11 +869,14 @@ impl<'w> Walk<'w> {
         if let Some(inner) = &inner {
             for child in inner.attributes_of_file() {
                 if !self.attribute(inner, None, child, &mut attributes, true)? {
+                    self.note(on, node, Fate::Gone);
                     return Ok(());
                 }
             }
             if self.called(inner, node, &attributes, spot)? {
+                // The attribute stands in the file, but the module does not.
                 self.piece.calls.last_mut().expect("it was just made").input = on.number;
+                self.piece.fates.last_mut().expect("it was just made").0 = number;
                 return Ok(());
             }
         }
@@ -835,6 +895,9 @@ impl<'w> Walk<'w> {
             self.own_attributes(inner, &attributes[outer..])?;
         }
         let keeps = has(Name::MACRO_USE) || has(Name::MACRO_ESCAPE);
+        if keeps {
+            self.note(on, node, Fate::Open);
+        }
         self.step(if keeps { Step::CloseAndKeep } else { Step::Close });
         Ok(())
     }
@@ -1327,7 +1390,7 @@ impl Input<'_> {
     }
 
     #[inline]
-    fn kind(&self, node: usize) -> NodeKind {
+    pub(crate) fn kind(&self, node: usize) -> NodeKind {
         self.nodes[node].kind
     }
 
@@ -1397,7 +1460,8 @@ mod tests {
         let mut config = Config::new([1, 90, 0]);
         config.set("yes", None);
         let attributes = ATTRIBUTES.split(' ').map(|name| words.add(name)).collect();
-        let rules = Rules { config, is_test: false, attributes, builtins: HashMap::new(), edition };
+        let rules =
+            Rules { config, is_test: false, aborts_tests: false, attributes, builtins: HashMap::new(), edition };
         let made = files.iter().map(|(path, text)| (path.into(), text.to_string())).collect();
         let mut all = Files::new(edition, Box::new(Memory(made)));
         let root = Path::new(files[0].0);

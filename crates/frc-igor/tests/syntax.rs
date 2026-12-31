@@ -13,11 +13,14 @@ extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_expand;
 extern crate rustc_parse;
+extern crate rustc_parse_format;
 extern crate rustc_session;
 extern crate rustc_span;
 
 #[path = "support/files.rs"]
 mod files;
+#[path = "syntax/formats.rs"]
+mod formats;
 #[path = "syntax/groups.rs"]
 mod groups;
 #[path = "syntax/random.rs"]
@@ -403,6 +406,29 @@ fn random_programs_are_read_as_rustc_reads_them() {
     assert!(wrong.is_empty(), "{} programs are read differently", wrong.len());
     let of = |name| verdicts.get(name).copied().unwrap_or(0);
     assert!(of(SAME) > count / 5 && of("rejected by both") > count / 5, "they say too little: {verdicts:?}");
+}
+
+#[test]
+fn random_formats_are_read_as_rustc_reads_them() {
+    const EACH: usize = 100_000;
+    let number = |name: &str| std::env::var(name).ok().and_then(|number| number.parse::<usize>().ok());
+    let count = number("FRC_FORMATS").unwrap_or(1_000_000);
+    let seed = number("FRC_SEED").unwrap_or(0x5eed);
+    let (wrong, right) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+    let parts: Vec<usize> = (0..count.div_ceil(EACH)).collect();
+    for_each(&parts, |&part| {
+        // Seeds next to each other would start with the same texts.
+        let (differences, with_argument) =
+            formats::compare(EACH, ((seed + part) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        wrong.lock().unwrap().extend(differences);
+        right.fetch_add(with_argument, Ordering::Relaxed);
+    });
+    let (mut wrong, right) = (wrong.into_inner().unwrap(), right.into_inner());
+    println!("FRC_SEED={seed} FRC_FORMATS={count}: {right} are right and have an argument");
+    wrong.sort_by_key(String::len);
+    wrong.iter().take(25).for_each(|wrong| println!("  {wrong}"));
+    assert!(wrong.is_empty(), "{} formats are read differently", wrong.len());
+    assert!(right > count / 20, "they say too little: {right}");
 }
 
 /// Leaves out tokens for as long as the same kind of difference remains, so that a person sees what it is about.

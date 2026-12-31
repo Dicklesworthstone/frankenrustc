@@ -82,13 +82,15 @@ fn agrees(run: &Run) {
     assert!(run.numbers["own steps"] > 0, "{:?}", run.numbers);
 }
 
-/// The same, and Scalpel has also expanded everything by itself.
+/// The same, and Scalpel has also expanded everything by itself, and found what all names mean in what that made.
 fn expands(run: &Run) {
     agrees(run);
     assert!(run.left.is_empty(), "{:?}", run.left);
     let [pieces, calls] = ["alone pieces", "calls"].map(|name| run.numbers[name]);
     // The crate and what each call made.
     assert!(pieces > calls, "{:?}", run.numbers);
+    // One that is missing would be a finding.
+    assert!(run.numbers["alone names"] > 0, "{:?}", run.numbers);
 }
 
 /// Igor wrote these lines. Each was then checked by reading `nested.rs`, without asking a compiler.
@@ -412,4 +414,5 @@ fn what_scalpel_is_told_wrongly_is_noticed() {
     let mut names: Vec<_> = run.findings["another path"].iter().map(|line| line.split(' ').next().unwrap()).collect();
     names.sort_unstable();
     assert_eq!(names, ["LIMIT", "LIMIT", "LIMIT", "Nothing"]);
+    assert!(run.findings.contains_key("another name alone"), "{:#?}", run.findings);
 }

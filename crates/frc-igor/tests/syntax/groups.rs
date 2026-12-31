@@ -235,7 +235,7 @@ impl<'p> Piece<'p> {
     }
 }
 
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -245,7 +245,7 @@ impl Random {
         self.0 >> 8
     }
 
-    fn below(&mut self, count: usize) -> usize {
+    pub fn below(&mut self, count: usize) -> usize {
         (self.next() % count as u64) as usize
     }
 

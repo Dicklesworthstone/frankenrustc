@@ -999,14 +999,14 @@ In this comparison `rustc`'s syntax tree says what the crate declares. The next 
 
 | Compared | Crates | Pieces | Steps | Different | Crates left to `rustc` |
 |---|---|---|---|---|---|
-| The seven projects with their libraries | 1,342 | 1,060,025 | 3,553,819 | 0 | 0 |
+| The seven projects with their libraries | 1,342 | 1,052,294 | 3,532,695 | 0 | 1 |
 | Five of them with `--all-targets`, so with tests | 586 | 440,229 | 1,302,509 | 0 | 0 |
-| The standard library | 31 | 50,202 | 316,170 | 0 | 0 |
-| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 102,996 | 496,729 | 0 | 1,904 |
+| The standard library | 31 | 49,330 | 311,310 | 0 | 1 |
+| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 100,560 | 491,646 | 0 | 1,963 |
 
-`rustc` rejects 1,655 of the crates that are left to it. The other 249 have almost only unstable syntax and macros in them, some headers before the first item and marks for the direction of text, attributes from the command, or macros nested too deep.
+In `tests/ui`, `rustc` rejects 1,710 of the crates that are left to it. The other 253 have almost only unstable syntax and macros in them, some headers before the first item and marks for the direction of text, attributes from the command, or macros nested too deep. The two crates outside of `tests/ui` are `rmcp` and `std`. Both have a format whose text comes from `module_path!()` or from `stringify!` with more than a word, and Scalpel does not know yet what these say. It could go on without that, but then it would not notice a format that does not fit its arguments.
 
-Not there yet: calling the functions of macro crates (Marionette, §10), the worklist and parallel calls, closing S1 module by module (§9.10), `cfg_accessible`, and `macro_rules!` with rules for attributes and derives. The macros of the compiler say only what a name can find, so the `impl`s of derives, the parts of a `format_args!` and the list of tests are still missing (`SCL.06`). How long all of this takes was not compared with `rustc`.
+Not there yet: calling the functions of macro crates (Marionette, §10), the worklist and parallel calls, closing S1 module by module (§9.10), `cfg_accessible`, and `macro_rules!` with rules for attributes and derives. The macros of the compiler say only what a name can find, so the `impl`s of derives and the parts of a `format_args!` are still missing (`SCL.06`). Scalpel does read the text of a format: it knows which variables are named in it, and whether the arguments fit. In 50,000,000 random texts, 6,652,406 of them right and with an argument, it found the same parts as `rustc_parse_format`. How long all of this takes was not compared with `rustc`.
 
 The first version was too slow: `rustc` needed only 1.5 to 2.3 times as long for the imports, and 3.4 to 3.9 times for the questions about macros. Three things changed since. All that is known about a name lies in one place, so most lookups end after one step. A glob brings a name when somebody asks for it, and not before. And names are no longer copied from module to module. The way to measure changed too. Both sides used to take turns within one run, question by question, and each pushed the other's data out of the caches. Now Igor writes down what it told Scalpel and repeats it afterwards without `rustc` in between. That helps Scalpel, and `rustc`'s own times still come from the run where both take turns. In the first repetition `rustc` takes 5.6 to 12.0 times as long for the imports of the seven projects and 4.2 to 9.6 times for the questions, and in the fastest of several 7.0 to 16.0 and 7.0 to 13.4 times. The host was busy. Three parts are not compared yet: Scalpel is told what there is, while `rustc` walks over its syntax tree for that. Reading the tables of other crates is counted apart. And the last checks of all imports take Scalpel 14 to 470 ms per project, for which there is no number from `rustc` alone.
 
@@ -1020,7 +1020,18 @@ The first version was too slow: `rustc` needed only 1.5 to 2.3 times as long for
 
 Another 8,162 paths in 209 crates of `tests/ui` belong to unstable syntax for delegation and are left to `rustc`. Wrong programs count as well. In `tests/ui`, 1,069 errors with a number, counted once per crate and number, come from both sides. The rest has known causes. Only `rustc` has those about lifetimes, unstable syntax for delegation and return types, the constructor `Self` of an outer item, which its type checker refuses, and one about a visibility. Only Scalpel has those in crates that `rustc` gives up for another reason, such as a missing library or a syntax error, and one where `rustc` says it in another way. Of the crates that `rustc` accepts, Scalpel still finds a fault only in `imports/dummy-import-ice`. One test has expected meanings that were written by hand before any program had seen its text, and a planted fault, constants in patterns taken for variables, is noticed. Twice while these tests were written, the expectation was wrong and Scalpel right.
 
-Not there yet: lifetimes, which traits a method call can see, links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other. `rustc`'s tree still says what stands in them. Scalpel has trees of its own for all of it now, and does not walk over them for this yet.
+Not there yet: lifetimes, which traits a method call can see, links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other.
+
+In this comparison `rustc`'s tree says what stands in signatures and bodies. The next one does without that tree. After its own expansion (§9.4), Scalpel walks over its own trees, and where a call stood, over what it made. The piece of each call says which nodes a condition took away and which became another call, so nothing is decided twice. All names, new variables, targets of labels and complaints must be the same as before, in the same order. Only the `impl`s of the compiler's derives are left out on both sides, because Scalpel does not write them yet.
+
+| Compared | Crates | Names in signatures and bodies | Different | Crates left to `rustc` |
+|---|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 10,398,689 | 0 | 1 |
+| Five of them with `--all-targets`, so with tests | 586 | 3,503,299 | 0 | 0 |
+| The standard library | 31 | 608,125 | 0 | 1 |
+| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 707,864 | 0 | 1,963 |
+
+These are the crates of §9.4, and those that are left are the same. Of the others in `tests/ui`, `rustc` accepts 10,116 and rejects 9,868. The first run over them found 33 differences. Most of them were labels in complaints, and two were rules that nobody had thought of: a constant like `{ empty! {} N }` is still a single name once the macro is gone, and a `$a:expr` that stands where a pattern should be stays an expression. This walk has not been made fast, and its time was not compared with `rustc`.
 
 How long it takes: 69 ms for ripgrep with its libraries in the first repetition and 61 ms in the fastest of three, 175 and 155 ms for just, 298 and 247 ms for eza, 141 and 126 ms for hyperfine, 95 and 83 ms for fd. By its own report, `rustc` needs 554, 1,282, 1,976, 1,591 and 711 ms for its pass `late_resolve_crate`, in runs right before these. That is 6.6 to 9.1 times as long, but not for the same work: `rustc`'s pass also walks over the tree, resolves lifetimes, collects the traits in scope and finds unused labels. The host was busy, so this supports no claim.
 

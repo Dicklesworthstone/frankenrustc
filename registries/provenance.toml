@@ -426,15 +426,29 @@ changes = "Which texts are versions of the language, from `parse_version`."
 file = "crates/frc-scalpel/src/expand.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_builtin_macros/src/test_harness.rs", "compiler/rustc_expand/src/expand.rs"]
-changes = "In which order macros are expanded, when a call has to wait, and what a test build adds. Works on lists of steps and calls, changes no syntax tree, and does not wait for the derives of the compiler."
+paths = ["compiler/rustc_expand/src/expand.rs"]
+changes = "In which order macros are expanded and when a call has to wait. Works on lists of steps and calls, changes no syntax tree, and does not wait for the derives of the compiler."
+
+[[port]]
+file = "crates/frc-scalpel/src/expand/bodies.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_resolve/src/late.rs"]
+changes = "In which order signatures and bodies are walked, which scopes they open, and what each of them can see. Walks over flat trees and over what each macro call made, and leaves lifetimes out."
 
 [[port]]
 file = "crates/frc-scalpel/src/expand/compiler.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_builtin_macros/src/alloc_error_handler.rs", "compiler/rustc_builtin_macros/src/assert.rs", "compiler/rustc_builtin_macros/src/concat.rs", "compiler/rustc_builtin_macros/src/derive.rs", "compiler/rustc_builtin_macros/src/edition_panic.rs", "compiler/rustc_builtin_macros/src/env.rs", "compiler/rustc_builtin_macros/src/global_allocator.rs", "compiler/rustc_builtin_macros/src/source_util.rs", "compiler/rustc_builtin_macros/src/test.rs"]
+paths = ["compiler/rustc_builtin_macros/src/alloc_error_handler.rs", "compiler/rustc_builtin_macros/src/assert.rs", "compiler/rustc_builtin_macros/src/concat.rs", "compiler/rustc_builtin_macros/src/derive.rs", "compiler/rustc_builtin_macros/src/edition_panic.rs", "compiler/rustc_builtin_macros/src/env.rs", "compiler/rustc_builtin_macros/src/global_allocator.rs", "compiler/rustc_builtin_macros/src/source_util.rs"]
 changes = "What the macros of the compiler want, which other macros they call, and which names their results declare. Makes only the tokens that a name can be found in."
+
+[[port]]
+file = "crates/frc-scalpel/src/expand/compiler/harness.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_builtin_macros/src/test.rs", "compiler/rustc_builtin_macros/src/test_harness.rs"]
+changes = "What `#[test]` and `#[bench]` make, and the `main` that runs all tests. Writes tokens in place of syntax trees. The texts and places in the description of a test are empty."
 
 [[port]]
 file = "crates/frc-scalpel/src/files.rs"
@@ -442,6 +456,13 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_expand/src/module.rs"]
 changes = "Where the file of a module is, and what `#[path]` changes. Keeps the files with their trees, and makes no error messages."
+
+[[port]]
+file = "crates/frc-scalpel/src/format.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_builtin_macros/src/format.rs", "compiler/rustc_parse_format/src/lib.rs"]
+changes = "What the parts of a format mean, and which arguments they need. Says nothing about texts that are wrong, and keeps no positions."
 
 [[port]]
 file = "crates/frc-scalpel/src/hygiene.rs"
@@ -471,6 +492,13 @@ version = "0.0.8"
 commit = "ccd015ab0b388fb5e1c0c1085307aedd8210c7c8"
 paths = ["src/lib.rs"]
 changes = "Which escapes are allowed in which literal. Only says whether they are right, and makes no text."
+
+[[port]]
+file = "crates/frc-scalpel/src/literal.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast/src/literal.rs", "compiler/rustc_builtin_macros/src/concat.rs"]
+changes = "Which suffixes a literal can have, and how `concat!` writes it."
 
 [[port]]
 file = "crates/frc-scalpel/src/macros/define.rs"

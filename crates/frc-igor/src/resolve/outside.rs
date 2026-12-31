@@ -298,7 +298,7 @@ impl<'tcx> Outside<'tcx> {
         Some(Child { name, space: space(child.res.ns()?), def, seen_in, rival })
     }
 
-    fn facts(&mut self, of_macro: Def) -> Facts {
+    pub fn facts(&mut self, of_macro: Def) -> Facts {
         if let Some(known) = self.macros.get(&of_macro.number) {
             return known.clone();
         }
