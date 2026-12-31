@@ -6,6 +6,7 @@
 //! with what has no export. Each stage says how long it took and what it did. `--list` also names each function: the crate
 //! that it comes from, its size, the crate that has its code, and its symbol.
 
+use std::convert::Infallible;
 use std::process::ExitCode;
 
 use asupersync::runtime::RuntimeBuilder;
@@ -14,16 +15,13 @@ use frc_spark::{Config, session};
 use frc_workbench::{Order, build};
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("frc-workbench: error: {why}");
-            ExitCode::FAILURE
-        }
-    }
+    let Err(why) = run();
+    eprintln!("frc-workbench: error: {why}");
+    ExitCode::FAILURE
 }
 
-fn run() -> Result<(), String> {
+/// Ends the process when the program is there. It returns only if something went wrong.
+fn run() -> Result<Infallible, String> {
     let mut order = Order::default();
     let (mut lists, mut workers) = (false, None);
     let mut words = std::env::args().skip(1);
@@ -46,11 +44,14 @@ fn run() -> Result<(), String> {
     let runtime = RuntimeBuilder::new().worker_threads(1).enable_platform_reactor(false).build();
     let runtime = runtime.map_err(|error| format!("cannot start: {error}"))?;
     let cx = runtime.handle().request_cx_with_budget(Budget::INFINITE);
-    let built =
-        session(&cx, &Config { workers, unpinned: false }, |w| build(w, &order, &mut |line| println!("{line}")));
-    let functions = built.map_err(|error| error.to_string())?.0?;
-    if lists {
-        functions.iter().for_each(|line| println!("{line}"));
-    }
-    Ok(())
+    let built = session(&cx, &Config { workers, unpinned: false }, |w| {
+        build(w, &order, &mut |line| println!("{line}"), |crates, parts| {
+            if lists {
+                crates.list(parts).iter().for_each(|line| println!("{line}"));
+            }
+            // The system takes the memory back faster than we could free it.
+            std::process::exit(0)
+        })
+    });
+    built.map_err(|error| error.to_string())?.0
 }

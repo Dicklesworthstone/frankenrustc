@@ -18,24 +18,19 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use asupersync::process::Command;
-use frc_export::{Alloc, AllocId, Code, Def, DefId, Export, InstId};
+use frc_export::{Alloc, AllocId, Code, Def, DefId, Export, Fault, InstId};
+use frc_reflex::Made;
 use frc_reflex::machine::Symbol;
+use frc_reflex::program::Program;
 use frc_reflex::sinew::functions::{Functions, Why};
-use frc_reflex::{Made, program};
-use frc_sinew::import::{self, Owner, Symbols};
+use frc_sinew::import::{Owner, Symbols};
 use frc_spark::{Found, OpenSet, Worker, par_map};
 use frc_suture::command::{Arguments, Ready, split};
 
 /// The crates of a program.
 pub struct Crates<'a> {
-    all: Vec<Crate<'a>>,
+    all: Vec<Program<'a>>,
     symbols: Symbols<'a>,
-}
-
-/// A crate, as the importer and as the generator see it.
-struct Crate<'a> {
-    source: import::Program<'a>,
-    program: program::Program<'a>,
 }
 
 /// A part of the program that can lead to others. The first number is that of the crate.
@@ -70,16 +65,40 @@ pub struct Refused {
 }
 
 impl<'a> Crates<'a> {
-    /// Takes the contents of the export files.
+    /// Takes the contents of the export files, the program's first.
+    ///
+    /// There may be more crates than the program knows. They are left out, and they have to be: of the crates that say
+    /// what a panic does `rustc` has chosen one for the program, and a build makes all of them. Build scripts and what only
+    /// they need are left out too, and so are macros, which have done their work.
     pub fn open(w: &Worker, files: &[&'a [u8]]) -> Result<Self, String> {
-        let open = |file: &'a [u8]| {
-            let export = Export::open(file)?;
-            Ok(Crate { source: import::Program::new(export)?, program: program::Program::new(export)? })
-        };
-        let all = par_map(w, files, |file| (file.len() / 4) as u32, |_, file| open(file));
-        let all = all.into_iter().collect::<Result<Vec<_>, frc_export::Fault>>().map_err(|fault| fault.to_string())?;
+        let chosen = Self::chosen(files).map_err(|fault| fault.to_string())?;
+        // For ripgrep it took 2 to 3 ns per byte.
+        let all = par_map(w, &chosen, |(size, _)| (size * 2) as u32, |_, (_, export)| Program::new(*export));
+        let all = all.into_iter().collect::<Result<Vec<_>, Fault>>().map_err(|fault| fault.to_string())?;
         let symbols = Symbols::new(all.iter().map(|one| &one.source)).map_err(|fault| fault.to_string())?;
         Ok(Crates { all, symbols })
+    }
+
+    /// The exports of what the program consists of, with their sizes.
+    fn chosen(files: &[&'a [u8]]) -> Result<Vec<(usize, Export<'a>)>, Fault> {
+        let mut chosen = Vec::with_capacity(files.len());
+        let mut known = HashSet::new();
+        for file in files {
+            let export = Export::open(file)?;
+            let is_program = chosen.is_empty();
+            // Each crate counts once, however often it comes.
+            if !is_program && !known.remove(&export.crate_id) {
+                continue;
+            }
+            let meta = export.meta()?;
+            if is_program {
+                known.extend(meta.externs.iter().map(|one| one.id));
+            }
+            if meta.crate_types.iter().all(|kind| export.str(*kind) != Ok("proc-macro")) {
+                chosen.push((file.len(), export));
+            }
+        }
+        Ok(chosen)
     }
 
     /// What has this symbol, if a crate has it. The generator writes the shims itself, together with `main`.
@@ -93,7 +112,7 @@ impl<'a> Crates<'a> {
 
     /// The name of a function or static that a crate refers to.
     fn name(&self, at: u32, symbol: Symbol) -> Option<&'a str> {
-        let p = &self.all[at as usize].program;
+        let p = &self.all[at as usize];
         match symbol {
             Symbol::Function(inst) => Some(p.symbol(p.instances[inst.index()].symbol?)),
             Symbol::Static(def) => Some(p.symbol(p.statics.get(&def)?.symbol)),
@@ -107,7 +126,7 @@ impl<'a> Crates<'a> {
     fn roots(&self) -> Result<Vec<Item>, String> {
         let mut roots = Vec::new();
         for (at, one) in (0..).zip(&self.all) {
-            let meta = &one.program.meta;
+            let meta = &one.meta;
             let mut add = |symbol| roots.extend(self.name(at, symbol).and_then(|name| self.named(name)));
             if let Some(entry) = &meta.entry {
                 add(Symbol::Function(entry.main));
@@ -115,11 +134,11 @@ impl<'a> Crates<'a> {
             }
             meta.shims.iter().filter_map(|shim| shim.to).for_each(|to| add(Symbol::Named(to)));
         }
-        if self.all.iter().all(|one| one.program.meta.entry.is_none()) {
+        if self.all.iter().all(|one| one.meta.entry.is_none()) {
             roots.push(self.named("main").ok_or("no crate has a function `main`")?);
         }
         for (at, one) in (0..).zip(&self.all) {
-            let used = one.program.statics.values().filter(|one| one.used && one.memory.is_some());
+            let used = one.statics.values().filter(|one| one.used && one.memory.is_some());
             roots.extend(used.map(|one| Item::Static(at, one.def)));
         }
         Ok(roots)
@@ -127,7 +146,7 @@ impl<'a> Crates<'a> {
 
     /// The crate that a function comes from, and not the one that has its code: for `Vec::<u8>::new` that is `alloc`.
     fn origin(&self, at: usize, inst: InstId) -> &'a str {
-        let p = &self.all[at].program;
+        let p = &self.all[at];
         let def = match p.instances[inst.index()].code {
             Code::ClosureOnceShim { call_once: def, .. }
             | Code::Item { def }
@@ -161,7 +180,7 @@ impl<'a> Crates<'a> {
     pub fn list(&self, parts: &Parts) -> Vec<String> {
         let mut lines = Vec::new();
         for (at, part) in parts.crates.iter().enumerate() {
-            let p = &self.all[at].program;
+            let p = &self.all[at];
             let here = p.str(p.meta.crate_name);
             for one in &part.functions {
                 let name = self.name(at as u32, Symbol::Function(one.inst)).unwrap_or("");
@@ -174,7 +193,7 @@ impl<'a> Crates<'a> {
 
 /// What one worker makes. The generator of a crate keeps its memory from one function to the next.
 struct Bench<'c, 'a> {
-    generators: Vec<Option<Functions<'c, 'a>>>,
+    generators: Vec<Option<Functions<'c>>>,
     functions: Vec<(u32, Made)>,
     statics: Vec<(u32, DefId)>,
     refused: Vec<Refused>,
@@ -211,7 +230,7 @@ impl<'a> Finder<'_, '_, 'a, '_> {
 
     /// What the pointers in some memory lead to.
     fn memory(&mut self, alloc: AllocId) {
-        let allocs = &self.crates.all[self.at as usize].program.allocs;
+        let allocs = &self.crates.all[self.at as usize].allocs;
         let Alloc::Memory { pointers, .. } = &allocs[alloc.index()] else { return };
         for pointer in pointers {
             match allocs[pointer.to.index()] {
@@ -231,10 +250,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Finds all functions and statics of the program and makes the code. If there is no code for some of the functions, these
 /// are the answer, all of them and in the order of their names.
-pub fn discover<'c, 'a: 'c>(w: &Worker, crates: &'c Crates<'a>) -> Result<Parts, Vec<Refused>>
-where
-    'c: 'a,
-{
+pub fn discover<'a>(w: &Worker, crates: &Crates<'a>) -> Result<Parts, Vec<Refused>> {
     let new = || Bench {
         generators: crates.all.iter().map(|_| None).collect(),
         functions: Vec::new(),
@@ -242,7 +258,7 @@ where
         refused: Vec::new(),
         outside: BTreeSet::new(),
     };
-    let benches: Vec<Mutex<Bench<'c, 'a>>> = (0..w.team()).map(|_| Mutex::new(new())).collect();
+    let benches: Vec<Mutex<Bench<'_, 'a>>> = (0..w.team()).map(|_| Mutex::new(new())).collect();
     let set = OpenSet::new();
     let roots = crates.roots().map_err(|why| vec![Refused { symbol: "main".into(), why: why.into() }])?;
     if let Some(producer) = set.producer() {
@@ -253,11 +269,11 @@ where
         // Nobody else uses this one, because an item never waits for another.
         let bench = &mut *lock(&benches[w.index()]);
         let (Item::Function(at, _) | Item::Static(at, _) | Item::Memory(at, _)) = item;
-        let Crate { source, program } = &crates.all[at as usize];
+        let program = &crates.all[at as usize];
         let mut finder = Finder { crates, at, outside: &mut bench.outside, found };
         match item {
             Item::Function(_, inst) => {
-                let generator = bench.generators[at as usize].get_or_insert_with(|| Functions::new(program, source));
+                let generator = bench.generators[at as usize].get_or_insert_with(|| Functions::new(program));
                 match generator.code(inst) {
                     Ok(code) => {
                         code.relocations.iter().for_each(|relocation| finder.symbol(relocation.to));
@@ -299,17 +315,26 @@ where
 /// What to make.
 #[derive(Default)]
 pub struct Order {
-    /// The exports of all crates that the program consists of. Of two crates with the same symbol the first one counts.
+    /// The export of the program, and then those of all crates that it consists of. Others [do no harm](Crates::open). Of
+    /// two crates with the same symbol the first one counts.
     pub exports: Vec<PathBuf>,
     pub output: PathBuf,
     /// For [`link()`].
     pub others: Vec<String>,
 }
 
-/// All stages. `says` gets a line for each, with its time and its counts. Returns the [list](Crates::list) of functions.
+/// All stages. `says` gets a line for each, with its time and its counts.
+///
+/// `end` is called when the program is there, with what it was made from, and before the memory of all this is freed. That
+/// takes longer than most stages, so a process that has nothing else to do can end there.
 ///
 /// If something goes wrong there is no program, not even an older one.
-pub fn build(w: &Worker, order: &Order, says: &mut dyn FnMut(String)) -> Result<Vec<String>, String> {
+pub fn build<R>(
+    w: &Worker,
+    order: &Order,
+    says: &mut dyn FnMut(String),
+    end: impl FnOnce(&Crates<'_>, &Parts) -> R,
+) -> Result<R, String> {
     match std::fs::remove_file(&order.output) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
             return Err(format!("{}: {error}", order.output.display()));
@@ -328,7 +353,7 @@ pub fn build(w: &Worker, order: &Order, says: &mut dyn FnMut(String)) -> Result<
 
     let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
     let crates = Crates::open(w, &files)?;
-    done("open", format!("{} crates", files.len()));
+    done("open", format!("{} crates", crates.all.len()));
 
     let parts = discover(w, &crates).map_err(|refused| {
         let lines = refused.iter().map(|one| format!("\n  {}: {}", one.symbol, one.why));
@@ -346,21 +371,21 @@ pub fn build(w: &Worker, order: &Order, says: &mut dyn FnMut(String)) -> Result<
     let bytes: usize = objects.iter().map(|object| object.bytes.len()).sum();
     done("objects", format!("{} with {bytes} bytes", objects.len()));
 
-    link(w, &objects, &order.output, &order.others)?;
-    let bytes = order.output.metadata().map_or(0, |file| file.len());
-    done("link", format!("a program with {bytes} bytes"));
-    Ok(crates.list(&parts))
+    link(w, &objects, &order.output, &order.others, || {
+        let bytes = order.output.metadata().map_or(0, |file| file.len());
+        done("link", format!("a program with {bytes} bytes"));
+        end(&crates, &parts)
+    })
 }
 
 /// One object for each crate that the program needs something from.
 pub fn objects(w: &Worker, crates: &Crates<'_>, parts: &Parts) -> Result<Vec<Ready>, String> {
-    let is_needed = |(one, part): &(&Crate<'_>, &Part)| {
-        !part.functions.is_empty() || !part.statics.is_empty() || one.program.meta.entry.is_some()
+    let is_needed = |(p, part): &(&Program<'_>, &Part)| {
+        !part.functions.is_empty() || !part.statics.is_empty() || p.meta.entry.is_some()
     };
     let all: Vec<_> = crates.all.iter().zip(&parts.crates).filter(is_needed).collect();
     let cost = |(_, part): &(_, &Part)| 1000 * (part.functions.len() + part.statics.len()) as u32;
-    let made = par_map(w, &all, cost, |_, (one, part)| {
-        let p = &one.program;
+    let made = par_map(w, &all, cost, |_, (p, part)| {
         frc_reflex::part(p, &part.functions, &part.statics).map(|bytes| (p.str(p.meta.crate_name), bytes))
     });
     let made = made.into_iter().enumerate();
@@ -368,7 +393,14 @@ pub fn objects(w: &Worker, crates: &Crates<'_>, parts: &Parts) -> Result<Vec<Rea
 }
 
 /// Links the program. `others` is what the C compiler gets besides the objects, such as `-lc` or the path of a library.
-pub fn link(w: &Worker, objects: &[Ready], output: &Path, others: &[String]) -> Result<(), String> {
+/// `end` is called when the program is there, as in [`Arguments::link`].
+pub fn link<R>(
+    w: &Worker,
+    objects: &[Ready],
+    output: &Path,
+    others: &[String],
+    end: impl FnOnce() -> R,
+) -> Result<R, String> {
     // It has to be a file that exists. The objects take its place.
     const OBJECTS: &str = "/dev/null";
     let mut compiler = Command::new("cc");
@@ -384,5 +416,5 @@ pub fn link(w: &Worker, objects: &[Ready], output: &Path, others: &[String]) -> 
     let names = || objects.iter().map(|object| object.name.clone());
     let words = words.into_iter().skip(1);
     let words = words.flat_map(|word| if word == OBJECTS { names().collect() } else { vec![word] }).collect();
-    Arguments::parse(words)?.link(w, objects)
+    Arguments::parse(words)?.link(w, objects, end)
 }
