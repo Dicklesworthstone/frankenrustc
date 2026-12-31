@@ -40,10 +40,10 @@ pub fn report(mismatches: &[Mismatch]) -> String {
 
 /// The folder with the LLVM tools that belong to the compiler of this build. A missing tool fails the test: without the
 /// decoder nothing has been checked.
-fn tools() -> PathBuf {
+pub fn tools() -> PathBuf {
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let run = |args: &[&str]| {
-        let out = Command::new(&rustc).args(args).output().unwrap_or_else(|e| panic!("{rustc} {args:?}: {e}"));
+        let out = Command::new(&rustc).args(args).output().unwrap_or_else(|e| panic!("{rustc} {args:?}: {e}")); // ubs:ignore - cargo names the compiler, and a test may fail
         assert!(out.status.success(), "{rustc} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).expect("rustc prints UTF-8")
     };
@@ -54,8 +54,8 @@ fn tools() -> PathBuf {
     bin
 }
 
-fn run(tool: &Path, args: &[&str]) -> String {
-    let out = Command::new(tool).args(args).output().unwrap_or_else(|e| panic!("{}: {e}", tool.display()));
+pub fn run(tool: &Path, args: &[&str]) -> String {
+    let out = Command::new(tool).args(args).output().unwrap_or_else(|e| panic!("{}: {e}", tool.display())); // ubs:ignore - a tool of the toolchain, and a test may fail
     assert!(out.status.success(), "{} {args:?}: {}", tool.display(), String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).expect("the tool prints UTF-8")
 }

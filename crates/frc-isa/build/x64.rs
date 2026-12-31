@@ -372,11 +372,12 @@ fn write_info(out: &mut String, rows: &[Row]) {
         }
         writeln!(
             out,
-            "],\n        flags_read: Flags({}), flags_written: Flags({}), fixed_in: &[{}], fixed_out: &[{}], feature: {}, line: {} }},",
+            "],\n        flags_read: Flags({}), flags_written: Flags({}), fixed_in: &[{}], fixed_out: &[{}], either: {}, feature: {}, line: {} }},",
             table::flag_bits(&row.raw.flags_read, FLAGS),
             table::flag_bits(&row.raw.flags_written, FLAGS),
             registers(&row.raw.fixed_in),
             registers(&row.raw.fixed_out),
+            row.raw.either,
             table::feature_option(&row.raw),
             row.raw.line,
         )

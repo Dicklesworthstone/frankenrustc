@@ -1,6 +1,9 @@
 //! x86-64: operands, prefixes and address bytes. The encoders themselves are generated from `tables/x86_64.isa`.
 
+mod text;
+
 use crate::{Access, Flags, Why};
+pub use text::{Wrong, assemble};
 
 /// A general register. Its width comes from the row that uses it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -47,6 +50,41 @@ impl Gpr {
     #[inline]
     pub const fn number(self) -> u8 {
         self as u8
+    }
+
+    /// What an assembler calls the lowest 8, 16, 32 or 64 bits.
+    pub const fn name(self, bits: u32) -> &'static str {
+        const NAMES: [[&str; 16]; 4] = [
+            [
+                "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b",
+                "r14b", "r15b",
+            ],
+            [
+                "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w",
+                "r15w",
+            ],
+            [
+                "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d",
+                "r14d", "r15d",
+            ],
+            [
+                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+                "r15",
+            ],
+        ];
+        let size = match bits {
+            8 => 0,
+            16 => 1,
+            32 => 2,
+            _ => 3,
+        };
+        NAMES[size][self as usize]
+    }
+
+    /// The register with this name, and how many of its bits the name means. `ah`, `ch`, `dh` and `bh` are not known.
+    pub fn named(name: &str) -> Option<(Gpr, u32)> {
+        let all = [64, 32, 16, 8].into_iter().flat_map(|bits| Gpr::ALL.map(|register| (register, bits)));
+        all.into_iter().find(|(register, bits)| register.name(*bits) == name)
     }
 
     /// Without a REX prefix, the numbers 4 to 7 of a byte register mean `ah`, `ch`, `dh` and `bh`.
@@ -238,6 +276,8 @@ pub struct RowInfo {
     /// Registers that are used without being written as operands.
     pub fixed_in: &'static [Gpr],
     pub fixed_out: &'static [Gpr],
+    /// Whether the last two operands may change places.
+    pub either: bool,
     pub feature: Option<Feature>,
     /// The line in `tables/x86_64.isa`.
     pub line: u32,
@@ -303,9 +343,7 @@ impl Encoded {
     #[inline]
     fn start(op: &Op, segment: Option<Segment>, r: u8, x: u8, b: u8, vex: u8, rex: bool) -> Encoded {
         let mut e = Encoded { bytes: 0, len: 0 };
-        if op.lock {
-            e.put(&[0xF0]);
-        }
+        // The processor takes these prefixes in any order. This is that of LLVM.
         match segment {
             None => {}
             Some(Segment::Fs) => e.put(&[0x64]),
@@ -320,6 +358,11 @@ impl Encoded {
                 _ => 0,
             };
             // R, X, B and the extra register are stored inverted.
+            if op.map == 1 && !op.w && x == 0 && b == 0 {
+                // The short form of the prefix has no room for these.
+                e.put(&[0xC5, (r ^ 1) << 7 | (vex ^ 15) << 3 | pp, op.opcode]);
+                return e;
+            }
             e.put(&[
                 0xC4,
                 (r ^ 1) << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | op.map,
@@ -330,6 +373,9 @@ impl Encoded {
         }
         if op.legacy != 0 {
             e.put(&[op.legacy]);
+        }
+        if op.lock {
+            e.put(&[0xF0]);
         }
         let bits = w << 3 | r << 2 | x << 1 | b;
         if bits != 0 || rex {

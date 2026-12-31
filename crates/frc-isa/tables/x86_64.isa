@@ -6,7 +6,7 @@
 #
 # A write to a 32-bit register clears the upper half. A write to an 8-bit or 16-bit register keeps the rest of it.
 
-feature popcnt lzcnt bmi1 bmi2 sse4.1 fma cmpxchg16b
+feature popcnt lzcnt bmi1 bmi2 ssse3 sse4.1 sse4.2 avx fma aes pclmulqdq sha cmpxchg16b
 
 table width: s   p      o   imm  code  sh
              8   -      +0  i8   ib    u5
@@ -43,6 +43,29 @@ for alu, width:
 for alu, wide:
     <op> {rm<s> <a>}, {i8}              | <p> 83 <n> ib              | <f> w:oszapc
 
+# Shorter forms for rax and a number that does not fit in 8 bits.
+table first: s   p      a    o   imm  code
+             8   -      al   +4  i8   ib
+             16  66     ax   +5  i16  iw
+             32  -      eax  +5  i32  id
+             64  REX.W  rax  +5  i32  id
+
+table keeps: op   b   f
+             add  00  -
+             or   08  -
+             adc  10  r:c
+             sbb  18  r:c
+             and  20  -
+             sub  28  -
+             xor  30  -
+
+for keeps, first:
+    <op> <a>, {<imm>}                   | <p> <b><o> <code>          | <f> w:oszapc | in:rax out:rax
+
+for first:
+    cmp <a>, {<imm>}                    | <p> 38<o> <code>           | w:oszapc | in:rax
+    test <a>, {<imm>}                   | <p> A4<o> <code>           | w:oszapc | in:rax
+
 for width:
     test {rm<s> r}, {r<s> r}            | <p> 84<o> /r               | w:oszapc
     test {rm<s> r}, {<imm>}             | <p> F6<o> /0 <code>        | w:oszapc
@@ -73,7 +96,8 @@ cwd                                     | 66 99                      | -        
 cdq                                     | 99                         | -        | in:rax out:rdx
 cqo                                     | REX.W 99                   | -        | in:rax out:rdx
 
-# Shifts. A count of zero leaves all flags as they were, so no row can promise what they hold afterwards.
+# Shifts. A count of zero leaves all flags as they were, so no row can promise what they hold afterwards. Without a second
+# operand they shift by one.
 
 table shift: op   n   f
              rol  /0  w:oc
@@ -85,6 +109,7 @@ table shift: op   n   f
 for shift, width:
     <op> {rm<s> rw}, cl                 | <p> D2<o> <n>              | <f>      | in:rcx
     <op> {rm<s> rw}, {<sh>}             | <p> C0<o> <n> ib           | <f>
+    <op> {rm<s> rw}                     | <p> D0<o> <n>              | <f>
 
 table double: s   p      sh
               32  -      u5
@@ -121,6 +146,12 @@ for vex:
     shrx {r<s> w}, {rm<s> r}, {r<s>.v r} | VEX.F2.0F38.<w> F7 /r     | -        | +bmi2
     sarx {r<s> w}, {rm<s> r}, {r<s>.v r} | VEX.F3.0F38.<w> F7 /r     | -        | +bmi2
     mulx {r<s> w}, {r<s>.v w}, {rm<s> r} | VEX.F2.0F38.<w> F6 /r     | -        | +bmi2 in:rdx
+    pdep {r<s> w}, {r<s>.v r}, {rm<s> r} | VEX.F2.0F38.<w> F5 /r     | -        | +bmi2
+    pext {r<s> w}, {r<s>.v r}, {rm<s> r} | VEX.F3.0F38.<w> F5 /r     | -        | +bmi2
+
+crc32 {r32 rw}, {rm8 r}                 | F2 0F 38 F0 /r             | -        | +sse4.2
+crc32 {r32 rw}, {rm32 r}                | F2 0F 38 F1 /r             | -        | +sse4.2
+crc32 {r64 rw}, {rm64 r}                | F2 REX.W 0F 38 F1 /r       | -        | +sse4.2
 
 # Moves.
 
@@ -129,7 +160,10 @@ for width:
     mov {r<s> w}, {m<s> r}              | <p> 8A<o> /r               | -
     mov {m<s> w}, {<imm>}               | <p> C6<o> /0 <code>        | -
     xchg {m<s> rw}, {r<s> rw}           | <p> 86<o> /r               | -
+    xchg {r<s> rw}, {r<s>.rm rw}        | <p> 86<o> /r               | -
 
+mov {r8 w}, {i8}                        | B0+r ib                    | -
+mov {r16 w}, {i16}                      | 66 B8+r iw                 | -
 mov {r32 w}, {u32}                      | B8+r id                    | -
 mov {r64.rm w}, {i32}                   | REX.W C7 /0 id             | -        | name:mov_r64_i32
 movabs {r64 w}, {i64}                   | REX.W B8+r io              | -
@@ -144,7 +178,11 @@ for word:
 movsxd {r64 w}, {rm32 r}                | REX.W 63 /r                | -
 
 push {r64 r}                            | 50+r                       | -        | in:rsp out:rsp
+push {i8}                               | 6A ib                      | -        | in:rsp out:rsp
+push {i32}                              | 68 id                      | -        | in:rsp out:rsp
 pop {r64 w}                             | 58+r                       | -        | in:rsp out:rsp
+pushfq                                  | 9C                         | r:oszapc | in:rsp out:rsp
+popfq                                   | 9D                         | w:oszapc | in:rsp out:rsp
 
 # Conditions. Which flags are read depends on the condition; these rows name all that can be.
 
@@ -170,6 +208,15 @@ pause                                   | F3 90                      | -
 syscall                                 | 0F 05                      | -        | in:rax out:rax,rcx,r11
 cpuid                                   | 0F A2                      | -        | in:rax,rcx out:rax,rbx,rcx,rdx
 rdtsc                                   | 0F 31                      | -        | out:rax,rdx
+rdtscp                                  | 0F 01 F9                   | -        | out:rax,rcx,rdx
+xgetbv                                  | 0F 01 D0                   | -        | in:rcx out:rax,rdx
+
+# Hints about memory that is needed soon. They never fault.
+
+prefetchnta {m8 r}                      | 0F 18 /0                   | -
+prefetcht0 {m8 r}                       | 0F 18 /1                   | -
+prefetcht1 {m8 r}                       | 0F 18 /2                   | -
+prefetcht2 {m8 r}                       | 0F 18 /3                   | -
 
 # Atomics. xchg with memory locks the bus by itself.
 
@@ -184,12 +231,17 @@ for locked, width:
     lock <op> {m<s> rw}, {r<s> r}       | LOCK <p> <b><o> /r         | w:oszapc
     lock <op> {m<s> rw}, {<imm>}        | LOCK <p> 80<o> <n> <code>  | w:oszapc
 
+for locked, wide:
+    lock <op> {m<s> rw}, {i8}           | LOCK <p> 83 <n> ib         | w:oszapc
+
 for width:
     lock xadd {m<s> rw}, {r<s> rw}      | LOCK <p> 0F C0<o> /r       | w:oszapc
     lock cmpxchg {m<s> rw}, {r<s> r}    | LOCK <p> 0F B0<o> /r       | w:oszapc | in:rax out:rax
 
 lock cmpxchg16b {m128 rw}               | LOCK REX.W 0F C7 /1        | w:z      | +cmpxchg16b in:rax,rbx,rcx,rdx out:rax,rdx
 mfence                                  | 0F AE F0                   | -
+lfence                                  | 0F AE E8                   | -
+sfence                                  | 0F AE F8                   | -
 
 # Scalar floating point. Operations on the low lane keep the lanes above it, so their target is read too.
 
@@ -216,6 +268,8 @@ for scalar:
     cvt<t>2si {r32 w}, {xm<s> r}        | <p> 0F 2D /r               | -
     cvt<t>2si {r64 w}, {xm<s> r}        | <p> REX.W 0F 2D /r         | -
     round<t> {x rw}, {xm<s> r}, {u8}    | 66 0F 3A <rnd> /r ib       | -        | +sse4.1
+    vfmadd132<t> {x rw}, {x.v r}, {xm<s> r} | VEX.66.0F38.<w> 99 /r  | -        | +fma
+    vfmadd213<t> {x rw}, {x.v r}, {xm<s> r} | VEX.66.0F38.<w> A9 /r  | -        | +fma
     vfmadd231<t> {x rw}, {x.v r}, {xm<s> r} | VEX.66.0F38.<w> B9 /r  | -        | +fma
 
 cvtss2sd {x rw}, {xm32 r}               | F3 0F 5A /r                | -
@@ -239,27 +293,68 @@ xorps {x rw}, {xm128 r}                 | 0F 57 /r                   | -
 
 # Integers in lanes. A comparison sets all bits of a lane or none.
 
-table lanes: op          o
-             paddb       FC
-             paddw       FD
-             paddd       FE
-             paddq       D4
-             psubb       F8
-             psubw       F9
-             psubd       FA
-             psubq       FB
-             pcmpeqb     74
-             pcmpeqw     75
-             pcmpeqd     76
-             pcmpgtb     64
-             pcmpgtw     65
-             pcmpgtd     66
-             punpcklbw   60
-             punpcklqdq  6C
+table lanes: op          o   turn
+             paddb       FC  either
+             paddw       FD  either
+             paddd       FE  either
+             paddq       D4  either
+             psubb       F8  -
+             psubw       F9  -
+             psubd       FA  -
+             psubq       FB  -
+             pcmpeqb     74  either
+             pcmpeqw     75  either
+             pcmpeqd     76  either
+             pcmpgtb     64  -
+             pcmpgtw     65  -
+             pcmpgtd     66  -
+             punpcklbw   60  -
+             punpcklqdq  6C  -
+             packsswb    63  -
+             packuswb    67  -
+             packssdw    6B  -
+             pmulhuw     E4  either
+             pmulhw      E5  either
+             pmaddwd     F5  either
+             psadbw      F6  either
+             pavgb       E0  either
+             pavgw       E3  either
+             pand        DB  either
+             pandn       DF  -
+             por         EB  either
+             pxor        EF  either
 
 for lanes:
     <op> {x rw}, {xm128 r}              | 66 0F <o> /r               | -
+    v<op> {x w}, {x.v r}, {xm128 r}     | VEX.66.0F <o> /r           | -        | +avx <turn>
+
+# The same shape, but not on every x86-64.
+
+table later: op           q   m   o   f
+             pshufb       66  38  00  ssse3
+             pmaddubsw    66  38  04  ssse3
+             pmulhrsw     66  38  0B  ssse3
+             packusdw     66  38  2B  sse4.1
+             aesimc       66  38  DB  aes
+             aesenc       66  38  DC  aes
+             aesenclast   66  38  DD  aes
+             aesdec       66  38  DE  aes
+             aesdeclast   66  38  DF  aes
+             sha1nexte    -   38  C8  sha
+             sha1msg1     -   38  C9  sha
+             sha1msg2     -   38  CA  sha
+             sha256msg1   -   38  CC  sha
+             sha256msg2   -   38  CD  sha
+
+for later:
+    <op> {x rw}, {xm128 r}              | <q> 0F <m> <o> /r          | -        | +<f>
+
+sha256rnds2 {x rw}, {xm128 r}, xmm0     | 0F 38 CB /r                | -        | +sha
+pclmulqdq {x rw}, {xm128 r}, {u8}       | 66 0F 3A 44 /r ib          | -        | +pclmulqdq
+aeskeygenassist {x w}, {xm128 r}, {u8}  | 66 0F 3A DF /r ib          | -        | +aes
+sha1rnds4 {x rw}, {xm128 r}, {u8}       | 0F 3A CC /r ib             | -        | +sha
 
 pshufd {x w}, {xm128 r}, {u8}           | 66 0F 70 /r ib             | -
 pshuflw {x w}, {xm128 r}, {u8}          | F2 0F 70 /r ib             | -
 pmovmskb {r32 w}, {x.rm r}              | 66 0F D7 /r                | -
+vpmovmskb {r32 w}, {x.rm r}             | VEX.66.0F D7 /r            | -        | +avx

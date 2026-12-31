@@ -123,6 +123,15 @@ impl<Feature: CpuFeature> Code<Feature> {
         self.bytes
     }
 
+    /// Writes instructions that the program asks for by name. Whoever does that answers for it that the processor has them,
+    /// whatever the target promises.
+    pub fn asked_for<R>(&mut self, write: impl FnOnce(&mut Self) -> R) -> R {
+        let before = core::mem::replace(&mut self.features, u32::MAX);
+        let done = write(self);
+        self.features = before;
+        done
+    }
+
     #[inline]
     fn append(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);

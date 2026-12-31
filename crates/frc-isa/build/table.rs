@@ -17,7 +17,8 @@
 //! 1. The instruction as the disassembler prints it. Operands stand in braces.
 //! 2. Its encoding, in the notation of the vendor's manual.
 //! 3. The flags it reads and writes, or `-`. A flag it leaves undefined counts as written.
-//! 4. `+feature`, `in:` and `out:` for fixed registers, `name:` where the printed name does not serve.
+//! 4. `+feature`, `in:` and `out:` for fixed registers, `name:` where the printed name does not serve, and `either` if the
+//!    last two operands may change places.
 //!
 //! `for a, b:` repeats the indented rows below it for every pair of lines of the tables `a` and `b`. `<col>` stands for
 //! the value in that column, and `-` in a column for nothing.
@@ -50,6 +51,8 @@ pub struct RawRow {
     pub feature: Option<String>,
     pub fixed_in: Vec<String>,
     pub fixed_out: Vec<String>,
+    /// Whether the last two operands may change places.
+    pub either: bool,
     pub name: Option<String>,
 }
 
@@ -209,6 +212,7 @@ fn row(line: usize, text: &str, flags: &str, features: &[String]) -> Result<RawR
         feature: None,
         fixed_in: Vec::new(),
         fixed_out: Vec::new(),
+        either: false,
         name: None,
     };
     for word in effects.split_whitespace().filter(|w| *w != "-") {
@@ -231,6 +235,8 @@ fn row(line: usize, text: &str, flags: &str, features: &[String]) -> Result<RawR
                 return fail(line, format!("feature {feature} is not declared"));
             }
             row.feature = Some(feature.to_owned());
+        } else if word == "either" {
+            row.either = true;
         } else {
             match word.split_once(':') {
                 Some(("in", registers)) => row.fixed_in = list(registers),

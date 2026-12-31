@@ -3,9 +3,13 @@
 
 mod support;
 
-use frc_isa::x64::{Code, Cond, Feature, Gpr, Kind, Mem, Operand, ROWS, Row, Scale, Segment, Xmm, encode};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use frc_isa::x64::{Code, Cond, Feature, Gpr, Kind, Mem, Operand, ROWS, Row, Scale, Segment, Xmm, assemble, encode};
 use frc_isa::{CpuFeature, Why};
-use support::{Case, Random, compare, decode, report};
+use support::{Case, Random, compare, decode, report, run, tools};
 
 const SEED: u64 = 0x5eed_15a0;
 
@@ -192,7 +196,8 @@ fn case(row: Row, values: &[Value], start: usize) -> Case {
     let bytes = code.into_bytes();
     let mut expected = String::new();
     let mut rest = info.template;
-    let width = info.operands.first().map_or(0, |o| bits(o.kind));
+    let is_short = info.template.contains(" eax,");
+    let width = if is_short { 32 } else { info.operands.first().map_or(0, |o| bits(o.kind)) };
     for (value, operand) in values.iter().zip(info.operands) {
         let (before, tail) = rest.split_once('{').expect("the template has a brace for each operand");
         expected.push_str(before);
@@ -249,6 +254,227 @@ fn every_row_decodes_to_itself() {
     println!("seed {SEED:#x}, {} rows, {} instructions", ROWS.len(), cases.len());
     let mismatches = check("x64_all", cases);
     assert!(mismatches.is_empty(), "{}", report(&mismatches));
+}
+
+/// Fills the place of a text up to the next multiple of `size`, with `int3`.
+fn filled(mut code: Vec<u8>, size: usize) -> Vec<u8> {
+    code.resize(size, 0xcc);
+    code
+}
+
+/// The bytes that LLVM makes of each of these texts, as part of the pinned `rustc`, or its complaints. Every text begins at
+/// a multiple of `size`.
+fn by_rustc(name: &str, texts: &[String], size: usize) -> Result<Vec<Vec<u8>>, String> {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let file = |end: &str| folder.join(format!("{name}{end}")).to_str().expect("UTF-8 path").to_owned();
+    let (source, object, bytes) = (file(".rs"), file(".asm.o"), file(".asm.bin"));
+    let lines: Vec<String> = texts.iter().map(|text| format!(".balign {size}, 0xcc\n{text}\n")).collect();
+    let text = format!(
+        "#![feature(no_core, lang_items, rustc_attrs)]\n#![no_core]\n#![crate_type = \"rlib\"]\n\
+         #[lang = \"pointee_sized\"] pub trait PointeeSized {{}}\n\
+         #[lang = \"meta_sized\"] pub trait MetaSized: PointeeSized {{}}\n\
+         #[lang = \"sized\"] pub trait Sized: MetaSized {{}}\n\
+         #[rustc_builtin_macro] macro_rules! global_asm {{ () => {{}} }}\n\
+         global_asm!(r####\"\n{}.balign {size}, 0xcc\n\"####, options(raw));\n",
+        lines.concat()
+    );
+    std::fs::write(&source, text).expect("the test folder is writable");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let args = ["--target", "x86_64-unknown-linux-gnu", "--emit", "obj", "-Awarnings", "-o", &object, &source];
+    let out = Command::new(&rustc).args(args).output().expect("rustc starts");
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    run(&tools().join("llvm-objcopy"), &["-O", "binary", "--only-section=.text", &object, &bytes]);
+    let code = std::fs::read(&bytes).expect("llvm-objcopy wrote this");
+    assert_eq!(code.len(), size * texts.len(), "a text is longer than its place");
+    Ok(code.chunks(size).map(<[u8]>::to_vec).collect())
+}
+
+fn assembled(text: &str) -> Result<Vec<u8>, String> {
+    let mut code = Code::new(&[]);
+    assemble(&mut code, text).map_err(|wrong| format!("line {}: {}", wrong.line, wrong.why))?;
+    Ok(code.into_bytes())
+}
+
+/// Every instruction of the table as text, with all registers, addresses and numbers.
+#[test]
+fn text_gives_the_bytes_of_rustc() {
+    // Where a jump leads is a name in a text, and those are for the linker.
+    let is_jump = |case: &Case| ["j", "call 0x"].iter().any(|start| case.expected.starts_with(start));
+    let (jumps, cases): (Vec<Case>, Vec<Case>) = cases().into_iter().partition(is_jump);
+    let texts: Vec<String> = cases.into_iter().map(|case| case.expected).collect();
+    println!("{} instructions, and {} jumps left out", texts.len(), jumps.len());
+    // For each instruction how many are different, and the first one.
+    let mut wrong: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+    for (text, theirs) in texts.iter().zip(by_rustc("x64_text", &texts, 16).expect("rustc knows all of these")) {
+        let ours = assembled(text).map(|code| filled(code, 16));
+        if ours.as_ref() != Ok(&theirs) {
+            let name = text.split(' ').next().unwrap_or(text);
+            let first = || (0, format!("{text}\n    ours   {ours:02x?}\n    theirs {theirs:02x?}"));
+            wrong.entry(name).or_insert_with(first).0 += 1;
+        }
+    }
+    let list: String = wrong.values().map(|(count, first)| format!("  {count} like {first}\n")).collect();
+    assert!(wrong.is_empty(), "different bytes:\n{list}");
+}
+
+/// What the table does not print, but people write.
+#[test]
+fn other_spellings_give_the_bytes_of_rustc() {
+    const TEXTS: &[&str] = &[
+        "MOV EAX, EBX",
+        "mov eax,ebx;mov\tecx , edx",
+        "mov eax, ebx # the rest",
+        "/* one */ mov /* two\nlines */ eax, ebx // three",
+        // The size of the memory comes from the register.
+        "mov rax, [rbx]",
+        "mov [rbx], al",
+        "add cx, [rbx]",
+        "movzx eax, byte ptr [rdi]",
+        "movsd xmm0, [rdi]",
+        "movups xmm0, [rdi]",
+        "lock xadd [rdi], eax",
+        // Numbers.
+        "add rax, -1",
+        "add rax, 0xffffffffffffffff",
+        "add eax, 4294967295",
+        "add eax, 0x80000000",
+        "add ax, 0xffff",
+        "add al, 255",
+        "and rax, 0xffffffffffffff00",
+        "mov eax, -1",
+        "mov rax, -1",
+        "mov rax, 0x7fffffff",
+        "mov rax, 0xffffffff",
+        "mov rax, 0x123456789abcdef0",
+        "mov eax, 0b1010",
+        "mov dword ptr [rax], 0xffffffff",
+        "push 5",
+        "push -300",
+        "imul rax, rbx",
+        "imul eax, ebx, 7",
+        "imul rcx, [rbx], 1000",
+        "shl eax",
+        "shl eax, 1",
+        "sar rdx, 63",
+        "xchg rbx, rax",
+        "xchg eax, eax",
+        // Addresses.
+        "mov rax, [rbx + 8*rcx - 0x10 + 4]",
+        "mov rax, [8*rcx + rbx]",
+        "mov rax, [rcx*1 + rbx]",
+        "mov rax, [rbx + rcx]",
+        "mov rax, [rbx + rsp]",
+        "mov rax, [rbp]",
+        "mov rax, [r13 + 0]",
+        "mov rax, [rcx*4]",
+        "mov rax, [rcx*8 - 1]",
+        "lea rax, [rip + 16]",
+        "mov rax, fs:[0]",
+        "mov rax, qword ptr fs:[0x28]",
+        "mov rax, gs:[rbx + 8]",
+        // From libraries that many projects use.
+        "mov rsi, rbx\ncpuid\nxchg rsi, rbx",
+        "syscall",
+        "xor ecx, ecx\nxgetbv",
+        "rdtsc\nshl rdx, 32\nor rax, rdx",
+        "pcmpeqb xmm1, xmm2\npmovmskb eax, xmm1",
+        "vpcmpeqb xmm3, xmm1, xmm2\nvpmovmskb eax, xmm3",
+        "vfmadd213ss xmm0, xmm1, xmm2",
+        "vfmadd213sd xmm9, xmm1, xmm12",
+        "pause",
+        "mfence",
+    ];
+    // Most conditions have several names.
+    const CONDITIONS: &str = "o no b c nae ae nc nb e z ne nz be na a nbe s ns p pe np po l nge ge nl le ng g nle";
+    let of_conditions =
+        CONDITIONS.split(' ').flat_map(|name| [format!("set{name} al"), format!("cmov{name} rcx, [rbx]")]);
+    let texts: Vec<String> = TEXTS.iter().map(|text| (*text).to_owned()).chain(of_conditions).collect();
+    let mut wrong = String::new();
+    for (text, theirs) in texts.iter().zip(by_rustc("x64_spellings", &texts, 64).expect("rustc knows all of these")) {
+        let ours = assembled(text).map(|code| filled(code, 64));
+        if ours.as_ref() != Ok(&theirs) {
+            let end = |code: &[u8]| code.iter().rposition(|byte| *byte != 0xcc).map_or(0, |last| last + 1);
+            let ours = ours.map(|code| format!("{:02x?}", &code[..end(&code)]));
+            wrong += &format!("  {text}\n    ours   {ours:?}\n    theirs {:02x?}\n", &theirs[..end(&theirs)]);
+        }
+    }
+    assert!(wrong.is_empty(), "different bytes:\n{wrong}");
+    for nothing in ["", " \n;\t;", "/* only a comment, {0} */", "# one\n// two"] {
+        assert_eq!(assembled(nothing), Ok(Vec::new()), "{nothing}");
+    }
+}
+
+#[test]
+fn what_rustc_refuses_is_refused() {
+    const TEXTS: &[&str] = &[
+        // How large is the memory?
+        "mov [rax], 5",
+        "add [rax], 5",
+        "inc [rax]",
+        "shl [rax], cl",
+        // Operands that no form has.
+        "mov eax, rbx",
+        "mov eax, xmm0",
+        "add eax",
+        "add eax, ebx, ecx, edx",
+        "shl eax, bl",
+        "movzx eax, [rdi]",
+        "ret rax",
+        "pshufb xmm16, xmm0",
+        // Numbers without room.
+        "add rax, 0x1ffffffff",
+        // Addresses that the processor cannot compute.
+        "mov eax, [rax + rbx*3]",
+        "mov eax, [rax + rsp*2]",
+        "mov eax, [rax + rbx + rcx]",
+        "mov eax, [rax - rbx]",
+        "mov eax, [ax]",
+        // Not in this language.
+        "frobnicate eax",
+        "mov eax, dword [rax]",
+        "mov eax ebx",
+        "mov eax, ebx,",
+        "mov eax, 09",
+        "mov eax, 0FFh",
+        "/* without an end",
+    ];
+    let mut wrong = String::new();
+    for text in TEXTS {
+        if let Ok(theirs) = by_rustc("x64_refused", &[(*text).to_owned()], 64) {
+            wrong += &format!("  rustc takes `{text}`: {theirs:02x?}\n");
+        }
+        if let Ok(ours) = assembled(text) {
+            wrong += &format!("  we take `{text}`: {ours:02x?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "not refused:\n{wrong}");
+}
+
+/// `rustc` takes these. We do not, and say why.
+#[test]
+fn what_is_not_known_is_named() {
+    const TEXTS: [(&str, &str); 8] = [
+        // LLVM makes 0xffffffff of this without a word.
+        ("mov eax, 0x1ffffffff", "line 1: the operands of `mov eax, 0x1ffffffff`"),
+        ("nop\n2: dec eax\njne 2b", "line 2: the label `2`"),
+        (".byte 1", "line 1: the directive `.byte`"),
+        ("vpaddb ymm0, ymm1, ymm2", "line 1: the operand `ymm0`"),
+        ("fld1", "line 1: the instruction `fld1`"),
+        ("mov rax, offset somewhere", "line 1: the operand `offset somewhere`"),
+        ("mov rax, [rip + somewhere]", "line 1: the operand `[rip + somewhere]`"),
+        ("call somewhere", "line 1: the operand `somewhere`"),
+    ];
+    let texts: Vec<String> = TEXTS.iter().map(|(text, _)| (*text).to_owned()).collect();
+    by_rustc("x64_unknown", &texts, 64).expect("rustc knows all of these");
+    for (text, why) in TEXTS {
+        assert_eq!(assembled(text), Err(why.to_owned()), "{text}");
+    }
+    // Nothing of a text with a mistake is left in the code.
+    let mut code = Code::new(&[]);
+    assert!(assemble(&mut code, "nop\nnop\nfld1").is_err());
+    assert_eq!(code.into_bytes(), []);
 }
 
 /// The check is only worth something if it notices the mistakes it exists for.
