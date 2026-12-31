@@ -1,11 +1,11 @@
-//! One crate's export, decoded, with what the importer asks for all the time in tables that a number leads into.
+//! One crate's export, decoded, with the answers that the importer asks for all the time.
 
-use std::collections::HashMap;
+use std::ops::Deref;
 
 use frc_export as x;
-use frc_export::{AbiId, AllocId, BodyId, ConstId, DefId, Export, Fault, InstId, Record, TyId};
+use frc_export::{AbiId, AllocId, BodyId, ConstId, Export, Fault, InstId, Tables, TyId};
 
-use super::{Result, Target, missing};
+use super::{Missing, Result, Target, missing};
 use crate::types::{Scalar, Type};
 
 /// One piece of a value that travels in a register.
@@ -33,74 +33,34 @@ pub enum Shape {
 
 /// A crate that bodies are imported from. Threads can share it.
 pub struct Program<'a> {
-    export: Export<'a>,
-    meta: x::Meta,
-    types: Vec<x::Type>,
-    layouts: Vec<Option<x::Layout>>,
-    adts: HashMap<DefId, x::Adt>,
-    consts: Vec<x::Const>,
-    allocs: Vec<x::Alloc>,
-    abis: Vec<x::Abi>,
-    /// Only bodies in their final form. The others leave a gap.
-    bodies: Vec<Option<x::Body>>,
-    instances: Vec<x::Instance>,
+    tables: Tables<'a>,
     /// The names of intrinsics. Empty for all other instances.
     names: Vec<&'a str>,
     bool_: Option<TyId>,
 }
 
-fn all<T: Record>(export: &Export<'_>) -> std::result::Result<Vec<T>, Fault> {
-    export.table::<T>().iter().collect()
+impl<'a> Deref for Program<'a> {
+    type Target = Tables<'a>;
+
+    fn deref(&self) -> &Tables<'a> {
+        &self.tables
+    }
 }
 
 impl<'a> Program<'a> {
     /// Takes an export whose references lead somewhere, which [`Export::check`] shows.
     pub fn new(export: Export<'a>) -> std::result::Result<Program<'a>, Fault> {
-        let types = all::<x::Type>(&export)?;
-        let mut layouts = Vec::new();
-        layouts.resize_with(types.len(), || None);
-        for layout in all::<x::Layout>(&export)? {
-            let at = layout.ty.index();
-            layouts[at] = Some(layout);
-        }
-        let instances = all::<x::Instance>(&export)?;
-        let names = instances.iter().map(|instance| name(&export, instance)).collect::<std::result::Result<_, _>>()?;
-        let bodies = all::<x::Body>(&export)?.into_iter().map(|body| (body.phase == x::Phase::Runtime).then_some(body));
+        let tables = Tables::new(export)?;
+        let names = tables.instances.iter().map(|instance| name(&export, instance));
         Ok(Program {
-            meta: export.meta()?,
-            bool_: types.iter().position(|ty| *ty == x::Type::Bool).map(|at| TyId(at as u32)),
-            types,
-            layouts,
-            adts: all::<x::Adt>(&export)?.into_iter().map(|adt| (adt.def, adt)).collect(),
-            consts: all(&export)?,
-            allocs: all(&export)?,
-            abis: all(&export)?,
-            bodies: bodies.collect(),
-            instances,
-            names,
-            export,
+            names: names.collect::<std::result::Result<_, _>>()?,
+            bool_: tables.types.iter().position(|ty| *ty == x::Type::Bool).map(|at| TyId(at as u32)),
+            tables,
         })
-    }
-
-    pub fn export(&self) -> &Export<'a> {
-        &self.export
-    }
-
-    pub fn meta(&self) -> &x::Meta {
-        &self.meta
-    }
-
-    /// The instances that this crate has the code of.
-    pub fn here(&self) -> impl Iterator<Item = InstId> {
-        (0..).map(InstId).zip(&self.instances).filter(|(_, instance)| instance.filled.is_some()).map(|(id, _)| id)
     }
 
     pub fn instance(&self, id: InstId) -> &x::Instance {
         &self.instances[id.index()]
-    }
-
-    pub fn allocs(&self) -> &[x::Alloc] {
-        &self.allocs
     }
 
     pub fn alloc(&self, id: AllocId) -> &x::Alloc {
@@ -120,8 +80,9 @@ impl<'a> Program<'a> {
         }
     }
 
-    pub(super) fn body(&self, id: BodyId) -> Result<&x::Body> {
-        self.bodies[id.index()].as_ref().ok_or(missing("a body in an early form"))
+    pub(super) fn body(&self, id: BodyId) -> Result<x::Body> {
+        let body = self.tables.body(id).map_err(|fault| Missing(fault.to_string().into()))?;
+        body.ok_or(missing("a body in an early form"))
     }
 
     pub(super) fn abi(&self, id: AbiId) -> &x::Abi {
@@ -141,57 +102,26 @@ impl<'a> Program<'a> {
         self.names[id.index()]
     }
 
-    pub(super) fn str(&self, id: x::StrId) -> &'a str {
-        self.export.str(id).unwrap_or("")
-    }
-
     pub(super) fn constant(&self, id: ConstId) -> &x::Const {
         &self.consts[id.index()]
     }
 
     pub fn layout(&self, ty: TyId) -> Result<&x::Layout> {
-        self.layouts[ty.index()].as_ref().ok_or(missing("a type without a layout"))
+        self.tables.layout(ty).ok_or(missing("a type without a layout"))
     }
 
     pub(super) fn shape(&self, ty: TyId) -> Result<Shape> {
         shape(self.layout(ty)?)
     }
 
-    /// The alignment that no field of a `repr(packed)` struct exceeds.
-    pub(super) fn pack(&self, ty: TyId) -> Option<u64> {
-        match self.ty(ty) {
-            x::Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.repr.pack),
-            _ => None,
-        }
-    }
-
     /// What a reference or raw pointer points to.
     pub(super) fn pointee(&self, ty: TyId) -> Result<TyId> {
-        match *self.ty(ty) {
-            x::Type::Ref { to, .. } | x::Type::RawPtr { to, .. } => Ok(to),
-            _ => Err(missing("a pointer of another type")),
-        }
-    }
-
-    /// What a `Box` points to.
-    pub(super) fn boxed(&self, ty: TyId) -> Option<TyId> {
-        let x::Type::Adt { def, args } = self.ty(ty) else { return None };
-        self.adts.get(def).filter(|adt| adt.flags.is_box)?;
-        args.iter().find_map(|arg| if let x::Arg::Type { ty } = arg { Some(*ty) } else { None })
+        self.tables.pointee(ty).ok_or(missing("a pointer of another type"))
     }
 
     /// The discriminant that a variant was declared with.
     pub(super) fn declared(&self, ty: TyId, variant: u32) -> u128 {
-        match self.ty(ty) {
-            x::Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.variants.get(variant as usize)),
-            _ => None,
-        }
-        .map_or(variant.into(), |variant| variant.discriminant)
-    }
-
-    /// Whether a panic unwinds. Otherwise it ends the program.
-    pub(super) fn unwinds(&self) -> bool {
-        self.meta.personality.is_some()
+        self.tables.declared(ty, variant).unwrap_or(variant.into())
     }
 
     /// What an array or slice consists of, how far its elements are apart and how many it has.
@@ -226,7 +156,7 @@ impl<'a> Program<'a> {
     /// Whether the last field of the last field, and so on, is a trait object. Then only its vtable knows its alignment.
     pub(super) fn ends_in_object(&self, mut ty: TyId) -> bool {
         loop {
-            match (self.ty(ty), &self.layouts[ty.index()]) {
+            match (self.ty(ty), self.tables.layout(ty)) {
                 (x::Type::Dyn { .. }, _) => return true,
                 (_, Some(x::Layout { sized: false, shape: x::Shape::Struct { fields }, .. })) if !fields.is_empty() => {
                     ty = fields[fields.len() - 1].ty;

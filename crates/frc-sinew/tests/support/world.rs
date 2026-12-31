@@ -50,6 +50,9 @@ pub fn known(function: u32) -> Option<(usize, u64)> {
     Some(((function - first) as usize, panics))
 }
 
+/// Carries out assembly without a result, from its link and its operands.
+pub type CarryOut = fn(u32, &[Piece], &mut Memory) -> Result;
+
 /// Bodies call each other by their places in the list.
 #[derive(Default)]
 pub struct Few {
@@ -65,6 +68,8 @@ pub struct Few {
     pub last: Option<u32>,
     /// What each thread calls at its end, with a number. The last one comes first.
     pub ends: Vec<(u32, u128)>,
+    /// If there is none, assembly does the same as the function behind its link.
+    pub assembly: Option<CarryOut>,
     pub time: u128,
     /// The latest time that anybody has waited for.
     until: u128,
@@ -170,9 +175,10 @@ impl World for Few {
         }
     }
 
-    /// Does the same as the function behind the link.
     fn assembly(&mut self, _: u32, link: u32, args: &[Piece], result: Type, memory: &mut Memory) -> Result<Outcome> {
-        self.call(link, args, result, memory)
+        let Some(carry_out) = self.assembly else { return self.call(link, args, result, memory) };
+        carry_out(link, args, memory)?;
+        Ok(Outcome::Ends(End::Returned(Vec::new())))
     }
 
     /// Gives back what it gets.

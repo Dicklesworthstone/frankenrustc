@@ -12,7 +12,7 @@ use frc_export::{InstId, SpanId, TyId};
 
 use super::calls::{Argument, Callee};
 use super::function::{Base, Function, Held, Into, Spot};
-use super::program::{Part, Shape, scalar};
+use super::program::{Part, Shape};
 use super::{Missing, Result, Target, missing};
 use crate::body::{Convention, NONE, Pass, SignatureData, Value};
 use crate::ops::{Flags, Op};
@@ -124,16 +124,6 @@ fn two(name: &str) -> Option<(Op, Flags, bool)> {
     })
 }
 
-/// Whether a byte everywhere is a value of this scalar.
-fn allows(of: x::Scalar, byte: u8) -> Result<bool> {
-    let bytes = scalar(of.kind)?.bytes();
-    let number = u128::from_le_bytes([byte; 16]) >> (128 - 8 * bytes);
-    Ok(of.valid.is_none_or(|valid| {
-        let (first, last) = (valid.start <= number, number <= valid.end);
-        if valid.start <= valid.end { first && last } else { first || last }
-    }))
-}
-
 impl Function<'_, '_, '_> {
     /// Does what an intrinsic does. Returns the block that comes next.
     pub fn intrinsic(
@@ -148,12 +138,19 @@ impl Function<'_, '_, '_> {
         let name = self.p.name(inst);
         let instance = self.p.instance(inst);
         if let x::Code::LlvmIntrinsic { .. } = instance.code {
-            // What `spin_loop` uses on x86-64 and AArch64. The second takes a number, which can only be 15.
-            if let "pause" | "isb" = name {
-                self.b.push(Op::Pause, Flags::NONE, Type::NOTHING, [0; 4]);
-                return self.after(into, Held::Nothing, None, to);
-            }
-            return Err(Missing(Cow::Owned(format!("the LLVM intrinsic {name}"))));
+            let name = instance.symbol.map_or(name, |symbol| self.p.str(symbol));
+            let Some(held) = self.function_of_llvm(name, args, into)? else {
+                return Err(Missing(Cow::Owned(format!("the LLVM intrinsic {name}"))));
+            };
+            return self.after(into, held, None, to);
+        }
+        // An assertion about a type that `rustc` has found not to hold.
+        if let Some(objection) = instance.objection {
+            let objection = self.p.constant(objection);
+            let ty = objection.ty.ok_or(OTHER)?;
+            let text = Argument { held: self.constant(&objection.value, ty)?, ty, moved: false };
+            let report = Callee::Instance(instance.behind.ok_or(OTHER)?);
+            return self.finish_call(report, &[text], into, None, unwind, span);
         }
         let done = match name.strip_prefix("simd_") {
             Some(name) => Some(self.lanes(name, inst, args, into)?),
@@ -275,18 +272,8 @@ impl Function<'_, '_, '_> {
             "cold_path" => Held::Nothing,
             "is_val_statically_known" => Held::One(self.b.number(Type::BOOL, 0)),
             "caller_location" => Held::One(self.caller(span)?),
-            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
-                let of = self.type_arg(inst, 0)?;
-                let valid = match name {
-                    "assert_inhabited" => !self.p.layout(of)?.uninhabited,
-                    "assert_zero_valid" => self.is_valid(of, 0)?,
-                    _ => self.is_valid(of, 1)?,
-                };
-                if !valid {
-                    return Err(missing("the message of a type that does not allow such bytes"));
-                }
-                Held::Nothing
-            }
+            // They hold, or there would be an objection.
+            "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => Held::Nothing,
 
             "black_box" => {
                 let arg = args.first().ok_or(OTHER)?;
@@ -582,61 +569,11 @@ impl Function<'_, '_, '_> {
     fn one_as(&mut self, args: &[Argument], n: usize, ty: Type) -> Result<Value> {
         self.convert(one(args, n)?, ty).ok_or(OTHER)
     }
-
-    /// Whether a type allows memory that is full of this byte, as far as `rustc` looks. Ported from
-    /// `check_validity_requirement_lax`.
-    fn is_valid(&self, ty: TyId, byte: u8) -> Result<bool> {
-        let layout = self.p.layout(ty)?;
-        let register = match layout.repr {
-            x::AbiRepr::Scalar { value } => allows(value, byte)?,
-            x::AbiRepr::Pair { a, b, .. } => allows(a, byte)? && allows(b, byte)?,
-            x::AbiRepr::Vector { of, .. } | x::AbiRepr::ScalableVector { of, .. } => allows(of, byte)?,
-            x::AbiRepr::Memory => true,
-        };
-        if layout.uninhabited || !register {
-            return Ok(false);
-        }
-        let to = match self.p.ty(ty) {
-            x::Type::Ref { to, .. } => Some(*to),
-            _ => self.p.boxed(ty),
-        };
-        if let Some(to) = to {
-            let to = self.p.layout(to)?;
-            if to.align > 1 || to.size > 0 {
-                return Ok(false);
-            }
-        }
-        if let x::Shape::Struct { fields } = &layout.shape {
-            for field in fields {
-                if !self.is_valid(field.ty, byte)? {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(!matches!(layout.variants, x::Variants::None))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bytes_that_a_scalar_allows() {
-        let of = |bytes, start, end| x::Scalar {
-            kind: x::ScalarKind::Int { bytes, signed: false },
-            valid: Some(x::Range { start, end }),
-        };
-        assert_eq!(allows(of(1, 0, 1), 0), Ok(true));
-        assert_eq!(allows(of(4, 1, u32::MAX.into()), 0), Ok(false));
-        assert_eq!(allows(of(4, 1, u32::MAX.into()), 1), Ok(true));
-        // `char` ends below 0x01010101.
-        assert_eq!(allows(of(4, 0, 0x10ffff), 1), Ok(false));
-        // A range that goes on from zero.
-        assert_eq!(allows(of(1, 0xff, 0), 0), Ok(true));
-        assert_eq!(allows(of(1, 0xff, 0), 1), Ok(false));
-        assert_eq!(allows(x::Scalar { valid: None, ..of(16, 0, 0) }, 1), Ok(true));
-    }
 
     #[test]
     fn rows_of_the_library() {

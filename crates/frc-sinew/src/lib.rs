@@ -17,6 +17,7 @@
 //!
 //! A body knows functions, statics and types with parameters only by numbers of whoever made it.
 
+pub mod assembly;
 mod body;
 pub mod import;
 pub mod interpret;

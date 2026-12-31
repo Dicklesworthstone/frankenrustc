@@ -21,10 +21,12 @@
 //! Nothing is skipped in silence: a construct without a meaning here stops the import of its instance, and [`Missing`]
 //! says which one it is. The one exception costs no program its meaning: variables for debuggers are not imported yet.
 
+mod assembly;
 mod calls;
 mod flow;
 mod function;
 mod intrinsics;
+mod llvm;
 mod locals;
 mod program;
 mod symbols;
@@ -36,6 +38,7 @@ use std::fmt;
 use frc_export as x;
 use frc_export::{AbiId, AllocId, DefId, InstId, SpanId, TyId};
 
+use crate::assembly::Assembly;
 use crate::body::{Body, Edge, NONE, Range, Signature, SignatureData, Value};
 use crate::types::Type;
 use calls::Argument;
@@ -74,6 +77,8 @@ pub enum Target {
     Place(SpanId),
     /// A function of the C library: twice its row in [`LIBRARY`], and one more for `f64`.
     Library(u32),
+    /// One of [`Import::assembly`]. Only the operation of that name leads there.
+    Assembly(u32),
 }
 
 /// The functions of the C library that intrinsics stand for, each for `f32` and for `f64`.
@@ -98,6 +103,7 @@ impl Target {
             Target::Static(DefId(id)) => (2, id),
             Target::Place(SpanId(id)) => (3, id),
             Target::Library(id) => (4, id),
+            Target::Assembly(id) => (5, id),
         };
         assert!(id < 1 << 29, "more than half a billion of one thing in a crate");
         id << 3 | kind
@@ -112,6 +118,7 @@ impl Target {
             2 => Target::Static(DefId(id)),
             3 => Target::Place(SpanId(id)),
             4 => Target::Library(id),
+            5 => Target::Assembly(id),
             _ => return None,
         })
     }
@@ -122,10 +129,12 @@ impl Target {
 pub struct Import {
     /// Its links are numbers of [`Target`]s.
     pub body: Body,
-    /// [`Inst::at`](crate::Inst::at) counts these from 1. The scope tells which inlined function the code belongs to.
+    /// [`Inst::at`](crate::Inst::at) counts these from 1. The scope tells which inlined function the code belongs to. The
+    /// first one is the function itself.
     pub places: Vec<(SpanId, x::Scope)>,
     /// What to call if something unwinds that [aborts](crate::ops::Flags::ABORTS) then. It gets no arguments.
     pub abort: Option<InstId>,
+    pub assembly: Vec<Assembly>,
 }
 
 /// Imports one body after the other, and keeps the memory that this needs.
@@ -183,7 +192,7 @@ impl<'p, 'a> Importer<'p, 'a> {
     pub fn import(&mut self, inst: InstId, old: Import) -> Result<Import> {
         let instance = self.program.instance(inst);
         let filled = instance.filled.as_ref().ok_or(missing("a function of another crate"))?;
-        let source = Source { p: self.program, instance, filled, body: self.program.body(filled.body)? };
+        let source = Source { p: self.program, instance, filled, body: &self.program.body(filled.body)? };
         self.scratch.flow.find(&source);
         locals::find(&source, &self.scratch.flow, &mut self.scratch.kinds)?;
         function::import(source, &mut self.scratch, old)
@@ -229,7 +238,7 @@ impl<'f> Source<'f, '_> {
     }
 
     fn check(&self, which: x::RuntimeCheck) -> bool {
-        let meta = self.p.meta();
+        let meta = &self.p.meta;
         match which {
             x::RuntimeCheck::UndefinedBehaviour => meta.debug_assertions,
             x::RuntimeCheck::Overflow => meta.overflow_checks,
@@ -264,7 +273,7 @@ impl<'f> Source<'f, '_> {
             }
             _ => false,
         };
-        optional && !self.p.meta().overflow_checks || self.known(cond) == Some(expected.into())
+        optional && !self.p.meta.overflow_checks || self.known(cond) == Some(expected.into())
     }
 
     fn local(&self, place: &x::Place) -> Option<x::Local> {
@@ -300,9 +309,10 @@ mod tests {
             Target::Static(DefId((1 << 29) - 1)),
             Target::Place(SpanId(12_345)),
             Target::Library(9),
+            Target::Assembly(2),
         ] {
             assert_eq!(Target::of(target.number()), Some(target));
         }
-        assert_eq!(Target::of(5), None);
+        assert_eq!(Target::of(6), None);
     }
 }

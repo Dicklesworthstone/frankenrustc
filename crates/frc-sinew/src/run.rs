@@ -13,6 +13,7 @@ use std::rc::Rc;
 use frc_export as x;
 use frc_export::{AllocId, DefId, InstId, SpanId, StrId};
 
+use crate::assembly::Assembly;
 use crate::body::{Body, Builder, Convention, SignatureData, State};
 use crate::import::{Import, Importer, LIBRARY, Owner, Program, Symbols, Target};
 use crate::interpret::memory::{Address, Kind, Memory, Numbers, Piece};
@@ -57,9 +58,9 @@ pub fn run(
     limits: Limits,
 ) -> std::result::Result<Ran, x::Fault> {
     let mut programs = programs.to_vec();
-    if let Some(first) = programs.iter().find(|program| program.meta().entry.is_some()).copied() {
-        let is_known = |id: u64| first.meta().externs.iter().any(|one| one.id == id);
-        programs.retain(|program| std::ptr::eq(*program, first) || is_known(program.export().crate_id));
+    if let Some(first) = programs.iter().find(|program| program.meta.entry.is_some()).copied() {
+        let is_known = |id: u64| first.meta.externs.iter().any(|one| one.id == id);
+        programs.retain(|program| std::ptr::eq(*program, first) || is_known(program.export.crate_id));
     }
     let mut machine = Machine::new(Linked::new(&programs)?, Numbers::Visible, limits);
     machine.world.system.folder = folder.to_owned();
@@ -115,7 +116,7 @@ fn begin(machine: &mut Machine<Linked<'_, '_>>, args: &[&str]) -> std::result::R
 /// Lays out the arguments of the program, and says which functions have to be called with what. The last one is `main`.
 fn prepare(world: &mut Linked<'_, '_>, memory: &mut Memory, args: &[&str]) -> Result<Vec<(u32, Vec<Piece>)>> {
     let mut programs = (0..).zip(world.programs);
-    let entry = programs.find_map(|(at, program)| Some((at, program.meta().entry.as_ref()?)));
+    let entry = programs.find_map(|(at, program)| Some((at, program.meta.entry.as_ref()?)));
     let (at, entry) = entry.ok_or(Stop::Unknown("a program without `main`".into()))?;
     // Behind the arguments and their end comes the environment, which is empty.
     let size = 8 * (args.len() as u64 + 2);
@@ -187,6 +188,8 @@ struct Linked<'p, 'a> {
     locals: HashMap<(u32, u32, AllocId), Address>,
     /// What to call if a panic in a function must not go on.
     aborts: HashMap<u32, u32>,
+    /// The assembly in each function that has some.
+    assembly: HashMap<u32, Vec<Assembly>>,
     system: System,
 }
 
@@ -203,17 +206,18 @@ impl<'p, 'a> Linked<'p, 'a> {
             names: HashMap::new(),
             places: HashMap::new(),
             known: HashMap::new(),
-            equal: programs.iter().map(|program| x::Equal::new(program.export(), program.allocs())).collect(),
+            equal: programs.iter().map(|program| x::Equal::new(&program.export, &program.allocs)).collect(),
             empty: Vec::new(),
             locals: HashMap::new(),
             aborts: HashMap::new(),
+            assembly: HashMap::new(),
             system: System::new(),
         };
         for program in programs {
-            let statics = program.export().table::<x::Static>();
+            let statics = program.export.table::<x::Static>();
             let statics = statics.iter().map(|one| one.map(|one| (one.def, one)));
             linked.statics.push(statics.collect::<std::result::Result<_, _>>()?);
-            let callers = program.export().table::<x::Caller>();
+            let callers = program.export.table::<x::Caller>();
             let callers = callers.iter().map(|caller| caller.map(|caller| (caller.span, caller.at)));
             linked.callers.push(callers.collect::<std::result::Result<_, _>>()?);
         }
@@ -331,6 +335,7 @@ impl<'p, 'a> Linked<'p, 'a> {
             Target::Memory(id) => self.room(program, id, memory)?,
             Target::Static(def) => self.variable(program, def, memory)?,
             Target::Place(span) => self.location(program, span, memory)?,
+            Target::Assembly(_) => return Err(Stop::Unknown("the address of inline assembly".into())),
         };
         self.known.insert((program, target), at);
         Ok(at)
@@ -431,7 +436,7 @@ impl<'p, 'a> Linked<'p, 'a> {
     /// A `core::panic::Location`.
     fn location(&mut self, program: u32, span: SpanId, memory: &mut Memory) -> Result<Address> {
         let from = self.programs[program as usize];
-        let layout = from.meta().location.and_then(|ty| from.layout(ty).ok());
+        let layout = from.meta.location.and_then(|ty| from.layout(ty).ok());
         let (Some(at), Some(x::Layout { size, align, shape: x::Shape::Struct { fields }, .. })) =
             (self.callers[program as usize].get(&span), layout)
         else {
@@ -463,7 +468,7 @@ impl<'p, 'a> Linked<'p, 'a> {
         let x::Alloc::Memory { data, mutable, pointers, holes, .. } = from.alloc(id) else {
             unreachable!("only memory waits to be filled")
         };
-        let bytes = from.export().bytes(*data).map_err(|fault| Stop::Unknown(fault.to_string().into()))?;
+        let bytes = from.export.bytes(*data).map_err(|fault| Stop::Unknown(fault.to_string().into()))?;
         memory.write_bytes(at, bytes)?;
         for hole in holes {
             memory.forget(memory.offset(at, hole.start as i64, true)?, hole.end - hole.start)?;
@@ -512,6 +517,9 @@ impl World for Linked<'_, '_> {
             let abort = self.function(program, abort)?;
             self.aborts.insert(function, abort);
         }
+        if !import.assembly.is_empty() {
+            self.assembly.insert(function, import.assembly);
+        }
         Ok(Some(Rc::new(import.body)))
     }
 
@@ -550,6 +558,11 @@ impl World for Linked<'_, '_> {
             Function::Native(_, Some(native)) => native(&mut self.system, args, memory),
             _ => Err(Stop::Unknown(format!("the function {}", self.name(function)).into())),
         }
+    }
+
+    fn assembly(&mut self, function: u32, link: u32, _: &[Piece], _: Type, _: &mut Memory) -> Result<Outcome> {
+        let Some(Target::Assembly(number)) = Target::of(link) else { unreachable!("the importer made this link") };
+        Err(Stop::Unknown(format!("the assembly `{}`", self.assembly[&function][number as usize]).into()))
     }
 
     fn abort(&mut self, function: u32) -> Option<u32> {

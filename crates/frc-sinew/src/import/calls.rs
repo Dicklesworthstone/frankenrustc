@@ -660,8 +660,9 @@ impl<'f> Function<'_, 'f, '_> {
             TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => {
                 return Err(missing("a coroutine in an early form"));
             }
-            TerminatorKind::Asm { template, operands, targets, .. } => {
-                return self.assembly(template, operands, targets);
+            TerminatorKind::Asm { naked: true, .. } => return Err(missing("a naked function")),
+            TerminatorKind::Asm { template, operands, options, targets, .. } => {
+                return self.assembly(template, operands, *options, targets);
             }
         }
         Ok(None)
@@ -853,59 +854,6 @@ impl<'f> Function<'_, 'f, '_> {
             && same(Value(inst.words[1]), len)
             && [index, len].into_iter().all(|value| self.ty(value) == Type::I64)
     }
-
-    /// Assembly without instructions. The compiler may not move accesses to memory across it, and knows nothing about what
-    /// comes out of it.
-    fn assembly(
-        &mut self,
-        template: &[x::AsmPiece],
-        operands: &'f [x::AsmOperand],
-        targets: &[x::Block],
-    ) -> Result<Option<x::Block>> {
-        const OTHER: super::Missing = missing("inline assembly");
-        let text = |piece: &x::AsmPiece| match piece {
-            x::AsmPiece::Text { text } => is_comment(self.p.str(*text)),
-            x::AsmPiece::Operand { .. } => false,
-        };
-        let [to] = targets else { return Err(OTHER) };
-        if !template.iter().all(text) {
-            return Err(OTHER);
-        }
-        self.b.push(Op::Fence, Flags::SEQUENTIAL | Flags::ONE_THREAD, Type::NOTHING, [0; 4]);
-        for operand in operands {
-            let (value, place) = match operand {
-                x::AsmOperand::In { value, .. } => (value, None),
-                x::AsmOperand::InOut { value, place, .. } => (value, place.as_ref()),
-                x::AsmOperand::Const { .. } | x::AsmOperand::Fn { .. } | x::AsmOperand::Static { .. } => continue,
-                x::AsmOperand::Out { .. } | x::AsmOperand::Label { .. } => return Err(OTHER),
-            };
-            let (held, ty) = self.operand(value)?;
-            let held = self.hide(held)?;
-            if let Some(place) = place {
-                let into = self.destination(place)?;
-                self.put(into, held, ty)?;
-            }
-        }
-        Ok(Some(*to))
-    }
-
-    /// The same value, of which nothing is known.
-    pub fn hide(&mut self, held: Held) -> Result<Held> {
-        let mut hide = |value: Value| {
-            let ty = self.b.body().inst(value).ty;
-            self.b.one(Op::Opaque, Flags::NONE, ty, value)
-        };
-        Ok(match held {
-            Held::Nothing => Held::Nothing,
-            Held::One(value) => Held::One(hide(value)),
-            Held::Two(a, b) => Held::Two(hide(a), hide(b)),
-            Held::At(spot) => {
-                let address = self.address(spot);
-                self.b.one(Op::Opaque, Flags::NONE, Type::ADDRESS, address);
-                held
-            }
-        })
-    }
 }
 
 /// A signature to write another one into.
@@ -927,16 +875,6 @@ fn several_registers(pieces: &[(u64, Type)]) -> Result<Type> {
         *part = ty.as_scalar().ok_or(missing("a result of several vectors"))?;
     }
     Ok(Type::tuple(&parts[..pieces.len()]))
-}
-
-/// Whether a piece of assembly has no instructions, only space and comments such as `/* {0} */`.
-fn is_comment(mut text: &str) -> bool {
-    loop {
-        text = text.trim_start();
-        let Some(comment) = text.strip_prefix("/*") else { return text.is_empty() };
-        let Some((_, rest)) = comment.split_once("*/") else { return false };
-        text = rest;
-    }
 }
 
 #[cfg(test)]
@@ -962,15 +900,5 @@ mod tests {
         assert_eq!(pieces(cast(vec![], float, 12)), [(0, Type::F32), (4, Type::F32), (8, Type::F32)]);
         // A struct of 12 bytes needs 16 bytes of room, so that both registers can be loaded.
         assert_eq!(Pieces::of(&cast(vec![], integer(8), 12)).unwrap().unwrap().size(), 16);
-    }
-
-    #[test]
-    fn comments_are_no_instructions() {
-        for text in ["", " \n", "/* operand */", "/* a */ /* b\n */\n"] {
-            assert!(is_comment(text), "{text}");
-        }
-        for text in ["nop", "/* a */ nop", "/* a", "/ * a */", "/* a */ operand"] {
-            assert!(!is_comment(text), "{text}");
-        }
     }
 }

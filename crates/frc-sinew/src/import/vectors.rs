@@ -149,7 +149,11 @@ impl Function<'_, '_, '_> {
                 self.indices(args.get(2).ok_or(OTHER)?.held, ty.lanes().ok_or(OTHER)?, &mut numbers)?;
                 let list = self.b.numbers(&numbers);
                 self.w.numbers = numbers;
-                self.b.push(Op::Shuffle, none, ty, [first.0, arg(1)?.0, list.0, 0])
+                // This only moves lanes, and nobody has registers for single floats of this size.
+                let small = |ty: Type| if ty.lane() == Some(Scalar::F16) { ty.with_lane(Scalar::I16) } else { ty };
+                let (a, b) = (self.resize(first, false, small(of)), self.resize(arg(1)?, false, small(of)));
+                let lanes = self.b.push(Op::Shuffle, none, small(ty), [a.0, b.0, list.0, 0]);
+                self.resize(lanes, false, ty)
             }
             "select" => {
                 let (yes, no) = (arg(1)?, arg(2)?);
@@ -239,8 +243,57 @@ impl Function<'_, '_, '_> {
                 self.b.one(Op::FloatToInt, flags, to.ty, value)
             }
             (true, true) if from == to.ty => value,
+            (true, true) if (from.lane(), to.ty.lane()) == (Some(Scalar::F16), Some(Scalar::F32)) => {
+                self.widen_floats(value, to.ty)
+            }
             (true, true) => self.b.one(Op::FloatToFloat, Flags::NONE, to.ty, value),
         })
+    }
+
+    /// Lanes of 16 bits as lanes of 32, which have room for every number. This needs no floats of 16 bits, for which not
+    /// every processor has instructions. Exponent and fraction go to where the larger float has them, and the exponent
+    /// grows by the difference of the two biases. Nothing depends on how the processor rounds or treats tiny numbers.
+    fn widen_floats(&mut self, value: Value, to: Type) -> Value {
+        let none = Flags::NONE;
+        let (half, word) = (self.ty(value).with_lane(Scalar::I16), to.with_lane(Scalar::I32));
+        let all = |this: &mut Self, ty: Type, bits: u128| {
+            let one = this.b.number(Type::scalar(ty.lane().expect("a vector has lanes")), bits);
+            this.b.one(Op::Splat, none, ty, one)
+        };
+        let bits = self.b.one(Op::Bits, none, half, value);
+        let bits = self.b.one(Op::Extend, none, word, bits);
+        let (without_sign, sign) = (all(self, word, 0x7FFF), all(self, word, 0x8000));
+        let (thirteen, sixteen) = (all(self, word, 13), all(self, word, 16));
+        let size = self.b.two(Op::And, none, word, bits, without_sign);
+        let size = self.b.two(Op::Shl, none, word, size, thirteen);
+        let sign = self.b.two(Op::And, none, word, bits, sign);
+        let sign = self.b.two(Op::Shl, none, word, sign, sixteen);
+
+        let bias = all(self, word, 112 << 23);
+        let mut number = self.b.two(Op::Add, none, word, size, bias);
+        // Infinities and what is not a number have all bits of the exponent, and the latter come out as quiet ones.
+        for (above, op, more) in [(0x0F7F_FFFF, Op::Add, 112 << 23), (0x0F80_0000, Op::Or, 1 << 22)] {
+            let (above, more) = (all(self, word, above), all(self, word, more));
+            let is_so = self.compare(x::Binary::Gt, size, above, true);
+            let more = self.b.two(Op::And, none, word, is_so, more);
+            number = self.b.two(op, none, word, number, more);
+        }
+        // Without an exponent there is no leading one. It is added, and its value subtracted.
+        let one = all(self, word, 113 << 23);
+        let tiny = self.b.two(Op::Add, none, word, size, one);
+        let (tiny, one) = (self.b.one(Op::Bits, none, to, tiny), self.b.one(Op::Bits, none, to, one));
+        let tiny = self.b.two(Op::FloatSub, none, to, tiny, one);
+        let tiny = self.b.one(Op::Bits, none, word, tiny);
+        let least = all(self, word, 1 << 23);
+        let is_tiny = self.compare(x::Binary::Lt, size, least, true);
+        // A difference of nothing has a sign if the processor rounds down.
+        let (without_top, is_other) = (all(self, word, 0x7FFF_FFFF), self.b.one(Op::Not, none, word, is_tiny));
+        let is_tiny = self.b.two(Op::And, none, word, is_tiny, without_top);
+        let tiny = self.b.two(Op::And, none, word, tiny, is_tiny);
+        let number = self.b.two(Op::And, none, word, number, is_other);
+        let number = self.b.two(Op::Or, none, word, number, tiny);
+        let number = self.b.two(Op::Or, none, word, number, sign);
+        self.b.one(Op::Bits, none, to, number)
     }
 
     /// The type of the lanes of a vector.

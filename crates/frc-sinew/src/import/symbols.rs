@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use frc_export as x;
-use frc_export::{DefId, Fault, InstId, StrId};
+use frc_export::{DefId, Fault, InstId};
 
 use super::Program;
 
@@ -43,13 +43,13 @@ impl<'a> Symbols<'a> {
                     all.code.entry(program.symbol(symbol)).or_insert((at, inst));
                 }
             }
-            for one in program.export().table::<x::Static>().iter() {
+            for one in program.export.table::<x::Static>().iter() {
                 let one = one?;
                 if one.memory.is_some() {
                     all.memory.entry(program.symbol(one.symbol)).or_insert((at, one.def));
                 }
             }
-            for shim in &program.meta().shims {
+            for shim in &program.meta.shims {
                 all.shims.insert(program.symbol(shim.symbol), shim.to.map(|to| program.symbol(to)));
             }
         }
@@ -64,13 +64,5 @@ impl<'a> Symbols<'a> {
             return Owner::Code(program, inst);
         }
         self.memory.get(name).map_or(Owner::Outside, |&(program, def)| Owner::Memory(program, def))
-    }
-}
-
-impl<'a> Program<'a> {
-    /// The name of a function or a static for the linker. A mark at the start only tells LLVM that the name is complete.
-    pub fn symbol(&self, id: StrId) -> &'a str {
-        let name = self.str(id);
-        name.strip_prefix('\u{1}').unwrap_or(name)
     }
 }

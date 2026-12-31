@@ -11,6 +11,7 @@ use frc_export::{AllocId, InstId, Operand, Projection, Rvalue, SpanId, Statement
 use super::locals::Kind;
 use super::program::{Part, Program, Read, Shape};
 use super::{Import, Result, Scratch, Source, Target, missing};
+use crate::assembly::Assembly;
 use crate::body::{Block, Builder, NONE, Slot, SlotData, State, Value, mask};
 use crate::ops::{Flags, Op};
 use crate::types::{Scalar, Type};
@@ -99,6 +100,7 @@ pub(super) struct Function<'w, 'f, 'a> {
     /// From where the function was called, if it wants to know.
     pub location: Option<Value>,
     pub abort: Option<InstId>,
+    pub assembly: Vec<Assembly>,
     /// Blocks that nothing reaches: a normal one and a cleanup.
     never: [Option<Block>; 2],
     /// Cleanups that end the program, and the functions that they call for it.
@@ -120,12 +122,14 @@ pub(super) fn import(s: Source<'_, '_>, w: &mut Scratch, old: Import) -> Result<
         cleanup: false,
         location: None,
         abort: None,
+        assembly: Vec::new(),
         never: [None; 2],
         stops: Vec::new(),
         earliest: usize::MAX,
     };
     function.whole()?;
-    Ok(Import { body: function.b.finish(), places: function.places, abort: function.abort })
+    let Function { b, places, abort, assembly, .. } = function;
+    Ok(Import { body: b.finish(), places, abort, assembly })
 }
 
 impl<'f> Function<'_, 'f, '_> {
@@ -841,7 +845,7 @@ impl<'f> Function<'_, 'f, '_> {
         }
     }
 
-    fn constant(&mut self, value: &'f x::ConstValue, ty: TyId) -> Result<Held> {
+    pub fn constant(&mut self, value: &x::ConstValue, ty: TyId) -> Result<Held> {
         let shape = self.p.shape(ty)?;
         if shape == Shape::Nothing {
             return Ok(Held::Nothing);
