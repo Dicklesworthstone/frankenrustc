@@ -1,0 +1,15 @@
+[package]
+name = "frc-cargo"
+description = "What Cargo would build and how: its unit graph, kept until something changes it, and the command line of each unit"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+asupersync = { version = "0.7.0", default-features = false, features = ["proc-macros"] }
+sha2 = "0.11"
+
+[lints]
+workspace = true
