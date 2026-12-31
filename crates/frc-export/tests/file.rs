@@ -116,6 +116,7 @@ fn sample() -> (Sample, Builder) {
             args: Vec::new(),
             symbol: Some(symbol),
             behind: None,
+            objection: None,
             here: true,
             track_caller: false,
             abi: None,

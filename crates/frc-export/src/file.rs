@@ -24,7 +24,7 @@ use crate::record::*;
 use crate::wire::{Cursor, Fault, Space, StrId, Wire, word_at};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FRCX");
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 const KIND: u16 = 1;
 const HEADER: usize = 64;
 const ENTRY: usize = 24;
@@ -238,6 +238,11 @@ impl<'a> Export<'a> {
 
     pub fn table<T: Record>(&self) -> Table<'a, T> {
         Table { contents: self.contents[T::SECTION as usize], index: self.index[T::SECTION as usize], of: PhantomData }
+    }
+
+    /// Decodes a whole table.
+    pub fn all<T: Record>(&self) -> Result<Vec<T>, Fault> {
+        self.table().iter().collect()
     }
 
     pub fn meta(&self) -> Result<Meta, Fault> {

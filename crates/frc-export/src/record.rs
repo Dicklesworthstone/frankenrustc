@@ -315,11 +315,14 @@ crate::wire! {
     struct Instance {
         code: Code,
         args: Vec<Arg>,
-        /// Absent for intrinsics and virtual calls.
+        /// Absent for intrinsics and virtual calls. The name of an [LLVM intrinsic](Code::LlvmIntrinsic) says what it does.
         symbol: Option<StrId>,
         /// For an intrinsic: the Rust function to call if the back end does not know it, or the one that reports a
         /// failed `assert_inhabited` and the like. Absent if the back end has to know the intrinsic.
         behind: Option<InstId>,
+        /// For `assert_inhabited` and the like, if the type does not hold what they assert: the text to report. Absent if
+        /// it does, and then there is nothing to do.
+        objection: Option<ConstId>,
         /// Whether rustc generates code for it in this crate. Otherwise the symbol comes from elsewhere.
         ///
         /// rustc generates more than anything calls: the drop glue for the type of each static, and for trait objects,
