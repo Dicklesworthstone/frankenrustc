@@ -1,6 +1,6 @@
 //! Which cores there are, and where a worker runs (plan §6.11).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::thread::available_parallelism;
@@ -38,22 +38,34 @@ impl Topology {
 
     /// Reads Linux's description of the CPUs in the folder `cpus`. Cores without an allowed CPU are left out, and so are
     /// CPUs that are not described.
+    ///
+    /// What one CPU says about its core and its cache is not read again for the other CPUs that it names. Every session
+    /// waits for this, and a processor with 128 CPUs has 768 such files.
     pub fn read(cpus: &Path, allowed: &[u32]) -> Self {
-        // The key puts cores with the same cache together. The value is the same core, found again by its other threads.
+        // The key puts cores with the same cache together.
         let mut cores = BTreeMap::new();
+        let mut has_core = BTreeSet::new();
+        let mut domains = BTreeMap::new();
         for &cpu in allowed {
+            if has_core.contains(&cpu) {
+                continue;
+            }
             let folder = cpus.join(format!("cpu{cpu}"));
             let list = |file: &str| {
                 let text = fs::read_to_string(folder.join(file)).ok()?;
                 parse_cpu_list(text.trim()).filter(|list| !list.is_empty())
             };
             let Some(threads) = list("topology/thread_siblings_list") else { continue };
-            let first = threads.into_iter().find(|thread| allowed.contains(thread)).unwrap_or(cpu);
-            let l3 = (0..10).map(|index| format!("cache/index{index}")).find(|cache| {
-                fs::read_to_string(folder.join(cache).join("level")).is_ok_and(|level| level.trim() == "3")
+            let first = threads.iter().copied().find(|thread| allowed.contains(thread)).unwrap_or(cpu);
+            has_core.extend(threads);
+            let domain = domains.get(&cpu).copied().unwrap_or_else(|| {
+                let l3 = (0..10).map(|index| format!("cache/index{index}")).find(|cache| {
+                    fs::read_to_string(folder.join(cache).join("level")).is_ok_and(|level| level.trim() == "3")
+                });
+                let sharing = l3.and_then(|cache| list(&format!("{cache}/shared_cpu_list"))).unwrap_or_default();
+                domains.extend(sharing.iter().map(|other| (*other, sharing[0])));
+                sharing.first().copied().unwrap_or(0)
             });
-            let sharing = l3.and_then(|cache| list(&format!("{cache}/shared_cpu_list")));
-            let domain = sharing.map_or(0, |sharing| sharing[0]);
             cores.insert((domain, first), Core { cpu: Some(first), domain });
         }
         Topology { cores: cores.into_values().collect() }

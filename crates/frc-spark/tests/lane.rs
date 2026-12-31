@@ -124,6 +124,29 @@ fn par_map_keeps_the_order_under_1000_random_schedules() {
     assert_eq!(wrong, [0; 0], "seeds of schedules with another order");
 }
 
+/// The first item ends when all others are done, so somebody else has to get them. The list has a short item in the middle,
+/// which does not show that there is a long one.
+#[test]
+fn a_long_item_holds_nobody_back() {
+    for place in [0, 1, 62] {
+        let done = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..64).collect();
+        let cost = |item: &usize| if *item == place { 1_000_000 } else { 1 };
+        let work = |_: &Worker, item: &usize| {
+            if *item != place {
+                return done.fetch_add(1, Ordering::Relaxed);
+            }
+            let start = Instant::now();
+            while done.load(Ordering::Relaxed) < 63 && start.elapsed() < Duration::from_secs(20) {
+                thread::yield_now();
+            }
+            done.load(Ordering::Relaxed)
+        };
+        let (results, _) = with_workers(2, |w| par_map(w, &items, cost, work)).unwrap();
+        assert_eq!(results[place], 63, "item {place} waited in vain");
+    }
+}
+
 #[test]
 fn seeded_defect_results_in_the_order_of_arrival_are_noticed() {
     let wrong = schedules_out_of_order(|w, schedule| {
@@ -539,6 +562,8 @@ fn the_report_says_where_each_worker_ran() {
 fn the_topology_of_a_machine_with_two_caches() {
     // Two caches, two cores each, two threads per core, numbered as Linux does it on a Threadripper.
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("two-caches");
+    // The same machine, but each cache is described by one CPU only, and each core by its first thread.
+    let short = Path::new(env!("CARGO_TARGET_TMPDIR")).join("two-caches-once");
     for cpu in 0..8 {
         let (core, domain) = (cpu % 4, cpu % 4 / 2);
         for (file, text) in [
@@ -551,14 +576,18 @@ fn the_topology_of_a_machine_with_two_caches() {
                 format!("{}-{},{}-{}\n", 2 * domain, 2 * domain + 1, 2 * domain + 4, 2 * domain + 5),
             ),
         ] {
-            let path = folder.join(format!("cpu{cpu}")).join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+            let is_first = if file.starts_with("cache") { cpu == 0 || cpu == 2 } else { cpu < 4 };
+            for folder in [Some(&folder), is_first.then_some(&short)].into_iter().flatten() {
+                let path = folder.join(format!("cpu{cpu}")).join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &text).unwrap();
+            }
         }
     }
     let core = |cpu, domain| Core { cpu: Some(cpu), domain };
     let all = Topology::read(&folder, &[0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(all.cores, [core(0, 0), core(1, 0), core(2, 2), core(3, 2)]);
+    assert_eq!(Topology::read(&short, &[0, 1, 2, 3, 4, 5, 6, 7]), all);
     // A container that may use the second threads of cores 1 and 2, and both of core 3.
     let some = Topology::read(&folder, &[3, 5, 6, 7, 99]);
     assert_eq!(some.cores, [core(5, 0), core(3, 2), core(6, 2)]);
