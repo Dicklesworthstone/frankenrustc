@@ -5,7 +5,9 @@
 //! must have the same meaning for every import, and the same names in every module, with the imports that lead there. Then
 //! every path in a signature or body is compared, see [`bodies`].
 
+mod alone;
 mod bodies;
+mod functions;
 mod outside;
 mod own;
 mod replay;
@@ -13,12 +15,14 @@ mod show;
 mod walk;
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use frc_scalpel::hygiene::Expansion;
 use frc_scalpel::names::{
-    Answer, Def, DefKind, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named, Space, Use, Vis,
+    Answer, Def, DefKind, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named, Names, Space, Use, Vis,
 };
 use rustc_ast::attr::contains_name;
 use rustc_ast::{self as ast, NodeId};
@@ -35,8 +39,10 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::LocalExpnId;
 use rustc_span::{Symbol, sym};
 
+use self::alone::{Asked, Theirs};
 use self::bodies::{Events, Meanings};
-use self::outside::{Outside, local, node_of};
+use self::functions::Functions;
+use self::outside::{Numbers, Outside, local, node_of};
 use self::own::Own;
 use self::replay::{Replayed, Setup, Told};
 use self::walk::Walk;
@@ -111,6 +117,11 @@ struct Seen {
     left_files: u64,
     /// What that took with all files, and for the walk alone.
     own_time: [Duration; 2],
+    /// What Scalpel expanded by itself: pieces and steps as in rustc. Or that it leaves the crate to rustc.
+    alone_pieces: usize,
+    alone_steps: usize,
+    left_alone: u64,
+    alone_time: Duration,
     /// Modules of other crates that Scalpel looked into, and the names in them.
     opened: [usize; 2],
     /// What the tables of these modules took.
@@ -188,13 +199,18 @@ pub fn text(crate_name: &str) -> String {
             text += &format!("\tour first {part} ns {first}\tour {part} ns {fastest}");
         }
         text += &format!(
-            "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}",
+            "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}\t\
+             alone pieces {}\talone steps {}\tleft alone {}\talone ns {}",
             seen.own_steps,
             seen.own_calls,
             seen.files,
             seen.left_files,
             seen.own_time[0].as_nanos(),
             seen.own_time[1].as_nanos(),
+            seen.alone_pieces,
+            seen.alone_steps,
+            seen.left_alone,
+            seen.alone_time.as_nanos(),
         );
         text += "\n";
         for line in seen.findings.iter().chain(&seen.shown) {
@@ -231,45 +247,65 @@ pub struct Resolve<'tcx> {
     jumps: BTreeMap<u32, u32>,
     /// What Scalpel found in the files, if it is the same as in rustc.
     own: Option<Own>,
+    /// What rustc's walk said about each expansion, as a part of the log, and the module where it stands.
+    pieces: FxHashMap<Expansion, (ModuleId, Range<usize>)>,
+    /// What the compiler put behind the crate.
+    harness: Option<(ModuleId, Range<usize>)>,
+    /// How many faults and lints there were before the bodies.
+    complaints: [usize; 2],
+    asked: FxHashMap<Expansion, Asked>,
+    functions: Functions<'tcx>,
+    /// The world for Scalpel alone.
+    alone: Option<(Outside<'tcx>, Setup)>,
+}
+
+/// What the names of a crate depend on.
+fn setup(world: &mut Outside<'_>, attributes: &[ast::Attribute]) -> Setup {
+    let tcx = world.tcx;
+    let mut crates = Vec::new();
+    for (name, entry) in tcx.sess.opts.externs.iter() {
+        let name = Symbol::intern(name);
+        if entry.add_prelude && name.can_be_raw() {
+            crates.push(name);
+        }
+    }
+    let bases = crates.iter().filter_map(|name| Some(Symbol::intern(name.as_str().split_once("::")?.0)));
+    let open: Vec<_> = bases.filter(|base| base.can_be_raw() && !crates.contains(base)).collect();
+    if !contains_name(attributes, sym::no_core) {
+        crates.push(sym::core);
+        if !contains_name(attributes, sym::no_std) {
+            crates.push(sym::std);
+        }
+    }
+    let mut all = |list: &[Symbol]| list.iter().map(|&name| world.name(name)).collect::<Vec<_>>();
+    let (crates, open_crates) = (all(&crates), all(&open));
+    let builtins = all(rustc_feature::BUILTIN_ATTRIBUTES);
+    let primitives = all(&PrimTy::ALL.map(PrimTy::name));
+    let tools: Vec<Symbol> = tcx.registered_attr_tools(()).keys().map(|tool| tool.name).collect();
+    let context = frc_scalpel::hygiene::Context::ROOT;
+    let tools: Vec<_> = all(&tools).into_iter().map(|name| Ident { name, context }).collect();
+    Setup {
+        edition: edition(tcx.sess.edition()),
+        root: local(DefKind::Module, ast::CRATE_NODE_ID),
+        no_prelude: contains_name(attributes, sym::no_implicit_prelude),
+        crates,
+        open_crates,
+        attributes: builtins,
+        tools,
+        primitives,
+        imports_members: tcx.features().import_trait_associated_functions(),
+    }
 }
 
 impl<'tcx> Resolve<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>, attributes: &[ast::Attribute]) -> Resolve<'tcx> {
         let wrong = Wrong::wanted();
-        let mut world = Outside::new(tcx, wrong);
-        let mut crates = Vec::new();
-        for (name, entry) in tcx.sess.opts.externs.iter() {
-            let name = Symbol::intern(name);
-            if entry.add_prelude && name.can_be_raw() {
-                crates.push(name);
-            }
-        }
-        let bases = crates.iter().filter_map(|name| Some(Symbol::intern(name.as_str().split_once("::")?.0)));
-        let open: Vec<_> = bases.filter(|base| base.can_be_raw() && !crates.contains(base)).collect();
-        if !contains_name(attributes, sym::no_core) {
-            crates.push(sym::core);
-            if !contains_name(attributes, sym::no_std) {
-                crates.push(sym::std);
-            }
-        }
-        let mut all = |list: &[Symbol]| list.iter().map(|&name| world.name(name)).collect::<Vec<_>>();
-        let (crates, open_crates) = (all(&crates), all(&open));
-        let builtins = all(rustc_feature::BUILTIN_ATTRIBUTES);
-        let primitives = all(&PrimTy::ALL.map(PrimTy::name));
-        let tools: Vec<Symbol> = tcx.registered_attr_tools(()).keys().map(|tool| tool.name).collect();
-        let context = frc_scalpel::hygiene::Context::ROOT;
-        let tools: Vec<_> = all(&tools).into_iter().map(|name| Ident { name, context }).collect();
-        let setup = Setup {
-            edition: edition(tcx.sess.edition()),
-            root: local(DefKind::Module, ast::CRATE_NODE_ID),
-            no_prelude: contains_name(attributes, sym::no_implicit_prelude),
-            crates,
-            open_crates,
-            attributes: builtins,
-            tools,
-            primitives,
-            imports_members: tcx.features().import_trait_associated_functions(),
+        let new = |numbers| {
+            let mut world = Outside::new(tcx, wrong, numbers);
+            let setup = setup(&mut world, attributes);
+            (world, setup)
         };
+        let (world, setup) = new(Numbers::OfRustc);
         Resolve {
             tcx,
             names: Told::new(world, setup),
@@ -284,6 +320,12 @@ impl<'tcx> Resolve<'tcx> {
             meanings: Meanings::default(),
             jumps: BTreeMap::new(),
             own: None,
+            pieces: FxHashMap::default(),
+            harness: None,
+            complaints: [0; 2],
+            asked: FxHashMap::default(),
+            functions: Functions::new(tcx),
+            alone: Some(new(Numbers::OfScalpel)),
         }
     }
 
@@ -338,7 +380,8 @@ impl<'tcx> Resolve<'tcx> {
     /// Lets Scalpel read the crate by itself. `first` is the first step that rustc's tree gave.
     fn compare_files(&mut self, first: usize) {
         let has_cfg = self.wrong != Some(Wrong::Cfg);
-        let Outside { tcx, words, builtins, log, .. } = &mut self.names.world;
+        let Names { world, contexts, .. } = &mut *self.names;
+        let Outside { tcx, words, builtins, log, .. } = world;
         let builtins = builtins.iter().map(|(&name, &uses)| (name, uses)).collect();
         let mut own = match own::walk(*tcx, builtins, words, has_cfg) {
             Ok(own) => own,
@@ -350,7 +393,7 @@ impl<'tcx> Resolve<'tcx> {
                 return;
             }
         };
-        let steps = own.compare(&log[first..], words);
+        let steps = own.compare(&log[first..], words, &contexts.hygiene);
         with_seen(|seen| {
             seen.files = own.files.list.len();
             seen.own_time = own.spent;
@@ -360,6 +403,37 @@ impl<'tcx> Resolve<'tcx> {
             }
         });
         self.own = Some(own);
+    }
+
+    /// Lets Scalpel expand the whole crate by itself.
+    fn expand_alone(&mut self) {
+        let Some((mut world, setup)) = self.alone.take() else { return };
+        let builtins = world.builtins.iter().map(|(&name, &uses)| (name, uses)).collect();
+        let has_cfg = self.wrong != Some(Wrong::Cfg);
+        let outcome = own::rules(self.tcx, builtins, &mut world.words, has_cfg).map(|(root, rules)| {
+            let theirs = Theirs {
+                names: &self.names,
+                pieces: &self.pieces,
+                harness: self.harness.as_ref(),
+                faults: &self.names.faults[..self.complaints[0]],
+                lints: &self.names.lints[..self.complaints[1]],
+                calls: &self.asked,
+                made: &self.functions.made.lock().unwrap_or_else(PoisonError::into_inner),
+                modules: &self.modules,
+                imports: &self.imports,
+            };
+            alone::expand(&root, world, &setup, &rules, &theirs)
+        });
+        with_seen(|seen| {
+            let outcome = outcome.unwrap_or_else(|why| alone::Outcome { left: Some(why), ..Default::default() });
+            (seen.alone_pieces, seen.alone_steps) = (outcome.pieces, outcome.steps);
+            seen.alone_time = outcome.spent;
+            if let Some(why) = outcome.left {
+                seen.left_alone += 1;
+                seen.shown.push(format!("left to rustc alone\t\t{}", why.replace('\n', "\\n")));
+            }
+            outcome.findings.into_iter().for_each(|(class, what)| seen.find(class, "", what));
+        });
     }
 
     fn compare_own_call(
@@ -416,6 +490,7 @@ impl Observer for Resolve<'_> {
         let names = self.names.path(path);
         let derives: Vec<_> = derives.iter().map(|derive| self.names.path(derive)).collect();
         self.compare_own_call(own, call, &names, how, &derives);
+        self.asked.insert(own, Asked { path: names.clone(), how, derives: derives.clone() });
         self.names.part(Part::Calls);
         let ours = self.names.resolve_macro(own, eager, &names, how, &derives, force);
         self.show_call(path, ours);
@@ -423,7 +498,7 @@ impl Observer for Resolve<'_> {
         if found.is_ok() {
             self.names.set_call(id, home);
         }
-        found
+        Ok(self.functions.stand_in(found?, id.expn_data().macro_def_id))
     }
 
     fn collected(&mut self, expansion: LocalExpnId, fragment: &AstFragment) {
@@ -435,7 +510,12 @@ impl Observer for Resolve<'_> {
         fragment.visit_with(&mut walk);
         let end = walk.place;
         self.names.end(expansion, end);
-        // The harness of a macro crate comes later, and also belongs to nobody.
+        let piece = (place.module, first..self.names.world.log.len());
+        match self.pieces.entry(expansion) {
+            Entry::Vacant(entry) => _ = entry.insert(piece),
+            // The harness of a macro crate or of a test build comes after the crate, and also belongs to nobody.
+            Entry::Occupied(_) => self.harness = Some(piece),
+        }
         if matches!(fragment, AstFragment::Crate(_)) && expansion == Expansion::ROOT {
             self.compare_files(first);
         }
@@ -485,7 +565,7 @@ impl Observer for Resolve<'_> {
         });
     }
 
-    fn registered(&mut self, name: Symbol, extension: &SyntaxExtensionKind) {
+    fn registered(&mut self, symbol: Symbol, extension: &SyntaxExtensionKind) {
         let kinds = match extension {
             SyntaxExtensionKind::MacroRules(rules) => rules.kinds(),
             SyntaxExtensionKind::Attr(_) | SyntaxExtensionKind::AstAttr(_) | SyntaxExtensionKind::NonMacroAttr => {
@@ -496,8 +576,12 @@ impl Observer for Resolve<'_> {
                 MacroKinds::BANG
             }
         };
-        let name = self.names.world.name(name);
+        let name = self.names.world.name(symbol);
         self.names.world.builtins.insert(name, outside::uses(kinds));
+        if let Some((world, _)) = &mut self.alone {
+            let name = world.name(symbol);
+            world.builtins.insert(name, outside::uses(kinds));
+        }
     }
 
     fn added(&mut self, expansion: LocalExpnId, module: Option<NodeId>) {
@@ -516,9 +600,11 @@ impl Observer for Resolve<'_> {
             self.names.resolve_imports();
         }
         self.names.finish();
+        self.complaints = [self.names.faults.len(), self.names.lints.len()];
         (self.events, self.meanings) = self.names.bodies(krate);
         self.imports = self.names.imports().collect();
         self.modules = self.names.modules();
+        self.expand_alone();
         self.replay();
         // rustc may end before the comparison because of the same thing.
         let words = &self.names.world.words;
@@ -556,7 +642,7 @@ impl Observer for Resolve<'_> {
             let opened = self.names.world.opened.iter().map(|&(module, names)| self.show_opened(module, names));
             let bodies = self.show_meanings(&self.meanings);
             let shown = calls.into_iter().chain(imports).chain(modules).chain(opened).chain(bodies).collect();
-            with_seen(|seen| seen.shown = shown);
+            with_seen(|seen| seen.shown.extend::<Vec<_>>(shown));
         }
         self.compare_imports(nodes);
         self.compare_modules(all);

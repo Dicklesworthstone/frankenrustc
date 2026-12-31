@@ -1,6 +1,7 @@
 //! What Scalpel asks about other crates, answered from their metadata, and rustc's numbers in Scalpel's terms.
 //!
-//! A definition of this crate has twice the number of its node, and one of another crate an odd number.
+//! A definition of this crate has twice the number of its node, and one of another crate an odd number. For a crate that
+//! Scalpel expands by itself, see [`Numbers`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,10 +27,22 @@ use super::Wrong;
 use super::replay::Step;
 use crate::expand::edition;
 
+/// Which numbers the definitions have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Numbers {
+    OfRustc,
+    /// Scalpel numbers those of this crate, and the others start at [`OTHERS`].
+    OfScalpel,
+}
+
+/// Scalpel gives no such number to a node.
+const OTHERS: u32 = 1 << 31;
+
 /// The rest of the world, and the names of everything.
 pub struct Outside<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub words: Words,
+    numbers: Numbers,
     known_names: FxHashMap<Symbol, Name>,
     contexts: FxHashMap<SyntaxContext, Context>,
     expansions: FxHashMap<ExpnId, Expansion>,
@@ -101,11 +114,12 @@ pub fn node_of(def: Def) -> Option<NodeId> {
 }
 
 impl<'tcx> Outside<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>, wrong: Option<Wrong>) -> Outside<'tcx> {
+    pub fn new(tcx: TyCtxt<'tcx>, wrong: Option<Wrong>, numbers: Numbers) -> Outside<'tcx> {
         let expansions = FxHashMap::from_iter([(ExpnId::root(), Expansion::ROOT)]);
         Outside {
             tcx,
             words: Words::default(),
+            numbers,
             known_names: FxHashMap::default(),
             contexts: FxHashMap::default(),
             expansions,
@@ -165,6 +179,16 @@ impl<'tcx> Outside<'tcx> {
         })
     }
 
+    /// The calls of this crate.
+    pub fn local_expansions(&self) -> impl Iterator<Item = (LocalExpnId, Expansion)> {
+        self.expansions.iter().filter_map(|(id, &expansion)| Some((id.as_local()?, expansion)))
+    }
+
+    /// Says that this is the same call.
+    pub fn know(&mut self, id: ExpnId, expansion: Expansion) {
+        self.expansions.insert(id, expansion);
+    }
+
     /// An expansion that is done. Those of other crates come with the names that they wrote.
     fn expansion(&mut self, id: ExpnId, contexts: &mut Contexts) -> Expansion {
         if let Some(&known) = self.expansions.get(&id) {
@@ -220,13 +244,21 @@ impl<'tcx> Outside<'tcx> {
     pub fn number(&mut self, def: DefId) -> u32 {
         match def.as_local() {
             Some(def) => self.nodes[&def].as_u32() * 2,
-            None => self.defs.insert_full(def).0 as u32 * 2 + 1,
+            None => {
+                let at = self.defs.insert_full(def).0 as u32;
+                if self.numbers == Numbers::OfRustc { at * 2 + 1 } else { OTHERS + at }
+            }
         }
+    }
+
+    pub fn is_foreign(&self, def: Def) -> bool {
+        if self.numbers == Numbers::OfRustc { def.number % 2 == 1 } else { def.number >= OTHERS }
     }
 
     /// The same definition in rustc. Only those of other crates have one from the start.
     pub fn def_id(&self, def: Def) -> DefId {
-        *self.defs.get_index(def.number as usize / 2).expect("Scalpel only knows such definitions from here")
+        let at = if self.numbers == Numbers::OfRustc { def.number / 2 } else { def.number - OTHERS };
+        *self.defs.get_index(at as usize).expect("Scalpel only knows such definitions from here")
     }
 
     fn crate_root(&mut self, krate: CrateNum) -> Def {
@@ -270,7 +302,7 @@ impl<'tcx> Outside<'tcx> {
         if let Some(known) = self.macros.get(&of_macro.number) {
             return known.clone();
         }
-        if node_of(of_macro).is_some() {
+        if !self.is_foreign(of_macro) {
             return Facts::default();
         }
         let loaded = CStore::from_tcx(self.tcx).load_macro_untracked(self.tcx, self.def_id(of_macro));
@@ -352,10 +384,9 @@ impl World for Outside<'_> {
     }
 
     fn constant_inputs(&mut self, function: Def) -> Vec<u32> {
-        // Those of this crate have even numbers.
-        let inputs = match function.number % 2 {
-            0 => None,
-            _ => find_attr!(self.tcx, self.def_id(function), RustcLegacyConstGenerics { fn_indexes, .. } => {
+        let inputs = match self.is_foreign(function) {
+            false => None,
+            true => find_attr!(self.tcx, self.def_id(function), RustcLegacyConstGenerics { fn_indexes, .. } => {
                 fn_indexes.iter().map(|&(at, _)| at as u32).collect()
             }),
         };

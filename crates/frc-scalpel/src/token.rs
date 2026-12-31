@@ -1,6 +1,7 @@
 //! Tokens of 8 bytes, those that the lexer finds in a file and those that macros make.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::hygiene::Context;
 use crate::lex::{Edition, hash_of};
@@ -148,7 +149,7 @@ macro_rules! words {
             /// Any other name.
             None,
             $($name,)*
-            /// A name with letters outside of ASCII. Two spellings can be the same name after normalization (NFC).
+            /// A name with letters that normalization (NFC) may change, so that two spellings can be the same name.
             Unicode,
             /// `$crate`, which only macros write: the crate that the macro comes from.
             DollarCrate,
@@ -437,9 +438,15 @@ impl Tokens {
         partner_in(&self.list, bracket)
     }
 
-    /// These tokens as the parser reads them. `sources` holds their text and nothing else.
-    pub fn view<'t>(&'t self, sources: &'t [Source<'t>]) -> View<'t> {
-        View { list: &self.list, starts: &self.starts, marks: &[], sources: Sources { files: sources, made: "" } }
+    /// These tokens as the parser reads them, with their text.
+    pub fn view<'t>(&'t self, text: &'t Text) -> View<'t> {
+        self.view_in(Texts::One(0, text))
+    }
+
+    /// The same if the starts count from the first of all texts on.
+    pub fn view_in<'t>(&'t self, texts: Texts<'t>) -> View<'t> {
+        let sources = Sources { texts, made: "" };
+        View { list: &self.list, starts: &self.starts, marks: &[], places: &[], first: 0, sources }
     }
 }
 
@@ -498,7 +505,7 @@ impl Mark {
         self.0 & Mark::FRAGMENT != 0
     }
 
-    /// The mark of the same name or lifetime where it stands for `$x`.
+    /// The mark of the same name or lifetime where it stands for `$x`. See [`Stream::push_fragment`].
     pub fn as_fragment(self) -> Mark {
         Mark(self.0 | Mark::FRAGMENT)
     }
@@ -530,7 +537,15 @@ impl std::fmt::Debug for Mark {
 }
 
 /// A text, and the position of its first byte among those of all texts.
-pub type Source<'t> = (u32, &'t Text);
+pub type Source = (u32, Arc<Text>);
+
+/// The texts of files, by their positions.
+#[derive(Clone, Copy)]
+pub enum Texts<'t> {
+    One(u32, &'t Text),
+    /// In the order of their positions.
+    All(&'t [Source]),
+}
 
 /// From here on, positions belong to text that is in no file, because a macro made it.
 pub const MADE: u32 = 1 << 31;
@@ -538,7 +553,7 @@ pub const MADE: u32 = 1 << 31;
 /// The texts that tokens come from, by their positions.
 #[derive(Clone, Copy)]
 pub struct Sources<'t> {
-    pub files: &'t [Source<'t>],
+    pub texts: Texts<'t>,
     /// What starts at [`MADE`].
     pub made: &'t str,
 }
@@ -548,8 +563,14 @@ impl<'t> Sources<'t> {
         if place.start >= MADE as usize {
             return &self.made[place.start - MADE as usize..place.end - MADE as usize];
         }
-        let after = self.files.partition_point(|&(from, _)| from as usize <= place.start);
-        let (from, text) = self.files[after - 1];
+        let (from, text) = match self.texts {
+            Texts::One(from, text) => (from, text),
+            Texts::All(texts) => {
+                let after = texts.partition_point(|&(from, _)| from as usize <= place.start);
+                let (from, text) = &texts[after - 1];
+                (*from, &**text)
+            }
+        };
         &text.as_str()[place.start - from as usize..place.end - from as usize]
     }
 }
@@ -561,6 +582,9 @@ pub struct View<'t> {
     pub starts: &'t [u32],
     /// One for each token, or none if all of them stand in a file of one edition.
     pub marks: &'t [Mark],
+    /// See [`Stream::places`]. The numbers are those of a list in which this view starts at `first`.
+    places: &'t [(u32, Context)],
+    first: u32,
     pub sources: Sources<'t>,
 }
 
@@ -573,6 +597,14 @@ impl<'t> View<'t> {
 
     pub fn text(self, token: u32) -> &'t str {
         self.sources.text(self.place(token))
+    }
+
+    /// Who wrote what stands here. For a name that stands for `$x`, that is who wrote `$x`, and the mark says who wrote the
+    /// name.
+    pub fn writer(self, token: u32) -> Context {
+        let Some(mark) = self.marks.get(token as usize) else { return Context::ROOT };
+        let place = || self.places.binary_search_by_key(&(self.first + token), |place| place.0).ok();
+        mark.is_fragment().then(place).flatten().map_or(mark.context(), |at| self.places[at].1)
     }
 
     /// The partner of a bracket.
@@ -593,6 +625,15 @@ pub struct Stream {
     pub list: Vec<Token>,
     pub starts: Vec<u32>,
     pub marks: Vec<Mark>,
+    /// Who wrote the `$x` of each name and lifetime that stands for one, in the order of the tokens.
+    places: Vec<(u32, Context)>,
+}
+
+/// Those of some tokens, when the first of them becomes number `to`.
+fn moved(places: &[(u32, Context)], tokens: Range<usize>, to: usize) -> impl Iterator<Item = (u32, Context)> {
+    let from = places.partition_point(|place| (place.0 as usize) < tokens.start);
+    let those = places[from..].iter().take_while(move |place| (place.0 as usize) < tokens.end);
+    those.map(move |&(at, context)| ((at as usize - tokens.start + to) as u32, context))
 }
 
 impl Stream {
@@ -612,6 +653,7 @@ impl Stream {
         self.list.truncate(len);
         self.starts.truncate(len);
         self.marks.truncate(len);
+        self.places.truncate(self.places.partition_point(|place| (place.0 as usize) < len));
     }
 
     #[inline]
@@ -619,6 +661,43 @@ impl Stream {
         self.list.push(token);
         self.starts.push(start);
         self.marks.push(mark);
+    }
+
+    /// Adds a name or lifetime that stands for a `$x`, which `writer` wrote.
+    pub fn push_fragment(&mut self, token: Token, start: u32, mark: Mark, writer: Context) {
+        self.places.push((self.len() as u32, writer));
+        self.push(token, start, mark.as_fragment());
+    }
+
+    /// Adds some tokens of a list where all have a mark.
+    #[inline]
+    pub fn copy(&mut self, from: View, tokens: Range<usize>) {
+        let len = self.len();
+        // Most of the time it is a single token.
+        if tokens.len() == 1 {
+            let mark = from.marks[tokens.start];
+            self.push(from.list[tokens.start], from.starts[tokens.start], mark);
+            if !mark.is_fragment() {
+                return;
+            }
+        } else {
+            self.list.extend_from_slice(&from.list[tokens.clone()]);
+            self.starts.extend_from_slice(&from.starts[tokens.clone()]);
+            self.marks.extend_from_slice(&from.marks[tokens.clone()]);
+        }
+        if !from.places.is_empty() {
+            let first = from.first as usize;
+            self.places.extend(moved(from.places, first + tokens.start..first + tokens.end, len));
+        }
+    }
+
+    /// Adds some of its own tokens once more.
+    pub fn repeat(&mut self, tokens: Range<usize>) {
+        let places: Vec<_> = moved(&self.places, tokens.clone(), self.len()).collect();
+        self.places.extend(places);
+        self.list.extend_from_within(tokens.clone());
+        self.starts.extend_from_within(tokens.clone());
+        self.marks.extend_from_within(tokens);
     }
 
     /// Links two brackets with each other.
@@ -634,6 +713,8 @@ impl Stream {
         View {
             list: &self.list[tokens.clone()],
             starts: &self.starts[tokens.clone()],
+            first: tokens.start as u32,
+            places: &self.places,
             marks: &self.marks[tokens],
             sources,
         }

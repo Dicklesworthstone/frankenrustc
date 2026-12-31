@@ -240,7 +240,7 @@ impl Reader<'_> {
             } else if token.kind == Kind::Dollar && at + 1 < end {
                 let part = self.dollar(&mut at, end, side)?;
                 parts.push(part);
-            } else if token.kind == Kind::ForcedKeyword {
+            } else if token.kind == Kind::ForcedKeyword && side == Side::Left {
                 return self.stop(Why::Unknown, at);
             } else {
                 parts.push(Part::Token(at));
@@ -258,8 +258,7 @@ impl Reader<'_> {
             Some(special) if special >= at => special,
             _ => {
                 let rest = &self.tokens.list[at as usize..self.definition.to as usize];
-                let is_special = |token: &Token| matches!(token.kind, Kind::Dollar | Kind::ForcedKeyword);
-                at + rest.iter().position(is_special).unwrap_or(rest.len()) as u32
+                at + rest.iter().position(|token| token.kind == Kind::Dollar).unwrap_or(rest.len()) as u32
             }
         };
         self.special = Some(special);

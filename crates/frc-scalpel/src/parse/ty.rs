@@ -4,8 +4,11 @@ use super::item::Place;
 use super::path::Style;
 use super::{Gate, Parsed, Parser, begins_type};
 use crate::lex::Edition;
+use crate::macros::bare;
 use crate::token::{Fragment, Kind, Token, Word};
-use crate::tree::{ASYNC, CONST, DYN, GEN, MAYBE, MAYBE_CONST, MUT, NEGATIVE, NodeKind, OF_TRAIT, PAREN, PIN};
+use crate::tree::{
+    ASYNC, CONST, DYN, GEN, MAYBE, MAYBE_CONST, MUT, NEGATIVE, NodeKind, OF_TRAIT, PAREN, PIN, children,
+};
 
 impl Parser<'_> {
     /// A type. `A + B` can be one.
@@ -80,10 +83,75 @@ impl Parser<'_> {
             Kind::Lifetime | Kind::RawLifetime | Kind::Question | Kind::Tilde => self.bare_bounds(plus)?,
             Kind::OpenGroup if self.opens(|fragment| fragment == Fragment::Ty) => self.inside(Self::ty)?,
             Kind::OpenGroup => self.ty_of_words(start, plus)?,
+            Kind::ForcedKeyword => self.internal_type()?,
             _ => return self.fail(),
         }
         self.leave();
         Ok(())
+    }
+
+    /// `k#name(…)`.
+    ///
+    /// After `parse_ty_internal_syntax` in `rustc_parse/src/parser/ty.rs` at 6f5af70d5 (MIT or Apache-2.0).
+    fn internal_type(&mut self) -> Parsed {
+        let name = bare(self.tokens.text(self.at));
+        if !matches!(name, "field_of" | "gca" | "pattern_type") {
+            return self.unknown();
+        }
+        self.gate(Gate::InternalSyntax);
+        let node = self.open(NodeKind::Internal, self.at);
+        self.bump();
+        self.expect(Kind::OpenParen)?;
+        match name {
+            "field_of" => {
+                self.ty()?;
+                self.expect(Kind::Comma)?;
+                let fields = self.here();
+                self.names_of_fields()?;
+                // At most a variant and a field of it, and `0.1` is both.
+                let nodes = &self.tree.nodes[fields..];
+                let has_dot = nodes.last().is_some_and(|node| self.tokens.text(node.token).contains('.'));
+                if nodes.len() + usize::from(has_dot) > 2 {
+                    return self.unknown();
+                }
+            }
+            "gca" => self.expr()?,
+            _ => {
+                self.ty()?;
+                self.pattern_of_type()?;
+            }
+        }
+        self.expect(Kind::CloseParen)?;
+        self.close(node);
+        Ok(())
+    }
+
+    /// `is` and a pattern, which can only be a range, more of them, or `!null`.
+    fn pattern_of_type(&mut self) -> Parsed {
+        if self.kind != Kind::Ident || self.tokens.text(self.at) != "is" {
+            return self.fail();
+        }
+        self.bump();
+        if self.eat(Kind::Bang) {
+            if self.kind != Kind::Ident || self.tokens.text(self.at) != "null" {
+                return self.fail();
+            }
+            self.bump();
+            return Ok(());
+        }
+        let pattern = self.here();
+        self.pattern()?;
+        if self.is_range(pattern) { Ok(()) } else { self.unknown() }
+    }
+
+    /// Whether a pattern is made of ranges alone.
+    fn is_range(&self, pattern: usize) -> bool {
+        let nodes = &self.tree.nodes;
+        match nodes[pattern].kind {
+            NodeKind::RangePat => true,
+            NodeKind::OrPat | NodeKind::ParenPat => children(nodes, pattern).all(|part| self.is_range(part)),
+            _ => false,
+        }
     }
 
     /// A type that starts with a name, a keyword or `::`.
@@ -127,6 +195,10 @@ impl Parser<'_> {
             }
             Word::Impl => {
                 self.bump();
+                // Behind a type, `is` can be a word: `k#pattern_type(impl 'a is 1..)`.
+                if matches!(self.kind, Kind::Lifetime | Kind::RawLifetime) && self.is_name(1) {
+                    return self.fail();
+                }
                 let node = self.open(NodeKind::ImplType, at);
                 return self.bounds_of_type(node, plus);
             }

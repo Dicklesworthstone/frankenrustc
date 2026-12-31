@@ -6,13 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use frc_scalpel::config::Config;
 use frc_scalpel::files::{Directory, Disk, Files};
-use frc_scalpel::hygiene::{Context, Expansion};
+use frc_scalpel::hygiene::{Context, Expansion, ExpansionData, Hygiene, Transparency};
 use frc_scalpel::lex::Edition;
 use frc_scalpel::names::{Def, DefKind, Ident, ModuleId, Name, Tree, TreeKind, Use, Uses, Words, WrittenVis};
 use frc_scalpel::parse::Gate;
@@ -28,6 +28,8 @@ use super::replay::Step;
 /// What Scalpel found.
 pub struct Own {
     pub piece: Piece,
+    /// That of the contexts in it.
+    hygiene: Hygiene,
     pub files: Files,
     /// rustc's calls, and which ones these are here.
     pub calls: HashMap<Expansion, u32>,
@@ -35,8 +37,14 @@ pub struct Own {
     pub spent: [Duration; 2],
 }
 
-/// The files of the crate, or why Scalpel leaves them to rustc. Without `has_cfg`, nothing is set that `cfg` can ask for.
-pub fn walk(tcx: TyCtxt<'_>, builtins: HashMap<Name, Uses>, words: &mut Words, has_cfg: bool) -> Result<Own, String> {
+/// What Scalpel has to know before it reads the crate, or why it leaves it to rustc. Without `has_cfg`, nothing is set that
+/// `cfg` can ask for.
+pub fn rules(
+    tcx: TyCtxt<'_>,
+    builtins: HashMap<Name, Uses>,
+    words: &mut Words,
+    has_cfg: bool,
+) -> Result<(PathBuf, Rules), String> {
     let Input::File(path) = &tcx.sess.io.input else { return Err("the crate is no file".to_owned()) };
     let RustcVersion { major, minor, patch } = RustcVersion::CURRENT;
     let mut config = Config::new([major, minor, patch]);
@@ -51,17 +59,25 @@ pub fn walk(tcx: TyCtxt<'_>, builtins: HashMap<Name, Uses>, words: &mut Words, h
     }
     let edition: Edition = crate::expand::edition(tcx.sess.edition());
     let attributes = rustc_feature::BUILTIN_ATTRIBUTES.iter().map(|name| words.add(name.as_str())).collect();
-    let rules = Rules { config, attributes, builtins, edition };
+    Ok((path.clone(), Rules { config, is_test: tcx.sess.is_test_crate(), attributes, builtins, edition }))
+}
+
+/// The files of the crate.
+pub fn walk(tcx: TyCtxt<'_>, builtins: HashMap<Name, Uses>, words: &mut Words, has_cfg: bool) -> Result<Own, String> {
+    let (path, rules) = rules(tcx, builtins, words, has_cfg)?;
+    let mut hygiene = Hygiene::new(rules.edition);
+    let library = hygiene.add_expansion(ExpansionData { call: Context::ROOT, edition: rules.edition });
+    let added = [Transparency::Opaque, Transparency::Transparent].map(|how| hygiene.apply(Context::ROOT, library, how));
     let mut spent = [Duration::ZERO; 2];
     let start = Instant::now();
-    let mut files = Files::new(edition, Box::new(Disk));
-    let root = files.open(path).map_err(|trouble| format!("{trouble:?}"))?;
+    let mut files = Files::new(rules.edition, Box::new(Disk));
+    let root = files.open(&path).map_err(|trouble| format!("{trouble:?}"))?;
     let marks = HashSet::new();
     let mut piece = Piece::default();
     for spent in &mut spent {
         let again = Instant::now();
-        let mut walk = piece::Walk::new(&rules, words, &mut files, &marks, Arc::new(Directory::of_root(path)));
-        let result = walk.krate(&root, [Context(1), Context(2)]);
+        let mut walk = piece::Walk::new(&rules, words, &mut files, &marks, Arc::new(Directory::of_root(&path)));
+        let result = walk.krate(&root, added);
         piece = walk.finish();
         *spent = again.elapsed();
         result.map_err(|stop| format!("{:?} at token {}", stop.why, stop.token))?;
@@ -70,23 +86,24 @@ pub fn walk(tcx: TyCtxt<'_>, builtins: HashMap<Name, Uses>, words: &mut Words, h
     if let Some(wrong) = piece.wrong.first() {
         return Err(format!("{wrong:?}"));
     }
-    let is_closed = |gate: &Gate| !tcx.features().enabled(Symbol::intern(&gate.feature()));
+    let has = |gate: Gate| tcx.features().enabled(Symbol::intern(&gate.feature()));
+    let is_closed = |gate: &Gate| !gate.is_allowed(has);
     if let Some((gate, _)) = piece.gates.iter().find(|(gate, _)| is_closed(gate)) {
         return Err(format!("{gate:?} is not allowed"));
     }
-    Ok(Own { piece, files, calls: HashMap::new(), spent })
+    Ok(Own { piece, hygiene, files, calls: HashMap::new(), spent })
 }
 
 /// A step without its numbers and contexts, which stand next to it.
-struct Line {
+pub struct Line {
     what: String,
     contexts: Vec<Context>,
     /// With their classes, see [`Lines::number`].
     numbers: Vec<(Class, u32)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Class {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Class {
     Module,
     Def,
     Constructor,
@@ -94,8 +111,9 @@ enum Class {
     Call,
 }
 
-struct Lines<'a> {
+pub struct Lines<'a> {
     words: &'a Words,
+    hygiene: &'a Hygiene,
     list: Vec<Line>,
     /// The modules around the next step, by the order in which they were opened.
     around: Vec<u32>,
@@ -103,8 +121,8 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn new(words: &'a Words) -> Lines<'a> {
-        Lines { words, list: Vec::new(), around: vec![0], opened: 0 }
+    pub fn new(words: &'a Words, hygiene: &'a Hygiene) -> Lines<'a> {
+        Lines { words, hygiene, list: Vec::new(), around: vec![0], opened: 0 }
     }
 
     fn add(&mut self, what: impl Display) -> &mut Self {
@@ -125,6 +143,12 @@ impl<'a> Lines<'a> {
     fn context(&mut self, context: Context) -> &mut Self {
         self.last().contexts.push(context);
         self
+    }
+
+    /// Who wrote a thing. Only those macros count that are no `macro_rules!`.
+    fn place(&mut self, context: Context) -> &mut Self {
+        let context = self.hygiene.of_macros(context);
+        self.context(context)
     }
 
     fn number(&mut self, class: Class, number: u32) -> &mut Self {
@@ -160,7 +184,7 @@ impl<'a> Lines<'a> {
     }
 
     fn tree(&mut self, tree: &Tree) -> &mut Self {
-        self.idents(&tree.path).context(tree.context).number(Class::Import, tree.number);
+        self.idents(&tree.path).place(tree.context).number(Class::Import, tree.number);
         match &tree.kind {
             TreeKind::Simple(None) => self,
             &TreeKind::Simple(Some(rename)) => self.with("as").ident(rename),
@@ -207,7 +231,17 @@ impl<'a> Lines<'a> {
         self.around.push(self.opened);
     }
 
-    fn ours(mut self, piece: &Piece) -> Vec<Line> {
+    /// What rustc wants to know about a call.
+    pub fn asked(mut self, path: &[Ident], how: Use, derives: &[Vec<Ident>]) -> Vec<Line> {
+        self.add(format_args!("{how:?} of")).idents(path).with(derives.len());
+        for derive in derives {
+            self.idents(derive);
+        }
+        self.list
+    }
+
+    /// The first call of the piece has the number `first`.
+    pub fn ours(mut self, piece: &Piece, first: u32) -> Vec<Line> {
         for step in &piece.steps {
             use piece::Step::*;
             if let Declare { vis, .. }
@@ -221,11 +255,11 @@ impl<'a> Lines<'a> {
                 self.add("visibility").vis(piece.written(vis));
             }
             match step {
-                &ItemCall(call) => _ = self.add("item call").number(Class::Call, call),
+                &ItemCall(call) => _ = self.add("item call").number(Class::Call, first + call),
                 &Call(call, declares) => {
-                    self.add("call").with(declares).number(Class::Call, call);
+                    self.add("call").with(declares).number(Class::Call, first + call);
                 }
-                &AttributeCall(call) => _ = self.add("call in an attribute").number(Class::Call, call),
+                &AttributeCall(call) => _ = self.add("call in an attribute").number(Class::Call, first + call),
                 Visibility(_) => {}
                 &Declare { name, space, def, .. } => {
                     self.add("declare").ident(name).with(format_args!("{space:?}")).def(def);
@@ -238,11 +272,11 @@ impl<'a> Lines<'a> {
                     self.structure(*name, *def, *is_non_exhaustive, constructor);
                 }
                 &OpenModule { name, def, context, no_prelude, .. } => {
-                    self.add("module").ident(name).def(def).context(context).with(no_prelude);
+                    self.add("module").ident(name).def(def).place(context).with(no_prelude);
                     self.open();
                 }
                 &OpenBlock(context, _) => {
-                    self.add("block").context(context);
+                    self.add("block").place(context);
                     self.open();
                 }
                 Close => _ = self.around.pop(),
@@ -270,9 +304,10 @@ impl<'a> Lines<'a> {
         self.list
     }
 
-    fn theirs(mut self, steps: &[Step]) -> Vec<Line> {
+    /// `module` is the one around all.
+    pub fn theirs(mut self, steps: &[Step], module: ModuleId) -> Vec<Line> {
         // rustc's walk does not say where a module ends.
-        let mut modules = vec![ModuleId::ROOT];
+        let mut modules = vec![module];
         for step in steps {
             let Some(place) = step.place() else { continue };
             match modules.iter().position(|&module| module == place.module) {
@@ -300,11 +335,11 @@ impl<'a> Lines<'a> {
                     self.structure(*name, *def, *is_open, constructor);
                 }
                 &Step::OpenModule(_, name, def, _, context, no_prelude) => {
-                    self.add("module").ident(name).def(def).context(context).with(no_prelude);
+                    self.add("module").ident(name).def(def).place(context).with(no_prelude);
                     self.opened += 1;
                 }
                 &Step::OpenBlock(_, context) => {
-                    self.add("block").context(context);
+                    self.add("block").place(context);
                     self.opened += 1;
                 }
                 Step::Keep(_) => _ = self.add("keep"),
@@ -327,58 +362,69 @@ impl<'a> Lines<'a> {
 }
 
 /// Things of one list and those of the other that they stand for.
-struct Pairs<T> {
-    there: HashMap<T, T>,
-    back: HashMap<T, T>,
+pub struct Pairs<T> {
+    pub there: HashMap<T, T>,
+    pub back: HashMap<T, T>,
 }
 
 impl<T: Copy + Eq + std::hash::Hash> Pairs<T> {
-    fn new(known: impl IntoIterator<Item = T>) -> Pairs<T> {
+    pub fn new(known: impl IntoIterator<Item = T>) -> Pairs<T> {
         let there: HashMap<T, T> = known.into_iter().map(|same| (same, same)).collect();
         Pairs { back: there.clone(), there }
     }
 
     /// Whether these two can be the same.
-    fn are(&mut self, ours: T, theirs: T) -> bool {
+    pub fn are(&mut self, ours: T, theirs: T) -> bool {
         *self.there.entry(ours).or_insert(theirs) == theirs && *self.back.entry(theirs).or_insert(ours) == ours
     }
 }
 
+/// Compares two lists, and learns what in one is what in the other. The error is the first place where they differ.
+pub fn compare(
+    ours: &[Line],
+    theirs: &[Line],
+    contexts: &mut Pairs<Context>,
+    numbers: &mut Pairs<(Class, u32)>,
+) -> Result<(), String> {
+    for at in 0..ours.len().max(theirs.len()) {
+        let what = |lines: &[Line]| lines.get(at).map_or("nothing".to_owned(), |line| line.what.clone());
+        let is_same = match (ours.get(at), theirs.get(at)) {
+            (Some(ours), Some(theirs)) => {
+                ours.what == theirs.what
+                    && ours.contexts.len() == theirs.contexts.len()
+                    && ours.numbers.len() == theirs.numbers.len()
+                    && ours.contexts.iter().zip(&theirs.contexts).all(|(&ours, &theirs)| contexts.are(ours, theirs))
+                    && ours.numbers.iter().zip(&theirs.numbers).all(|(&ours, &theirs)| numbers.are(ours, theirs))
+            }
+            _ => false,
+        };
+        if !is_same {
+            let before: Vec<_> = ours[at.saturating_sub(3).min(ours.len())..at.min(ours.len())]
+                .iter()
+                .map(|line| line.what.as_str())
+                .collect();
+            let after = |lines: &[Line]| lines.get(at + 1).map_or(String::new(), |line| line.what.clone());
+            return Err(format!(
+                "step {at} of {} and {}: {:?} then {:?}, and in rustc {:?} then {:?}; before it {before:?}",
+                ours.len(),
+                theirs.len(),
+                what(ours),
+                after(ours),
+                what(theirs),
+                after(theirs),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Own {
     /// Returns how many steps there are, or the first place where they differ.
-    pub fn compare(&mut self, steps: &[Step], words: &Words) -> Result<usize, String> {
-        let (ours, theirs) = (Lines::new(words).ours(&self.piece), Lines::new(words).theirs(steps));
-        let mut contexts = Pairs::new([Context::ROOT]);
+    pub fn compare(&mut self, steps: &[Step], words: &Words, hygiene: &Hygiene) -> Result<usize, String> {
+        let ours = Lines::new(words, &self.hygiene).ours(&self.piece, 0);
         let mut numbers = Pairs::new([(Class::Module, 0)]);
-        for at in 0..ours.len().max(theirs.len()) {
-            let what = |lines: &[Line]| lines.get(at).map_or("nothing".to_owned(), |line| line.what.clone());
-            let is_same = match (ours.get(at), theirs.get(at)) {
-                (Some(ours), Some(theirs)) => {
-                    ours.what == theirs.what
-                        && ours.contexts.len() == theirs.contexts.len()
-                        && ours.numbers.len() == theirs.numbers.len()
-                        && ours.contexts.iter().zip(&theirs.contexts).all(|(&ours, &theirs)| contexts.are(ours, theirs))
-                        && ours.numbers.iter().zip(&theirs.numbers).all(|(&ours, &theirs)| numbers.are(ours, theirs))
-                }
-                _ => false,
-            };
-            if !is_same {
-                let before: Vec<_> = ours[at.saturating_sub(3).min(ours.len())..at.min(ours.len())]
-                    .iter()
-                    .map(|line| line.what.as_str())
-                    .collect();
-                let after = |lines: &[Line]| lines.get(at + 1).map_or(String::new(), |line| line.what.clone());
-                return Err(format!(
-                    "step {at} of {} and {}: {:?} then {:?}, and in rustc {:?} then {:?}; before it {before:?}",
-                    ours.len(),
-                    theirs.len(),
-                    what(&ours),
-                    after(&ours),
-                    what(&theirs),
-                    after(&theirs),
-                ));
-            }
-        }
+        let theirs = Lines::new(words, hygiene).theirs(steps, ModuleId::ROOT);
+        compare(&ours, &theirs, &mut Pairs::new([Context::ROOT]), &mut numbers)?;
         let calls = numbers.back.into_iter().filter(|&((class, _), _)| class == Class::Call);
         self.calls = calls.map(|((_, theirs), (_, ours))| (Expansion(theirs), ours)).collect();
         Ok(ours.len())
@@ -397,9 +443,8 @@ impl Own {
         let ours = &self.piece.calls[*self.calls.get(&expansion)? as usize];
         let (text, token, our_how, our_derives) = match &ours.what {
             Called::Bang { group } => (ours.input, *group, Use::Call, 0..0),
-            Called::Attribute { text, token, is_inner, derives, .. } => {
-                (*text, *token, ours.spot.attribute(*is_inner), derives.clone())
-            }
+            Called::Attribute { text, token, derives, .. } => (*text, *token, ours.how(), derives.clone()),
+            Called::Derive { .. } => return Some(Err("no file has the call of a derive".to_owned())),
         };
         let file = &self.files.list[text as usize];
         let start = match &call.kind {
@@ -413,7 +458,7 @@ impl Own {
         };
         let our_derives = &self.piece.paths[our_derives.start as usize..our_derives.end as usize];
         let our_derives: Vec<_> = our_derives.iter().map(|path| self.piece.list(path)).collect();
-        let is_same = is_at(tcx, start, &file.path, file.tokens.starts[token as usize])
+        let is_same = is_at(tcx, start, &file.path, file.tokens.starts[token as usize] - file.base)
             && self.piece.list(&ours.path) == path
             && our_how == how
             && our_derives == derives;

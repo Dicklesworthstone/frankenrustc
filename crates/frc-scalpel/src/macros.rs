@@ -20,7 +20,7 @@ use std::ops::Range;
 use crate::hygiene::{Context, Expansion, Hygiene, Transparency};
 use crate::lex::Edition;
 use crate::parse::{Gate, Tree};
-use crate::token::{Fragment, Kind, MADE, Mark, Source, Sources, Spacing, Stream, Token, View};
+use crate::token::{Fragment, Kind, MADE, Mark, Sources, Spacing, Stream, Texts, Token, View};
 
 pub use define::{Definition, define};
 
@@ -233,26 +233,45 @@ pub struct Output {
     pub tokens: Stream,
     /// Text of tokens that stand in no file, from [`MADE`] on.
     pub text: String,
-    pub hygiene: Hygiene,
 }
 
 /// The name in the attribute that documentation becomes. Each [`Output`] starts with it.
 const DOC: &str = "doc";
 
-impl Output {
-    pub fn new(edition: Edition) -> Output {
-        Output { tokens: Stream::default(), text: DOC.to_owned(), hygiene: Hygiene::new(edition) }
+impl Default for Output {
+    fn default() -> Output {
+        Output { tokens: Stream::default(), text: DOC.to_owned() }
     }
+}
 
+impl Output {
     /// What one call made, as the parser or another macro reads it.
-    pub fn view<'t>(&'t self, tokens: Range<usize>, files: &'t [Source<'t>]) -> View<'t> {
-        self.tokens.view(tokens, Sources { files, made: &self.text })
+    pub fn view<'t>(&'t self, tokens: Range<usize>, texts: Texts<'t>) -> View<'t> {
+        self.tokens.view(tokens, Sources { texts, made: &self.text })
     }
 
     /// Adds text and returns the position where it starts.
+    pub(crate) fn add(&mut self, text: &str) -> u32 {
+        add(&mut self.text, text)
+    }
+}
+
+fn add(all: &mut String, text: &str) -> u32 {
+    all.push_str(text);
+    MADE + (all.len() - text.len()) as u32
+}
+
+/// Where the result of a call goes.
+struct Target<'o> {
+    tokens: &'o mut Stream,
+    text: &'o mut String,
+    hygiene: &'o mut Hygiene,
+}
+
+impl Target<'_> {
+    /// Adds text and returns the position where it starts.
     fn add(&mut self, text: &str) -> u32 {
-        self.text.push_str(text);
-        MADE + (self.text.len() - text.len()) as u32
+        add(self.text, text)
     }
 }
 
@@ -304,17 +323,19 @@ impl Expander {
     pub fn expand(
         &mut self,
         rules: &Macro,
-        files: &[Source],
+        texts: Texts,
         expansion: Expansion,
+        hygiene: &mut Hygiene,
         output: &mut Output,
     ) -> Result<Made, Miss> {
         self.gates.clear();
-        if self.has_forced || !output.hygiene.has_room() {
+        if self.has_forced || !hygiene.has_room() {
             return Err(Miss::Unknown);
         }
-        let rule = self.find(rules, Sources { files, made: &output.text })?;
+        let rule = self.find(rules, Sources { texts, made: &output.text })?;
         let before = (output.tokens.len(), output.text.len());
-        match self.make(rules, rule, files, expansion, output) {
+        let mut target = Target { tokens: &mut output.tokens, text: &mut output.text, hygiene };
+        match self.make(rules, rule, texts, expansion, &mut target) {
             Ok(()) => {
                 let end = Mark::new(Context::ROOT, rules.edition, Spacing::Alone);
                 output.tokens.push(Token::EOF, 0, end);
@@ -358,7 +379,7 @@ fn spacing_in_file(tokens: View, at: u32) -> Spacing {
 }
 
 /// The mark of a token, also of one in a file.
-fn mark_of(tokens: View, at: u32, edition: Edition) -> Mark {
+pub(crate) fn mark_of(tokens: View, at: u32, edition: Edition) -> Mark {
     let in_file = || Mark::new(Context::ROOT, edition, spacing_in_file(tokens, at));
     tokens.marks.get(at as usize).copied().unwrap_or_else(in_file)
 }

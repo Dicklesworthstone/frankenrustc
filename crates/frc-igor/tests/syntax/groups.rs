@@ -15,7 +15,7 @@ use frc_scalpel::lex::{self, Edition};
 use frc_scalpel::parse::{self, Slot, Why};
 use frc_scalpel::text::Text;
 use frc_scalpel::token::{
-    Fragment, Kind, Mark, Sources, Spacing as OurSpacing, Stream, Token as OurToken, Tokens, Word,
+    Fragment, Kind, Mark, Sources, Spacing as OurSpacing, Stream, Texts, Token as OurToken, Tokens, Word,
 };
 use frc_scalpel::tree::Node;
 use rustc_ast::token::{Delimiter, InvisibleOrigin, MetaVarKind, NtExprKind, NtPatKind, Token, TokenKind};
@@ -550,8 +550,10 @@ impl<'p> Case<'p> {
 
     fn compare(&self) -> Result<&'static str, Difference> {
         let (stream, numbers) = self.ours();
-        let files = [(0, &self.text)];
-        let ours = parse::made(stream.view(0..stream.len(), Sources { files: &files, made: "" }), self.slot);
+        let ours = parse::made(
+            stream.view(0..stream.len(), Sources { texts: Texts::One(0, &self.text), made: "" }),
+            self.slot,
+        );
         let Some(theirs) = self.read_by_rustc(ours.is_ok()) else { return Ok(LOST) };
         let (mut ours, theirs) = match (ours, theirs) {
             (Err(stop), None) if stop.why == Why::Token => return Ok(BOTH_REJECT),

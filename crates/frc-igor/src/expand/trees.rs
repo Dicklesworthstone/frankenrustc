@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use frc_scalpel::parse::{self, Slot, Why};
-use frc_scalpel::token::{Kind, Sources, Tokens};
+use frc_scalpel::token::{Kind, Sources, Texts, Tokens};
 use rustc_ast::token::{Delimiter, Token, TokenKind};
 use rustc_ast::tokenstream::{DelimSpan, TokenStream, TokenTree};
 use rustc_errors::DiagCtxt;
@@ -130,10 +130,12 @@ fn shortest<T>(tries: u32, run: impl Fn() -> T) -> Duration {
 /// does not hear of what stood for `$x`.
 pub fn compare(made: &TokenStream, written: &Written, has_groups: bool, slot: Slot, tries: u32) -> Trees {
     // The tokens without groups count from the start of the text.
-    let files = [(if has_groups { written.base } else { 0 }, &written.text)];
-    let sources = Sources { files: &files, made: "" };
-    let view =
-        if has_groups { written.tokens.view(0..written.tokens.len(), sources) } else { written.plain.view(&files) };
+    let sources = Sources { texts: Texts::One(written.base, &written.text), made: "" };
+    let view = if has_groups {
+        written.tokens.view(0..written.tokens.len(), sources)
+    } else {
+        written.plain.view(&written.text)
+    };
     let ours = parse::made(view, slot);
     let read = |context| {
         let mut places = Places { tokens: &written.plain, next: 0, context, editions: Vec::new() };

@@ -1,37 +1,40 @@
 //! Small macros. That real ones are as in rustc is tested in `crates/frc-igor`.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::hygiene::ExpansionData;
 use crate::lex::lex;
 use crate::text::Text;
+use crate::token::Source;
 
 /// What the macro with these rules makes of each call.
 fn all(rules: &str, edition: Edition, calls: &[&str]) -> Vec<String> {
-    let texts: Vec<Text> = std::iter::once(rules).chain(calls.iter().copied()).map(Text::from_str).collect();
-    let mut files = Vec::new();
+    let mut files: Vec<Source> = Vec::new();
     let mut from = 0;
-    for text in &texts {
-        files.push((from, text));
+    for text in std::iter::once(rules).chain(calls.iter().copied()) {
+        files.push((from, Arc::new(Text::from_str(text))));
         from += text.len() as u32 + 1;
     }
+    let texts = Texts::All(&files);
     let tokens = |file: usize| {
-        let (from, text): Source = files[file];
+        let (from, text) = &files[file];
         let mut tokens = lex(text, edition);
         assert_eq!(tokens.faults, []);
-        tokens.starts.iter_mut().for_each(|start| *start += from);
+        tokens.starts.iter_mut().for_each(|start| *start += *from);
         tokens
     };
-    let mut output = Output::new(edition);
+    let (mut output, mut hygiene) = (Output::default(), Hygiene::new(edition));
     let definition = tokens(0);
     let definition = Definition {
-        tokens: definition.view(&files),
+        tokens: definition.view_in(texts),
         from: 0,
         to: definition.list.len() as u32 - 1,
         edition,
         is_macro_rules: true,
         transparency: Transparency::SemiOpaque,
     };
-    let rules = match define(definition, &output.hygiene) {
+    let rules = match define(definition, &hygiene) {
         Ok(rules) => rules,
         Err(stop) => return vec![format!("{:?}", stop.why)],
     };
@@ -39,26 +42,26 @@ fn all(rules: &str, edition: Edition, calls: &[&str]) -> Vec<String> {
     let made = (1..files.len()).map(|file| {
         let tokens = tokens(file);
         let to = tokens.list.len() as u32 - 1;
-        let expansion = output.hygiene.add_expansion(ExpansionData { call: Context::ROOT, edition });
-        expander.read(Call { tokens: tokens.view(&files), from: 0, to, edition });
+        let expansion = hygiene.add_expansion(ExpansionData { call: Context::ROOT, edition });
+        expander.read(Call { tokens: tokens.view_in(texts), from: 0, to, edition });
         // A second time from the same tokens, because the first one can cut some of them, and once all ways at once.
         let mut made = [false, false, true].map(|only_threads| {
             expander.only_threads = only_threads;
-            expander.expand(&rules, &files, expansion, &mut output)
+            expander.expand(&rules, texts, expansion, &mut hygiene, &mut output)
         });
         if let [Ok(first), others @ ..] = &mut made {
-            let made = output.view(first.tokens.clone(), &files);
+            let made = output.view(first.tokens.clone(), texts);
             for other in others.iter().flatten() {
-                let other = output.view(other.tokens.clone(), &files);
-                assert_eq!((made.list, made.marks), (other.list, other.marks), "{}", texts[0].as_str());
+                let other = output.view(other.tokens.clone(), texts);
+                assert_eq!((made.list, made.marks), (other.list, other.marks), "{}", files[0].1.as_str());
             }
         }
         let [first, others @ ..] = made.map(|made| match made {
-            Ok(made) => (Some(made.rule), written(output.view(made.tokens, &files))),
+            Ok(made) => (Some(made.rule), written(output.view(made.tokens, texts))),
             Err(miss) => (None, format!("{miss:?}")),
         });
         for other in others {
-            assert_eq!(first, other, "{} with {}", texts[0].as_str(), texts[file].as_str());
+            assert_eq!(first, other, "{} with {}", files[0].1.as_str(), files[file].1.as_str());
         }
         first.1
     });
@@ -144,9 +147,9 @@ fn repetitions_in_repetitions() {
 fn trees_are_taken_as_a_whole_if_nobody_can_tell() {
     let is_whole = |rules: &str| {
         let text = Text::from_str(rules);
-        let (tokens, files) = (lex(&text, Edition::E2021), [(0, &text)]);
+        let tokens = lex(&text, Edition::E2021);
         let definition = Definition {
-            tokens: tokens.view(&files),
+            tokens: tokens.view(&text),
             from: 0,
             to: tokens.list.len() as u32 - 1,
             edition: Edition::E2021,
@@ -289,35 +292,35 @@ fn wrong_definitions() {
 
 #[test]
 fn what_a_macro_writes_is_its_own() {
-    let text = Text::from_str("($x:ident) => { let y = $x; }");
-    let call = Text::from_str("y");
-    let files = [(0, &text), (100, &call)];
-    let mut output = Output::new(Edition::E2024);
-    let tokens = lex(&text, Edition::E2018);
+    let files = [(0, "($x:ident) => { let y = $x; }"), (100, "y")];
+    let files = files.map(|(from, text)| (from, Arc::new(Text::from_str(text))));
+    let texts = Texts::All(&files);
+    let (mut output, mut hygiene) = (Output::default(), Hygiene::new(Edition::E2024));
+    let tokens = lex(&files[0].1, Edition::E2018);
     let definition = Definition {
-        tokens: tokens.view(&files),
+        tokens: tokens.view_in(texts),
         from: 0,
         to: tokens.list.len() as u32 - 1,
         edition: Edition::E2018,
         is_macro_rules: true,
         transparency: Transparency::SemiOpaque,
     };
-    let rules = define(definition, &output.hygiene).unwrap();
-    let mut tokens = lex(&call, Edition::E2024);
+    let rules = define(definition, &hygiene).unwrap();
+    let mut tokens = lex(&files[1].1, Edition::E2024);
     tokens.starts.iter_mut().for_each(|start| *start += 100);
-    let expansion = output.hygiene.add_expansion(ExpansionData { call: Context::ROOT, edition: Edition::E2018 });
+    let expansion = hygiene.add_expansion(ExpansionData { call: Context::ROOT, edition: Edition::E2018 });
     let mut expander = Expander::default();
-    expander.read(Call { tokens: tokens.view(&files), from: 0, to: 1, edition: Edition::E2024 });
-    let made = expander.expand(&rules, &files, expansion, &mut output).unwrap();
-    let made = output.view(made.tokens, &files);
+    expander.read(Call { tokens: tokens.view_in(texts), from: 0, to: 1, edition: Edition::E2024 });
+    let made = expander.expand(&rules, texts, expansion, &mut hygiene, &mut output).unwrap();
+    let made = output.view(made.tokens, texts);
     assert_eq!(written(made), "let y = y ;");
     let [own, theirs] = [1, 3].map(|at| made.marks[at]);
     assert_eq!((own.edition(), theirs.edition()), (Edition::E2018, Edition::E2024));
     assert_eq!((own.is_fragment(), theirs.is_fragment()), (false, true));
     assert_eq!(theirs.context(), Context::ROOT);
-    assert_ne!(output.hygiene.of_macro_rules(own.context()), Context::ROOT);
+    assert_ne!(hygiene.of_macro_rules(own.context()), Context::ROOT);
     // For a macro that stands on its own, the name would be hidden.
-    assert_eq!(output.hygiene.of_macros(own.context()), Context::ROOT);
+    assert_eq!(hygiene.of_macros(own.context()), Context::ROOT);
 }
 
 /// Numbers that look random (xorshift).

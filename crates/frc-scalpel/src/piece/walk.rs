@@ -11,25 +11,27 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::{Call, Called, Piece, Seen, Spot, Step};
+use super::{Call, Called, Defined, Piece, Seen, Spot, Step};
 use crate::config::Config;
 use crate::files::{Directory, File, Files, MOST_NODES, Trouble};
-use crate::hygiene::Context;
+use crate::hygiene::{Context, Transparency};
 use crate::lex::Edition;
 use crate::literal;
 use crate::macros::bare;
 use crate::names::{self, Def, DefKind, Ident, Name, Space, TreeKind, Uses, Words};
 use crate::parse::meta::{self, Said};
-use crate::parse::{Parsed, Stop, Tree, Why};
-use crate::token::{Kind, Source, View, Word};
+use crate::parse::{Gate, Parsed, Stop, Tree, Why};
+use crate::token::{Kind, Texts, View, Word};
 use crate::tree::{
-    GLOB, GLOBAL, INNER, LOADED, MACRO_STATEMENT, NAMED, NESTED, Node, NodeKind, OF_TRAIT, SEGMENTS, SEMI, TUPLE,
-    TURBOFISH, TYPED, UNSAFE, children,
+    AUTO, DEFAULT, GLOB, GLOBAL, INNER, LOADED, MACRO_STATEMENT, NAMED, NEGATIVE, NESTED, Node, NodeKind, OF_TRAIT,
+    SEGMENTS, SEMI, TRY, TUPLE, TURBOFISH, TYPED, UNSAFE, children,
 };
 
 /// What is the same for the whole crate.
 pub struct Rules {
     pub config: Config,
+    /// Whether the crate is built with its tests.
+    pub is_test: bool,
     /// The attributes of the compiler.
     pub attributes: HashSet<Name>,
     /// The macros that the compiler expands by itself, for the crates that declare them.
@@ -143,8 +145,7 @@ impl<'w> Walk<'w> {
     /// The crate, from its first file on. The compiler puts its library in front, and `added` says who wrote that: with
     /// the names of the compiler, and with those of the crate.
     pub fn krate(&mut self, file: &File, added: [Context; 2]) -> Walked {
-        let files: [Source; 1] = [(0, &file.text)];
-        let on = &file.input(&files);
+        let on = &file.input();
         let mut attributes = Vec::new();
         let mut is_there = true;
         for node in on.attributes_of_file() {
@@ -156,6 +157,15 @@ impl<'w> Walk<'w> {
         }
         if self.called(on, 0, &attributes, Spot::Crate)? {
             return Ok(());
+        }
+        if self.rules.is_test {
+            // They say what the harness is like.
+            for name in ["test_runner", "reexport_test_harness_main"] {
+                let name = self.words.add(name);
+                if let Some(attribute) = attributes.iter().find(|attribute| attribute.is(name)) {
+                    return Err(Stop { why: Why::Unknown, token: attribute.token });
+                }
+            }
         }
         self.library(&attributes, added);
         if is_there {
@@ -206,6 +216,33 @@ impl<'w> Walk<'w> {
             next += on.nodes[next].size as usize;
         }
         Ok(())
+    }
+
+    /// What a derive made for something in a block. That can only be items.
+    pub fn items_in_block(&mut self, on: &Input) -> Walked {
+        let mut next = 0;
+        while next < on.nodes.len() {
+            self.item(on, next, Spot::Statements)?;
+            next += on.nodes[next].size as usize;
+        }
+        Ok(())
+    }
+
+    /// Goes on with this piece.
+    pub fn after(mut self, piece: Piece) -> Self {
+        self.piece = piece;
+        self
+    }
+
+    /// The items of a file that is no module of its own.
+    pub fn included(&mut self, on: &Input) -> Walked {
+        if let Some(first) = children(on.nodes, 0).next()
+            && on.nodes[first].has(INNER)
+        {
+            // Nothing is there that it could belong to.
+            return Err(Stop { why: Why::Token, token: on.nodes[first].token });
+        }
+        self.items(on, 0, Spot::Items)
     }
 
     /// One thing. For the crate itself, there is [`Walk::krate`].
@@ -302,7 +339,7 @@ impl<'w> Walk<'w> {
                     return Ok(true);
                 };
                 let said = meta::cfg(on.tokens, self.rules.edition, group, &self.rules.config);
-                return Ok(self.said(said, token, nodes[node].flags)?.unwrap_or(true));
+                return Ok(self.said(on, said, token, nodes[node].flags)?.unwrap_or(true));
             }
             Some(Name::CFG_ATTR) => {
                 let Some(group) = group else {
@@ -311,7 +348,7 @@ impl<'w> Walk<'w> {
                 };
                 let flags = nodes[node].flags;
                 let said = meta::cfg_attr(on.tokens, self.rules.edition, group, &self.rules.config, flags & INNER);
-                let Some(made) = self.said(said, token, flags)? else { return Ok(true) };
+                let Some(made) = self.said(on, said, token, flags)? else { return Ok(true) };
                 let made = Arc::new(made);
                 let mut next = 0;
                 while next < made.nodes.len() {
@@ -352,13 +389,13 @@ impl<'w> Walk<'w> {
     }
 
     /// What a condition says, behind an attribute with these flags.
-    fn said<T>(&mut self, said: Parsed<Said<T>>, token: u32, flags: u16) -> Walked<Option<T>> {
+    fn said<T>(&mut self, on: &Input, said: Parsed<Said<T>>, token: u32, flags: u16) -> Walked<Option<T>> {
         let said = self.checked(said)?;
         if flags & UNSAFE != 0 || said.as_ref().is_none_or(|said| said.is_wrong) {
             self.wrong(Wrong::Cfg(token));
         }
         Ok(said.map(|said| {
-            self.piece.gates.extend(said.gates);
+            self.piece.gates.extend(said.gates.into_iter().map(|(gate, token)| (gate, on.context(token))));
             said.found
         }))
     }
@@ -409,6 +446,22 @@ impl<'w> Walk<'w> {
         Ok(stays)
     }
 
+    /// Whether attributes let something stay that can have no others than conditions. They stand one behind the other.
+    pub fn conditions(&mut self, on: &Input, attributes: Range<usize>) -> Walked<bool> {
+        let mut list = Vec::new();
+        let mut next = attributes.start;
+        while next < attributes.end {
+            if on.kind(next) == NodeKind::Attr && !self.attribute(on, None, next, &mut list, true)? {
+                return Ok(false);
+            }
+            if on.kind(next) != NodeKind::Attr || !list.is_empty() {
+                return Err(Stop { why: Why::Unknown, token: on.nodes[next].token });
+            }
+            next += on.nodes[next].size as usize;
+        }
+        Ok(true)
+    }
+
     /// Makes a call of a node if one of its attributes may be a macro.
     fn called(&mut self, on: &Input, node: usize, attributes: &[Attr], spot: Spot) -> Walked<bool> {
         let Some(first) = attributes.iter().position(|attribute| !attribute.is_known) else { return Ok(false) };
@@ -418,27 +471,71 @@ impl<'w> Walk<'w> {
                 continue;
             };
             // If something is wrong with it, it is reported when its turn comes.
-            let Ok((tree, found)) = meta::paths(on.tokens, self.rules.edition, group) else { continue };
-            let on = Input { nodes: &tree.nodes, ..*on };
-            for path in found {
-                let path = self.path(&on, path)?;
-                self.piece.paths.push(path);
+            if let Ok(paths) = meta::paths(on.tokens, self.rules.edition, group) {
+                self.paths(on, paths)?;
             }
         }
         let Attr { token, is_inner, ref path, .. } = attributes[first];
         let derives = paths..self.piece.paths.len() as u32;
         let what = Called::Attribute { text: on.number, token, node, is_inner, derives };
-        self.call(on, what, path.clone(), spot);
+        self.call(on, what, path.clone(), [on.tokens.writer(token); 2], spot);
         Ok(true)
     }
 
+    /// The paths in the brackets of `#[derive(…)]`, as [`Piece::paths`]. Returns whether there is nothing else.
+    pub fn derives(&mut self, on: &Input, group: u32) -> Walked<bool> {
+        let paths = meta::paths(on.tokens, self.rules.edition, group)?;
+        let is_right = !paths.is_wrong;
+        self.paths(on, paths)?;
+        Ok(is_right)
+    }
+
+    fn paths(&mut self, on: &Input, Said { found: (tree, found), .. }: Said<(Tree, Vec<usize>)>) -> Walked {
+        let on = Input { nodes: &tree.nodes, ..*on };
+        for path in found {
+            self.piece.writers.push(on.writers_of_path(path));
+            let path = self.path(&on, path)?;
+            self.piece.paths.push(path);
+        }
+        Ok(())
+    }
+
+    /// Who wrote something from one of these tokens to the other.
+    fn writer_of(&mut self, on: &Input, first: u32, last: u32) -> Context {
+        self.either(on, [on.tokens.writer(first), on.tokens.writer(last)])
+    }
+
+    fn either(&mut self, on: &Input, ends: [Context; 2]) -> Context {
+        if ends[0] != ends[1] {
+            self.piece.mixed.push((on.number, ends));
+        }
+        both(ends)
+    }
+
+    /// Writes down which unstable syntax a node is that is really there.
+    fn late_gate(&mut self, on: &Input, node: usize) {
+        let has = |flag| on.nodes[node].has(flag);
+        let gate = match on.kind(node) {
+            NodeKind::Trait if has(AUTO) => Gate::AutoTraits,
+            NodeKind::TraitAlias => Gate::TraitAlias,
+            NodeKind::MacroDef => Gate::DeclMacro,
+            NodeKind::Impl if has(NEGATIVE) => Gate::NegativeImpls,
+            NodeKind::Fn if has(DEFAULT) => Gate::MinSpecialization,
+            NodeKind::Impl | NodeKind::Const | NodeKind::TypeAlias if has(DEFAULT) => Gate::Specialization,
+            NodeKind::Block if has(TRY) => Gate::TryBlocks,
+            _ => return,
+        };
+        self.piece.gates.push((gate, on.tokens.writer(on.nodes[node].token)));
+    }
+
     /// Writes a call down.
-    fn call(&mut self, on: &Input, what: Called, path: Range<u32>, spot: Spot) {
+    fn call(&mut self, on: &Input, what: Called, path: Range<u32>, writers: [Context; 2], spot: Spot) {
         let number = self.piece.calls.len() as u32;
         self.piece.calls.push(Call {
             what,
             spot,
             path,
+            writers,
             input: on.number,
             directory: self.directory.clone(),
             is_in_block: self.is_in_block,
@@ -524,8 +621,9 @@ impl<'w> Walk<'w> {
                 _ => {}
             }
         }
-        let path = self.path(on, path.expect("a call has a path"))?;
-        self.call(on, Called::Bang { group: group.expect("a call has brackets") }, path, spot);
+        let path = path.expect("a call has a path");
+        let (writers, path) = (on.writers_of_path(path), self.path(on, path)?);
+        self.call(on, Called::Bang { group: group.expect("a call has brackets") }, path, writers, spot);
         Ok(())
     }
 
@@ -541,6 +639,7 @@ impl<'w> Walk<'w> {
         if kind == NodeKind::MacroCall {
             return self.bang(on, node, spot);
         }
+        self.late_gate(on, node);
         let in_attribute = std::mem::take(&mut self.in_attribute);
         match kind {
             NodeKind::Use => {
@@ -679,7 +778,7 @@ impl<'w> Walk<'w> {
         // The first token of the item counts, unless a person wrote it.
         let visibility = children(on.nodes, node).find(|&child| on.kind(child) == NodeKind::Visibility);
         let first = visibility.map_or(name - 1, |visibility| on.nodes[visibility].token);
-        let context = both(on.context(first), on.context(name - 1));
+        let context = self.writer_of(on, first, name - 1);
         let name = self.ident(on, name)?;
         self.step(Step::OpenModule { name, def: Walk::def(on, kind, node), vis, context, no_prelude });
         Ok(())
@@ -707,8 +806,7 @@ impl<'w> Walk<'w> {
                 }
             }
         };
-        let files: Option<[Source; 1]> = file.as_deref().map(|file| [(0, &file.text)]);
-        let inner = file.as_deref().zip(files.as_ref()).map(|(file, files)| file.input(files));
+        let inner = file.as_deref().map(File::input);
         // The attributes at the start of the file belong to the module as well.
         let outer = attributes.len();
         if let Some(inner) = &inner {
@@ -758,7 +856,7 @@ impl<'w> Walk<'w> {
         } else if flags & GLOBAL != 0 {
             idents.push(Ident { name: Name::ROOT, context: on.context(token) });
         }
-        let start = both(on.context(first), on.context(last));
+        let start = self.writer_of(on, first, last);
         // Where the star or the bracket stands, if there is one.
         let is_sign = |&at: &u32| matches!(on.tokens.list[at as usize].kind, Kind::Star | Kind::OpenBrace);
         let sign = || (last..).find(is_sign).expect("the tree says that it is there");
@@ -768,12 +866,13 @@ impl<'w> Walk<'w> {
         } else if flags & NESTED != 0 {
             let trees = parts.map(|part| self.use_tree(on, part, None)).collect::<Walked<Vec<_>>>()?;
             let open = sign();
-            (TreeKind::Nested(trees), both(on.context(open), on.context(on.tokens.partner(open))))
+            (TreeKind::Nested(trees), self.writer_of(on, open, on.tokens.partner(open)))
         } else {
             let rename = parts.next().map(|rename| self.ident(on, on.nodes[rename].token)).transpose()?;
             (TreeKind::Simple(rename), rename.map_or(start, |rename| rename.context))
         };
-        Ok(names::Tree { path: idents, kind, context: both(start, end), number })
+        let context = self.either(on, [start, end]);
+        Ok(names::Tree { path: idents, kind, context, number })
     }
 
     /// What `#[macro_use]` says. After `MacroUseParser` in `rustc_attr_parsing/src/attributes/macro_attrs.rs`.
@@ -838,6 +937,7 @@ impl<'w> Walk<'w> {
         let body = if groups.next().is_some() { None } else { first };
         let uses = uses.unwrap_or_else(|| body.map_or(Uses::CALL, |body| self.uses(on, body)));
         let def = Walk::def(on, DefKind::Macro(uses), node);
+        self.define(on, node, name, def, attributes)?;
         if on.kind(node) == NodeKind::MacroRules {
             // What the attributes say is looked up before the macro is there.
             self.attributes(on, attributes)?;
@@ -847,6 +947,58 @@ impl<'w> Walk<'w> {
             self.step(Step::MacroItem { name, def, vis });
             self.attributes(on, attributes)?;
         }
+        Ok(())
+    }
+
+    /// Writes down where the rules of a macro are, and what its attributes say of it.
+    fn define(&mut self, on: &Input, node: usize, name: Ident, def: Def, attributes: &[Attr]) -> Walked {
+        let is_macro_rules = on.kind(node) == NodeKind::MacroRules;
+        let mut groups = children(on.nodes, node).filter(|&child| on.kind(child) == NodeKind::Group);
+        let first = groups.next().map(|group| on.nodes[group].token).expect("a macro has brackets");
+        let tokens = match groups.next().map(|group| on.nodes[group].token) {
+            Some(last) => first..on.tokens.partner(last) + 1,
+            None => first + 1..on.tokens.partner(first),
+        };
+        let words = |name: Name| {
+            let groups = attributes.iter().filter(move |attribute| attribute.is(name)).filter_map(|attribute| {
+                let Value::Group(group) = attribute.value else { return None };
+                Some(group + 1..on.tokens.partner(group))
+            });
+            groups.flatten().filter(|&at| on.tokens.list[at as usize].kind == Kind::Ident)
+        };
+        let is_local_inside = words(Name::MACRO_EXPORT).any(|at| on.tokens.text(at) == "local_inner_macros");
+        let allows = words(Name::ALLOW_INTERNAL_UNSTABLE).map(|at| self.ident(on, at).map(|ident| ident.name));
+        let allows = allows.collect::<Walked<_>>()?;
+        let transparency = match self.text_of(on, attributes, Name::RUSTC_MACRO_TRANSPARENCY).as_deref() {
+            Some("transparent") => Transparency::Transparent,
+            Some("semiopaque") => Transparency::SemiOpaque,
+            Some("opaque") => Transparency::Opaque,
+            _ if is_macro_rules => Transparency::SemiOpaque,
+            _ => Transparency::Opaque,
+        };
+        let builtin = match attributes.iter().find(|attribute| attribute.is(Name::RUSTC_BUILTIN_MACRO)) {
+            Some(Attr { value: Value::Group(group), .. }) => {
+                // `#[rustc_builtin_macro(Default, attributes(default))]`
+                let (first, end) = (self.ident(on, group + 1)?.name, on.tokens.partner(*group));
+                let is_name = |&at: &u32| on.tokens.list[at as usize].kind == Kind::Ident;
+                let helpers = (group + 5..end).filter(is_name).map(|at| self.ident(on, at).map(|ident| ident.name));
+                Some((first, helpers.collect::<Walked<_>>()?))
+            }
+            Some(_) => Some((name.name, Vec::new())),
+            None => None,
+        };
+        let mark = on.tokens.marks.get(on.nodes[node].token as usize);
+        self.piece.macros.push(Defined {
+            def,
+            text: on.number,
+            tokens,
+            is_macro_rules,
+            edition: mark.map_or(self.rules.edition, |mark| mark.edition()),
+            transparency,
+            is_local_inside,
+            allows,
+            builtin,
+        });
         Ok(())
     }
 
@@ -946,6 +1098,7 @@ impl<'w> Walk<'w> {
         if on.kind(node) == NodeKind::MacroCall {
             return self.bang(on, node, spot);
         }
+        self.late_gate(on, node);
         let vis = self.visibility(on, node)?;
         let is_foreign = spot == Spot::ForeignItems;
         let (space, kind) = match on.kind(node) {
@@ -970,6 +1123,7 @@ impl<'w> Walk<'w> {
 
     /// The body of a block, whose own attributes are done.
     fn block(&mut self, on: &Input, node: usize) -> Walked {
+        self.late_gate(on, node);
         let mut has_items = false;
         for child in children(on.nodes, node) {
             has_items = has_items || self.is_like_item(on, child)?;
@@ -979,7 +1133,7 @@ impl<'w> Walk<'w> {
             let open = on.nodes[node].token;
             // Before the bracket there can be a word.
             let open = if on.tokens.list[open as usize].kind == Kind::OpenBrace { open } else { on.brace_after(open) };
-            let context = both(on.context(open), on.context(on.tokens.partner(open)));
+            let context = self.writer_of(on, open, on.tokens.partner(open));
             self.step(Step::OpenBlock(context, on.first_node + node as u32));
         }
         for child in children(on.nodes, node) {
@@ -1122,6 +1276,13 @@ impl<'w> Walk<'w> {
                 | NodeKind::TupleStructPat => Role::Pattern,
                 NodeKind::GuardPat | NodeKind::Arm | NodeKind::Let | NodeKind::For if at == 0 => Role::Pattern,
                 NodeKind::Cast if at == 1 => Role::Type,
+                NodeKind::Internal => match (bare(on.tokens.text(on.nodes[node].token)), at) {
+                    ("offset_of" | "field_of" | "pattern_type", 0) => Role::Type,
+                    ("offset_of" | "field_of", _) => continue,
+                    ("deref" | "pattern_type", _) => Role::Pattern,
+                    (_, 0) => Role::Expr,
+                    _ => Role::Type,
+                },
                 NodeKind::Tuple | NodeKind::Array => Role::MaybeExpr,
                 NodeKind::Call if at > 0 => Role::MaybeExpr,
                 NodeKind::MethodCall => {
@@ -1147,9 +1308,9 @@ impl Attr {
 }
 
 impl File {
-    pub fn input<'t>(&'t self, sources: &'t [Source<'t>]) -> Input<'t> {
+    pub fn input(&self) -> Input<'_> {
         Input {
-            tokens: self.tokens.view(sources),
+            tokens: self.tokens.view_in(Texts::One(self.base, &self.text)),
             nodes: &self.tree.nodes,
             number: self.number,
             first_node: self.first_node,
@@ -1179,8 +1340,13 @@ impl Input<'_> {
         })
     }
 
-    fn context(&self, token: u32) -> Context {
+    pub(crate) fn context(&self, token: u32) -> Context {
         self.tokens.marks.get(token as usize).map_or(Context::ROOT, |mark| mark.context())
+    }
+
+    fn writers_of_path(&self, path: usize) -> [Context; 2] {
+        let node = self.nodes[path];
+        [node.token - u32::from(node.has(GLOBAL)), self.last_of_path(path)].map(|token| self.tokens.writer(token))
     }
 
     /// The last name of a path without arguments.
@@ -1206,33 +1372,20 @@ impl Node {
     }
 }
 
-/// Who wrote something that starts and ends with these tokens. A person is the last guess.
+/// Who wrote something with these ends. A person is the last guess.
 ///
-/// After `Span::to` in `rustc_span/src/lib.rs` at 6f5af70d5 (MIT or Apache-2.0).
-fn both(first: Context, last: Context) -> Context {
+/// After `Span::to` in `rustc_span/src/lib.rs` at 6f5af70d5 (MIT or Apache-2.0). It has a table of what stands for a `$x`,
+/// and may prefer who wrote that. When this is possible, [`Piece::mixed`] says so.
+pub(crate) fn both([first, last]: [Context; 2]) -> Context {
     if first == Context::ROOT { last } else { first }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::*;
-    use crate::files;
-
-    /// Files that are only here.
-    struct Made(HashMap<PathBuf, String>);
-
-    impl files::Source for Made {
-        fn exists(&self, path: &Path) -> bool {
-            self.0.contains_key(path)
-        }
-
-        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-            self.0.get(path).map(|text| text.clone().into_bytes()).ok_or(io::ErrorKind::NotFound.into())
-        }
-    }
+    use crate::files::Memory;
 
     const ATTRIBUTES: &str = "allow cfg cfg_attr crate_name crate_type doc inline macro_export macro_use no_core no_std \
                               non_exhaustive path proc_macro proc_macro_derive prelude_import";
@@ -1244,9 +1397,9 @@ mod tests {
         let mut config = Config::new([1, 90, 0]);
         config.set("yes", None);
         let attributes = ATTRIBUTES.split(' ').map(|name| words.add(name)).collect();
-        let rules = Rules { config, attributes, builtins: HashMap::new(), edition };
+        let rules = Rules { config, is_test: false, attributes, builtins: HashMap::new(), edition };
         let made = files.iter().map(|(path, text)| (path.into(), text.to_string())).collect();
-        let mut all = Files::new(edition, Box::new(Made(made)));
+        let mut all = Files::new(edition, Box::new(Memory(made)));
         let root = Path::new(files[0].0);
         let file = all.open(root).expect("the first file is right");
         let marks = marks.iter().map(|&token| (0, token)).collect();
@@ -1264,6 +1417,7 @@ mod tests {
             let name = path(piece.list(name));
             match what {
                 Called::Bang { .. } => format!("{name}! {spot:?}"),
+                Called::Derive { .. } => format!("derive {name}"),
                 Called::Attribute { derives, .. } => {
                     let derives = &piece.paths[derives.start as usize..derives.end as usize];
                     let derives: Vec<_> = derives.iter().map(|derive| path(piece.list(derive))).collect();

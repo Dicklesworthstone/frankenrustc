@@ -2,6 +2,7 @@
 
 use super::path::Style;
 use super::{Gate, Parsed, Parser};
+use crate::macros::bare;
 use crate::token::{Fragment, IS_LITERAL, Kind, Word};
 use crate::tree::{CLOSED, DOTS, HIGH, LOW, MUT, NodeKind, PIN, REF, REF_MUT, REST, SHORT};
 
@@ -103,7 +104,18 @@ impl Parser<'_> {
                 self.range_behind(start)?;
             }
             Kind::OpenGroup => self.pasted_pattern(start)?,
-            Kind::ForcedKeyword => return self.unknown(),
+            Kind::ForcedKeyword => {
+                if bare(self.tokens.text(at)) != "deref" {
+                    return self.unknown();
+                }
+                self.gate(Gate::InternalSyntax);
+                let node = self.open(NodeKind::Internal, at);
+                self.bump();
+                self.expect(Kind::OpenParen)?;
+                self.guarded_pattern()?;
+                self.expect(Kind::CloseParen)?;
+                self.close(node);
+            }
             _ => return self.fail(),
         }
         self.leave();

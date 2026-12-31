@@ -1,9 +1,11 @@
 //! Scalpel and rustc find the same meaning for every macro call, every import, every name in a module (plan §9.4), and
-//! every path and jump in signatures and bodies (`SCL.07`).
+//! every path and jump in signatures and bodies (`SCL.07`). Scalpel also expands the same crates by itself, and each piece
+//! has to be that of rustc (`SCL.04`, `SCL.08`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::LazyLock;
 
 struct Run {
     numbers: BTreeMap<String, u64>,
@@ -12,15 +14,29 @@ struct Run {
     shown: Vec<String>,
     /// The same for signatures and bodies.
     bodies: Vec<String>,
+    /// Why Scalpel does not expand the crate by itself.
+    left: Vec<String>,
     messages: String,
 }
 
 fn run(program: &str, edition: u32, wrong: Option<&str>) -> Run {
-    run_file(&format!("tests/resolve/{program}.rs"), program, edition, wrong)
+    run_file(&format!("tests/resolve/{program}.rs"), program, edition, wrong, &[])
 }
 
-fn run_file(path: &str, program: &str, edition: u32, wrong: Option<&str>) -> Run {
-    let folder = format!("resolve-{program}-{edition}-{}", wrong.unwrap_or("right"));
+/// Where the procedural macros of `makers.rs` are.
+static MAKERS: LazyLock<String> = LazyLock::new(|| {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("resolve-makers");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
+    igor.current_dir(env!("CARGO_MANIFEST_DIR")).args(["tests/resolve/makers.rs", "--edition=2021"]);
+    let done = igor.args(["--crate-type=proc-macro", "--out-dir"]).arg(&out).output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let name = format!("{}makers{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    format!("--extern=makers={}", out.join(name).display())
+});
+
+fn run_file(path: &str, program: &str, edition: u32, wrong: Option<&str>, more: &[&str]) -> Run {
+    let folder = format!("resolve-{program}-{edition}-{}{}", wrong.unwrap_or("right"), more.len());
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
     std::fs::create_dir_all(&out).unwrap();
     // The folder stays from one run to the next, and an old answer must not count.
@@ -29,7 +45,7 @@ fn run_file(path: &str, program: &str, edition: u32, wrong: Option<&str>) -> Run
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
     igor.current_dir(env!("CARGO_MANIFEST_DIR")).envs([("RUSTC_ICE", "0"), ("FRC_IGOR_PHASES", "resolve")]);
     igor.env("FRC_IGOR_SHOW_NAMES", "1").envs(wrong.map(|wrong| ("FRC_IGOR_WRONG_NAMES", wrong)));
-    igor.args([path, "--cfg=yes"]).arg(format!("--edition={edition}"));
+    igor.args([path, "--cfg=yes"]).arg(format!("--edition={edition}")).args(more);
     let done = igor.args(["--crate-type=lib", "--emit=metadata", "--out-dir"]).arg(&out).output().unwrap();
     let messages = String::from_utf8_lossy(&done.stderr).into_owned();
     let text = std::fs::read_to_string(&file).unwrap();
@@ -40,9 +56,11 @@ fn run_file(path: &str, program: &str, edition: u32, wrong: Option<&str>) -> Run
         (name.to_owned(), number.parse().unwrap())
     });
     let numbers = numbers.collect();
-    let (mut findings, mut shown, mut bodies) = (BTreeMap::<String, Vec<String>>::new(), Vec::new(), Vec::new());
+    let mut findings = BTreeMap::<String, Vec<String>>::new();
+    let (mut shown, mut bodies, mut left) = (Vec::new(), Vec::new(), Vec::new());
     for line in lines {
         match line.split_once('\t') {
+            Some(("left to rustc alone", why)) => left.push(why.trim().to_owned()),
             Some((class, what)) => findings.entry(class.to_owned()).or_default().push(what.to_owned()),
             // How much Scalpel read of other crates, which depends on what these have.
             None if line.starts_with("opened ") => {}
@@ -52,7 +70,7 @@ fn run_file(path: &str, program: &str, edition: u32, wrong: Option<&str>) -> Run
     }
     shown.sort_unstable();
     bodies.sort_unstable();
-    Run { numbers, findings, shown, bodies, messages }
+    Run { numbers, findings, shown, bodies, left, messages }
 }
 
 fn agrees(run: &Run) {
@@ -62,6 +80,15 @@ fn agrees(run: &Run) {
     assert_eq!((done, left, left_files, more), (1, 0, 0, 0), "{:?}", run.numbers);
     // Scalpel has read the files by itself.
     assert!(run.numbers["own steps"] > 0, "{:?}", run.numbers);
+}
+
+/// The same, and Scalpel has also expanded everything by itself.
+fn expands(run: &Run) {
+    agrees(run);
+    assert!(run.left.is_empty(), "{:?}", run.left);
+    let [pieces, calls] = ["alone pieces", "calls"].map(|name| run.numbers[name]);
+    // The crate and what each call made.
+    assert!(pieces > calls, "{:?}", run.numbers);
 }
 
 /// Igor wrote these lines. Each was then checked by reading `nested.rs`, without asking a compiler.
@@ -114,7 +141,7 @@ name crate::first::Kind: Values One = crate::first::Kind::One::{constructor#0}
 fn macros_in_macros_mean_what_is_written_down_here() {
     for edition in [2018, 2021, 2024] {
         let run = run("nested", edition, None);
-        agrees(&run);
+        expands(&run);
         let mut expected: Vec<&str> = NESTED.trim().lines().collect();
         expected.sort_unstable();
         let missing: Vec<_> = expected.iter().filter(|line| !run.shown.iter().any(|shown| shown == *line)).collect();
@@ -152,6 +179,50 @@ fn other_crates_derives_attributes_and_bodies() {
         assert_eq!((derives, accessible), (2, 2), "{:?}", run.numbers);
         // `Same` of `left` and of `right`, as a type and as a value. And `words!` is called above its definition.
         assert_eq!((rivals, lints), (2, 1), "{:?}", run.numbers);
+        // `marked` has rules for attributes and derives, which Scalpel does not know.
+        assert!(matches!(&run.left[..], [why] if why.starts_with("Definition(")), "{:?}", run.left);
+    }
+}
+
+#[test]
+fn a_whole_crate_is_expanded_without_rustc() {
+    for edition in [2018, 2021, 2024] {
+        for more in [&[MAKERS.as_str()][..], &[MAKERS.as_str(), "--test"]] {
+            let run = run_file("tests/resolve/expanded.rs", "expanded", edition, None, more);
+            expands(&run);
+            let found = |line: &str| assert!(run.shown.iter().any(|shown| shown == line), "{line}: {:#?}", run.shown);
+            // A name that comes late takes the place of the one behind the star, and that one's neighbour stays.
+            found("name crate: Types Same = crate::Same");
+            found("name crate: Types Other = crate::far::Other by * 7:1 for crate");
+        }
+    }
+}
+
+/// An attribute that nobody knows is an error for both. That of a derive is none, if the derive is there.
+#[test]
+fn only_attributes_that_something_knows_are_right() {
+    for (program, is_right) in [
+        ("#[nothing] pub fn f() {}", false),
+        ("#[derive(One)] #[helper] pub struct S { #[helper(1)] a: u8 }", true),
+        ("#[derive(Two)] #[helper] pub struct S { a: u8 }", false),
+        ("#[helper] pub fn f() {}", false),
+        ("#[derive(Clone)] pub struct S { #[helper] a: u8 }", false),
+        ("#[derive(Default)] pub enum E { #[default] A }", true),
+        ("#[derive(Clone)] pub enum E { #[default] A }", false),
+        ("#[clippy::anything] #[rustfmt::skip] pub fn f() {}", true),
+        ("#[unknown::anything] pub fn f() {}", false),
+    ] {
+        let number =
+            std::iter::zip(program.bytes(), 1..).fold(0u32, |sum, (byte, at)| sum * 31 % 65521 + u32::from(byte) * at);
+        let name = format!("known_{number}");
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name).with_extension("rs");
+        std::fs::write(&path, format!("#[allow(unused)] use makers::{{One, Two}};\n{program}\n")).unwrap();
+        let run = run_file(path.to_str().unwrap(), &name, 2021, None, &[&MAKERS]);
+        assert!(run.findings.keys().all(|class| class == "fault"), "{program}: {:#?}", run.findings);
+        let is_error = run.messages.contains("cannot find attribute") || run.messages.contains("cannot find module");
+        let is_left = matches!(&run.left[..], [why] if why.starts_with("NoMacro("));
+        assert!(is_left || run.left.is_empty(), "{program}: {:?}", run.left);
+        assert_eq!((is_left, is_error), (!is_right, !is_right), "{program}: {:?} {}", run.left, run.messages);
     }
 }
 
@@ -250,7 +321,7 @@ path 120:23 far = variable 115:24
 #[test]
 fn names_in_bodies_mean_what_is_written_down_here() {
     let run = run("bodies", 2024, None);
-    agrees(&run);
+    expands(&run);
     let mut expected: Vec<&str> = BODIES.trim().lines().collect();
     expected.sort_unstable();
     let missing: Vec<_> = expected.iter().filter(|line| !run.bodies.iter().any(|shown| shown == *line)).collect();
@@ -262,12 +333,10 @@ fn names_in_bodies_mean_what_is_written_down_here() {
 /// All ways to put three of these before an item, and what makes it a call or takes it away.
 #[test]
 fn attributes_in_any_order() {
-    const HEAD: &str = "#![feature(macro_attr, macro_derive, proc_macro_hygiene, stmt_expr_attributes)]
+    const HEAD: &str = "#![feature(proc_macro_hygiene, stmt_expr_attributes)]
         #![allow(unused, unexpected_cfgs)]
-        macro_rules! keep { attr($($more:tt)*) ($($item:tt)*) => { $($item)* } }
-        macro_rules! One { derive() ($($item:tt)*) => {} }
-        macro_rules! Two { derive() ($($item:tt)*) => {} }
-        mod inside { pub(crate) use {One, keep}; }\n";
+        #[macro_use] extern crate makers;
+        mod inside { pub(crate) use makers::{One, keep}; }\n";
     /// The last three can only stand before a type.
     const PARTS: [&str; 10] = [
         "#[allow(dead_code)]",
@@ -310,8 +379,9 @@ fn attributes_in_any_order() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("orders.rs");
     std::fs::write(&path, program).unwrap();
     for edition in [2018, 2024] {
-        let run = run_file(path.to_str().unwrap(), "orders", edition, None);
-        agrees(&run);
+        let run = run_file(path.to_str().unwrap(), "orders", edition, None, &[&MAKERS]);
+        // This also compares what is called after the first one, and so on.
+        expands(&run);
         // Of the ten, one takes the item away, and three others do nothing to it.
         assert_eq!(number, 720 + 4 * 210);
         assert_eq!(gone, 3 * 9 * 8 + 4 * 3 * 6 * 5);
@@ -319,8 +389,8 @@ fn attributes_in_any_order() {
         assert_eq!(run.numbers["own calls"], calls, "{:?}", run.numbers);
     }
     // With other settings, Scalpel must find something else in the files than rustc.
-    let run = run_file(path.to_str().unwrap(), "orders", 2024, Some("cfg"));
-    assert_eq!(run.findings.keys().collect::<Vec<_>>(), ["another step"], "{:#?}", run.findings);
+    let run = run_file(path.to_str().unwrap(), "orders", 2024, Some("cfg"), &[&MAKERS]);
+    assert_eq!(run.findings.keys().collect::<Vec<_>>(), ["another piece", "another step"], "{:#?}", run.findings);
 }
 
 /// If the comparison missed one of these, the tests above would say nothing about it.

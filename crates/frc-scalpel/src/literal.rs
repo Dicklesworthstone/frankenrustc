@@ -77,8 +77,7 @@ mod tests {
             let text = Text::from_str(written);
             let tokens = lex(&text, Edition::E2021);
             assert!(tokens.faults.is_empty(), "{written}");
-            let sources = [(0, &text)];
-            assert_eq!(string(tokens.view(&sources), 0).as_deref(), value, "{written}");
+            assert_eq!(string(tokens.view(&text), 0).as_deref(), value, "{written}");
         }
     }
 }

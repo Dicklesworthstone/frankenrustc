@@ -307,7 +307,9 @@ impl Lexer<'_> {
         if self.byte(at) >= 0x80 && self.char_at(at).is_some_and(unicode_ident::is_xid_continue) {
             let rest = self.text[at..self.end].find(|c| !unicode_ident::is_xid_continue(c));
             let end = rest.map_or(self.end, |len| at + len);
-            return Name { end, hash: hash_of(&self.text[start..end]), word: Word::Unicode as u8 };
+            let text = &self.text[start..end];
+            let word = if text.chars().all(stays_as_it_is) { Word::None } else { Word::Unicode };
+            return Name { end, hash: hash_of(text), word: word as u8 };
         }
         // The parser knows no longer words.
         let word = match at - start {
@@ -878,6 +880,23 @@ impl Lexer<'_> {
     }
 }
 
+/// Whether normalization (NFC) leaves a letter alone, whatever is around it. Says so only for the letters of ASCII and of the
+/// most common scripts. Unicode promises that this never changes.
+fn stays_as_it_is(letter: char) -> bool {
+    matches!(
+        letter,
+        '\0'..='\u{7f}'
+            | '\u{aa}' | '\u{b5}' | '\u{ba}'
+            // Latin, Greek and Cyrillic.
+            | '\u{c0}'..='\u{2af}'
+            | '\u{370}'..='\u{373}' | '\u{376}' | '\u{377}' | '\u{37b}'..='\u{37d}' | '\u{37f}' | '\u{386}'
+            | '\u{388}'..='\u{482}' | '\u{48a}'..='\u{52f}'
+            | '\u{1e00}'..='\u{1eff}'
+            // Kana, the common Chinese characters and Hangul.
+            | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}'
+    )
+}
+
 /// `Pattern_White_Space` of Unicode, which never changes.
 fn is_space(c: char) -> bool {
     matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
@@ -944,6 +963,23 @@ mod tests {
         }
         assert_ne!(hash_of("ab"), hash_of("ba"));
         assert_ne!(hash_of("abcdefghi"), hash_of("abcdefgh"));
+    }
+
+    #[test]
+    fn only_letters_that_may_change_make_a_name_uncertain() {
+        for (text, word) in [
+            ("größe", Word::None),
+            ("ẕ0", Word::None),
+            ("имя", Word::None),
+            ("名前", Word::None),
+            ("이름", Word::None),
+            // The accent is a letter of its own, or the sign is another way to write `Å`.
+            ("e\u{301}", Word::Unicode),
+            ("\u{212b}", Word::Unicode),
+            ("ক", Word::Unicode),
+        ] {
+            assert_eq!(lex(&Text::from_str(text), Edition::E2024).list[0].word(), word, "{text}");
+        }
     }
 
     #[test]

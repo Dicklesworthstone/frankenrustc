@@ -37,7 +37,7 @@ pub struct Setup {
 }
 
 impl Setup {
-    fn options(&self) -> Options<'_> {
+    pub fn options(&self) -> Options<'_> {
         Options {
             edition: self.edition,
             root: self.root,

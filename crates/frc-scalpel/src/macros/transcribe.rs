@@ -1,11 +1,11 @@
 //! Makes the tokens of a right side. After `rustc_expand/src/mbe/transcribe.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
 use super::matcher::Binding;
-use super::{Expander, Macro, Miss, Number, Op, Output, Piece, Takes, Variable, bare};
+use super::{Expander, Macro, Miss, Number, Op, Piece, Takes, Target, Variable, bare};
 use crate::hygiene::{Context, Expansion, Hygiene};
 use crate::lex::hash_of;
 use crate::parse::{is_in_paths, is_reserved};
-use crate::token::{Fragment, Kind, Mark, Source, Sources, Spacing, Token, Word};
+use crate::token::{Fragment, Kind, Mark, Sources, Spacing, Texts, Token, Word};
 
 /// More tokens than this in one crate go to rustc.
 const MOST_TOKENS: usize = 1 << 30;
@@ -31,9 +31,9 @@ impl Expander {
         &mut self,
         rules: &Macro,
         number: u32,
-        files: &[Source],
+        texts: Texts,
         expansion: Expansion,
-        output: &mut Output,
+        output: &mut Target,
     ) -> Result<(), Miss> {
         let rule = &rules.rules[number as usize];
         let wrong = Miss::Right { rule: number };
@@ -102,7 +102,7 @@ impl Expander {
                     let mark = self.mark(rules, at, expansion, output);
                     let start = rules.template.starts[at as usize];
                     if is_raw {
-                        let sources = Sources { files, made: &output.text };
+                        let sources = Sources { texts, made: output.text };
                         let name = sources.text(start as usize..(start + token.len()) as usize).to_owned();
                         push_name(&name, true, token, mark, output);
                     } else {
@@ -134,7 +134,7 @@ impl Expander {
                             Piece::Variable(number) => {
                                 let variable = variable(number);
                                 let binding = self.found.binding(number, rules.chain(variable), &self.loops);
-                                let sources = Sources { files, made: &output.text };
+                                let sources = Sources { texts, made: output.text };
                                 text += self.text_of(variable.takes, binding, sources).ok_or(wrong)?;
                             }
                         }
@@ -169,13 +169,13 @@ impl Expander {
     }
 
     /// The mark of a token of the macro in this call.
-    fn mark(&mut self, rules: &Macro, at: u32, expansion: Expansion, output: &mut Output) -> Mark {
+    fn mark(&mut self, rules: &Macro, at: u32, expansion: Expansion, output: &mut Target) -> Mark {
         let mark = rules.template.marks[at as usize];
-        mark.with_context(self.contexts.get(mark.context(), rules, expansion, &mut output.hygiene))
+        mark.with_context(self.contexts.get(mark.context(), rules, expansion, output.hygiene))
     }
 
     #[inline]
-    fn copy(&mut self, rules: &Macro, from: usize, to: usize, expansion: Expansion, output: &mut Output) {
+    fn copy(&mut self, rules: &Macro, from: usize, to: usize, expansion: Expansion, output: &mut Target) {
         // Most of the time it is a single token.
         if to == from + 1 {
             let mark = self.mark(rules, from as u32, expansion, output);
@@ -186,17 +186,17 @@ impl Expander {
         output.tokens.list.extend_from_slice(&rules.template.list[from..to]);
         output.tokens.starts.extend_from_slice(&rules.template.starts[from..to]);
         if rules.is_plain {
-            let context = self.contexts.get(marks[0].context(), rules, expansion, &mut output.hygiene);
+            let context = self.contexts.get(marks[0].context(), rules, expansion, output.hygiene);
             output.tokens.marks.extend(marks.iter().map(|mark| mark.with_context(context)));
         } else {
             for mark in marks {
-                let context = self.contexts.get(mark.context(), rules, expansion, &mut output.hygiene);
+                let context = self.contexts.get(mark.context(), rules, expansion, output.hygiene);
                 output.tokens.marks.push(mark.with_context(context));
             }
         }
     }
 
-    /// Puts in what a variable stands for. The token of the macro is the `$`.
+    /// Puts in what a variable stands for. The token of the macro is the `$`, with the mark of the name behind it.
     fn put(
         &mut self,
         rules: &Macro,
@@ -204,20 +204,24 @@ impl Expander {
         binding: Binding,
         at: u32,
         expansion: Expansion,
-        output: &mut Output,
+        output: &mut Target,
     ) {
         let Binding { from, to, flags, half } = binding;
+        if takes == Takes::Tree {
+            return self.put_tokens(from, to, output);
+        }
+        let mark = self.mark(rules, at, expansion, output);
         let fragment = match takes {
-            Takes::Tree => return self.put_tokens(from, to, output),
+            Takes::Tree => unreachable!("that was above"),
             Takes::Ident | Takes::Lifetime => {
                 let from = from as usize;
-                let mark = self.input.marks[from].with_spacing(Spacing::Alone).as_fragment();
-                output.tokens.push(self.input.list[from], self.input.starts[from], mark);
+                let writer = mark.context();
+                let mark = self.input.marks[from].with_spacing(Spacing::Alone);
+                output.tokens.push_fragment(self.input.list[from], self.input.starts[from], mark, writer);
                 return;
             }
             Takes::Fragment(fragment) => fragment,
         };
-        let mark = self.mark(rules, at, expansion, output);
         let start = rules.template.starts[at as usize];
         let detail = fragment as u8 | flags;
         let bracket = |kind| Token { detail, ..Token::sign(kind) };
@@ -271,16 +275,10 @@ impl Expander {
     }
 
     #[inline]
-    fn put_tokens(&self, from: u32, to: u32, output: &mut Output) {
-        let range = from as usize..to as usize;
-        if to == from + 1 {
-            let from = range.start;
-            output.tokens.push(self.input.list[from], self.input.starts[from], self.input.marks[from]);
-            return;
-        }
-        output.tokens.list.extend_from_slice(&self.input.list[range.clone()]);
-        output.tokens.starts.extend_from_slice(&self.input.starts[range.clone()]);
-        output.tokens.marks.extend_from_slice(&self.input.marks[range]);
+    fn put_tokens(&self, from: u32, to: u32, output: &mut Target) {
+        // Nobody asks for the text.
+        let input = self.input.view(0..self.input.len(), Sources { texts: Texts::All(&[]), made: "" });
+        output.tokens.copy(input, from as usize..to as usize);
     }
 
     /// What a variable adds to `${concat(…)}`: a name, or what a string or number without a suffix says.
@@ -312,7 +310,7 @@ impl Expander {
 }
 
 /// Adds a name that stands nowhere like this.
-fn push_name(name: &str, is_raw: bool, token: Token, mark: Mark, output: &mut Output) {
+fn push_name(name: &str, is_raw: bool, token: Token, mark: Mark, output: &mut Target) {
     let name = bare(name);
     let text = if is_raw { format!("r#{name}") } else { name.to_owned() };
     let kind = if is_raw { Kind::RawIdent } else { Kind::Ident };

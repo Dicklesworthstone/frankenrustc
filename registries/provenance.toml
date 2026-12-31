@@ -381,6 +381,13 @@ paths = ["compiler/rustc_resolve/src/late.rs"]
 changes = "What signatures and bodies bind, and where each scope starts and ends, in the order of the late pass. Writes this down as a list, and looks nothing up."
 
 [[port]]
+file = "crates/frc-igor/src/resolve/functions.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_expand/src/proc_macro.rs"]
+changes = "How the function of a derive is called, and what it gets. Also writes down what it made, and has no cache."
+
+[[port]]
 file = "crates/frc-igor/src/resolve/walk.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
@@ -414,6 +421,20 @@ from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_attr_parsing/src/attributes/util.rs"]
 changes = "Which texts are versions of the language, from `parse_version`."
+
+[[port]]
+file = "crates/frc-scalpel/src/expand.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_builtin_macros/src/test_harness.rs", "compiler/rustc_expand/src/expand.rs"]
+changes = "In which order macros are expanded, when a call has to wait, and what a test build adds. Works on lists of steps and calls, changes no syntax tree, and does not wait for the derives of the compiler."
+
+[[port]]
+file = "crates/frc-scalpel/src/expand/compiler.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_builtin_macros/src/alloc_error_handler.rs", "compiler/rustc_builtin_macros/src/assert.rs", "compiler/rustc_builtin_macros/src/concat.rs", "compiler/rustc_builtin_macros/src/derive.rs", "compiler/rustc_builtin_macros/src/edition_panic.rs", "compiler/rustc_builtin_macros/src/env.rs", "compiler/rustc_builtin_macros/src/global_allocator.rs", "compiler/rustc_builtin_macros/src/source_util.rs", "compiler/rustc_builtin_macros/src/test.rs"]
+changes = "What the macros of the compiler want, which other macros they call, and which names their results declare. Makes only the tokens that a name can be found in."
 
 [[port]]
 file = "crates/frc-scalpel/src/files.rs"
@@ -504,8 +525,8 @@ changes = "What names, labels and `Self` mean in signatures and bodies, and the 
 file = "crates/frc-scalpel/src/parse.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_ast/src/token.rs", "compiler/rustc_expand/src/expand.rs", "compiler/rustc_expand/src/mbe/macro_rules.rs", "compiler/rustc_parse/src/parser/mod.rs", "compiler/rustc_parse/src/parser/nonterminal.rs"]
-changes = "Which tokens can be split, with which tokens an expression, a type or a fragment can start, what the result of a macro is read as, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
+paths = ["compiler/rustc_ast/src/token.rs", "compiler/rustc_expand/src/expand.rs", "compiler/rustc_expand/src/mbe/macro_rules.rs", "compiler/rustc_parse/src/parser/asm.rs", "compiler/rustc_parse/src/parser/mod.rs", "compiler/rustc_parse/src/parser/nonterminal.rs"]
+changes = "Which tokens can be split, with which tokens an expression, a type or a fragment can start, what the result of a macro is read as, what the arguments of `asm!` are, and which syntax is noted as unstable. Works on an array of tokens with partners for the brackets, and makes no error messages."
 
 [[port]]
 file = "crates/frc-scalpel/src/parse/expr.rs"
@@ -525,8 +546,8 @@ changes = "The order of decisions in items, attributes and parameters. Writes a 
 file = "crates/frc-scalpel/src/parse/meta.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_attr_parsing/src/attributes/cfg.rs", "compiler/rustc_attr_parsing/src/parser.rs", "compiler/rustc_feature/src/builtin_attrs.rs"]
-changes = "What `cfg` and `cfg_attr` say, which conditions are wrong, and which names in them are unstable. Decides while it reads, and keeps no condition."
+paths = ["compiler/rustc_attr_parsing/src/attributes/cfg.rs", "compiler/rustc_attr_parsing/src/attributes/cfg_select.rs", "compiler/rustc_attr_parsing/src/parser.rs", "compiler/rustc_feature/src/builtin_attrs.rs"]
+changes = "What `cfg`, `cfg_attr` and `cfg_select` say, which conditions are wrong, and which names in them are unstable. Decides while it reads, and keeps no condition."
 
 [[port]]
 file = "crates/frc-scalpel/src/parse/pat.rs"

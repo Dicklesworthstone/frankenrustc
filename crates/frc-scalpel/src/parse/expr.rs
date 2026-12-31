@@ -5,6 +5,7 @@ use super::item::Place;
 use super::path::Style;
 use super::{GENERIC, Gate, LET, NO_STRUCT, Parsed, Parser, Rules, STATEMENT, begins_expr};
 use crate::lex::{Edition, hash_of};
+use crate::macros::bare;
 use crate::token::{Fragment, Kind, Token, Word};
 use crate::tree::{
     ASYNC, BASE, CLOSED, CONST, ELSE, GEN, GLOBAL, GUARD, HIGH, INIT, LOW, MACRO_STATEMENT, MOVE, MUT, NodeKind,
@@ -156,8 +157,8 @@ impl Parser<'_> {
                     let is_twice = self.kind == Kind::Minus && self.tokens.list[at as usize].kind == Kind::Minus;
                     let is_odd = || {
                         let next = self.ahead(1);
-                        let is_doc = matches!(next.kind, Kind::OuterLineDoc | Kind::OuterBlockDoc);
-                        is_doc || matches!(next.word(), Word::Become | Word::Underscore)
+                        matches!(next.kind, Kind::OuterLineDoc | Kind::OuterBlockDoc | Kind::ForcedKeyword)
+                            || matches!(next.word(), Word::Become | Word::Underscore)
                     };
                     if is_twice && is_odd() && self.tokens.touches_next(at) {
                         return self.fail();
@@ -208,7 +209,7 @@ impl Parser<'_> {
         self.rules & STATEMENT != 0 && self.is_complete(start)
     }
 
-    fn is_complete(&self, node: usize) -> bool {
+    pub(super) fn is_complete(&self, node: usize) -> bool {
         match self.kind_of(node) {
             NodeKind::If | NodeKind::Match | NodeKind::While | NodeKind::Loop | NodeKind::For => true,
             NodeKind::Block => !self.tree.nodes[node].has(ASYNC | GEN),
@@ -396,6 +397,54 @@ impl Parser<'_> {
         }
     }
 
+    /// `k#name(…)`.
+    ///
+    /// After `parse_expr_internal_syntax` in `rustc_parse/src/parser/expr.rs` at 6f5af70d5 (MIT or Apache-2.0).
+    fn internal_syntax(&mut self) -> Parsed {
+        let name = bare(self.tokens.text(self.at));
+        if !matches!(name, "gca" | "offset_of" | "raw_handle" | "type_ascribe" | "unwrap_binder" | "wrap_binder") {
+            return self.unknown();
+        }
+        self.gate(Gate::InternalSyntax);
+        let node = self.open(NodeKind::Internal, self.at);
+        self.bump();
+        self.expect(Kind::OpenParen)?;
+        if name == "offset_of" {
+            self.ty()?;
+            self.expect(Kind::Comma)?;
+            self.names_of_fields()?;
+        } else {
+            self.expr()?;
+            if name == "type_ascribe" {
+                self.expect(Kind::Comma)?;
+                self.ty()?;
+            } else if name.ends_with("binder") && self.eat(Kind::Comma) {
+                self.ty()?;
+            }
+        }
+        self.expect(Kind::CloseParen)?;
+        self.close(node);
+        Ok(())
+    }
+
+    /// `a.0.b`. What else rustc's parser takes here is an error or has a `.` at its end.
+    pub(super) fn names_of_fields(&mut self) -> Parsed {
+        let first = self.here();
+        self.expr()?;
+        let (last, fields) = self.tree.nodes[first..].split_last().expect("an expression has a node");
+        let is_name = match last.kind {
+            NodeKind::Path => last.count == 1 && !last.has(GLOBAL),
+            NodeKind::Literal => {
+                let token = self.tokens.list[last.token as usize];
+                let is_number = matches!(token.kind, Kind::Int | Kind::Float) && token.suffix() == 0;
+                is_number && !self.tokens.text(last.token).ends_with('.')
+            }
+            _ => false,
+        };
+        let are_fields = fields.iter().all(|node| node.kind == NodeKind::FieldAccess);
+        if is_name && are_fields && self.kind == Kind::CloseParen { Ok(()) } else { self.unknown() }
+    }
+
     /// Whether an expression can start with the next token.
     pub(super) fn starts_expr(&self) -> bool {
         begins_expr(Token { kind: self.kind, ..self.tokens.list[self.at as usize] }, self.edition())
@@ -439,7 +488,7 @@ impl Parser<'_> {
                     _ => self.block_with(self.at, 0, Some(at))?,
                 }
             }
-            Kind::ForcedKeyword => return self.unknown(),
+            Kind::ForcedKeyword => self.internal_syntax()?,
             kind if kind.is_literal() => {
                 self.leaf(NodeKind::Literal, at, 0);
                 self.bump();

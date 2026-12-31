@@ -30,6 +30,10 @@ pub(super) fn read(call: Call, input: &mut Stream) {
                 read_doc(token, tokens.text(at), start, mark, input);
                 continue;
             }
+            if mark.is_fragment() {
+                input.push_fragment(token, start, mark, tokens.writer(at));
+                continue;
+            }
             if token.is_open() {
                 open.push(input.len());
             }
@@ -39,14 +43,12 @@ pub(super) fn read(call: Call, input: &mut Stream) {
                 input.link(partner, input.len() - 1);
             }
         }
-    } else {
+    } else if tokens.marks.is_empty() {
         input.list.extend_from_slice(&tokens.list[range.clone()]);
-        input.starts.extend_from_slice(&tokens.starts[range.clone()]);
-        if tokens.marks.is_empty() {
-            input.marks.extend((from..to).map(|at| mark_of(tokens, at, edition)));
-        } else {
-            input.marks.extend_from_slice(&tokens.marks[range]);
-        }
+        input.starts.extend_from_slice(&tokens.starts[range]);
+        input.marks.extend((from..to).map(|at| mark_of(tokens, at, edition)));
+    } else {
+        input.copy(tokens, range);
     }
     input.push(Token::EOF, tokens.starts[to as usize], end);
 }

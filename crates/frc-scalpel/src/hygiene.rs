@@ -104,6 +104,11 @@ impl Hygiene {
         (context != Context::ROOT).then_some((data.parent, data.expansion, data.transparency))
     }
 
+    /// Who wrote a call.
+    pub fn call_of(&self, expansion: Expansion) -> Context {
+        self.expansions[expansion.0 as usize].call
+    }
+
     /// The edition of what is written in a context.
     pub fn edition(&self, context: Context) -> Edition {
         self.expansions[self.data(context).expansion.0 as usize].edition

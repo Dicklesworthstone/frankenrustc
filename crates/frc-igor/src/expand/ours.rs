@@ -4,15 +4,17 @@
 //! spaces in between and read by Scalpel's lexer. What text cannot say is added afterwards: spacing, hygiene, `$crate`, and
 //! the groups around what stood for `$x`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use frc_scalpel::hygiene::{Context, Expansion, ExpansionData, Transparency as OurTransparency};
+use frc_scalpel::hygiene::{Context, Expansion, ExpansionData, Hygiene, Transparency as OurTransparency};
 use frc_scalpel::lex::{Edition as OurEdition, lex};
 use frc_scalpel::macros::{Call, Definition, Expander, Macro, Miss, Output, define};
 use frc_scalpel::parse::{Slot, Why};
 use frc_scalpel::text::Text;
 use frc_scalpel::token::{
-    Fragment, Kind, MADE, Mark, Source, Sources, Spacing as OurSpacing, Stream, Token as OurToken, Tokens, View, Word,
+    Fragment, Kind, MADE, Mark, Source, Sources, Spacing as OurSpacing, Stream, Texts, Token as OurToken, Tokens, View,
+    Word,
 };
 use rustc_ast::MacroDef;
 use rustc_ast::token::{Delimiter, InvisibleOrigin, LitKind, MetaVarKind, NtExprKind, NtPatKind, Token, TokenKind};
@@ -27,6 +29,7 @@ use super::trees::{self, Trees};
 
 /// What Scalpel knows of the crate.
 pub struct Ours {
+    hygiene: Hygiene,
     output: Output,
     expander: Expander,
     contexts: FxHashMap<SyntaxContext, Context>,
@@ -40,7 +43,7 @@ pub struct Ours {
 pub struct Written {
     /// The number of the first byte.
     pub base: u32,
-    pub text: Text,
+    pub text: Arc<Text>,
     pub tokens: Stream,
     /// The tokens of the text, so without the brackets of groups.
     pub plain: Tokens,
@@ -156,7 +159,7 @@ enum ItemKind {
 }
 
 struct Writer<'o> {
-    ours: &'o mut Ours,
+    contexts: &'o mut dyn FnMut(SyntaxContext) -> Context,
     text: String,
     items: Vec<Item>,
     /// That of what a person wrote.
@@ -172,7 +175,7 @@ impl Writer<'_> {
             Spacing::Joint => OurSpacing::Joint,
             Spacing::JointHidden => OurSpacing::JointHidden,
         };
-        let context = self.ours.context(span.ctxt());
+        let context = (self.contexts)(span.ctxt());
         let edition = if context == Context::ROOT { self.edition } else { edition(span.edition()) };
         let mark = Mark::new(context, edition, spacing);
         self.items.push(Item { start: self.text.len() as u32, place: span.lo().0, mark, kind });
@@ -220,7 +223,11 @@ impl Writer<'_> {
                     [Kind::OpenGroup, Kind::CloseGroup]
                         .map(|kind| ("", ItemKind::Group(OurToken::group(kind, fragment, flags))))
                 }
-                Delimiter::Invisible(InvisibleOrigin::ProcMacro) => return Err("a group of a proc macro"),
+                // No parser sees them, and neither do the rules of a macro.
+                Delimiter::Invisible(InvisibleOrigin::ProcMacro) => {
+                    self.all(inner)?;
+                    continue;
+                }
             };
             self.add(open.0, place.open, spacing.open, open.1);
             self.all(inner)?;
@@ -229,12 +236,13 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn finish(self, base: u32) -> Result<Written, &'static str> {
-        let text = Text::from_str(&self.text);
+    fn finish(self, base: impl FnOnce(&Arc<Text>) -> u32) -> Result<Written, &'static str> {
+        let text = Arc::new(Text::from_str(&self.text));
         let read = lex(&text, OurEdition::E2024);
         if !read.faults.is_empty() {
             return Err("tokens that cannot be written down");
         }
+        let base = base(&text);
         let (mut tokens, mut places, mut open) = (Stream::default(), Vec::new(), Vec::new());
         let mut next = 0;
         for Item { start, place, mark, kind } in self.items {
@@ -268,6 +276,18 @@ impl Writer<'_> {
     }
 }
 
+/// Writes tokens down for Scalpel. `edition` is that of what a person wrote, and `base` says where the text starts.
+pub fn write(
+    tokens: &TokenStream,
+    edition: OurEdition,
+    contexts: &mut dyn FnMut(SyntaxContext) -> Context,
+    base: impl FnOnce(&Arc<Text>) -> u32,
+) -> Result<Written, &'static str> {
+    let mut writer = Writer { contexts, text: String::new(), items: Vec::new(), edition, wrong: None };
+    writer.all(tokens)?;
+    writer.finish(base)
+}
+
 pub fn tries() -> u32 {
     let tries = std::env::var("FRC_IGOR_TRIES");
     tries.map_or(3, |tries| tries.parse().expect("FRC_IGOR_TRIES is a number of tries")).max(1)
@@ -276,7 +296,8 @@ pub fn tries() -> u32 {
 impl Ours {
     pub fn new(crate_edition: Edition) -> Ours {
         Ours {
-            output: Output::new(edition(crate_edition)),
+            hygiene: Hygiene::new(edition(crate_edition)),
+            output: Output::default(),
             expander: Expander::default(),
             contexts: FxHashMap::default(),
             expansions: FxHashMap::default(),
@@ -306,7 +327,7 @@ impl Ours {
         let mut ours = Context::ROOT;
         for (expansion, how) in context.marks() {
             let expansion = self.expansion(expansion);
-            ours = self.output.hygiene.add(ours, expansion, transparency(how));
+            ours = self.hygiene.add(ours, expansion, transparency(how));
         }
         self.contexts.insert(context, ours);
         ours
@@ -318,7 +339,7 @@ impl Ours {
         }
         let data = id.expn_data();
         let call = self.context(data.call_site.ctxt());
-        let ours = self.output.hygiene.add_expansion(ExpansionData { call, edition: edition(data.edition) });
+        let ours = self.hygiene.add_expansion(ExpansionData { call, edition: edition(data.edition) });
         self.expansions.insert(id, ours);
         ours
     }
@@ -330,9 +351,10 @@ impl Ours {
         edition: OurEdition,
         wrong: Option<Wrong>,
     ) -> Result<Written, &'static str> {
-        let mut writer = Writer { ours: self, text: String::new(), items: Vec::new(), edition, wrong };
+        let contexts = &mut |context| self.context(context);
+        let mut writer = Writer { contexts, text: String::new(), items: Vec::new(), edition, wrong };
         writer.all(tokens)?;
-        writer.finish(base)
+        writer.finish(|_| base)
     }
 
     /// Reads a definition, and says how long that took. The error is `None` if Scalpel finds something wrong with it, and
@@ -347,20 +369,20 @@ impl Ours {
         let is_wrong = |wrong| self.wrong == Some(wrong);
         let macro_edition = if is_wrong(Wrong::Edition) { OurEdition::E2015 } else { edition(macro_edition) };
         let how = if is_wrong(Wrong::Hygiene) { Transparency::Transparent } else { how };
-        let files = [(0, &written.text)];
+        let sources = Sources { texts: Texts::One(0, &written.text), made: "" };
         let len = written.tokens.len();
         let read = || {
             let start = Instant::now();
             let rules = define(
                 Definition {
-                    tokens: written.tokens.view(0..len, Sources { files: &files, made: "" }),
+                    tokens: written.tokens.view(0..len, sources),
                     from: 0,
                     to: len as u32 - 1,
                     edition: macro_edition,
                     is_macro_rules: definition.macro_rules,
                     transparency: transparency(how),
                 },
-                &self.output.hygiene,
+                &self.hygiene,
             );
             (rules, start.elapsed())
         };
@@ -384,7 +406,7 @@ impl Ours {
         has_errors: bool,
         slot: Slot,
     ) -> (Verdict, Duration) {
-        let crate_edition = self.output.hygiene.edition(Context::ROOT);
+        let crate_edition = self.hygiene.edition(Context::ROOT);
         let base = ours.written.text.len() as u32 + 1;
         let input = match self.write(input, base, crate_edition, self.wrong) {
             Ok(input) => input,
@@ -395,7 +417,7 @@ impl Ours {
             Some((_, Err(why))) => return (different("cannot be compared", why.into()), Duration::ZERO),
             None => None,
         };
-        let files: [Source; 2] = [(0, &ours.written.text), (base, &input.text)];
+        let texts: [Source; 2] = [(0, ours.written.text.clone()), (base, input.text.clone())];
         let from = self.expansion(call);
         let data = ExpansionData { call: self.context(call.expn_data().call_site.ctxt()), edition: ours.rules.edition };
         let before = (self.output.tokens.len(), self.output.text.len());
@@ -403,12 +425,12 @@ impl Ours {
         let mut spent = Duration::MAX;
         for _ in 1..self.tries {
             // A new call each time, because the first names of a call cost most.
-            let expansion = self.output.hygiene.add_expansion(data);
-            spent = spent.min(self.make(ours, &input, len, expansion, &files).1);
+            let expansion = self.hygiene.add_expansion(data);
+            spent = spent.min(self.make(ours, &input, len, expansion, &texts).1);
             self.output.tokens.truncate(before.0);
             self.output.text.truncate(before.1);
         }
-        let (result, last) = self.make(ours, &input, len, from, &files);
+        let (result, last) = self.make(ours, &input, len, from, &texts);
         let spent = spent.min(last);
         let mut their_tokens = None;
         let verdict = match (result, theirs) {
@@ -421,7 +443,7 @@ impl Ours {
                 different("another rule", format!("{} and not {rule}", made.rule))
             }
             (Ok(made), Some((_, theirs))) => {
-                let made = self.output.view(made.tokens, &files);
+                let made = self.output.view(made.tokens, Texts::All(&texts));
                 let verdict = compare(made, &theirs, &[(0, &ours.written), (base, &input)]);
                 their_tokens = Some(theirs);
                 verdict
@@ -445,21 +467,22 @@ impl Ours {
         input: &Written,
         len: usize,
         expansion: Expansion,
-        files: &[Source],
+        texts: &[Source],
     ) -> (Result<frc_scalpel::macros::Made, Miss>, Duration) {
-        let tokens = input.tokens.view(0..len, Sources { files, made: "" });
+        let texts = Texts::All(texts);
+        let tokens = input.tokens.view(0..len, Sources { texts, made: "" });
         let call = Call { tokens, from: 0, to: len as u32 - 1, edition: OurEdition::E2024 };
         let start = Instant::now();
         self.expander.read(call);
-        let made = self.expander.expand(&ours.rules, files, expansion, &mut self.output);
+        let made = self.expander.expand(&ours.rules, texts, expansion, &mut self.hygiene, &mut self.output);
         (made, start.elapsed())
     }
 }
 
 /// A call for a person to read, with `<Expr …>` around what stands for `$x`.
 fn shown(call: &Written) -> String {
-    let files = [(call.base, &call.text)];
-    let view = call.tokens.view(0..call.tokens.len(), Sources { files: &files, made: "" });
+    let texts = Texts::One(call.base, &call.text);
+    let view = call.tokens.view(0..call.tokens.len(), Sources { texts, made: "" });
     let words = view.list.iter().zip(0..).map(|(token, at)| match (token.kind, token.fragment()) {
         (Kind::OpenGroup, Some(fragment)) => format!("<{fragment:?}"),
         (Kind::CloseGroup, _) => ">".into(),
@@ -489,8 +512,8 @@ fn said<'t>(tokens: View<'t>, at: u32) -> (Kind, u8, &'t str) {
 }
 
 fn compare(ours: View, theirs: &Written, sources: &[(u32, &Written)]) -> Verdict {
-    let their_files = [(0, &theirs.text)];
-    let their_view = theirs.tokens.view(0..theirs.tokens.len(), Sources { files: &their_files, made: "" });
+    let texts = Texts::One(0, &theirs.text);
+    let their_view = theirs.tokens.view(0..theirs.tokens.len(), Sources { texts, made: "" });
     let around = |at: usize| {
         let some = |view: View| {
             let range = at.saturating_sub(4)..(at + 4).min(view.list.len());

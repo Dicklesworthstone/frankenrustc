@@ -20,6 +20,8 @@ mod pat;
 mod path;
 mod ty;
 
+use std::ops::Range;
+
 use crate::lex::{Edition, hash_of};
 use crate::text::Text;
 use crate::token::{Fragment, Kind, Token, Tokens, View, Word};
@@ -83,6 +85,7 @@ pub enum Gate {
     GcaMinConstItems,
     GuardPatterns,
     ImplRestriction,
+    InternalSyntax,
     MacroGuardMatcher,
     MacroMetavarExpr,
     MacroMetavarExprConcat,
@@ -111,6 +114,26 @@ pub enum Gate {
 }
 
 impl Gate {
+    /// Whether only what is left after expansion counts. For the others, a condition that takes the code away is no excuse.
+    pub fn is_late(self) -> bool {
+        use Gate::{AutoTraits, DeclMacro, MinSpecialization, NegativeImpls, Specialization, TraitAlias, TryBlocks};
+        matches!(
+            self,
+            AutoTraits | DeclMacro | MinSpecialization | NegativeImpls | Specialization | TraitAlias | TryBlocks
+        )
+    }
+
+    /// Whether the features of a crate allow this, if it has those that `has` knows. Some are a part of others.
+    pub fn is_allowed(self, mut has: impl FnMut(Gate) -> bool) -> bool {
+        let others: &[Gate] = match self {
+            Gate::AssociatedConstEquality => return has(Gate::GcaMinConstItems),
+            Gate::MinSpecialization => &[Gate::Specialization],
+            Gate::YieldExpr => &[Gate::Coroutines, Gate::GenBlocks],
+            _ => &[],
+        };
+        has(self) || others.iter().any(|&other| has(other))
+    }
+
     /// The name in `#![feature(…)]`.
     pub fn feature(self) -> String {
         let mut name = String::new();
@@ -138,10 +161,9 @@ pub const DEEPEST: u32 = 1000;
 /// Parses a file. With `bodies`, also what is in its functions. Else each body is one [`NodeKind::Unread`], and [`body`]
 /// parses it.
 pub fn file(text: &Text, tokens: &Tokens, edition: Edition, bodies: bool) -> Parsed<Tree> {
-    let sources = [(0, text)];
     // A tree has about half as many nodes as the file has tokens.
     let memory = Tree { nodes: Vec::with_capacity(tokens.list.len() / 2), gates: Vec::new() };
-    let mut parser = Parser::new(tokens.view(&sources), edition, 0, memory);
+    let mut parser = Parser::new(tokens.view(text), edition, 0, memory);
     parser.bodies = bodies;
     let file = parser.open(NodeKind::File, 0);
     parser.inner_attributes()?;
@@ -154,10 +176,9 @@ pub fn file(text: &Text, tokens: &Tokens, edition: Edition, bodies: bool) -> Par
 
 /// Parses the body of a function that starts at this `{`, as [`file`] would have done.
 pub fn body(text: &Text, tokens: &Tokens, edition: Edition, brace: u32) -> Parsed<Tree> {
-    let sources = [(0, text)];
     let size = tokens.partner(brace) - brace;
     let memory = Tree { nodes: Vec::with_capacity(size as usize / 2), gates: Vec::new() };
-    let mut parser = Parser::new(tokens.view(&sources), edition, brace, memory);
+    let mut parser = Parser::new(tokens.view(text), edition, brace, memory);
     parser.block_expr()?;
     Ok(parser.tree)
 }
@@ -213,6 +234,79 @@ pub fn made(tokens: View, slot: Slot) -> Parsed<Tree> {
         Slot::Pattern => parser.guarded_pattern()?,
     }
     if parser.kind == Kind::Eof { Ok(parser.tree) } else { parser.fail() }
+}
+
+/// Parses a file that is one expression, as `include!` can take it.
+pub fn expression(text: &Text, tokens: &Tokens, edition: Edition) -> Parsed<Tree> {
+    let mut parser = Parser::new(tokens.view(text), edition, 0, Tree::default());
+    parser.expr()?;
+    if parser.kind == Kind::Eof { Ok(parser.tree) } else { parser.fail() }
+}
+
+/// Parses the arguments of a macro of the compiler, from its bracket on: expressions with `,` between them. With
+/// `has_names`, there can be `name =` before one. Returns their nodes, which stand one behind the other.
+pub fn arguments(tokens: View, edition: Edition, group: u32, has_names: bool) -> Parsed<(Tree, Vec<usize>)> {
+    let end = tokens.partner(group);
+    let mut parser = Parser::new(tokens, edition, group, Tree::default());
+    parser.bump();
+    let mut found = Vec::new();
+    while parser.at != end {
+        if has_names && parser.at_name() && parser.ahead(1).kind == Kind::Eq {
+            parser.bump();
+            parser.bump();
+        }
+        found.push(parser.here());
+        parser.expr()?;
+        if !parser.eat(Kind::Comma) {
+            break;
+        }
+    }
+    if parser.at == end { Ok((parser.tree, found)) } else { parser.fail() }
+}
+
+/// The arguments of `asm!`.
+#[derive(Default)]
+pub struct Assembly {
+    pub tree: Tree,
+    pub arguments: Vec<AssemblyArgument>,
+}
+
+pub struct AssemblyArgument {
+    /// The nodes of its attributes, one behind the other. They can only be conditions.
+    pub attributes: Range<usize>,
+    pub is_text: bool,
+    /// The text, or the values, constants, paths and blocks.
+    pub nodes: Vec<usize>,
+}
+
+/// Parses the arguments of `asm!` and its relatives, from its bracket on. With `is_global`, there are no registers.
+///
+/// After `parse_asm_args` in `rustc_parse/src/parser/asm.rs` at 6f5af70d5 (MIT or Apache-2.0).
+pub fn assembly(tokens: View, edition: Edition, group: u32, is_global: bool) -> Parsed<Assembly> {
+    let end = tokens.partner(group);
+    let mut parser = Parser::new(tokens, edition, group, Tree::default());
+    parser.bump();
+    let mut arguments: Vec<AssemblyArgument> = Vec::new();
+    while parser.at != end || arguments.is_empty() {
+        let first = parser.here();
+        parser.outer_attributes()?;
+        let attributes = first..parser.here();
+        let mut nodes = Vec::new();
+        let is_text = arguments.is_empty() || !parser.asm_operand(is_global, &mut nodes)?;
+        if is_text {
+            // After the first of the others, no text can come.
+            if arguments.last().is_some_and(|last| !last.is_text) {
+                return parser.fail();
+            }
+            nodes.push(parser.here());
+            parser.expr()?;
+        }
+        arguments.push(AssemblyArgument { attributes, is_text, nodes });
+        if !parser.eat(Kind::Comma) {
+            break;
+        }
+    }
+    if parser.at == end { Ok(Assembly { tree: parser.tree, arguments }) } else { parser.fail() }
 }
 
 /// Where a part of what a macro is called with ends.
@@ -641,6 +735,67 @@ impl<'t> Parser<'t> {
             Kind::PathSep | Kind::Lt | Kind::Shl => true,
             _ => self.opens(|fragment| fragment == Fragment::Path),
         }
+    }
+
+    /// An argument of `asm!` that is no text. Returns whether there is one.
+    fn asm_operand(&mut self, is_global: bool, found: &mut Vec<usize>) -> Parsed<bool> {
+        let tokens = self.tokens;
+        let word = |this: &Self| if this.kind == Kind::Ident { tokens.text(this.at) } else { "" };
+        if matches!(word(self), "options" | "clobber_abi") {
+            self.bump();
+            if self.kind != Kind::OpenParen {
+                return self.fail();
+            }
+            self.go_to(tokens.partner(self.at) + 1);
+            return Ok(true);
+        }
+        let has_name = matches!(self.kind, Kind::Ident | Kind::RawIdent) && self.ahead(1).kind == Kind::Eq;
+        if has_name {
+            self.bump();
+            self.bump();
+        }
+        let what = word(self);
+        match what {
+            "in" | "out" | "lateout" | "inout" | "inlateout" if !is_global => {
+                self.bump();
+                let is_register =
+                    matches!(self.ahead(1).kind, Kind::Ident | Kind::Str) && self.ahead(2).kind == Kind::CloseParen;
+                if self.kind != Kind::OpenParen || !is_register {
+                    return self.fail();
+                }
+                self.go_to(self.at + 3);
+                let is_output = matches!(what, "out" | "lateout");
+                if !is_output || !self.eat_word(Word::Underscore) {
+                    found.push(self.here());
+                    self.expr()?;
+                }
+                if what.starts_with("in")
+                    && what != "in"
+                    && self.eat(Kind::FatArrow)
+                    && !self.eat_word(Word::Underscore)
+                {
+                    found.push(self.here());
+                    self.expr()?;
+                }
+            }
+            "label" if !is_global => {
+                self.bump();
+                found.push(self.here());
+                self.block()?;
+            }
+            "const" | "sym" => {
+                self.bump();
+                let node = self.here();
+                found.push(node);
+                self.expr()?;
+                if what == "sym" && !matches!(self.kind_of(node), NodeKind::Path | NodeKind::QPath) {
+                    return self.fail();
+                }
+            }
+            _ if has_name => return self.fail(),
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     // Nodes.

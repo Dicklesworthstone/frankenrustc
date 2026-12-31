@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::lex::{Edition, lex};
-use crate::parse::{self, Stop, Tree};
+use crate::parse::{self, Parsed, Stop, Tree};
 use crate::text::Text;
-use crate::token::{Fault, Tokens};
+use crate::token::{self, Fault, MADE, Tokens};
 
 /// A file that was read as a module of the crate. One that is two modules is here twice.
 pub struct File {
     pub path: PathBuf,
-    pub text: Text,
+    pub text: Arc<Text>,
+    /// The position of its first byte among those of all texts. Its tokens count from there as well.
+    pub base: u32,
     pub tokens: Tokens,
     pub tree: Tree,
     /// The number of its first node, see [`Files::nodes`].
@@ -64,8 +66,25 @@ impl Source for Disk {
     }
 }
 
+/// Files that are only here, for tests.
+#[cfg(test)]
+pub(crate) struct Memory(pub HashMap<PathBuf, String>);
+
+#[cfg(test)]
+impl Source for Memory {
+    fn exists(&self, path: &Path) -> bool {
+        self.0.contains_key(path)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.0.get(path).map(|text| text.clone().into_bytes()).ok_or(io::ErrorKind::NotFound.into())
+    }
+}
+
 pub struct Files {
     pub list: Vec<Arc<File>>,
+    /// The texts of all files, and others that tokens come from.
+    pub texts: Arc<Vec<token::Source>>,
     /// The modules `mod a;` that have been read, by the number of the node.
     known: HashMap<u32, (u32, Arc<Directory>)>,
     /// How many nodes there are so far. Each node of each file has a number of its own.
@@ -76,7 +95,7 @@ pub struct Files {
 
 impl Files {
     pub fn new(edition: Edition, source: Box<dyn Source>) -> Files {
-        Files { list: Vec::new(), known: HashMap::new(), nodes: 0, edition, source }
+        Files { list: Vec::new(), texts: Arc::default(), known: HashMap::new(), nodes: 0, edition, source }
     }
 
     pub fn edition(&self) -> Edition {
@@ -85,19 +104,55 @@ impl Files {
 
     /// Reads a file as a whole.
     pub fn open(&mut self, path: &Path) -> Result<Arc<File>, Trouble> {
+        self.add(path, |text, tokens, edition| parse::file(text, tokens, edition, true))
+    }
+
+    /// Reads a file that is one expression.
+    pub fn open_expression(&mut self, path: &Path) -> Result<Arc<File>, Trouble> {
+        self.add(path, parse::expression)
+    }
+
+    pub fn exists(&self, path: &Path) -> bool {
+        self.source.exists(path)
+    }
+
+    fn add(
+        &mut self,
+        path: &Path,
+        parse: impl FnOnce(&Text, &Tokens, Edition) -> Parsed<Tree>,
+    ) -> Result<Arc<File>, Trouble> {
         let bytes = self.source.read(path).map_err(|why| Trouble::Unreadable(path.into(), why.kind()))?;
         let text = Text::new(bytes).map_err(|_| Trouble::Unreadable(path.into(), io::ErrorKind::InvalidData))?;
-        let tokens = lex(&text, self.edition);
+        let mut tokens = lex(&text, self.edition);
         if let Some(&fault) = tokens.faults.first() {
             return Err(Trouble::Lexer(path.into(), fault));
         }
-        let tree = parse::file(&text, &tokens, self.edition, true).map_err(|why| Trouble::Parser(path.into(), why))?;
-        let first_node = self.nodes;
-        let after = first_node.checked_add(tree.nodes.len() as u32).filter(|&after| after <= MOST_NODES);
-        self.nodes = after.ok_or(Trouble::TooLarge)?;
+        let tree = parse(&text, &tokens, self.edition).map_err(|why| Trouble::Parser(path.into(), why))?;
+        let first_node = self.add_nodes(tree.nodes.len()).ok_or(Trouble::TooLarge)?;
+        let text = Arc::new(text);
+        let base = self.add_text(text.clone()).ok_or(Trouble::TooLarge)?;
+        if base > 0 {
+            tokens.starts.iter_mut().for_each(|start| *start += base);
+        }
         let number = self.list.len() as u32;
-        self.list.push(Arc::new(File { path: path.into(), text, tokens, tree, first_node, number }));
+        self.list.push(Arc::new(File { path: path.into(), text, base, tokens, tree, first_node, number }));
         Ok(self.list[number as usize].clone())
+    }
+
+    /// Adds a text that tokens come from. Returns the position of its first byte, or `None` if there are too many.
+    pub fn add_text(&mut self, text: Arc<Text>) -> Option<u32> {
+        // The end of a text is no byte of it, but a position.
+        let base = self.texts.last().map_or(0, |(base, last)| base + last.len() as u32 + 1);
+        base.checked_add(u32::try_from(text.len()).ok()?).filter(|&end| end < MADE)?;
+        Arc::make_mut(&mut self.texts).push((base, text));
+        Some(base)
+    }
+
+    /// Gives numbers to the nodes of a tree. Returns the first one, or `None` if there are too many.
+    pub fn add_nodes(&mut self, count: usize) -> Option<u32> {
+        let first = self.nodes;
+        self.nodes = first.checked_add(u32::try_from(count).ok()?).filter(|&after| after <= MOST_NODES)?;
+        Some(first)
     }
 
     /// The file of the module that this node is, and where its own modules are.
@@ -141,6 +196,11 @@ enum Home {
 impl Directory {
     pub fn of_root(file: &Path) -> Directory {
         Directory { path: parent(file), home: Home::Whole, files: vec![file.into()] }
+    }
+
+    /// Next to this file, which `include!` puts here.
+    pub fn beside(&self, file: &Path) -> Directory {
+        Directory { path: parent(file), home: Home::Whole, files: self.files.clone() }
     }
 
     /// Inside of a block.

@@ -1,0 +1,338 @@
+use std::collections::HashMap;
+
+use super::*;
+use crate::config::Config;
+use crate::files::Memory;
+use crate::names::{Children, ForeignModule, Uses};
+use crate::piece::Step;
+
+/// No other crate, and a function `twice` that writes what it is called with two times.
+#[derive(Default)]
+struct Alone {
+    words: Words,
+    declared: HashMap<Def, (Name, Vec<Name>)>,
+    /// The modules in blocks.
+    inner: Vec<String>,
+}
+
+impl World for Alone {
+    fn crate_named(&mut self, _: Name) -> Option<Def> {
+        None
+    }
+
+    fn joined(&mut self, _: Name, _: Name) -> Name {
+        unreachable!("no crate has such a name")
+    }
+
+    fn module(&mut self, _: Def, _: &mut Contexts) -> ForeignModule {
+        unreachable!("there is no other crate")
+    }
+
+    fn children(&mut self, _: Def, _: &mut Contexts) -> Arc<Children> {
+        unreachable!("there is no other crate")
+    }
+
+    fn home_of(&mut self, _: Def) -> Def {
+        unreachable!("there is no other crate")
+    }
+
+    fn helpers(&mut self, of_macro: Def) -> Vec<Name> {
+        self.declared.get(&of_macro).map(|(_, helpers)| helpers.clone()).unwrap_or_default()
+    }
+
+    fn builtin(&mut self, of_macro: Def) -> Option<Name> {
+        self.declared.get(&of_macro).map(|&(name, _)| name)
+    }
+
+    fn constant_inputs(&mut self, _: Def) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+impl Others for Alone {
+    fn words(&mut self) -> &mut Words {
+        &mut self.words
+    }
+
+    fn load(&mut self, _: Def, _: &mut Files, _: &mut Contexts) -> Result<Loaded, Left> {
+        unreachable!("there is no other crate")
+    }
+
+    fn run(&mut self, _: Expansion, _: &mut Files, _: &mut Contexts, _: &mut Output) -> Result<Range<usize>, Left> {
+        Err(Left::Unknown("run".to_owned()))
+    }
+
+    fn declare(&mut self, of_macro: Def, builtin: Name, helpers: &[Name]) {
+        self.declared.insert(of_macro, (builtin, helpers.to_vec()));
+    }
+
+    fn variable(&mut self, name: &str) -> Option<String> {
+        (name == "OUT").then(|| "out".to_owned())
+    }
+
+    fn has_feature(&mut self, name: &str) -> bool {
+        name != "generic_assert"
+    }
+
+    fn taken(&mut self, _: Expansion, _: Option<Expansion>, piece: &Piece, _: &Contexts) {
+        let mut is_in_block = false;
+        for step in &piece.steps {
+            match step {
+                Step::OpenBlock(..) => is_in_block = true,
+                Step::Attribute(name) if self.words.text(name.name) == "doc" => self.inner.push("doc".to_owned()),
+                Step::OpenModule { name, .. } if is_in_block => self.inner.push(self.words.text(name.name).to_owned()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The macros of the compiler, as `core` declares them.
+const LIBRARY: &str = r#"
+#[macro_use]
+mod library {
+    #[rustc_builtin_macro] macro_rules! concat { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! env { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! include { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! stringify { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! cfg_select { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! format_args { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! assert { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro(core_panic)] #[allow_internal_unstable(edition_panic)] macro_rules! panic { ($($x:tt)*) => {} }
+}
+#[rustc_builtin_macro] pub macro derive($item:item) {}
+#[rustc_builtin_macro] pub macro test($item:item) {}
+#[rustc_builtin_macro] pub macro Clone($item:item) {}
+#[rustc_builtin_macro(Default, attributes(default))] pub macro Default($item:item) {}
+pub mod panic {
+    pub macro panic_2015($($x:tt)*) { { mod of_2015 {} ($($x)*) } }
+    pub macro panic_2021($($x:tt)*) { { mod of_2021 {} ($($x)*) } }
+}
+"#;
+
+/// A crate with these files, all of it expanded.
+fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<Crate<'static, Alone>, Left> {
+    let mut world = Alone::default();
+    let mut config = Config::new([1, 90, 0]);
+    config.set("yes", None);
+    let add = |name: &str, world: &mut Alone| world.words.add(name);
+    let names = "allow allow_internal_unstable cfg cfg_attr doc macro_export macro_use no_core path rustc_builtin_macro \
+                 rustc_macro_transparency";
+    let attributes: Vec<Name> = names.split(' ').map(|name| add(name, &mut world)).collect();
+    let builtins =
+        [("derive", Uses::ATTRIBUTE), ("test", Uses::ATTRIBUTE), ("Clone", Uses::DERIVE), ("Default", Uses::DERIVE)]
+            .into_iter()
+            .chain(
+                ["concat", "env", "include", "stringify", "cfg_select", "format_args", "assert"]
+                    .map(|name| (name, Uses::CALL)),
+            )
+            .map(|(name, uses)| (add(name, &mut world), uses))
+            .collect();
+    let rules = Box::leak(Box::new(Rules {
+        config,
+        is_test,
+        attributes: attributes.iter().copied().collect(),
+        builtins,
+        edition,
+    }));
+    let options = Options {
+        edition,
+        root: Def { kind: DefKind::Module, number: 0 },
+        no_prelude: true,
+        crates: &[],
+        open_crates: &[],
+        attributes: &attributes,
+        tools: &[],
+        primitives: &[],
+        imports_members: false,
+    };
+    let (root, text) = files[0];
+    let first = (root, format!("#![no_core]\n{LIBRARY}{text}"));
+    let made = std::iter::once(first).chain(files[1..].iter().map(|&(path, text)| (path, text.to_owned())));
+    let made = Memory(made.map(|(path, text)| (path.into(), text)).collect());
+    let mut krate = Crate::new(world, &options, rules, Files::new(edition, Box::new(made)), 20);
+    krate.expand(Path::new(root))?;
+    Ok(krate)
+}
+
+/// The modules and functions of a crate, one module after the other, except for those of the library. Behind `|` are the
+/// modules in blocks, in the order in which they are found.
+fn try_expand(edition: Edition, files: &[(&str, &str)]) -> Result<String, Left> {
+    crate_of(edition, false, files).map(shown)
+}
+
+fn shown(mut krate: Crate<'static, Alone>) -> String {
+    let mut lines = Vec::new();
+    for (_, names) in krate.names.modules() {
+        let mut found: Vec<_> = names
+            .iter()
+            .filter(|named| matches!(named.meaning.def.kind, DefKind::Module | DefKind::Function | DefKind::Struct))
+            .map(|named| krate.names.world.words.text(named.key.name).to_owned())
+            .filter(|name| !["library", "panic"].contains(&name.as_str()))
+            .collect();
+        found.sort();
+        if !found.is_empty() {
+            lines.push(found.join(" "));
+        }
+    }
+    let mut all = lines.join("; ");
+    if !krate.names.world.inner.is_empty() {
+        all = format!("{all} | {}", krate.names.world.inner.join(" "));
+    }
+    all
+}
+
+fn expand(text: &str) -> String {
+    try_expand(Edition::E2021, &[("lib.rs", text)]).expect("nothing is wrong")
+}
+
+fn fails(text: &str) -> Left {
+    try_expand(Edition::E2021, &[("lib.rs", text)]).expect_err("something is wrong")
+}
+
+#[test]
+fn macros_make_macros_and_items() {
+    let text = "
+        macro_rules! make { ($name:ident $d:tt) => { macro_rules! $name { ($d($d n:ident)*) => { $d(fn $d n() {})* } } } }
+        make!(functions $);
+        functions!(a b);
+        mod m { functions! { c } mod n { functions![d]; } }";
+    assert_eq!(expand(text), "a b m; c n; d");
+}
+
+#[test]
+fn a_call_waits_for_a_macro_that_another_call_makes() {
+    let text = "
+        use m::*;
+        late!();
+        mod m {
+            macro_rules! define { () => { pub macro late() { fn found() {} } } }
+            define!();
+        }";
+    assert_eq!(expand(text), "found m");
+}
+
+#[test]
+fn macros_in_bodies_are_expanded_too() {
+    let text = "
+        macro_rules! inner { ($e:expr) => { { mod inside {} $e } } }
+        fn f() -> u8 { inner!(1 + inner!(2)) }";
+    assert_eq!(expand(text), "f | inside inside");
+}
+
+#[test]
+fn attributes_and_derives_come_one_after_the_other() {
+    let text = "
+        #[derive(Clone, Default)]
+        #[derive(Clone)]
+        enum E { #[default] A }
+        #[test]
+        fn is_gone() {}
+        #[derive(Clone)] struct S;";
+    assert_eq!(expand(text), "S");
+    // The derives of the compiler are still to be written, and nothing has waited for them.
+    let krate = crate_of(Edition::E2021, false, &[("lib.rs", text)]).expect("nothing is wrong");
+    assert_eq!(krate.impls.len(), 4);
+    assert_eq!(fails("#[derive(Clone)] enum E { #[default] A }"), Left::NoMacro("default".to_owned()));
+    assert_eq!(fails("#[derive(Copy)] struct S;"), Left::NoMacro("Copy".to_owned()));
+}
+
+#[test]
+fn arguments_are_expanded_first() {
+    let text = r#"
+        macro_rules! name { ($x:literal) => { concat!($x, ".rs") } }
+        include!(name!("other"));
+        include!(concat!(env!("OUT"), "/", "made.rs"));"#;
+    let files =
+        [("src/lib.rs", text), ("src/other.rs", "mod a { fn b() {} }"), ("src/out/made.rs", "fn made() {} mod next;")];
+    let mut files = files.to_vec();
+    files.push(("src/out/next.rs", "fn last() {}"));
+    assert_eq!(try_expand(Edition::E2021, &files), Ok("a made next; b; last".to_owned()));
+    assert_eq!(fails(r#"include!(concat!("a", b));"#), Left::Unknown("an argument that is no literal".to_owned()));
+}
+
+#[test]
+fn a_panic_has_the_edition_of_who_calls_it() {
+    let text = r#"
+        macro_rules! m { () => { fn f() { panic!("{}", { mod a {} 1 }); assert!(true, "no"); assert!({ mod b {} true }) } } }
+        m!();"#;
+    let with = |edition| try_expand(edition, &[("lib.rs", text)]).expect("nothing is wrong");
+    assert_eq!(with(Edition::E2018), "f | of_2015 a of_2015 b");
+    assert_eq!(with(Edition::E2021), "f | of_2021 a of_2021 b");
+}
+
+#[test]
+fn one_branch_of_a_selection_stays() {
+    let text = "
+        cfg_select! { no => { fn a() {} } yes => { fn b() {} } _ => { fn c() {} } }
+        cfg_select! { no => { fn d() {} }, _ => { fn e() {} } }";
+    assert_eq!(expand(text), "b e");
+    assert!(matches!(fails("cfg_select! { no => {} }"), Left::Wrong(_)));
+}
+
+#[test]
+fn documentation_in_a_selection_stays_what_it_is() {
+    let text = r#"cfg_select! { _ => { /** text */ #[doc = ""] mod b {} } }"#;
+    assert_eq!(expand(text), "b | doc");
+}
+
+#[test]
+fn the_library_has_syntax_of_its_own() {
+    let text = "
+        macro_rules! offset { ($t:ty, $($f:expr)+ $(,)?) => { const { k#offset_of($t, $($f)+) } } }
+        fn f() -> usize { offset!([u8; { mod a {} 1 }], b.0.c) + offset!(T, 0.1) }";
+    assert_eq!(expand(text), "f | a");
+    let ranges = "
+        macro_rules! ranged { ($($x:tt)*) => { k#pattern_type($($x)*) } }
+        struct S(ranged!(u8 is 1..=9 | 20..), ranged!(*const T is !null));";
+    assert_eq!(expand(ranges), "S");
+    let others = "
+        macro_rules! gca { ($e:expr) => { k#gca($e) } }
+        macro_rules! deref { ($p:pat) => { k#deref($p) } }
+        fn f(deref!([_, 1..=2]): gca!({ mod c {} 1 })) -> u8 { gca!({ mod d {} 1 }) }";
+    assert_eq!(expand(others), "f | c d");
+    let wrong = "macro_rules! offset { ($f:expr) => { k#offset_of(T, $f) } } const A: usize = offset!(a());";
+    assert!(matches!(fails(wrong), Left::Syntax(Stop { why: parse::Why::Unknown, .. })));
+}
+
+#[test]
+fn a_call_with_a_pasted_name_was_written_by_who_pasted_it() {
+    // `$m` belongs to the inner macro, although its name does not.
+    let text = "
+        macro_rules! nothing { () => {} }
+        macro_rules! inner { ($m:ident) => { $m!(); } }
+        macro_rules! outer { ($m:ident) => { inner!($m); } }
+        outer!(nothing);";
+    let krate = crate_of(Edition::E2021, false, &[("lib.rs", text)]).expect("nothing is wrong");
+    let contexts = &krate.names.contexts;
+    let writer = contexts.hygiene.call_of(krate.last);
+    let (_, by, _) = contexts.hygiene.without_last(writer).expect("a macro wrote it");
+    assert_eq!(by, contexts.origin(krate.last).parent);
+}
+
+#[test]
+fn tests_are_only_in_a_test_build() {
+    let build = |is_test, text| crate_of(Edition::E2021, is_test, &[("lib.rs", text)]).map(shown);
+    let text = "#[test] fn a() { mod b {} } fn c() { #[test] fn d() {} mod e {} } fn main() {}";
+    assert_eq!(build(false, text), Ok("c main | e".to_owned()));
+    // The harness has a `main` of its own.
+    assert_eq!(build(true, text), Ok("a c main main | e b".to_owned()));
+    for wrong in [
+        "#[test] fn a(b: u8) {}",
+        "#[test] fn a<T>() {}",
+        "#[test] unsafe fn a() {}",
+        "#[test] #[should_panic] fn a() -> u8 { 1 }",
+        "#[test] struct A;",
+    ] {
+        assert!(matches!(build(true, wrong), Err(Left::Unknown(_))), "{wrong}");
+    }
+    assert!(matches!(build(false, "#[test] struct A;"), Err(Left::Unknown(_))));
+}
+
+#[test]
+fn what_cannot_be_expanded_is_left() {
+    assert_eq!(fails("macro_rules! m { () => { m!(); } } m!();"), Left::TooDeep);
+    assert_eq!(fails("macro_rules! m { (a) => {} } m!(b);"), Left::Miss(Miss::NoRule));
+    assert_eq!(fails("nothing!();"), Left::NoMacro("nothing".to_owned()));
+    assert!(matches!(fails("macro_rules! m { () => { fn } } m!();"), Left::Syntax(_)));
+}

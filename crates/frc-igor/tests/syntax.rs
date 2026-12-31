@@ -309,6 +309,13 @@ fn odd_texts_are_read_as_rustc_reads_them() {
         (false, "fn f() { match a { 1, 2 => {} } }"),
         (false, "fn f() { a < b < c }"),
         (false, "fn f() { if (let a = b) {} }"),
+        (true, "fn f() { k#offset_of(A, a.0.1.b) + k#offset_of(A, 0.1.2) + k#type_ascribe(1, u8) + k#raw_handle(a) }"),
+        (true, "fn f() { k#wrap_binder(#[a] b) + k#unwrap_binder(a, unsafe<'a> &'a u8); let k#deref(a) = b; }"),
+        (true, "type A = (k#field_of(A, a), k#field_of(A, B.0), k#field_of(A, 0.1), k#gca(1 + 1));"),
+        (true, "fn f() { a - -k#gca(b) }"),
+        (false, "fn f() { a--k#gca(b) }"),
+        (false, "type A = k#pattern_type(impl 'a is 1..);"),
+        (true, "type A = (k#pattern_type(u8 is 1.. | (..=9)), k#pattern_type(*const u8 is !null));"),
     ];
     let mut wrong = Vec::new();
     for (edition, _) in EDITIONS {
@@ -319,6 +326,8 @@ fn odd_texts_are_read_as_rustc_reads_them() {
                     Ok(_) if edition != Edition::E2021 => true,
                     Ok(Verdict::Same(_)) => is_taken,
                     Ok(Verdict::Rejected) => !is_taken,
+                    // Whatever is wrong with such a word in it is left to rustc.
+                    Ok(Verdict::UnknownAndRejected) => !is_taken && text.contains("k#"),
                     _ => false,
                 };
                 if !is_right {

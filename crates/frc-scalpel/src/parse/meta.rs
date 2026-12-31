@@ -102,15 +102,57 @@ pub fn first(tokens: View, edition: Edition, group: u32) -> Parsed<Option<u32>> 
     Ok(found.first().copied().flatten())
 }
 
-/// The paths in `#[derive(…)]`, as nodes of a tree. What is no path alone is left out.
-pub fn paths(tokens: View, edition: Edition, group: u32) -> Parsed<(Tree, Vec<usize>)> {
+/// The paths in `#[derive(…)]`, as nodes of a tree. What is no path alone is wrong, and left out.
+pub fn paths(tokens: View, edition: Edition, group: u32) -> Parsed<Said<(Tree, Vec<usize>)>> {
     let mut parser = Parser::new(tokens, edition, group, Tree::default());
     let mut found = Vec::new();
     parser.each(|this| {
-        found.extend(this.entry()?.filter(|entry| entry.has_no_arguments).map(|entry| entry.path));
+        let path = this.entry()?.filter(|entry| entry.has_no_arguments).map(|entry| entry.path);
+        this.is_wrong |= path.is_none();
+        found.extend(path);
         Ok(())
     })?;
-    Ok((parser.tree, found))
+    let mut said = Said::new((Tree::default(), found), &mut parser);
+    said.found.0 = parser.tree;
+    Ok(said)
+}
+
+/// The tokens that `cfg_select! { … }` stands for: those behind the first condition that holds. `None` if there is none.
+///
+/// After `parse_cfg_select` in `rustc_attr_parsing/src/attributes/cfg_select.rs` at 6f5af70d5 (MIT or Apache-2.0).
+pub fn select(tokens: View, edition: Edition, group: u32, config: &Config) -> Parsed<Said<Option<(u32, u32)>>> {
+    let end = tokens.partner(group);
+    let mut parser = Parser::new(tokens, edition, group, Tree::default());
+    parser.bump();
+    let (mut found, mut other) = (None, None);
+    while parser.at != end {
+        let is_other = parser.eat_word(Word::Underscore);
+        let holds = if is_other { Some(true) } else { parser.predicate(config)? };
+        parser.is_wrong |= holds.is_none();
+        parser.expect(Kind::FatArrow)?;
+        let from = parser.at;
+        let part = if parser.kind == Kind::OpenBrace {
+            let close = tokens.partner(from);
+            parser.go_to(close + 1);
+            parser.eat(Kind::Comma);
+            (from + 1, close)
+        } else {
+            let body = parser.here();
+            parser.with_rules(super::STATEMENT, |this| this.expr_from(0))?;
+            let to = parser.at;
+            if !parser.eat(Kind::Comma) && to != end && !parser.is_complete(body) {
+                return parser.fail();
+            }
+            (from, to)
+        };
+        // What stands behind `_` is never taken.
+        if is_other {
+            other.get_or_insert(part);
+        } else if holds == Some(true) && other.is_none() {
+            found.get_or_insert(part);
+        }
+    }
+    Ok(Said::new(found.or(other), &mut parser))
 }
 
 /// `path`, `path = "value"` or `path(…)`.
@@ -355,7 +397,7 @@ mod tests {
         let text = Text::from_str(&format!("({written})"));
         let tokens = lex(&text, Edition::E2021);
         assert!(tokens.faults.is_empty(), "{written}");
-        cfg(tokens.view(&[(0, &text)]), Edition::E2021, 0, &linux()).map_err(|_| ())
+        cfg(tokens.view(&text), Edition::E2021, 0, &linux()).map_err(|_| ())
     }
 
     #[test]
@@ -462,8 +504,7 @@ mod tests {
         ] {
             let text = Text::from_str(&format!("({written})"));
             let tokens = lex(&text, Edition::E2021);
-            let sources = [(0, &text)];
-            let view = tokens.view(&sources);
+            let view = tokens.view(&text);
             let found = cfg_attr(view, Edition::E2021, 0, &linux(), 0).map_err(|_| ());
             let found = found.map(|said| {
                 let nodes = said.found.nodes;
@@ -491,12 +532,11 @@ mod tests {
     fn lists_of_names_and_paths_leave_out_the_rest() {
         let text = Text::from_str(r#"(Debug, a::B, c = "d", e(f), 1, r#g)"#);
         let tokens = lex(&text, Edition::E2021);
-        let sources = [(0, &text)];
-        let view = tokens.view(&sources);
+        let view = tokens.view(&text);
         let said = names(view, Edition::E2021, 0).unwrap();
         let found: Vec<_> = said.found.into_iter().map(|name| view.text(name)).collect();
         assert_eq!((found, said.is_wrong), (vec!["Debug", "r#g"], true));
-        let (tree, found) = paths(view, Edition::E2021, 0).unwrap();
+        let (tree, found) = paths(view, Edition::E2021, 0).unwrap().found;
         let found: Vec<_> = found.into_iter().map(|path| view.text(tree.nodes[path].token)).collect();
         assert_eq!(found, ["Debug", "a", "r#g"]);
     }

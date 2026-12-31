@@ -33,8 +33,8 @@ use rustc_span::edition::Edition;
 use rustc_span::hygiene::{LocalExpnId, Transparency};
 use rustc_span::{DUMMY_SP, Ident, Span, Symbol, sym};
 
-pub use self::ours::edition;
 use self::ours::{OurMacro, Ours, Verdict};
+pub use self::ours::{Written, edition, write};
 use self::trees::Trees;
 use crate::driver::{Found, Observer};
 

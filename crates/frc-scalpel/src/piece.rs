@@ -9,9 +9,11 @@ mod walk;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use self::walk::{Rules, Walk, Wrong};
+pub(crate) use self::walk::both;
+pub use self::walk::{Input, Rules, Walk, Wrong};
 use crate::files::Directory;
-use crate::hygiene::{Context, Expansion};
+use crate::hygiene::{Context, Expansion, Transparency};
+use crate::lex::Edition;
 use crate::names::{Constructor, Def, Ident, Name, Names, Place, Space, Tree, Use, Vis, World, WrittenVis};
 use crate::parse::{Gate, Slot};
 
@@ -159,6 +161,8 @@ pub enum Called {
     /// An attribute on this node, by the number of its text and the first token of its path. `derives` are the paths in the
     /// `#[derive(…)]` behind it, as a range of [`Piece::paths`].
     Attribute { text: u32, token: u32, node: usize, is_inner: bool, derives: Range<u32> },
+    /// One of the paths in `#[derive(…)]`, once it is known what they mean. It takes this node.
+    Derive { node: usize },
 }
 
 /// A macro call that the walk came upon.
@@ -168,6 +172,8 @@ pub struct Call {
     pub spot: Spot,
     /// The path of the macro, a range of [`Piece::idents`].
     pub path: Range<u32>,
+    /// Who wrote the start and the end of that path where it stands.
+    pub writers: [Context; 2],
     /// The number of the text that its tokens stand in, see [`walk::Input::number`].
     pub input: u32,
     /// Where the files of modules are that it makes.
@@ -175,19 +181,54 @@ pub struct Call {
     pub is_in_block: bool,
 }
 
+impl Call {
+    /// How the macro has to be usable.
+    pub fn how(&self) -> Use {
+        match self.what {
+            Called::Bang { .. } => Use::Call,
+            Called::Attribute { is_inner, .. } => self.spot.attribute(is_inner),
+            Called::Derive { .. } => Use::Derive,
+        }
+    }
+}
+
+/// A macro that the piece defines.
+#[derive(Clone, Debug)]
+pub struct Defined {
+    pub def: Def,
+    /// The number of the text with its rules.
+    pub text: u32,
+    /// The tokens between its brackets. For `macro a(…) { … }`, everything from the first bracket on.
+    pub tokens: Range<u32>,
+    pub is_macro_rules: bool,
+    pub edition: Edition,
+    pub transparency: Transparency,
+    /// `#[macro_export(local_inner_macros)]`.
+    pub is_local_inside: bool,
+    /// Those in `#[allow_internal_unstable(…)]`.
+    pub allows: Vec<Name>,
+    /// The name of the macro of the compiler that does the work, and the attributes that belong to it.
+    pub builtin: Option<(Name, Vec<Name>)>,
+}
+
 /// See the head of this module.
 #[derive(Default)]
 pub struct Piece {
     pub steps: Vec<Step>,
     pub calls: Vec<Call>,
+    pub macros: Vec<Defined>,
     pub uses: Vec<Tree>,
     /// Paths and lists of names.
     pub idents: Vec<Ident>,
     /// Ranges of `idents`.
     pub paths: Vec<Range<u32>>,
+    /// Who wrote the start and the end of each of them where it stands.
+    pub writers: Vec<[Context; 2]>,
     pub fields: Vec<Seen>,
-    /// Unstable names in conditions, with their tokens.
-    pub gates: Vec<(Gate, u32)>,
+    /// What `cfg` asks for that is unstable, and who wrote it.
+    pub gates: Vec<(Gate, Context)>,
+    /// Who wrote the start and the end of something that has one place, if they are not the same, and in which text.
+    pub mixed: Vec<(u32, [Context; 2])>,
     /// What rustc would complain about. The crate goes to it if there is anything.
     pub wrong: Vec<Wrong>,
 }
@@ -195,6 +236,16 @@ pub struct Piece {
 impl Piece {
     pub fn list(&self, range: &Range<u32>) -> &[Ident] {
         &self.idents[range.start as usize..range.end as usize]
+    }
+
+    /// Adds the call of a derive, which stands behind the item that it takes. `of` is that of the attribute.
+    pub fn add_derive(&mut self, path: &[Ident], writers: [Context; 2], of: &Call) {
+        let &Called::Attribute { node, .. } = &of.what else { unreachable!("derives are in an attribute") };
+        let first = self.idents.len() as u32;
+        self.idents.extend_from_slice(path);
+        self.steps.push(Step::ItemCall(self.calls.len() as u32));
+        let path = first..self.idents.len() as u32;
+        self.calls.push(Call { what: Called::Derive { node }, path, writers, ..of.clone() });
     }
 
     /// The same with its path.

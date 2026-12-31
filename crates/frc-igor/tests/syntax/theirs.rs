@@ -13,7 +13,7 @@ use rustc_ast::visit::{self, Visitor};
 use rustc_expand::expand::{AstFragment, AstFragmentKind, parse_ast_fragment};
 use rustc_parse::parser::Parser;
 use rustc_session::parse::ParseSess;
-use rustc_span::{BytePos, Span, kw};
+use rustc_span::{BytePos, Ident, Span, Spanned, kw};
 
 /// The token at a place, and whether the place is behind the first sign of it.
 type At = (u32, u16);
@@ -913,7 +913,59 @@ impl Theirs<'_> {
             ast::TyKind::Infer => self.leaf(NodeKind::InferType, at, 0),
             ast::TyKind::MacCall(call) => _ = self.macro_call(call, |_| ()),
             ast::TyKind::CVarArgs => self.leaf(NodeKind::VariadicType, at, 0),
+            ast::TyKind::Gca(value) => {
+                self.node(NodeKind::Internal, at, 0, |this| _ = this.expr(value));
+            }
+            ast::TyKind::FieldOf(container, variant, field) => {
+                self.node(NodeKind::Internal, at, 0, |this| {
+                    this.ty(container);
+                    this.fields(&variant.iter().chain([field]).copied().collect::<Vec<_>>());
+                });
+            }
+            ast::TyKind::Pat(ty, pat) => {
+                self.node(NodeKind::Internal, at, 0, |this| {
+                    this.ty(ty);
+                    this.type_pat(pat, this.exact(pat.span.lo()));
+                });
+            }
             other => panic!("a parser does not make {other:?}"),
+        }
+    }
+
+    /// The names in a `k#offset_of` or `k#field_of`. Scalpel keeps the expression that they are written as.
+    fn fields(&mut self, names: &[Ident]) {
+        let (&last, before) = names.split_last().expect("there is a name");
+        let at = self.exact(last.span.lo());
+        match before {
+            [] if matches!(self.kind(at.0), Kind::Ident | Kind::RawIdent) => self.path(&ast::Path::from_ident(last)),
+            [] => self.leaf(NodeKind::Literal, at, 0),
+            // The first two can be one number, as in `0.1`.
+            [first] if self.exact(first.span.lo()).0 == at.0 => self.leaf(NodeKind::Literal, (at.0, 0), 0),
+            _ => _ = self.node(NodeKind::FieldAccess, at, 0, |this| this.fields(before)),
+        }
+    }
+
+    /// The pattern in a `k#pattern_type`, from this token on. rustc drops brackets around it.
+    fn type_pat(&mut self, pat: &ast::TyPat, at: At) {
+        let has_first = |pats: &[ast::TyPat]| self.exact(pats[0].span.lo()) == at;
+        let is_first = matches!(&pat.kind, ast::TyPatKind::Or(pats) if has_first(pats));
+        if self.kind(at.0) == Kind::OpenParen && !is_first {
+            self.node(NodeKind::ParenPat, at, 0, |this| this.type_pat(pat, (at.0 + 1, 0)));
+            return;
+        }
+        match &pat.kind {
+            ast::TyPatKind::Range(low, high, end) => {
+                let [low, high] = [low, high].map(|bound| bound.as_ref().map(|bound| &*bound.value));
+                self.range_pat(low, high, end);
+            }
+            // Nothing in it has a node.
+            ast::TyPatKind::NotNull => {}
+            ast::TyPatKind::Or(pats) => {
+                self.node(NodeKind::OrPat, at, 0, |this| {
+                    pats.iter().for_each(|pat| this.type_pat(pat, this.exact(pat.span.lo())));
+                });
+            }
+            ast::TyPatKind::Err(_) => panic!("a parser does not make {:?}", pat.kind),
         }
     }
 
@@ -958,19 +1010,7 @@ impl Theirs<'_> {
                 self.node(NodeKind::RefPat, at, flags, |this| this.pat(inside));
             }
             ast::PatKind::Expr(value) => _ = self.expr(value),
-            ast::PatKind::Range(low, high, end) => {
-                let flags = when(low.is_some(), tree::LOW)
-                    | when(high.is_some(), tree::HIGH)
-                    | match end.node {
-                        ast::RangeEnd::Excluded => 0,
-                        ast::RangeEnd::Included(ast::RangeSyntax::DotDotEq) => tree::CLOSED,
-                        ast::RangeEnd::Included(ast::RangeSyntax::DotDotDot) => tree::CLOSED | tree::DOTS,
-                    };
-                self.node(NodeKind::RangePat, self.exact(end.span.lo()), flags, |this| {
-                    this.exprs(low);
-                    this.exprs(high);
-                });
-            }
+            ast::PatKind::Range(low, high, end) => self.range_pat(low.as_deref(), high.as_deref(), end),
             ast::PatKind::Guard(inside, guard) => {
                 self.node(NodeKind::GuardPat, at, 0, |this| {
                     this.pat(inside);
@@ -978,10 +1018,22 @@ impl Theirs<'_> {
                 });
             }
             ast::PatKind::MacCall(call) => _ = self.macro_call(call, |_| ()),
-            ast::PatKind::Missing | ast::PatKind::Deref(_) | ast::PatKind::Err(_) => {
-                panic!("a parser does not make {:?}", pat.kind)
-            }
+            ast::PatKind::Deref(inside) => _ = self.node(NodeKind::Internal, at, 0, |this| this.pat(inside)),
+            ast::PatKind::Missing | ast::PatKind::Err(_) => panic!("a parser does not make {:?}", pat.kind),
         }
+    }
+
+    fn range_pat(&mut self, low: Option<&ast::Expr>, high: Option<&ast::Expr>, end: &Spanned<ast::RangeEnd>) {
+        let flags = when(low.is_some(), tree::LOW)
+            | when(high.is_some(), tree::HIGH)
+            | match end.node {
+                ast::RangeEnd::Excluded => 0,
+                ast::RangeEnd::Included(ast::RangeSyntax::DotDotEq) => tree::CLOSED,
+                ast::RangeEnd::Included(ast::RangeSyntax::DotDotDot) => tree::CLOSED | tree::DOTS,
+            };
+        self.node(NodeKind::RangePat, self.exact(end.span.lo()), flags, |this| {
+            low.into_iter().chain(high).for_each(|bound| _ = this.expr(bound));
+        });
     }
 
     fn field_pat(&mut self, field: &ast::PatField) {
@@ -1042,6 +1094,24 @@ impl Theirs<'_> {
             Theirs::AssignOp(sign, left, right) => node!(AssignOp, self.exact(sign.span.lo()), 0, left, right),
             Theirs::Index(base, index, _) => node!(Index, behind(base), 0, base, index),
             Theirs::Repeat(value, length) => node!(Repeat, at, 0, value, &length.value),
+            Theirs::Gca(value) | Theirs::RawHandle(value) => node!(Internal, at, 0, value),
+            Theirs::OffsetOf(container, fields) => self.node(NodeKind::Internal, at, 0, |this| {
+                this.outer(&expr.attrs);
+                this.ty(container);
+                this.fields(fields);
+            }),
+            Theirs::Type(value, ty) => self.node(NodeKind::Internal, at, 0, |this| {
+                this.outer(&expr.attrs);
+                this.expr(value);
+                this.ty(ty);
+            }),
+            Theirs::UnsafeBinderCast(_, value, ty) => self.node(NodeKind::Internal, at, 0, |this| {
+                this.outer(&expr.attrs);
+                this.expr(value);
+                if let Some(ty) = ty {
+                    this.ty(ty);
+                }
+            }),
             Theirs::Field(base, name) => node!(FieldAccess, self.exact(name.span.lo()), 0, base),
             Theirs::Await(base, word) => node!(Await, self.exact(word.lo()), 0, base),
             Theirs::Use(base, word) => node!(UseValue, self.exact(word.lo()), 0, base),

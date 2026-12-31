@@ -249,6 +249,11 @@ pub enum NodeKind {
     FieldValue,
     /// `_`.
     Underscore,
+    /// `k#name(…)`, which only macros of the library write. As an expression, there is one in it, and then [type]. But for
+    /// `k#offset_of` and the type `k#field_of`, a type comes first, and the names behind it are read as an expression. The
+    /// type `k#pattern_type` is another type and a [pattern], the type `k#gca` an expression, and the pattern `k#deref` a
+    /// pattern.
+    Internal,
 
     // Statements. Items and expressions can be one too.
     /// Pattern, [type], [expression], [block]. With [`TYPED`], [`INIT`], [`ELSE`], [`SUPER`].
