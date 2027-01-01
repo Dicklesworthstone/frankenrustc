@@ -1925,6 +1925,54 @@ fn what_rustc_remembers_is_for_one_generator() {
     }
 }
 
+/// An edit can give a function to LLVM or take it back. `rustc` sees no difference between these programs until it looks
+/// at the code: they have the same functions, and each has as many statements as before.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn an_edit_changes_what_llvm_makes() {
+    let folder = scratch(&format!("run/edited-{}", std::process::id()));
+    let (source, program) = (folder.join("edited.rs"), folder.join("edited"));
+    // The generator has no code for directives.
+    for left in [[false, false], [true, false], [true, true], [false, true], [false, false]] {
+        let functions = ["first", "second"].iter().zip(left).enumerate().map(|(n, (name, is_left))| {
+            let text = if is_left { format!(".byte 0xb8, {n}, 0, 0, 0") } else { format!("mov eax, {n}") };
+            format!("fn {name}() -> u32 {{ let x; unsafe {{ std::arch::asm!(\"{text}\", out(\"eax\") x) }}; x }}\n")
+        });
+        let main = "fn main() { println!(\"{} {}\", first(), second()); }\n";
+        std::fs::write(&source, functions.collect::<String>() + main).unwrap();
+        let mut igor = igor_program();
+        igor.env("RUSTC_ICE", "0").env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", "sinew").arg(&source);
+        igor.arg("--edition=2024").arg(format!("-Cincremental={}", folder.join("kept").display()));
+        let output = igor.arg("-o").arg(&program).output().unwrap();
+        let messages = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{left:?}: {messages}");
+        let named = ["first", "second"].map(|name| messages.contains(&format!("{name}: ")));
+        assert_eq!(named, left, "{messages}");
+        assert_eq!(outcome(HERE, &program, &[]), ([Some(0), None], "0 1\n".to_owned(), Vec::new()), "{left:?}");
+    }
+}
+
+/// The cores share the functions of a crate in another way each time. Nobody can see that in the program.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn the_program_is_the_same_on_any_number_of_cores() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).unwrap().trim();
+    let first = allowed.split(['-', ',']).next().unwrap();
+    let programs = [allowed, first, allowed, allowed].map(|cores| {
+        let mut igor = Command::new("taskset");
+        igor.args(["--cpu-list", cores, env!("CARGO_BIN_EXE_frc-igor"), "-g"]).env("FRC_IGOR_CODEGEN", "sinew");
+        let (program, messages) = built(igor, HERE, "maps", "unwind", "reflex-cores");
+        // Igor does small crates on one core.
+        let functions = messages.split_once("igor: maps reflex ").expect(&messages).1.split_once(" functions ");
+        assert!(functions.unwrap().0.parse::<u32>().unwrap() > 200, "{messages}");
+        std::fs::read(program).unwrap()
+    });
+    // Not `assert_eq!`, which would print all of them.
+    let same: Vec<bool> = programs.iter().map(|program| *program == programs[0]).collect();
+    assert_eq!(same, [true; 4]);
+}
+
 /// In a program, the linker makes up for an address that was wrongly taken as near. In a shared library, it refuses it.
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

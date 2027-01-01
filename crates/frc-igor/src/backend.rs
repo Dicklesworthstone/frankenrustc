@@ -12,17 +12,21 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
+use asupersync::runtime::RuntimeBuilder;
+use asupersync::types::Budget;
 use frc_export::{Export, InstId};
-use frc_reflex::Text;
+use frc_reflex::object::Target;
 use frc_reflex::program::Program;
-use frc_reflex::sinew::functions::Why;
+use frc_reflex::sinew::functions::{Functions, Why};
+use frc_reflex::{Finished, Text};
+use frc_spark::{Config as Team, par_map, session};
 use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
 use rustc_interface::interface::Config;
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::MetadataLoaderDyn;
-use rustc_middle::dep_graph::IncrCompSession;
+use rustc_middle::dep_graph::{DepNodeIndex, IncrCompSession};
 use rustc_middle::mono::{CodegenUnit, MonoItem, Visibility};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::with_no_trimmed_paths;
@@ -91,6 +95,9 @@ fn override_queries(providers: &mut Providers) {
 
 /// What LLVM has to generate.
 fn unit<'tcx>(tcx: TyCtxt<'tcx>, name: Symbol) -> &'tcx CodegenUnit<'tcx> {
+    // rustc cannot know that this also depends on what is left. Without a word, it would think that it is what an earlier
+    // build got for the same functions.
+    tcx.dep_graph.read_index(DepNodeIndex::FOREVER_RED_NODE);
     let whole = WHOLE_UNIT.get().expect("`override_queries` ran before any query")(tcx, name);
     let Some(left) = LEFT.get() else { return whole };
     let mut rest = CodegenUnit::new(name);
@@ -191,18 +198,59 @@ struct Made {
     shared: bool,
 }
 
+/// All functions of the crate by way of Sinew. What a function becomes depends on nothing but the export, so the cores can
+/// share them in any way.
+fn by_sinew(tcx: TyCtxt<'_>, p: &Program<'_>) -> Result<Vec<Finished>, String> {
+    /// Below this, a session would cost more than it saves.
+    const FEW: usize = 100;
+    /// How long one takes, in nanoseconds. For ripgrep it was 45,000 on average.
+    const COST: u32 = 45_000;
+    let target = p.str(p.meta.target);
+    if Target::of(target) != Some(Target::X64) {
+        return Err(format!("no code from Sinew for {target}"));
+    }
+    let finish = |functions: &mut Functions<'_>, inst: InstId| functions.make(inst).map_err(|why| (inst, why));
+    let all: Vec<InstId> = p.here().collect();
+    if all.len() < FEW {
+        let mut functions = Functions::new(p);
+        return Ok(all.into_iter().map(|inst| finish(&mut functions, inst)).collect());
+    }
+    let runtime = RuntimeBuilder::new().worker_threads(1).enable_platform_reactor(false).build();
+    let runtime = runtime.unwrap_or_else(|error| tcx.dcx().bug(format!("asupersync cannot start: {error}")));
+    let cx = runtime.handle().request_cx_with_budget(Budget::INFINITE);
+    // A build runs many Igors at once. None of them may claim a core for itself.
+    let done = session(&cx, &Team { workers: None, unpinned: true }, |w| {
+        let own: Vec<_> = (0..w.team()).map(|_| Mutex::new(None)).collect();
+        par_map(
+            w,
+            &all,
+            |_| COST,
+            |w, inst| {
+                // Nobody else uses this one.
+                let mut functions = own[w.index()].lock().unwrap_or_else(PoisonError::into_inner);
+                finish(functions.get_or_insert_with(|| Functions::new(p)), *inst)
+            },
+        )
+    });
+    Ok(done.unwrap_or_else(|error| tcx.dcx().bug(format!("the code generator has stopped: {error}"))).0)
+}
+
 /// The code of the whole crate, as far as Reflex has it.
 fn code(tcx: TyCtxt<'_>) -> Result<Made, String> {
     if let Some(why) = beyond_reflex(tcx) {
         return Err(why.into());
     }
     let runtime = Phases { runtime: true, ..Phases::default() };
-    let export = with_no_trimmed_paths!(crate::export(tcx, runtime));
-    let program = Export::open(&export).and_then(Program::new).map_err(|fault| fault.to_string())?;
-    let by_sinew = std::env::var_os("FRC_IGOR_CODEGEN").is_some_and(|value| value == "sinew");
+    // `-Ztime-passes` prints these times.
+    let time = tcx.sess;
+    let export = time.time("igor_export", || with_no_trimmed_paths!(crate::export(tcx, runtime)));
+    let program = time.time("igor_open", || Export::open(&export).and_then(Program::new));
+    let program = program.map_err(|fault| fault.to_string())?;
+    let is_by_sinew = std::env::var_os("FRC_IGOR_CODEGEN").is_some_and(|value| value == "sinew");
+    let finished = is_by_sinew.then(|| time.time("igor_functions", || by_sinew(tcx, &program))).transpose()?;
     let has_asm = has_asm(tcx);
     let may_share = |text: &Text| has_asm || !text.skipped.is_empty();
-    let (text, object) = frc_reflex::object(&program, by_sinew, may_share)?;
+    let (text, object) = time.time("igor_object", || frc_reflex::object(&program, finished, may_share))?;
     let name = |inst: InstId| program.instances[inst.index()].symbol.map_or("", |name| program.str(name)).to_string();
     let shared = may_share(&text);
     let left = text.skipped.into_iter().map(|(inst, why)| (name(inst), why)).collect();

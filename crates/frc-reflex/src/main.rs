@@ -61,7 +61,7 @@ fn target(p: &Program<'_>) -> Outcome<Target> {
 }
 
 fn all<M: Machine + Default>(p: &Program<'_>) -> Text {
-    generate(p, &conventions::<M>(p), &mut M::default(), None, p.here())
+    generate(p, &conventions::<M>(p), &mut M::default(), p.here())
 }
 
 fn text_of(p: &Program<'_>) -> Outcome<Text> {
@@ -76,7 +76,7 @@ fn each<M: Machine + Default>(p: &Program<'_>) -> Vec<(Duration, u32, InstId)> {
     let (conventions, mut machine) = (conventions::<M>(p), M::default());
     let mut one = |inst| {
         let start = Instant::now();
-        let text = generate(p, &conventions, &mut machine, None, [inst]);
+        let text = generate(p, &conventions, &mut machine, [inst]);
         (start.elapsed(), text.functions.first().map(|function| function.frame.size))
     };
     let times = p.here().filter_map(|inst| {
@@ -113,7 +113,7 @@ fn spread(mut times: Vec<(Duration, u32, String)>) {
 fn write_object(file: &str, out: &str) -> Outcome {
     let bytes = read(file)?;
     let p = open(file, &bytes)?;
-    let (text, object) = frc_reflex::object(&p, false, |_| false).map_err(|e| format!("{file}: {e}"))?;
+    let (text, object) = frc_reflex::object(&p, None, |_| false).map_err(|e| format!("{file}: {e}"))?;
     std::fs::write(out, object).map_err(|e| format!("{out}: {e}"))?;
     for (inst, why) in &text.skipped {
         println!("{}\t{}", p.instances[inst.index()].symbol.map_or("", |name| p.str(name)), why);
@@ -177,7 +177,8 @@ fn sinew(files: &[&str]) -> Outcome {
 
             let mut functions = Functions::new(&p);
             let start = Instant::now();
-            let made: Vec<_> = here.iter().map(|inst| functions.code(*inst).map(|code| code.bytes.len())).collect();
+            let made: Vec<_> =
+                here.iter().map(|inst| functions.make(*inst).map(|made| made.code.bytes.len())).collect();
             best[1] = best[1].min(start.elapsed());
             if round == 0 {
                 all += made.len();

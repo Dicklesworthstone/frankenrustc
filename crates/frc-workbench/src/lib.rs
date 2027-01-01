@@ -274,14 +274,13 @@ pub fn discover<'a>(w: &Worker, crates: &Crates<'a>) -> Result<Parts, Vec<Refuse
         match item {
             Item::Function(_, inst) => {
                 let generator = bench.generators[at as usize].get_or_insert_with(|| Functions::new(program));
-                match generator.code(inst) {
-                    Ok(code) => {
-                        code.relocations.iter().for_each(|relocation| finder.symbol(relocation.to));
-                        if code.calls.iter().any(|call| call.pad.is_some()) {
+                match generator.make(inst) {
+                    Ok(made) => {
+                        made.code.relocations.iter().for_each(|relocation| finder.symbol(relocation.to));
+                        if made.code.calls.iter().any(|call| call.pad.is_some()) {
                             program.meta.personality.into_iter().for_each(|name| finder.symbol(Symbol::Named(name)));
                         }
-                        let rows = std::mem::take(&mut generator.rows);
-                        bench.functions.push((at, Made { inst, code, rows }));
+                        bench.functions.push((at, made));
                     }
                     Err(why) => {
                         let symbol = crates.name(at, Symbol::Function(inst)).unwrap_or("").to_owned();
