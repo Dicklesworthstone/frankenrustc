@@ -25,8 +25,10 @@ fn cargo_gets_the_same_arguments_and_its_exit_code_counts() {
         (&["build", "--message-format", "short"], 0, "`--message-format short`"),
         (&["build", "--config", "profile.dev.debug=0"], 0, "`--config`"),
         (&["build", "--no-such-option"], 1, "`--no-such-option`"),
-        (&["run", "--", "a b", "c"], 7, "`run`"),
-        (&["test", "--no-run"], 0, "`test`"),
+        (&["run", "--", "a b", "c"], 7, "there is no `frc-igor`"),
+        (&["run", "--release", "--", "a b", "c"], 7, "`release` is optimized"),
+        (&["test", "--no-run"], 0, "there is no `frc-igor`"),
+        (&["bench", "--no-run"], 0, "`bench`"),
         (&["check", "--all-targets"], 0, "`--all-targets`"),
         (&["no-such-command"], 101, "`no-such-command`"),
     ] {

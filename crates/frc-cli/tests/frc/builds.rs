@@ -13,7 +13,7 @@ use std::{env, fs, thread};
 
 const PLATFORM: &str = "x86_64-unknown-linux-gnu";
 
-fn with_igor(mut place: Place) -> Place {
+pub fn with_igor(mut place: Place) -> Place {
     place.environment.insert("FRC_IGOR".into(), env::var("FRC_IGOR").expect("the path of `frc-igor`"));
     place
 }

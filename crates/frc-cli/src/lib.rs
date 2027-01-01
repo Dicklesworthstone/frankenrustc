@@ -3,7 +3,8 @@
 //! Cargo says what the build consists of (`frc-cargo`). Each crate then goes to Igor, which is rustc with the machine code of
 //! frc, and programs are linked by frc. So rustc checks everything, and nothing is accepted that it refuses. This is rung R1
 //! of the plan (section 5.4). Whatever does not fit, by [`rung`], is built by Cargo alone with the same arguments: rung R0.
-//! So is everything again that fails on rung R1 for any other reason than an error in the program.
+//! So is everything again that fails on rung R1 for any other reason than an error in the program. What `run` and `test`
+//! start comes after that ([`start`]), and nobody starts it a second time.
 //!
 //! The program has three names. As `cargo-frc` it is the command `cargo frc` and ends with the exit codes of Cargo. As `ld`
 //! it is the linker: rustc calls it under this name.
@@ -19,20 +20,23 @@ pub mod report;
 pub mod rung;
 pub mod schedule;
 pub mod screen;
+pub mod start;
 pub mod tools;
 
 use asupersync::cx::Cx;
 use asupersync::process::{Command, Stdio};
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
-use frc_cargo::command::Folders;
+use frc_cargo::arguments::Task;
+use frc_cargo::command::{Commands, Folders};
 use frc_cargo::config::Environment;
 use frc_cargo::graph::Profile;
 use frc_cargo::tools::TERMINATE;
 use frc_cargo::{Build, Problem, Request, Setting};
 use job::Shared;
-use schedule::Verdict;
+use schedule::{Built, Verdict};
 use screen::{Screen, Steps, time};
+use start::Starts;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -45,15 +49,17 @@ use tools::Tools;
 const USAGE: &str = "\
 Builds Rust projects, with frc's own parts where they can do it and with Cargo where not.
 
-Usage: frc build [OPTIONS]    builds the current package
-       frc check [OPTIONS]    only looks for errors
-       frc COMMAND ...        everything else goes to Cargo as it is
+Usage: frc build [OPTIONS]                       builds the current package
+       frc check [OPTIONS]                       only looks for errors
+       frc run [OPTIONS] [ARGUMENTS]             builds a program and starts it
+       frc test [OPTIONS] [NAME] [-- OPTIONS]    builds all tests and starts them
+       frc COMMAND ...                           everything else goes to Cargo as it is
 
-The options are those of Cargo. The results are where Cargo puts them. The last lines say who did what, and why Cargo or
-LLVM did what frc could not.
+The options are those of Cargo. The results are where Cargo puts them. Lines that start with `frc` say who did what, and why
+Cargo or LLVM did what frc could not.
 
-Exit codes: 0 good, 1 the program is wrong, 2 the command or the configuration is wrong, 3 a tool is missing, 4 a defect of
-frc. If Cargo builds, the exit code is Cargo's.
+Exit codes: 0 good, 1 the program is wrong or a test failed, 2 the command or the configuration is wrong, 3 a tool is
+missing, 4 a defect of frc. If Cargo builds, the exit code is Cargo's. `frc run` ends as the program does.
 ";
 
 /// The exit codes of plan section 20.5.
@@ -128,7 +134,7 @@ async fn build(cx: &Cx, call: &Call, steps: &mut Steps, screen: &mut Screen) -> 
     *screen = Screen::new(Some(&setting.arguments), &environment);
     rung::of_setting(&setting)?;
 
-    let is_check = setting.arguments.is_check;
+    let is_check = setting.arguments.task == Task::Check;
     let own = setting.target.join("frc");
     let kept = own.join("kept");
     make_target(&setting.target).map_err(|error| format!("{}: {error}", setting.target.display()))?;
@@ -156,6 +162,7 @@ async fn build(cx: &Cx, call: &Call, steps: &mut Steps, screen: &mut Screen) -> 
         screen.text(build.messages.trim_end());
     }
     rung::of_graph(&build.graph, is_check)?;
+    rung::of_start(&build, setting.arguments.task)?;
 
     let root = build.graph.roots.first().map(|root| build.graph.unit(*root).profile.clone());
     let folders = Folders {
@@ -169,32 +176,56 @@ async fn build(cx: &Cx, call: &Call, steps: &mut Steps, screen: &mut Screen) -> 
     let linkers = folders.units.join("linker");
     let goes_on = linker::prepare(&linkers).map_err(|error| format!("{}: {error}", linkers.display()))?;
     let shared = Arc::new(Shared { build, tools, environment, folders, own: program, goes_on });
+    let commands = Commands::new(&shared.build, &shared.environment, &shared.folders, setting.jobs);
     steps.end("plan");
-    let result = schedule::build(cx, shared, setting.jobs, setting.arguments.keeps_going, screen).await;
+    let keeps_going = setting.arguments.keeps_going;
+    let result = schedule::build(cx, Arc::clone(&shared), &commands, setting.jobs, keeps_going, screen).await;
     drop(lock);
-    let (verdict, summary) = match result {
-        Ok(both) => both,
+    let Built { verdict, summary, said } = match result {
+        Ok(built) => built,
         Err(why) => {
             steps.end("try");
             return Err(why);
         }
     };
     match verdict {
-        Verdict::Good => {
-            steps.end("build");
-            let profile = setting.arguments.profile.as_deref().unwrap_or("dev");
-            let kind = root.as_ref().map(kind).unwrap_or_default();
-            screen.status("Finished", &format!("`{profile}` profile [{kind}] target(s) in {}", time(steps.total())));
-            summary.lines().iter().for_each(|line| screen.status("frc", line));
-            screen.status("frc", &steps.line());
-            Ok(0)
-        }
-        Verdict::Wrong => Ok(if call.is_for_cargo { CARGO_FAILED } else { WRONG }),
+        Verdict::Good => {}
+        Verdict::Wrong => return Ok(if call.is_for_cargo { CARGO_FAILED } else { WRONG }),
         Verdict::Again(why) => {
             steps.end("try");
-            Err(why)
+            return Err(why);
         }
     }
+    let arguments = &setting.arguments;
+    let starts =
+        Starts { shared: &shared, commands: &commands, said: &said, arguments, folder: &folder, screen: &*screen };
+    // If one of these is not possible, Cargo does all of it.
+    let program = if arguments.task == Task::Run { Some(starts.program()?) } else { None };
+    let tests = if arguments.task == Task::Test { starts.tests()? } else { Vec::new() };
+    steps.end("build");
+    let profile = &setting.profile;
+    let kind = root.as_ref().map(kind).unwrap_or_default();
+    screen.status("Finished", &format!("`{profile}` profile [{kind}] target(s) in {}", time(steps.total())));
+    summary.lines().iter().for_each(|line| screen.status("frc", line));
+    if let Some(program) = program {
+        screen.status("frc", &steps.line());
+        let error = starts.replace_us(&program);
+        screen.error(&start::not_started(&program, &error.to_string()));
+        return Ok(if call.is_for_cargo { CARGO_FAILED } else { NO_TOOL });
+    }
+    let result = if arguments.only_builds {
+        starts.show(&tests);
+        Ok(())
+    } else {
+        starts.run(cx, &tests, steps).await
+    };
+    screen.status("frc", &steps.line());
+    Ok(match result {
+        Ok(()) => 0,
+        // The same code as from Cargo, which is that of the test.
+        Err(code) if call.is_for_cargo => u8::try_from(code).unwrap_or(CARGO_FAILED),
+        Err(_) => WRONG,
+    })
 }
 
 /// Builds on rung R0: Cargo gets the same arguments and does everything.

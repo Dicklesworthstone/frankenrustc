@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 const GREEN: &str = "\u{1b}[1m\u{1b}[32m";
 const YELLOW: &str = "\u{1b}[1m\u{1b}[33m";
 const RED: &str = "\u{1b}[1m\u{1b}[31m";
+const CYAN: &str = "\u{1b}[1m\u{1b}[36m";
 const END: &str = "\u{1b}[0m";
 
 pub struct Screen {
+    /// What the user wants: `always`, `never` or `auto`.
+    pub color: &'static str,
     has_color: bool,
     is_quiet: bool,
     pub is_verbose: bool,
@@ -26,12 +29,16 @@ impl Screen {
     /// `arguments` is not there if nobody could read them.
     pub fn new(arguments: Option<&Arguments>, environment: &Environment) -> Screen {
         let wanted = arguments.and_then(|arguments| arguments.color.as_ref()).or(environment.get("CARGO_TERM_COLOR"));
-        let has_color = match wanted.map(String::as_str) {
-            Some("always") => true,
-            Some("never") => false,
-            _ => environment.get("NO_COLOR").is_none_or(String::is_empty) && std::io::stderr().is_terminal(),
+        let (color, has_color) = match wanted.map(String::as_str) {
+            Some("always") => ("always", true),
+            Some("never") => ("never", false),
+            _ => {
+                let may_have = environment.get("NO_COLOR").is_none_or(String::is_empty);
+                ("auto", may_have && std::io::stderr().is_terminal())
+            }
         };
         Screen {
+            color,
             has_color,
             is_quiet: arguments.is_some_and(|arguments| arguments.is_quiet),
             is_verbose: arguments.is_some_and(|arguments| arguments.is_verbose),
@@ -56,6 +63,12 @@ impl Screen {
 
     pub fn error(&self, text: &str) {
         eprintln!("{}: {text}", self.colored(RED, "error"));
+    }
+
+    pub fn note(&self, text: &str) {
+        if !self.is_quiet {
+            eprintln!("{}: {text}", self.colored(CYAN, "note"));
+        }
     }
 
     pub fn text(&self, text: &str) {

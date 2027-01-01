@@ -8,8 +8,9 @@
 //! matter what we have no machine code for, and [`of_tools`] only says who makes those.
 
 use crate::tools::Tools;
-use frc_cargo::Setting;
+use frc_cargo::arguments::Task;
 use frc_cargo::graph::Graph;
+use frc_cargo::{Build, Setting};
 
 /// The only platform for which frc makes machine code.
 pub const PLATFORM: &str = "x86_64-unknown-linux-gnu";
@@ -20,8 +21,8 @@ pub fn of_setting(setting: &Setting) -> Result<(), String> {
     if let Some(format) = arguments.format.as_deref().filter(|format| *format != "human") {
         return Err(format!("`--message-format {format}` is not supported"));
     }
-    match arguments.profile.as_deref() {
-        Some(name @ ("release" | "bench")) if !arguments.is_check => Err(optimized(name)),
+    match setting.profile.as_str() {
+        name @ ("release" | "bench") if arguments.task != Task::Check => Err(optimized(name)),
         _ => Ok(()),
     }
 }
@@ -42,6 +43,15 @@ pub fn of_tools(tools: &Tools) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// What the configuration says about programs and tests that start after the build.
+pub fn of_start(build: &Build, task: Task) -> Result<(), String> {
+    if let Task::Build | Task::Check = task {
+        return Ok(());
+    }
+    let runner = build.graph.roots.iter().find_map(|root| build.platform(build.graph.unit(*root)).runner.as_ref());
+    runner.map_or(Ok(()), |runner| Err(format!("the configuration names `{runner}` for starting programs")))
 }
 
 /// What the units of the build say.
@@ -77,7 +87,9 @@ mod tests {
 
     fn setting(text: &str) -> Setting {
         let arguments: Vec<String> = text.split(' ').map(str::to_owned).collect();
-        Setting { arguments: Arguments::read(&arguments).expect("known"), target: PathBuf::new(), jobs: 1 }
+        let arguments = Arguments::read(&arguments).expect("known");
+        let profile = arguments.profile.clone().unwrap_or_else(|| "dev".to_owned());
+        Setting { arguments, profile, target: PathBuf::new(), jobs: 1 }
     }
 
     fn tools(version: &str, igor: Result<&str, &str>) -> Tools {
@@ -125,6 +137,8 @@ mod tests {
             "build --profile mine -j4",
             "check --release",
             "check --profile bench",
+            "run -- --release",
+            "test --no-run",
         ] {
             assert_eq!(of_setting(&setting(text)), Ok(()), "{text}");
         }
@@ -144,6 +158,8 @@ mod tests {
         for (result, named) in [
             (of_setting(&setting("build --release")), "`release` is optimized"),
             (of_setting(&setting("build -r")), "`release` is optimized"),
+            (of_setting(&setting("run --release")), "`release` is optimized"),
+            (of_setting(&setting("test --message-format json")), "`--message-format json`"),
             (of_setting(&setting("check --message-format json")), "`--message-format json`"),
             (of_setting(&setting("build --profile bench")), "`bench` is optimized"),
             (of_setting(&setting("build --message-format=json")), "`--message-format json`"),

@@ -1,6 +1,7 @@
 //! Runs frc and Cargo, and makes what they say comparable.
 
 use crate::place::{Place, tools};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -78,6 +79,9 @@ pub fn run(place: &Place, program: &Path, folder: &Path, arguments: &[&str], mor
     let mut command = Command::new(program); // ubs:ignore - frc or Cargo
     command.args(arguments).current_dir(folder).env_clear().envs(&place.environment).env("CARGO", tools().0);
     command.envs(more.iter().copied());
+    if let Ok(input) = File::open(place.folder.join("input")) {
+        command.stdin(input);
+    }
     Ran::new(command.output().unwrap_or_else(|error| panic!("{}: {error}", program.display()))) // ubs:ignore - the test fails
 }
 

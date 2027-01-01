@@ -11,3 +11,4 @@ mod parts;
 #[allow(dead_code, reason = "these tests do not need all of it")]
 #[path = "../../../frc-cargo/tests/cargo/place.rs"]
 mod place;
+mod starts;

@@ -30,9 +30,17 @@ pub enum Verdict {
 /// How long we think that a unit takes, in milliseconds, if nobody has built it yet.
 const UNKNOWN: u64 = 1_000;
 
+/// What is left of a build.
+pub struct Built {
+    pub verdict: Verdict,
+    pub summary: Summary,
+    /// What the build scripts have said, for each unit.
+    pub said: Vec<Option<Said>>,
+}
+
 struct Schedule<'a> {
     shared: Arc<Shared>,
-    commands: Commands<'a>,
+    commands: &'a Commands<'a>,
     screen: &'a mut Screen,
     summary: Summary,
     /// Who waits for a unit, and for how much of it.
@@ -60,10 +68,11 @@ struct Schedule<'a> {
 pub async fn build(
     cx: &Cx,
     shared: Arc<Shared>,
+    commands: &Commands<'_>,
     jobs: usize,
     keeps_going: bool,
     screen: &mut Screen,
-) -> Result<(Verdict, Summary), String> {
+) -> Result<Built, String> {
     let units = &shared.folders.units;
     let failed = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
     for folder in [units.join("records"), units.join("tmp")] {
@@ -73,9 +82,6 @@ pub async fn build(
     let times_file = units.join("times.json");
     let mut times = read_times(&times_file);
     let (sender, receiver) = mpsc::unbounded();
-    let for_commands = Arc::clone(&shared);
-    let Shared { build, environment, folders, .. } = &*for_commands;
-    let commands = Commands::new(build, environment, folders, jobs);
     let mut schedule = Schedule::new(shared, commands, screen, sender, &times);
     let verdict = schedule.run(cx, receiver, jobs, keeps_going).await;
     schedule.stop(cx).await;
@@ -90,13 +96,13 @@ pub async fn build(
         // Without the file the next build only has a worse order.
         drop(write_times(&times_file, &times));
     }
-    Ok((verdict?, schedule.summary))
+    Ok(Built { verdict: verdict?, summary: schedule.summary, said: schedule.said })
 }
 
 impl<'a> Schedule<'a> {
     fn new(
         shared: Arc<Shared>,
-        commands: Commands<'a>,
+        commands: &'a Commands<'a>,
         screen: &'a mut Screen,
         sender: UnboundedSender<Event>,
         times: &BTreeMap<String, u64>,
@@ -120,7 +126,9 @@ impl<'a> Schedule<'a> {
             named: BTreeSet::new(),
             shared,
         };
-        let order = schedule.shared.build.graph.order();
+        let mut order = schedule.shared.build.graph.order();
+        // rustdoc compiles and runs the examples in documentation when everything else is there.
+        order.retain(|n| schedule.shared.build.graph.unit(*n).mode != Mode::DocTest);
         for n in &order {
             let needs = schedule.commands.waits_for(*n);
             schedule.missing[*n as usize] = needs.len();

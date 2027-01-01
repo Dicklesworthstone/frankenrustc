@@ -5,6 +5,7 @@ use crate::linker;
 use crate::publish::{publish, remove};
 use crate::record::{Record, contents, look, stamp};
 use crate::report::{Diagnostic, Report};
+use crate::start::Shown;
 use crate::tools::{LIBRARY_PATH, Tools, add_folder};
 use asupersync::channel::mpsc::UnboundedSender;
 use asupersync::cx::Cx;
@@ -182,7 +183,7 @@ impl Shared {
 
     /// Gets everything out of the way before the unit is built. From now on there is no record, until the new one is complete.
     fn prepare(&self, job: &Job, sender: &UnboundedSender<Event>) -> Result<(), String> {
-        let command = format!("`{} {}`", job.command.program.display(), job.command.arguments.join(" "));
+        let command = Shown(&job.command).to_string();
         drop(sender.send(Event::Started(job.n, command)));
         // The names under which people know the old results are other names of the same files. Nobody may write into those.
         for path in iter::once(&self.record(job)).chain(&job.results) {
