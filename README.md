@@ -31,7 +31,7 @@ $ frc test -p parser         # rechecks only what your edit touched
 $ frc why --slowest          # what took the time, and why
 ```
 
-*This is the planned interface. Today there are only `frc build` for dev builds on x86-64 Linux, and `frc check`. In both, `rustc` still reads and checks every crate. Everything else goes to Cargo, also `--release`, and the last lines of the output say so.*
+*This is the planned interface. Today there are `frc build`, `frc run` and `frc test` for dev builds on x86-64 Linux, and `frc check`. In all of them `rustc` still reads and checks every crate. Everything else goes to Cargo, also `--release`, and the output says so.*
 
 ## Why Rust builds are slow
 
@@ -150,7 +150,7 @@ Everything concurrent in frc runs on [asupersync](https://github.com/Dickleswort
 | [`crates/frc-spark/`](./crates/frc-spark/) | The compute lane: compile tasks on every core, inside one CPU scope of asupersync |
 | [`crates/frc-suture/`](./crates/frc-suture/) | Lays out, writes, signs and patches executables, reads ELF objects and archives, and links them. Its command `frc-ld` stands in for `ld` in an ordinary `cargo build` on x86-64 Linux, and hands over to the system's linker what it cannot do. It is not faster than `lld` yet |
 | [`crates/frc-cargo/`](./crates/frc-cargo/) | Asks Cargo once which crates a build has, keeps the answer until something changes it, and makes the command line of each `rustc` and build script from it, as Cargo would |
-| [`crates/frc-cli/`](./crates/frc-cli/) | The command `frc`. `frc build` makes a dev build of a Cargo project on x86-64 Linux: `rustc`'s front end checks each crate, Reflex makes the machine code and Suture links. It builds again only what changed, puts the results where Cargo puts them, and says at the end who did what. What it cannot do yet goes to Cargo, with the reason |
+| [`crates/frc-cli/`](./crates/frc-cli/) | The command `frc`. `frc build` makes a dev build of a Cargo project on x86-64 Linux: `rustc`'s front end checks each crate, Reflex makes the machine code and Suture links. It builds again only what changed, puts the results where Cargo puts them, and says at the end who did what. `frc run` and `frc test` then start the program or the tests as Cargo does. What it cannot do yet goes to Cargo, with the reason |
 | [`crates/frc-workbench/`](./crates/frc-workbench/) | A tool for trying the parts together, not for users. From Igor's exports it makes a program for x86-64 Linux in one process, without `rustc`'s back end and without another linker: it finds what the program needs, generates the code and links it |
 | [`scripts/baseline/`](./scripts/baseline/) | Scripts that record what `cargo` and `rustc` do today |
 | [`scripts/check.py`](./scripts/check.py) | Runs every check on an exported commit and says for each whether it passed, failed or did not run |
