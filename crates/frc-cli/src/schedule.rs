@@ -1,0 +1,346 @@
+//! Builds all units, as many at a time as the user allows, and the one with the longest way to the end first.
+
+use crate::job::{End, Event, Job, Outcome, Shared, Who, carry_out, is_linked};
+use crate::rung::{self, PLATFORM};
+use crate::screen::{Screen, Summary, name_of};
+use crate::tools::replace;
+use asupersync::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use asupersync::cx::Cx;
+use asupersync::runtime::TaskHandle;
+use frc_cargo::command::{Commands, Part};
+use frc_cargo::graph::{Kind, Mode};
+use frc_cargo::json;
+use frc_cargo::script::Said;
+use frc_cargo::value::{Table, Value};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::path::Path;
+use std::sync::Arc;
+use std::{fs, io, mem};
+
+/// How a build ended.
+pub enum Verdict {
+    Good,
+    /// The program is wrong. The user has read why.
+    Wrong,
+    /// Here is why Cargo has to do it.
+    Again(String),
+}
+
+/// How long we think that a unit takes, in milliseconds, if nobody has built it yet.
+const UNKNOWN: u64 = 1_000;
+
+struct Schedule<'a> {
+    shared: Arc<Shared>,
+    commands: Commands<'a>,
+    screen: &'a mut Screen,
+    summary: Summary,
+    /// Who waits for a unit, and for how much of it.
+    dependents: Vec<Vec<(u32, Part)>>,
+    /// For how many others each unit still waits.
+    missing: Vec<usize>,
+    /// The order of the needs of a unit, for which it is given their names.
+    needs: Vec<Vec<u32>>,
+    /// The time to the end of the build, starting with a unit.
+    way: Vec<u64>,
+    ready: BinaryHeap<(u64, Reverse<u32>)>,
+    /// What was built, by `Record::id`. That something is here means that its metadata is there.
+    ids: Vec<Option<String>>,
+    said: Vec<Option<Said>>,
+    outcomes: BTreeMap<u32, Box<Outcome>>,
+    running: BTreeMap<u32, TaskHandle<()>>,
+    sender: UnboundedSender<Event>,
+    /// Packages that the user has seen a line for.
+    named: BTreeSet<String>,
+    /// Or why Igor cannot make any machine code here. Then rustc does it, and LLVM.
+    igor: Result<(), String>,
+}
+
+/// Builds everything. An error is a reason for Cargo to do it, as in [`Verdict::Again`].
+pub async fn build(
+    cx: &Cx,
+    shared: Arc<Shared>,
+    jobs: usize,
+    keeps_going: bool,
+    screen: &mut Screen,
+) -> Result<(Verdict, Summary), String> {
+    let units = &shared.folders.units;
+    let failed = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
+    for folder in [units.join("records"), units.join("tmp")] {
+        fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
+    }
+
+    let times_file = units.join("times.json");
+    let mut times = read_times(&times_file);
+    let (sender, receiver) = mpsc::unbounded();
+    let for_commands = Arc::clone(&shared);
+    let Shared { build, environment, folders, .. } = &*for_commands;
+    let commands = Commands::new(build, environment, folders, jobs);
+    let mut schedule = Schedule::new(shared, commands, screen, sender, &times);
+    let verdict = schedule.run(cx, receiver, jobs, keeps_going).await;
+    schedule.stop(cx).await;
+    if !matches!(verdict, Ok(Verdict::Again(_)) | Err(_)) {
+        // Otherwise Cargo says the same again.
+        schedule.show_warnings();
+    }
+    for (n, outcome) in schedule.outcomes.iter().filter(|(_, outcome)| !outcome.is_fresh) {
+        times.insert(schedule.commands.unique_name(*n), u64::try_from(outcome.time.as_millis()).unwrap_or(UNKNOWN));
+    }
+    if schedule.outcomes.values().any(|outcome| !outcome.is_fresh) {
+        // Without the file the next build only has a worse order.
+        drop(write_times(&times_file, &times));
+    }
+    Ok((verdict?, schedule.summary))
+}
+
+impl<'a> Schedule<'a> {
+    fn new(
+        shared: Arc<Shared>,
+        commands: Commands<'a>,
+        screen: &'a mut Screen,
+        sender: UnboundedSender<Event>,
+        times: &BTreeMap<String, u64>,
+    ) -> Schedule<'a> {
+        let count = shared.build.graph.units.len();
+        let mut schedule = Schedule {
+            igor: rung::of_tools(&shared.tools),
+            commands,
+            screen,
+            summary: Summary::default(),
+            dependents: vec![Vec::new(); count],
+            missing: vec![0; count],
+            needs: vec![Vec::new(); count],
+            way: vec![0; count],
+            ready: BinaryHeap::new(),
+            ids: vec![None; count],
+            said: vec![None; count],
+            outcomes: BTreeMap::new(),
+            running: BTreeMap::new(),
+            sender,
+            named: BTreeSet::new(),
+            shared,
+        };
+        let order = schedule.shared.build.graph.order();
+        for n in &order {
+            let needs = schedule.commands.waits_for(*n);
+            schedule.missing[*n as usize] = needs.len();
+            needs.iter().for_each(|(need, part)| schedule.dependents[*need as usize].push((*n, *part)));
+            // A program for a build script is only something for its run. The others get what it says and makes.
+            let units = |n: u32| schedule.shared.build.graph.unit(n);
+            let is_run = units(*n).mode == Mode::RunScript;
+            let counts =
+                |need: &u32| is_run || units(*need).target.kind != Kind::Script || units(*need).mode == Mode::RunScript;
+            schedule.needs[*n as usize] = needs.into_iter().map(|(need, _)| need).filter(counts).collect();
+        }
+        for n in order.iter().rev() {
+            let own = times.get(&schedule.commands.unique_name(*n)).copied().unwrap_or(UNKNOWN);
+            let after = schedule.dependents[*n as usize].iter().map(|(next, _)| schedule.way[*next as usize]).max();
+            schedule.way[*n as usize] = own + after.unwrap_or_default();
+        }
+        for n in order {
+            schedule.start_if_ready(n);
+        }
+        schedule
+    }
+
+    fn start_if_ready(&mut self, n: u32) {
+        if self.missing[n as usize] == 0 {
+            self.ready.push((self.way[n as usize], Reverse(n)));
+        }
+    }
+
+    async fn run(
+        &mut self,
+        cx: &Cx,
+        mut receiver: UnboundedReceiver<Event>,
+        jobs: usize,
+        keeps_going: bool,
+    ) -> Result<Verdict, String> {
+        let mut is_wrong = false;
+        loop {
+            while self.running.len() < jobs
+                && (!is_wrong || keeps_going)
+                && let Some((_, Reverse(n))) = self.ready.pop()
+            {
+                let job = self.job(n)?;
+                let (shared, sender) = (Arc::clone(&self.shared), self.sender.clone());
+                let task = cx.spawn(move |cx| carry_out(cx, shared, job, sender));
+                self.running.insert(n, task.map_err(|error| format!("cannot start a task: {error}"))?);
+            }
+            if self.running.is_empty() {
+                break;
+            }
+            let event = receiver.recv(cx).await.map_err(|error| format!("the build was interrupted: {error}"))?;
+            let (n, outcome) = match event {
+                Event::Started(n, command) => {
+                    self.name(n);
+                    if self.screen.is_verbose {
+                        self.screen.status("Running", &command);
+                    }
+                    continue;
+                }
+                Event::Metadata(n, id) => {
+                    self.give(n, id, Part::Metadata);
+                    continue;
+                }
+                Event::Done(n, outcome) => (n, outcome),
+            };
+            self.running.remove(&n);
+            if !matches!(outcome.end, End::Doubtful(_)) {
+                outcome.report.others.iter().for_each(|line| self.screen.text(line));
+            }
+            match &outcome.end {
+                End::Good => {
+                    self.said[n as usize].clone_from(&outcome.said);
+                    self.give(n, outcome.id.clone(), Part::Metadata);
+                    self.give(n, outcome.id.clone(), Part::Everything);
+                }
+                End::Wrong => {
+                    let name = name_of(&self.shared.build, n);
+                    self.screen.diagnostics(&name, &outcome.report.diagnostics, true);
+                    if !is_wrong && !self.running.is_empty() && !keeps_going {
+                        self.screen.warning("build failed, waiting for other jobs to finish...");
+                    }
+                    is_wrong = true;
+                }
+                // If the program is wrong, it does not matter what else is.
+                End::Doubtful(_) if is_wrong => {}
+                End::Doubtful(why) => return Ok(Verdict::Again(why.clone())),
+            }
+            self.count(n, &outcome);
+            self.outcomes.insert(n, outcome);
+        }
+        match self.missing.iter().position(|missing| *missing > 0) {
+            _ if is_wrong => Ok(Verdict::Wrong),
+            Some(n) => Err(format!("the unit {n} waits for something that nobody builds")),
+            None => Ok(Verdict::Good),
+        }
+    }
+
+    /// Ends all programs that still run, and waits until they are gone.
+    async fn stop(&mut self, cx: &Cx) {
+        self.running.values().for_each(TaskHandle::abort);
+        for (_, mut task) in mem::take(&mut self.running) {
+            // How it ended does not matter any more. One that never ran sends no event, so we cannot wait for that.
+            drop(task.join(cx).await);
+        }
+    }
+
+    /// Tells those who wait for a part of a unit that it is there.
+    fn give(&mut self, n: u32, id: String, part: Part) {
+        if part == Part::Metadata && self.ids[n as usize].is_some() {
+            return;
+        }
+        self.ids[n as usize] = Some(id);
+        for (next, wanted) in self.dependents[n as usize].clone() {
+            if wanted == part {
+                self.missing[next as usize] -= 1;
+                self.start_if_ready(next);
+            }
+        }
+    }
+
+    /// Shows a line for the package of a unit, if it is the first one of it that is built.
+    fn name(&mut self, n: u32) {
+        let build = &self.shared.build;
+        let unit = build.graph.unit(n);
+        if self.named.insert(unit.package.clone()) {
+            let what = if unit.mode == Mode::Check { "Checking" } else { "Compiling" };
+            self.screen.status(what, &build.package(n).described());
+        }
+    }
+
+    fn count(&mut self, n: u32, outcome: &Outcome) {
+        let build = &self.shared.build;
+        let (unit, name) = (build.graph.unit(n), &build.package(n).name);
+        match unit.mode {
+            _ if outcome.is_fresh => self.summary.add_fresh(),
+            Mode::RunScript => self.summary.add_script(),
+            Mode::Check => self.summary.add(name, &outcome.report, None),
+            _ => {
+                let why = self.igor.as_ref().err().map_or("nobody said who made the code", String::as_str);
+                self.summary.add(name, &outcome.report, Some(why));
+            }
+        }
+        if is_linked(build, n) && !outcome.is_fresh && matches!(outcome.end, End::Good) {
+            for link in &outcome.links {
+                self.summary.add_link(name, &link.who, &link.why);
+            }
+            if outcome.links.is_empty() {
+                let why = self.other_linker(n).unwrap_or_else(|| "nobody said who linked".into());
+                self.summary.add_link(name, "another linker", &why);
+            }
+        }
+    }
+
+    /// Shows the warnings about everything that was built, always in the same order.
+    fn show_warnings(&mut self) {
+        for (n, outcome) in &self.outcomes {
+            if matches!(outcome.end, End::Good) && !outcome.report.diagnostics.is_empty() {
+                let name = name_of(&self.shared.build, *n);
+                if self.shared.build.graph.unit(*n).mode == Mode::RunScript {
+                    outcome.report.diagnostics.iter().for_each(|warning| self.screen.text(&warning.text));
+                } else {
+                    self.screen.diagnostics(&name, &outcome.report.diagnostics, false);
+                }
+            }
+        }
+    }
+
+    fn job(&self, n: u32) -> Result<Job, String> {
+        let build = &self.shared.build;
+        let unit = build.graph.unit(n);
+        let who = match unit.mode {
+            Mode::RunScript => Who::Script,
+            Mode::Build | Mode::Test if self.igor.is_ok() && build.platform(unit).triple == PLATFORM => Who::Igor,
+            _ => Who::Rustc,
+        };
+        let command = self.commands.command(n, |script| self.said[script as usize].as_ref())?;
+        let files = if who == Who::Script { Vec::new() } else { self.commands.files(n)? };
+        let need = |need: &u32| self.ids[*need as usize].clone().ok_or("something starts before what it needs");
+        Ok(Job {
+            n,
+            name: self.commands.unique_name(n),
+            who,
+            command,
+            needs: self.needs[n as usize].iter().map(need).collect::<Result<_, _>>()?,
+            folder: self.commands.folder(n),
+            results: files.into_iter().map(|file| file.path).collect(),
+            sources: self.commands.sources(n),
+            published: self.commands.published(n)?,
+            links_with_us: who == Who::Igor && is_linked(build, n) && self.other_linker(n).is_none(),
+        })
+    }
+
+    /// Why it is not ours to link a unit: what rustc makes alone it also links alone, and the user can want a certain linker.
+    fn other_linker(&self, n: u32) -> Option<String> {
+        let build = &self.shared.build;
+        let unit = build.graph.unit(n);
+        let platform = build.platform(unit);
+        if let Err(why) = &self.igor {
+            return Some(why.clone());
+        }
+        if let Some(linker) = &platform.linker {
+            return Some(format!("the configuration names `{linker}`"));
+        }
+        let is_about =
+            |flag: &&String| ["linker", "fuse-ld", "link-self-contained"].iter().any(|word| flag.contains(word));
+        let flag = platform.flags.iter().chain(&unit.profile.rustflags).find(is_about)?;
+        Some(format!("the flags for rustc say `{flag}`"))
+    }
+}
+
+fn read_times(file: &Path) -> BTreeMap<String, u64> {
+    let text = fs::read_to_string(file).unwrap_or_default();
+    let times = json::read(&text).ok();
+    let times = times.as_ref().and_then(Value::table).into_iter().flatten();
+    times.filter_map(|(name, time)| Some((name.to_string(), time.number()?.try_into().ok()?))).collect()
+}
+
+fn write_times(file: &Path, times: &BTreeMap<String, u64>) -> io::Result<()> {
+    let number = |time: &u64| Value::Word(time.to_string().into());
+    let table: Table = times.iter().map(|(name, time)| (name.as_str().into(), number(time))).collect();
+    let mut text = String::new();
+    json::write(&Value::Table(table), &mut text);
+    replace(file, &text)
+}

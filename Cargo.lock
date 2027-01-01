@@ -565,6 +565,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "frc-cli"
+version = "0.0.0"
+dependencies = [
+ "asupersync",
+ "frc-cargo",
+ "frc-suture",
+ "frc-unsafe-sys",
+]
+
+[[package]]
 name = "frc-cortex"
 version = "0.0.0"
 dependencies = [

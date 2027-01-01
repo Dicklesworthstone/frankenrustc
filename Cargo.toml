@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/frc-base",
     "crates/frc-cargo",
+    "crates/frc-cli",
     "crates/frc-cortex",
     "crates/frc-custody",
     "crates/frc-export",
