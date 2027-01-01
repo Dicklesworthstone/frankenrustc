@@ -18,7 +18,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use asupersync::process::Command;
-use frc_export::{Alloc, AllocId, Code, Def, DefId, Export, Fault, InstId};
+use frc_export::{Alloc, AllocId, Checker, Code, Def, DefId, Export, Fault, InstId};
 use frc_reflex::Made;
 use frc_reflex::machine::Symbol;
 use frc_reflex::program::Program;
@@ -64,6 +64,24 @@ pub struct Refused {
     pub why: Why,
 }
 
+/// Takes an export if it keeps to every rule.
+///
+/// All cores share the bodies, and if several are wrong, the first one counts. One thread checks the form and the tables and
+/// decodes them. With 16 MB, as for ripgrep's own crate, that takes about 50 ms, which is more than a serial step may take.
+/// Only tests and measurements go this way so far, and a front end of our own writes no exports. So nobody has split it.
+fn checked<'a>(w: &Worker, export: Export<'a>) -> Result<Program<'a>, String> {
+    let check = |checker: &Checker<'_, '_>| {
+        let bodies: Vec<_> = checker.bodies().collect();
+        // For ripgrep it took about 7 µs per instance.
+        let cost = |id: &_| (1 + checker.made(*id).len() as u32).saturating_mul(7_000);
+        par_map(w, &bodies, cost, |_, id| checker.body(*id).err()).into_iter().flatten().next().map_or(Ok(()), Err)
+    };
+    Program::checked_by(export, check).map_err(|flaw| {
+        let name = export.meta().and_then(|meta| export.str(meta.crate_name));
+        format!("the export of `{}`: {flaw}", name.unwrap_or("a crate without a name"))
+    })
+}
+
 impl<'a> Crates<'a> {
     /// Takes the contents of the export files, the program's first.
     ///
@@ -72,9 +90,9 @@ impl<'a> Crates<'a> {
     /// they need are left out too, and so are macros, which have done their work.
     pub fn open(w: &Worker, files: &[&'a [u8]]) -> Result<Self, String> {
         let chosen = Self::chosen(files).map_err(|fault| fault.to_string())?;
-        // For ripgrep it took 2 to 3 ns per byte.
-        let all = par_map(w, &chosen, |(size, _)| (size * 2) as u32, |_, (_, export)| Program::new(*export));
-        let all = all.into_iter().collect::<Result<Vec<_>, Fault>>().map_err(|fault| fault.to_string())?;
+        // For ripgrep it took about 4 ns per byte, without the bodies.
+        let all = par_map(w, &chosen, |(size, _)| (size * 4) as u32, |w, (_, export)| checked(w, *export));
+        let all = all.into_iter().collect::<Result<Vec<_>, String>>()?;
         let symbols = Symbols::new(all.iter().map(|one| &one.source)).map_err(|fault| fault.to_string())?;
         Ok(Crates { all, symbols })
     }
