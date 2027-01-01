@@ -145,8 +145,26 @@ fn is_program(x: &Export<'_>, meta: &Meta) -> bool {
 }
 
 impl<'a> Program<'a> {
+    /// Takes an export that comes straight from Igor.
     pub fn new(export: Export<'a>) -> Result<Self, Fault> {
-        let source = import::Program::new(export)?;
+        Program::of(import::Program::new(export)?)
+    }
+
+    /// Takes an export from a file, if it keeps to every [`Rule`].
+    pub fn checked(export: Export<'a>) -> Result<Self, Flaw> {
+        Program::checked_by(export, |checker| checker.all().map(drop))
+    }
+
+    /// The same, for callers that have several threads for the bodies.
+    pub fn checked_by(
+        export: Export<'a>,
+        bodies: impl FnOnce(&Checker<'_, 'a>) -> Result<(), Flaw>,
+    ) -> Result<Self, Flaw> {
+        Ok(Program::of(import::Program::checked_by(export, bodies)?)?)
+    }
+
+    fn of(source: import::Program<'a>) -> Result<Self, Fault> {
+        let export = source.export;
         let callees = source.instances.iter().map(|instance| callee(&export, instance)).collect::<Result<_, _>>()?;
         let types = (0..source.types.len() as u32).map(TyId);
         let (files, spans) = match source.meta.debug {

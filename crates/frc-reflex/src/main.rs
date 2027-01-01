@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use frc_export::{Export, InstId, text};
+use frc_export::{Export, Flaw, InstId, text};
 use frc_reflex::a64::A64;
 use frc_reflex::machine::Machine;
 use frc_reflex::object::Target;
@@ -52,7 +52,7 @@ fn read(file: &str) -> Outcome<Vec<u8>> {
 }
 
 fn open<'a>(file: &str, bytes: &'a [u8]) -> Outcome<Program<'a>> {
-    Export::open(bytes).and_then(Program::new).map_err(|e| format!("{file}: {e}"))
+    Export::open(bytes).map_err(Flaw::from).and_then(Program::checked).map_err(|e| format!("{file}: {e}"))
 }
 
 fn target(p: &Program<'_>) -> Outcome<Target> {
