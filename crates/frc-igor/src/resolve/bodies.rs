@@ -72,7 +72,7 @@ pub enum Event {
     /// The function that is called was named just before.
     StartCall,
     /// An argument, and whether it could use generic parameters if it has to be a constant.
-    StartInput(u32, bool),
+    StartInput(u32, bool, u32),
     EndInput,
     EndCall,
     /// Around what Scalpel does not write yet when it expands the crate by itself.
@@ -109,8 +109,6 @@ pub struct Events {
     /// a length or the value of a variant. Except for the same.
     pub items: Vec<(NodeKind, NodeId)>,
     pub unnamed: Vec<NodeId>,
-    /// Names that are arguments.
-    pub arguments: FxHashSet<u32>,
     /// What each call of a derive of the compiler made, as rustc prints it. Some make two items.
     pub derived: Vec<(ExpnId, String)>,
 }
@@ -131,13 +129,16 @@ pub struct Meanings {
     pub labels: Vec<(u32, Option<u32>)>,
     /// Which of the paths, labels, faults and lints belong to what Scalpel does not write yet.
     pub unwritten: Vec<[Range<usize>; 4]>,
+    /// The arguments that turn out to be constants, except for those in the same.
+    pub later: Vec<u32>,
 }
 
 impl Events {
     pub fn run<W: World>(&self, names: &mut Names<W>) -> Meanings {
         let mut scopes = Scopes::new(names);
         let paths = Vec::with_capacity(self.said.len());
-        let mut meanings = Meanings { paths, labels: Vec::new(), unwritten: Vec::new() };
+        let mut meanings = Meanings { paths, labels: Vec::new(), unwritten: Vec::new(), later: Vec::new() };
+        let mut is_written = true;
         let mut alternatives = Vec::new();
         // The arguments of each open call that have to be constants, and whether an open argument is one.
         let (mut calls, mut inputs): (Vec<Vec<u32>>, Vec<bool>) = (Vec::new(), Vec::new());
@@ -151,7 +152,13 @@ impl Events {
                 Event::PathOfType(words, of_trait, how, node) => {
                     (node, scopes.path_of_type(self.words(words), of_trait as usize, how))
                 }
-                Event::Argument(name, node) => (node, scopes.argument(name)),
+                Event::Argument(name, node) => {
+                    let found = scopes.argument(name);
+                    if is_written && found.def.kind.is_value() && found.left == 0 {
+                        meanings.later.push(node);
+                    }
+                    (node, found)
+                }
                 Event::ImplicitSelf(node) => (node, scopes.implicit_self()),
                 Event::Captured(name, node) => (node, scopes.captured(name)),
                 Event::Param(name, is_type, def, node) => (node, full(scopes.param(name, is_type, def))),
@@ -199,9 +206,10 @@ impl Events {
                             let &(_, function) = meanings.paths.last().expect("it was named");
                             calls.push(scopes.constant_inputs(function).to_vec());
                         }
-                        Event::StartInput(at, may_have_params) => {
+                        Event::StartInput(at, may_have_params, node) => {
                             let is_constant = calls.last().expect("its call is open").contains(&at);
                             if is_constant {
+                                meanings.later.push(node);
                                 scopes.open(Scope::Constant { sees: [may_have_params; 2], is_item: false });
                             }
                             inputs.push(is_constant);
@@ -215,7 +223,8 @@ impl Events {
                         Event::StartUnwritten | Event::EndUnwritten => {
                             let Names { faults, lints, .. } = &*scopes.names;
                             let now = [meanings.paths.len(), meanings.labels.len(), faults.len(), lints.len()];
-                            if matches!(event, Event::StartUnwritten) {
+                            is_written = matches!(event, Event::EndUnwritten);
+                            if !is_written {
                                 meanings.unwritten.push(now.map(|now| now..now));
                             } else {
                                 let last = meanings.unwritten.last_mut().expect("it was started");
@@ -937,7 +946,6 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                     self.lifetimes_of_path(path);
                     let (name, node) = (self.ident(name), self.node(ty.id, ty.span));
                     self.say(Event::Argument(name, node));
-                    self.events.arguments.insert(node);
                     self.visit_path(path);
                 } else {
                     self.visit_ty(ty);
@@ -1214,14 +1222,10 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                 self.visit_expr(function);
                 self.say(Event::StartCall);
                 for (at, input) in inputs.iter().enumerate() {
-                    // A literal has no names.
-                    if matches!(input.kind, ExprKind::Lit(_)) {
-                        self.visit_expr(input);
-                    } else {
-                        self.say(Event::StartInput(at as u32, self.may_have_params(input)));
-                        self.visit_expr(input);
-                        self.say(Event::EndInput);
-                    }
+                    let node = self.node(input.id, input.span);
+                    self.say(Event::StartInput(at as u32, self.may_have_params(input), node));
+                    self.visit_expr(input);
+                    self.say(Event::EndInput);
                 }
                 self.say(Event::EndCall);
             }
@@ -1257,7 +1261,8 @@ impl Resolve<'_> {
         let theirs = nodes.partial_res_map.items().map(|(node, found)| (node.as_u32(), *found));
         let theirs = theirs.into_sorted_stable_ord_by_key(|(node, _)| node);
         let mut theirs: BTreeMap<u32, _> = theirs.into_iter().collect();
-        let Meanings { paths, labels, .. } = std::mem::take(&mut self.meanings);
+        let paths = std::mem::take(&mut self.meanings.paths);
+        let labels = std::mem::take(&mut self.meanings.labels);
         let mut counts = [0; 3];
         for (node, ours) in paths {
             let found = theirs.remove(&node);

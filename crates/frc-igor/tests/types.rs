@@ -57,11 +57,11 @@ fn bodies_come_from_the_trees_of_scalpel() {
     let (text, messages) = run("read", ALL_TREES);
     assert!(!messages.lines().any(|line| line.starts_with("error")), "{messages}");
     let columns: Vec<_> = text.lines().next().unwrap().split('\t').collect();
-    assert_eq!(columns[1..3], ["58 bodies", "56 compared"], "{text}");
+    assert_eq!(columns[1..3], ["67 bodies", "65 compared"], "{text}");
     let lifetime = "read from rustc: a hidden type that decides about a lifetime";
     let ranged = "read from rustc: a constant of a pattern type";
     let others = [(lifetime, "apart"), (ranged, "apart"), (ranged, "apart")];
-    assert_eq!(from_trees(&text), ("53", others.to_vec()), "{text}");
+    assert_eq!(from_trees(&text), ("62", others.to_vec()), "{text}");
     let left_out: Vec<_> = left_out(&text).into_iter().filter(|(why, _)| why.starts_with("not converted")).collect();
     assert_eq!(left_out, [("not converted: another coroutine", "apart"), ("not converted: async closure", "apart")]);
 }
@@ -84,7 +84,7 @@ fn a_wrong_tree_is_noticed() {
     let others: Vec<_> = others.into_iter().filter(|(why, _)| *why == "another body").map(|(_, what)| what).collect();
     let all = ["references", "ranges", "loops", "waits", "formats", "checks", "methods", "casts", "<apart"];
     assert_eq!(others, all, "{text}");
-    assert_eq!(count, "44", "{text}");
+    assert_eq!(count, "53", "{text}");
 }
 
 #[test]

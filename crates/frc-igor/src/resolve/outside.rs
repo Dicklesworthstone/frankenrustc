@@ -317,8 +317,8 @@ impl<'tcx> Outside<'tcx> {
         facts
     }
 
-    /// What the compiler calls a derive that `core`, this crate, declares. This works before rustc says which definition has which node,
-    /// because such a macro has the name of the derive.
+    /// What the compiler calls a derive that `core`, this crate, declares. This works before rustc says which definition has
+    /// which node, because such a macro has the name of the derive.
     pub fn builtin_of_crate(&mut self, of_macro: DefId) -> Option<Name> {
         let name = self.tcx.opt_item_name(of_macro)?;
         let name = self.name(name);

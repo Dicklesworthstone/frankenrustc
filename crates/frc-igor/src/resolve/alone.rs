@@ -157,9 +157,9 @@ pub fn expand<'tcx>(
         }
     }
     let outcome = Outcome { spent, ..std::mem::take(&mut krate.names.world.result) };
-    let found = meanings.map(|(meanings, arguments)| {
+    let found = meanings.map(|meanings| {
         let (expanded, alone) = krate.finish(meanings);
-        kept::Found { expanded, world: alone.world, numbers: alone.numbers, arguments }
+        kept::Found { expanded, world: alone.world, numbers: alone.numbers }
     });
     (outcome, found)
 }
@@ -729,10 +729,6 @@ fn written<'a, T>(all: &'a [T], first: usize, meanings: &'a Meanings, list: usiz
     })
 }
 
-/// Compares what each name in a signature or body means, and where each jump leads. Returns what Scalpel took to find out.
-/// What names mean, and the arguments that are names.
-type Found = (OurMeanings, Vec<(u32, Span)>);
-
 /// Whether the derives of the compiler wrote the same text. How many there are, or what only one of both has.
 fn compare_derived(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &[(ExpnId, String)]) -> Result<usize, String> {
     let mut ours = krate.derived(|world, krate| {
@@ -772,7 +768,8 @@ fn compare_derived(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &[(ExpnId, Stri
     }
 }
 
-fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) -> (Duration, Option<Found>) {
+/// Compares what each name in a signature or body means, and where each jump leads. Returns what Scalpel took to find out.
+fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) -> (Duration, Option<OurMeanings>) {
     let before = [krate.names.faults.len(), krate.names.lints.len()];
     let start = Instant::now();
     let found = krate.bodies();
@@ -815,17 +812,13 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
         findings.push(("other literals alone", what));
     }
     let mut names = 0;
-    let mut arguments = Vec::new();
     let (mut ours, mut others) = (found.paths.iter(), written(&theirs.meanings.paths, 0, theirs.meanings, 0));
     loop {
         // After the first difference, nothing says what belongs together.
         let what = match (ours.next(), others.next()) {
             (None, None) => break,
-            (Some(&(node, ours)), Some(&(there, other))) if ours.left == other.left && is_same(ours.def, other.def) => {
+            (Some(&(_, ours)), Some(&(_, other))) if ours.left == other.left && is_same(ours.def, other.def) => {
                 names += 1;
-                if theirs.events.arguments.contains(&there) {
-                    arguments.push((node, theirs.events.spans[&there]));
-                }
                 continue;
             }
             (Some(&(node, ours)), Some(&(there, theirs))) => {
@@ -873,5 +866,5 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
     result.names = names + found.jumps.len();
     result.derived = derived.unwrap_or(0);
     result.findings = findings;
-    (spent, is_right.then_some((found, arguments)))
+    (spent, is_right.then_some(found))
 }

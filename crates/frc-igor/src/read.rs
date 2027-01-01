@@ -35,7 +35,7 @@ use crate::written::{self, Read};
 struct Elsewhere<'a, 'tcx, 's> {
     items: &'a Items<'tcx, 's>,
     kept: &'a Kept,
-    arguments: FxHashMap<u32, LocalDefId>,
+    later: FxHashMap<u32, LocalDefId>,
     /// The constants that are definitions of their own in rustc. With some features, not all are.
     constants: FxHashSet<LocalDefId>,
     /// Nodes that rustc does not have, which should not be.
@@ -58,9 +58,9 @@ impl<'a, 'tcx, 's> Elsewhere<'a, 'tcx, 's> {
     fn new(items: &'a Items<'tcx, 's>, kept: &'a Kept) -> Self {
         let tcx = items.tcx;
         let constants: Vec<_> = tcx.hir_body_owners().filter(|&def| tcx.def_kind(def) == DefKind::AnonConst).collect();
-        let arguments = arguments(items, kept, &constants);
+        let later = later(items, kept, &constants);
         let constants = constants.into_iter().collect();
-        Elsewhere { items, kept, arguments, constants, missing: RefCell::default(), spent: Cell::new(0) }
+        Elsewhere { items, kept, later, constants, missing: RefCell::default(), spent: Cell::new(0) }
     }
 }
 
@@ -101,8 +101,9 @@ pub fn bodies<'tcx>(world: &World<Items<'tcx, '_>>, terms: &Terms, kept: &Kept) 
     let Some(outline) = outline::Elsewhere::outline(items) else { return (found, 0) };
     let (written, declared) = read(&kept.expanded, &elsewhere);
     elsewhere.missing.take();
-    let (whole, unnamed) = (kept.expanded.whole(), &kept.expanded.meanings.unnamed);
-    let unnamed: Vec<_> = unnamed.iter().map(|one| whole.item(one).number()).collect();
+    let (whole, meanings) = (kept.expanded.whole(), &kept.expanded.meanings);
+    let [unnamed, later] = [&meanings.unnamed, &meanings.later]
+        .map(|all| all.iter().map(|one| (whole.item(one).number(), one)).collect::<Vec<_>>());
     let mut time = 0;
     // The second time, all facts are there.
     for _ in 0..2 {
@@ -120,9 +121,11 @@ pub fn bodies<'tcx>(world: &World<Items<'tcx, '_>>, terms: &Terms, kept: &Kept) 
             let def = items.def_id(written.item(*item).def).expect_local();
             add(def, bodies.body(place));
         }
-        for (node, place) in unnamed.iter().zip(0..) {
-            if let Some(&def) = kept.nodes.get(node)
-                && let Some(body) = bodies.constant(place)
+        let unnamed = unnamed.iter().map(|(node, one)| (kept.nodes.get(node), one));
+        let later = later.iter().map(|(node, one)| (elsewhere.later.get(node), one));
+        for (def, one) in unnamed.chain(later) {
+            if let Some(&def) = def
+                && let Some(body) = bodies.constant(one)
             {
                 add(def, body);
             }
@@ -132,14 +135,14 @@ pub fn bodies<'tcx>(world: &World<Items<'tcx, '_>>, terms: &Terms, kept: &Kept) 
     (found, time)
 }
 
-/// The definitions of arguments that are the name of a constant. rustc makes them so late that only their places say which
-/// is which. If a macro uses such a name twice, both have the same place, and the order decides.
-fn arguments(items: &Items<'_, '_>, kept: &Kept, constants: &[LocalDefId]) -> FxHashMap<u32, LocalDefId> {
+/// The definitions of arguments that turn out to be constants. rustc makes them so late that only their places say which is
+/// which. If a macro writes such an argument twice, both have the same place, and the order decides.
+fn later(items: &Items<'_, '_>, kept: &Kept, constants: &[LocalDefId]) -> FxHashMap<u32, LocalDefId> {
     let mut places: FxHashMap<Span, VecDeque<LocalDefId>> = FxHashMap::default();
     for &def in constants {
         places.entry(items.tcx.def_span(def)).or_default().push_back(def);
     }
-    kept.arguments.iter().filter_map(|&(node, span)| Some((node, places.get_mut(&span)?.pop_front()?))).collect()
+    kept.later.iter().filter_map(|&(node, span)| Some((node, places.get_mut(&span)?.pop_front()?))).collect()
 }
 
 impl Outside for Elsewhere<'_, '_, '_> {
@@ -190,9 +193,8 @@ impl Outside for Elsewhere<'_, '_, '_> {
 
     fn constant(&self, node: u32) -> Const {
         let start = Instant::now();
-        let (nodes, arguments) = (&self.kept.nodes, &self.arguments);
-        let constant = match nodes.get(&node).or_else(|| arguments.get(&node)).filter(|&of| self.constants.contains(of))
-        {
+        let (nodes, later) = (&self.kept.nodes, &self.later);
+        let constant = match nodes.get(&node).or_else(|| later.get(&node)).filter(|&of| self.constants.contains(of)) {
             Some(&of) => written::anonymous(self.items, of),
             None => Const::Other("a constant that rustc has in another form"),
         };
@@ -263,8 +265,15 @@ impl Library for Elsewhere<'_, '_, '_> {
         }
     }
 
-    fn has_constant_inputs(&self, function: Def) -> bool {
-        find_attr!(self.items.tcx, self.items.def_id(function), RustcLegacyConstGenerics { .. })
+    fn constant_inputs(&self, function: Def) -> Vec<u32> {
+        let function = self.items.def_id(function);
+        if function.is_local() {
+            return Vec::new();
+        }
+        let found = find_attr!(self.items.tcx, function, RustcLegacyConstGenerics { fn_indexes, .. } => {
+            fn_indexes.iter().map(|&(at, _)| at as u32).collect()
+        });
+        found.unwrap_or_default()
     }
 
     fn size_of(&self, file: &Path) -> Option<usize> {

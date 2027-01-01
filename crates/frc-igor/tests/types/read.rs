@@ -375,3 +375,41 @@ pub mod apart {
     /// rustc may make calls of the constants.
     pub type Ranged = std::pat::pattern_type!(u8 is 1..=9);
 }
+
+pub struct Row<const N: usize>(pub [u8; N]);
+
+/// An argument that is a name can be a constant.
+pub fn row() -> Row<LENGTH> {
+    Row([1; 3])
+}
+
+/// Here some arguments have to be constants.
+#[cfg(target_arch = "x86_64")]
+pub mod inputs {
+    use std::arch::x86_64::{__m128i, _mm_slli_si128, _mm_shuffle_epi32, _mm_srli_epi32};
+
+    const LANES: i32 = 0b01_00_11_10;
+
+    pub fn other_half(all: __m128i) -> __m128i {
+        unsafe { _mm_shuffle_epi32(all, LANES) }
+    }
+
+    pub fn moved<const N: i32>(all: __m128i) -> [__m128i; 2] {
+        unsafe { [_mm_slli_si128(all, 4 + 1), _mm_srli_epi32(all, N)] }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub mod inputs {
+    use std::arch::aarch64::{int32x4_t, vextq_s32, vshlq_n_s32};
+
+    const LANES: i32 = 2;
+
+    pub fn other_half(all: int32x4_t) -> int32x4_t {
+        unsafe { vextq_s32(all, all, LANES) }
+    }
+
+    pub fn moved<const N: i32>(all: int32x4_t) -> [int32x4_t; 2] {
+        unsafe { [vshlq_n_s32(all, 4 + 1), vshlq_n_s32(all, N)] }
+    }
+}

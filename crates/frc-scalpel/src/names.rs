@@ -311,6 +311,13 @@ impl DefKind {
         matches!(self, Struct | Union | Enum | Trait | TraitAlias | Alias | ForeignType | MemberType)
             || matches!(self, TypeParam | Primitive | SelfParam | SelfType)
     }
+
+    /// Whether it is a value that is no generic parameter.
+    pub fn is_value(self) -> bool {
+        use DefKind::*;
+        matches!(self, Constant | Static | Function | Local | MemberConstant | MemberFunction)
+            || matches!(self, UnitConstructor | TupleConstructor | SelfConstructor)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

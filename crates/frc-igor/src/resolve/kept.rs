@@ -27,8 +27,8 @@ pub struct Kept {
     pub hidden: Vec<Option<LocalDefId>>,
     /// The definitions of other crates that the tree mentions.
     pub foreign: FxHashMap<Def, DefId>,
-    /// Arguments that are the name of a constant, and where they stand. rustc makes a definition for each of them later.
-    pub arguments: Vec<(u32, Span)>,
+    /// The nodes of [`Meanings::later`](frc_scalpel::expand::Meanings::later), and where they stand in rustc's tree.
+    pub later: Vec<(u32, Span)>,
 }
 
 /// What was kept, if all was the same.
@@ -41,7 +41,6 @@ pub struct Found<'tcx> {
     pub expanded: Expanded,
     pub world: Outside<'tcx>,
     pub numbers: Pairs<(Class, u32)>,
-    pub arguments: Vec<(u32, Span)>,
 }
 
 /// The kind that an item has in Scalpel's tree, if Cortex reads such items.
@@ -94,7 +93,7 @@ impl Resolve<'_> {
     /// Keeps the tree if somebody reads it. The first number in `lifetimes` says whether a parameter is written.
     pub(super) fn keep(&mut self, lifetimes: &Pairs<(bool, u32)>) {
         let found = self.found.take().filter(|_| crate::phases().items || crate::phases().types);
-        let Some(Found { expanded, world, mut numbers, arguments }) = found else { return };
+        let Some(Found { expanded, world, mut numbers }) = found else { return };
         let whole = expanded.whole();
         let items = expanded.meanings.items.iter().map(|item| whole.item(item));
         let items: Vec<_> = items.filter(|at| is_read(at.kind())).map(|at| (at.kind(), at.number())).collect();
@@ -106,8 +105,13 @@ impl Resolve<'_> {
         let unnamed = &expanded.meanings.unnamed;
         let another = unnamed.iter().map(|one| whole.item(one).number()).zip(&self.events.unnamed);
         let another = { another }.position(|(ours, theirs)| !are(ours, theirs.as_u32()));
-        let counts = [items.len(), self.events.items.len(), unnamed.len(), self.events.unnamed.len()];
-        if other.is_some() || another.is_some() || counts[0] != counts[1] || counts[2] != counts[3] {
+        let later = expanded.meanings.later.iter().map(|one| whole.item(one).number());
+        let later: Vec<_> = later.zip(self.meanings.later.iter().map(|node| self.events.spans[node])).collect();
+        let counts = [
+            [items.len(), unnamed.len(), expanded.meanings.later.len()],
+            [self.events.items.len(), self.events.unnamed.len(), self.meanings.later.len()],
+        ];
+        if other.is_some() || another.is_some() || counts[0] != counts[1] {
             let what = format!("{other:?} of the items, {another:?} of those without a name, and there are {counts:?}");
             return with_seen(|seen| seen.find("another definition alone", "", what));
         }
@@ -134,7 +138,7 @@ impl Resolve<'_> {
         // The others have no definition in any crate, and their numbers say something else.
         let foreign = foreign.filter(|&def| has_definition(def.kind) && world.is_foreign(def));
         let foreign = foreign.map(|def| (def, world.def_id(def))).collect();
-        let kept = Kept { expanded, nodes, hidden, foreign, arguments };
+        let kept = Kept { expanded, nodes, hidden, foreign, later };
         *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(kept));
     }
 }

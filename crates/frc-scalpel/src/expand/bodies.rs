@@ -49,6 +49,9 @@ pub struct Meanings {
     /// variant. They are definitions without a name. Their parent is the item or the member around them. The constants of a
     /// pattern type have none.
     pub unnamed: Vec<Item>,
+    /// Each constant that is an argument and does not look like a constant: a name in `<…>`, or an argument of a function
+    /// such as `_mm_shuffle_epi32`. They are definitions too, but rustc makes them only after it has looked up all names.
+    pub later: Vec<Item>,
 }
 
 /// An item, or a member of a trait or `impl`.
@@ -499,6 +502,10 @@ impl<'a, W: Others> Bodies<'a, W> {
                     if is_name(on, node) {
                         let name = this.ident(on, on.nodes[node].token);
                         let found = this.scopes.argument(name);
+                        if found.def.kind.is_value() && found.left == 0 {
+                            let here = this.here(on, node);
+                            this.found.later.push(here);
+                        }
                         this.found(on, node, found);
                         this.lifetimes_of_path(on, node, found, |_| None);
                         this.sees_type(found);
@@ -1635,6 +1642,8 @@ impl<'a, W: Others> Bodies<'a, W> {
             index += u32::from(self.is_there(on, input, self.part));
             self.each(on, input, &mut |this, on, node| {
                 if is_constant {
+                    let here = this.here(on, node);
+                    this.found.later.push(here);
                     let sees = [this.may_have_params(on, node); 2];
                     this.constant_scope(sees, false, |this| this.this_expr(on, node));
                 } else {

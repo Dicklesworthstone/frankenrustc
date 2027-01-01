@@ -10,7 +10,7 @@ mod patterns;
 use std::collections::HashMap;
 
 use frc_base::{Flags, Interner, Term, Terms};
-use frc_scalpel::expand::{At, Expanded, There};
+use frc_scalpel::expand::{At, Expanded, Item, There};
 use frc_scalpel::lex::Edition;
 use frc_scalpel::literal::{self, Meaning};
 use frc_scalpel::names::{self, DefKind, Resolved};
@@ -27,7 +27,7 @@ use crate::tree::{
     Shape, Statement, Target, Tree, Unary,
 };
 use crate::types::{Def, Kind, Name};
-use crate::written::{Args, Ty, Written};
+use crate::written::{Arg, Args, Ty, Written};
 
 /// What the tree does not say about what a body uses.
 pub trait Library: Outside {
@@ -47,8 +47,8 @@ pub trait Library: Outside {
     fn lookup(&self, name: &str, traits: &[names::Def]) -> Lookup;
     /// What the body of an `async` function makes. The number is that of the node of the function.
     fn coroutine(&self, function: u32) -> Option<Def>;
-    /// Whether some arguments of a function have to be constants.
-    fn has_constant_inputs(&self, function: Def) -> bool;
+    /// Which arguments of a function have to be constants.
+    fn constant_inputs(&self, function: Def) -> Vec<u32>;
     /// The size of a file that `include_bytes!` names.
     fn size_of(&self, file: &std::path::Path) -> Option<usize>;
 }
@@ -101,6 +101,8 @@ pub struct Bodies<'a, 'w, 's, O, A, L> {
     scope: Scope,
     /// For each closure around: whether it mentions a variable from outside.
     closures: Vec<bool>,
+    /// The arguments of the function that is read next, if they stand elsewhere.
+    given: Option<Args>,
 }
 
 impl<'a, 'w, 's, O: Library, A: Abroad, L: Loader> Bodies<'a, 'w, 's, O, A, L> {
@@ -134,13 +136,13 @@ impl<'a, 'w, 's, O: Library, A: Abroad, L: Loader> Bodies<'a, 'w, 's, O, A, L> {
             targets: HashMap::default(),
             scope: Scope::default(),
             closures: Vec::new(),
+            given: None,
         }
     }
 
-    /// The value of a constant that is no item, by its place in
-    /// [`Meanings::unnamed`](frc_scalpel::expand::Meanings::unnamed). `None` if that is something else.
-    pub fn constant(&mut self, place: u32) -> Option<Reads<Found>> {
-        let item = &self.of.all.meanings.unnamed[place as usize];
+    /// The value of a constant that is no item, from [`Meanings::unnamed`](frc_scalpel::expand::Meanings::unnamed) or
+    /// [`Meanings::later`](frc_scalpel::expand::Meanings::later). `None` if that is something else.
+    pub fn constant(&mut self, item: &Item) -> Option<Reads<Found>> {
         let at = self.of.whole.item(item);
         let is_constant = match at.kind() {
             NodeKind::ImplType | NodeKind::Closure => false,
@@ -164,6 +166,7 @@ impl<'a, 'w, 's, O: Library, A: Abroad, L: Loader> Bodies<'a, 'w, 's, O, A, L> {
         self.targets.clear();
         self.scope = Scope::default();
         self.closures.clear();
+        self.given = None;
         Ok(())
     }
 
@@ -373,7 +376,26 @@ impl<'a, 'w, 's, O: Library, A: Abroad, L: Loader> Bodies<'a, 'w, 's, O, A, L> {
         found
     }
 
+    /// Which arguments of this function have to be constants, if it is only named and says none itself.
+    fn constant_inputs(&self, callee: At<'a>) -> Vec<u32> {
+        let at = match self.there(callee) {
+            Ok(There::Node(at)) if at.kind() == NodeKind::Path => at,
+            _ => return Vec::new(),
+        };
+        let found = self.of.all.meaning(at.number()).filter(|found| found.left == 0);
+        let is_function = |def: &names::Def| matches!(def.kind, DefKind::Function | DefKind::MemberFunction);
+        match found.map(|found| found.def).filter(is_function) {
+            Some(def) if at.name(0).is_none_or(|(_, arguments)| arguments.is_none()) => {
+                self.of.outside.constant_inputs(self.of.outside.def(def))
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn args_at(&mut self, at: At<'a>, place: u32) -> Reads<Args> {
+        if let Some(given) = self.given.take_if(|_| place == 0) {
+            return Ok(given);
+        }
         let arguments = at.name(place).and_then(|(_, arguments)| arguments);
         let args = self.open(|of| of.args(arguments, &[], false))?;
         if args.constraints.is_empty() { Ok(args) } else { Err("a clause in the arguments of a path") }
@@ -721,13 +743,27 @@ impl<'a, 'w, 's, O: Library, A: Abroad, L: Loader> Bodies<'a, 'w, 's, O, A, L> {
             NodeKind::Cast => Expr::Cast(self.expr(next()?)?, self.ty(next()?)?),
             NodeKind::Range => return self.range(at),
             NodeKind::Call => {
-                let callee = self.expr(next()?)?;
-                if let Expr::Path(Path::Function(named)) = &self.tree.exprs[callee.index()]
-                    && self.of.outside.has_constant_inputs(named.def)
-                {
-                    return Err("an argument that has to be a constant");
+                let callee = next()?;
+                let constants = self.constant_inputs(callee);
+                if constants.is_empty() {
+                    let callee = self.expr(callee)?;
+                    let inputs = self.all(self.inside(at, 1))?;
+                    return Ok(self.add(Expr::Call(callee, inputs)));
                 }
-                Expr::Call(callee, self.all(self.inside(at, 1))?)
+                // `f(a, 1)` means `f::<1>(a)`.
+                let all = self.inside(at, 1).into_iter().zip(0..);
+                let (given, inputs): (Vec<_>, Vec<_>) = all.partition(|(_, place)| constants.contains(place));
+                let mut args = Vec::new();
+                for (input, _) in given {
+                    let There::Node(input) = input else {
+                        return Err("an argument that a macro of the compiler makes");
+                    };
+                    args.push(Arg::Const(self.of.constant(input)));
+                }
+                let list = self.of.written.args.add(args);
+                self.given = Some(Args { list, ..Args::NONE });
+                let callee = self.expr(callee)?;
+                Expr::Call(callee, self.all(inputs.into_iter().map(|(input, _)| input).collect())?)
             }
             NodeKind::MethodCall => {
                 let on = self.expr(next()?)?;
