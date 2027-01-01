@@ -78,7 +78,8 @@ impl Tables {
         if let Some(&id) = self.spans.get(&span) {
             return id;
         }
-        let data = span.data_untracked();
+        // Not `data_untracked`: what is made from this export has to be made again if the place moves.
+        let data = span.data();
         let call_site = (!data.ctxt.is_root()).then(|| data.ctxt.outer_expn_data().call_site);
         let call_site = call_site.filter(|outer| *outer != span).map(|outer| self.span(tcx, outer));
         // Goes outwards by one step.
@@ -591,13 +592,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             mir::Operand::Copy(place) => x::Operand::Copy { place: self.place(place) },
             mir::Operand::Move(place) => x::Operand::Move { place: self.place(place) },
             mir::Operand::Constant(value) => x::Operand::Const { value: self.constant(value.const_, value.span) },
-            mir::Operand::RuntimeChecks(which) => x::Operand::Check {
-                which: match which {
-                    mir::RuntimeChecks::UbChecks => x::RuntimeCheck::UndefinedBehaviour,
-                    mir::RuntimeChecks::ContractChecks => x::RuntimeCheck::Contracts,
-                    mir::RuntimeChecks::OverflowChecks => x::RuntimeCheck::Overflow,
-                },
-            },
+            mir::Operand::RuntimeChecks(which) => {
+                // Generators need the type of this, and nothing else in a small part of a crate may have it.
+                self.ty(self.tcx.types.bool);
+                x::Operand::Check {
+                    which: match which {
+                        mir::RuntimeChecks::UbChecks => x::RuntimeCheck::UndefinedBehaviour,
+                        mir::RuntimeChecks::ContractChecks => x::RuntimeCheck::Contracts,
+                        mir::RuntimeChecks::OverflowChecks => x::RuntimeCheck::Overflow,
+                    },
+                }
+            }
         }
     }
 

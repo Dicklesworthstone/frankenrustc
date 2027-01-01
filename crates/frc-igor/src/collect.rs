@@ -16,7 +16,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{self, interpret};
-use rustc_middle::mono::{MonoItem, Visibility};
+use rustc_middle::mono::{CodegenUnit, MonoItem, Visibility};
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt, TypingEnv};
@@ -34,8 +34,10 @@ pub struct Collect<'tcx> {
     pub tables: Tables,
     /// Position is identifier. Grows while instances are filled in.
     instances: FxIndexSet<Instance<'tcx>>,
-    /// The instances rustc generates in this crate.
+    /// The instances rustc generates in this crate, or in this part of it.
     here: FxHashSet<Instance<'tcx>>,
+    /// The only part of the crate that is wanted, if it is not all of it.
+    part: Option<&'tcx CodegenUnit<'tcx>>,
     bodies: FxHashMap<ty::InstanceKind<'tcx>, usize>,
     slots: Vec<(BodyId, &'tcx mir::Body<'tcx>, Slots<'tcx>)>,
     layouts: FxIndexSet<Ty<'tcx>>,
@@ -55,6 +57,7 @@ impl<'tcx> Collect<'tcx> {
             tables,
             instances: FxIndexSet::default(),
             here: FxHashSet::default(),
+            part: None,
             bodies: FxHashMap::default(),
             slots: Vec::new(),
             layouts: FxIndexSet::default(),
@@ -65,10 +68,15 @@ impl<'tcx> Collect<'tcx> {
         }
     }
 
-    /// Lists the instances of this crate. Returns the entry point of an executable.
-    pub fn instances(&mut self) -> Option<x::Entry> {
+    /// Lists the instances of this crate, or only those of a part of it. Returns the entry point of an executable, if it
+    /// belongs to them.
+    pub fn instances(&mut self, part: Option<&'tcx CodegenUnit<'tcx>>) -> Option<x::Entry> {
         let tcx = self.tcx;
-        let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+        self.part = part;
+        let units = match part {
+            Some(unit) => std::slice::from_ref(unit),
+            None => tcx.collect_and_partition_mono_items(()).codegen_units,
+        };
         for unit in units {
             for item in unit.items().keys() {
                 match *item {
@@ -139,6 +147,15 @@ impl<'tcx> Collect<'tcx> {
     fn entry(&mut self) -> Option<x::Entry> {
         let tcx = self.tcx;
         let (main, kind) = tcx.entry_fn(())?;
+        // The same choice as `maybe_create_entry_wrapper` in `rustc_codegen_ssa`: where `main` is, or in the first part if
+        // `main` comes from another crate.
+        let has_main = |part: &CodegenUnit<'tcx>| match main.is_local() {
+            true => part.contains_item(&MonoItem::Fn(Instance::mono(tcx, main))),
+            false => part.is_primary(),
+        };
+        if self.part.is_some_and(|part| !has_main(part)) {
+            return None;
+        }
         let result = tcx.fn_sig(main).instantiate_identity().skip_norm_wip().output();
         let result = tcx.erase_and_anonymize_regions(result.no_bound_vars()?);
         let main = self.inst(Instance::mono(tcx, main));
@@ -168,7 +185,7 @@ impl<'tcx> Collect<'tcx> {
             self.layouts.extend(instance.args.types());
         }
         let here = self.here.contains(&instance);
-        if !here && !no_code && tcx.should_codegen_locally(instance) {
+        if !here && !no_code && self.part.is_none() && tcx.should_codegen_locally(instance) {
             self.tables.omit("code of instances that a call needs and rustc did not collect", 1);
         }
         let attributes = tcx.codegen_instance_attrs(instance.def);
@@ -612,7 +629,9 @@ impl<'tcx> Collect<'tcx> {
             let def = self.statics[self.tables.out.count::<x::Static>() as usize];
             let instance = Instance::mono(tcx, def);
             let attributes = tcx.codegen_fn_attrs(def);
-            let here = def.is_local() && !tcx.is_foreign_item(def);
+            let here = def.is_local()
+                && !tcx.is_foreign_item(def)
+                && self.part.is_none_or(|part| part.contains_item(&MonoItem::Static(def)));
             let memory = here.then(|| tcx.eval_static_initializer(def).ok()).flatten();
             let nested = matches!(tcx.def_kind(def), DefKind::Static { nested: true, .. });
             let ty = (!nested).then(|| instance.ty(tcx, self.env));

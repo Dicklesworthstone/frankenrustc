@@ -70,8 +70,10 @@ extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_expand;
 extern crate rustc_feature;
+extern crate rustc_fs_util;
 extern crate rustc_hir;
 extern crate rustc_hir_typeck;
+extern crate rustc_incremental;
 extern crate rustc_index;
 extern crate rustc_infer;
 extern crate rustc_interface;
@@ -127,6 +129,7 @@ use rustc_errors::DiagInner;
 use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_interface::interface;
 use rustc_middle::mir;
+use rustc_middle::mono::CodegenUnit;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Instance, TyCtxt};
 use rustc_middle::util::Providers;
@@ -405,7 +408,7 @@ impl rustc_driver::Callbacks for Igor {
         {
             let start = Instant::now();
             // Short paths are for messages only: rustc stops with an internal error if one is made and none follows.
-            let file = with_no_trimmed_paths!(export(tcx, phases()));
+            let file = with_no_trimmed_paths!(export(tcx, phases(), Wanted::Crate));
             let len = file.len();
             write(path, &file);
             if std::env::var_os("FRC_IGOR_TIME").is_some() {
@@ -416,10 +419,22 @@ impl rustc_driver::Callbacks for Igor {
     }
 }
 
-fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
+/// What an export is about.
+#[derive(Clone, Copy)]
+enum Wanted<'tcx> {
+    Crate,
+    /// The instances and statics of one codegen unit. `main` belongs to one of them.
+    Unit(&'tcx CodegenUnit<'tcx>),
+    /// Only the functions that rustc adds to a program for its allocator.
+    Shims,
+}
+
+fn export<'tcx>(tcx: TyCtxt<'tcx>, phases: Phases, wanted: Wanted<'tcx>) -> Vec<u8> {
     let mut early = EARLY.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
     let (mut built, mut constructors) = (0, Vec::new());
-    for def in Collect::local_bodies(tcx) {
+    // What is made from a part must not depend on the bodies of others, and even their number would count.
+    let bodies = matches!(wanted, Wanted::Crate).then(|| Collect::local_bodies(tcx));
+    for def in bodies.into_iter().flatten() {
         built += 1;
         if !phases.checked || early.checked.contains(&def) {
             continue;
@@ -444,8 +459,14 @@ fn export(tcx: TyCtxt<'_>, phases: Phases) -> Vec<u8> {
     }
     let (mut entry, mut shims) = (None, Vec::new());
     if phases.runtime && tcx.sess.opts.output_types.should_codegen() {
-        entry = collect.instances();
-        shims = collect.shims();
+        entry = match wanted {
+            Wanted::Crate => collect.instances(None),
+            Wanted::Unit(unit) => collect.instances(Some(unit)),
+            Wanted::Shims => None,
+        };
+        if !matches!(wanted, Wanted::Unit(_)) {
+            shims = collect.shims();
+        }
         collect.omit_linked_data();
     }
     let externs = collect.externs();

@@ -280,8 +280,8 @@ fn what_others_do_is_in_the_summary() {
     assert_eq!(says(&place), "4");
 }
 
-/// After an edit, `rustc` uses again what it knows about the rest of the crate. No object file is used again, for it would not
-/// notice that Reflex now leaves other functions to LLVM.
+/// After an edit, `rustc` uses again what it knows about the rest of the crate, and Igor its own object files. None of LLVM's
+/// is used again, for `rustc` would not notice that Reflex now leaves other functions to it.
 #[test]
 #[ignore = "needs Igor, named by FRC_IGOR"]
 fn after_an_edit_everything_is_as_if_built_from_the_start() {
@@ -320,7 +320,8 @@ fn after_an_edit_everything_is_as_if_built_from_the_start() {
         }
     }
     assert!(files.iter().any(|name| name == "query-cache.bin"), "rustc keeps nothing: {files:?}");
-    assert!(files.iter().all(|name| !name.as_encoded_bytes().ends_with(b".o")), "{files:?}");
+    let mut objects = files.iter().map(|name| name.as_encoded_bytes()).filter(|name| name.ends_with(b".o")).peekable();
+    assert!(objects.peek().is_some() && objects.all(|name| name.starts_with(b"frc-")), "{files:?}");
 }
 
 #[test]

@@ -1915,7 +1915,8 @@ fn what_rustc_remembers_is_for_one_generator() {
         igor.env("FRC_IGOR_CODEGEN", by).arg("-Zincremental-verify-ich");
         igor.arg(format!("-Cincremental={}", folder.display()));
         let (ours, messages) = built(igor, HERE, "assembly", "unwind", "reflex-remembered");
-        left.push(messages.split_once(" us, llvm ").unwrap().1.lines().next().unwrap().to_string());
+        let (_, count) = messages.split_once(" us, llvm ").unwrap();
+        left.push(count.split(|c: char| !c.is_ascii_digit()).next().unwrap().to_string());
         assert_eq!(outcomes(&ours), theirs, "{by}: {messages}");
     }
     assert!(left[0] == left[2] && left[1] == left[3] && left[0] != "0" && left[1] == "0", "{left:?}");
@@ -1949,6 +1950,183 @@ fn an_edit_changes_what_llvm_makes() {
         let named = ["first", "second"].map(|name| messages.contains(&format!("{name}: ")));
         assert_eq!(named, left, "{messages}");
         assert_eq!(outcome(HERE, &program, &[]), ([Some(0), None], "0 1\n".to_owned(), Vec::new()), "{left:?}");
+    }
+}
+
+/// A program with what can connect the parts of a crate: each module has one of its own, and generic functions are in a
+/// second one.
+const CONNECTED: &str = r#"
+use std::fmt::Debug;
+
+mod shapes {
+    pub const SIDES: usize = 4;
+    pub static NAMES: [&str; 2] = ["square", "circle"];
+    pub static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(10);
+    thread_local!(pub static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(7) });
+
+    pub struct Shape {
+        pub name: &'static str,
+        pub size: u32,
+    }
+
+    pub trait Area {
+        fn area(&self) -> u32;
+        fn twice(&self) -> u32 { self.area() * crate::tools::small(1) }
+    }
+
+    impl Area for Shape {
+        fn area(&self) -> u32 { self.size * self.size }
+    }
+
+    impl Drop for Shape {
+        fn drop(&mut self) { LAST.set(LAST.get() + self.size) }
+    }
+}
+
+mod tools {
+    #[inline(always)]
+    pub fn small(n: u32) -> u32 { n + 1 }
+
+    pub fn largest<T: Copy + PartialOrd>(all: &[T]) -> T {
+        let mut best = all[0];
+        for one in all { if *one > best { best = *one } }
+        best
+    }
+
+    pub fn apply(f: impl Fn(u32) -> u32, n: u32) -> u32 { f(f(n)) }
+
+    #[track_caller]
+    pub fn place() -> u32 { std::panic::Location::caller().line() }
+}
+
+mod work {
+    use crate::{shapes::{self, Area, Shape}, tools};
+
+    pub fn all() -> Vec<u32> {
+        let shape = Shape { name: shapes::NAMES[0], size: shapes::SIDES as u32 };
+        let more: Box<dyn Area> = Box::new(Shape { name: shapes::NAMES[1], size: 3 });
+        let factor = tools::small(1);
+        vec![shape.twice(), more.area(), tools::largest(&[3, 9, 2]), tools::apply(|n| n * factor, 5), tools::place()]
+    }
+
+    pub fn fails(n: usize) -> u32 { [1, 2, 3][n] }
+}
+
+fn show<T: Debug>(what: T) { println!("{what:?}") }
+
+fn main() {
+    show(work::all());
+    show((shapes::COUNT.load(std::sync::atomic::Ordering::Relaxed), shapes::LAST.get(), shapes::NAMES));
+    show(tools::largest(&[1.5, 0.5]));
+    show(std::panic::catch_unwind(|| work::fails(std::env::args().count() + 2)).is_err());
+}
+"#;
+
+/// After each edit, an incremental build makes the same bytes as a build from nothing, and the program does what
+/// `rustc`'s does. So nothing was wrong with any object file that was used again.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn after_an_edit_the_program_is_the_one_built_from_nothing() {
+    let by_llvm = "{ unsafe { std::arch::asm!(\".byte 0x90\") }; ";
+    let (area, small) = (format!("{by_llvm}self.size * self.size }}"), format!("{by_llvm}n + 1 }}"));
+    let odd = format!("#[unsafe(export_name = \"odd: name\")] pub fn fails(n: usize) -> u32 {by_llvm}");
+    let odd = ("pub fn fails(n: usize) -> u32 { ", odd.as_str());
+    let edits = [
+        ("", ""),
+        // In a function, in a generic one, in one that is inlined everywhere, in a closure, and in a default method.
+        ("size: 3 }", "size: 5 }"),
+        ("let mut best = all[0];", "let mut best = all[all.len() - 1];"),
+        ("{ n + 1 }", "{ n + 2 }"),
+        ("|n| n * factor", "|n| n + factor"),
+        ("self.area() * ", "self.area() + "),
+        // What others read: a constant, statics, a thread-local one.
+        ("SIDES: usize = 4", "SIDES: usize = 6"),
+        ("\"circle\"]", "\"round\"]"),
+        ("AtomicUsize::new(10)", "AtomicUsize::new(11)"),
+        ("Cell::new(7)", "Cell::new(8)"),
+        // Another layout, another signature, something that is no longer dropped.
+        ("pub struct Shape", "#[repr(align(64))]\n    pub struct Shape"),
+        ("fails(n: usize) -> u32", "fails(n: usize) -> u64"),
+        ("impl Drop for Shape", "impl Shape"),
+        // All places move, and then some of them do.
+        ("use std::fmt::Debug;", "\n\nuse std::fmt::Debug;"),
+        ("    pub fn fails", "\n    pub fn fails"),
+        ("        let", "            let"),
+        // A function more, one that is gone, another name, and the same ones in another order.
+        ("fn show<", "fn more() { show(3u8) }\n\nfn show<"),
+        ("    show(tools::largest(&[1.5, 0.5]));\n", ""),
+        ("apply", "use_twice"),
+        ("    show(work::all());\n", "    show(tools::largest(&[2.5f32, 0.5]));\n    show(work::all());\n"),
+        // Functions for LLVM: one that nobody can leave out, and one of which each part has a copy. Then all parts stay as
+        // they are, and LLVM has to make its function all the same.
+        ("{ n + 1 }", &small),
+        ("{ self.size * self.size }", &area),
+        ("{ self.size * self.size }", &area),
+        odd,
+        odd,
+        ("", ""),
+    ];
+    let folder = scratch(&format!("run/parts-{}", std::process::id()));
+    let (source, program) = (folder.join("connected.rs"), folder.join("connected"));
+    let build = |mut compiler: Command, kept: &str| {
+        compiler.env("RUSTC_ICE", "0").env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", "sinew").arg(&source);
+        compiler.args(["--edition=2024", "-g", "-o"]).arg(&program);
+        let output = compiler.arg(format!("-Cincremental={}", folder.join(kept).display())).output().unwrap();
+        let messages = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{messages}");
+        (std::fs::read(&program).unwrap(), outcome(HERE, &program, &[]), messages)
+    };
+    for (n, (before, after)) in edits.into_iter().enumerate() {
+        let found = CONNECTED.matches(before).count();
+        assert!(before.is_empty() || found > 0, "{before}");
+        let text = if before.is_empty() { CONNECTED.to_owned() } else { CONNECTED.replace(before, after) };
+        std::fs::write(&source, text).unwrap();
+        let mut igor = igor_program();
+        igor.arg("-Zincremental-verify-ich");
+        let (ours, does, messages) = build(igor, "kept");
+        let (fresh, _, _) = build(igor_program(), &format!("fresh-{n}"));
+        assert!(ours == fresh, "{after}: other bytes than from nothing: {messages}");
+        assert_eq!(does, build(plain_rustc(), "rustc").1, "{after}: {messages}");
+        // No edit concerns what this program has of the standard library.
+        assert_eq!(messages.contains(" parts are old"), n > 0, "{after}: {messages}");
+        let left = messages.contains("the directive `.byte`");
+        assert_eq!(left, after.contains(".byte"), "{after}: {messages}");
+    }
+}
+
+/// If `main` comes from another crate, the first part of this one starts it, and no other.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn one_part_starts_a_main_from_elsewhere() {
+    let folder = scratch(&format!("run/starts-{}", std::process::id()));
+    let build = |name: &str, text: &str, more: &str| {
+        let source = folder.join(name).with_extension("rs");
+        std::fs::write(&source, text).unwrap();
+        let mut igor = igor_program();
+        igor.env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", "sinew").arg(&source).arg(more);
+        igor.args(["--edition=2024", "-Cembed-bitcode=no", "-g", "--out-dir"]).arg(&folder);
+        let output = igor.arg(format!("-Cincremental={}", folder.join("kept").display())).output().unwrap();
+        let messages = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{messages}");
+        messages
+    };
+    build("starts", "pub fn main() { println!(\"{:?}\", vec![1]) }", "--crate-type=rlib");
+    let library = format!("--extern=starts={}", folder.join("libstarts.rlib").display());
+    for (value, changed) in [(1, None), (1, Some(0)), (2, Some(1))] {
+        // The functions of `core` are in parts by module, so `min` has one that hardly knows any type.
+        let text = format!(
+            "mod one {{ #[unsafe(no_mangle)] extern \"C\" fn in_one() -> u32 {{ {value} }} }}\n\
+             mod two {{\n    use std::num::NonZero;\n    #[unsafe(no_mangle)]\n    \
+             extern \"C\" fn in_two(a: NonZero<usize>, b: NonZero<usize>) -> NonZero<usize> {{ a.min(b) }}\n}}\n\
+             pub use starts::main;\n"
+        );
+        let messages = build("started", &text, &library);
+        assert!(messages.contains(" us, llvm 0,"), "{messages}");
+        let counts = messages.split_once(" parts are old").and_then(|(before, _)| before.rsplit_once(", "));
+        let counts = counts.map(|(_, counts)| counts.split_once(" of ").unwrap());
+        let counts = counts.map(|(old, all)| all.parse::<u32>().unwrap() - old.parse::<u32>().unwrap());
+        assert_eq!(counts, changed, "{messages}");
+        assert_eq!(outcome(HERE, &folder.join("started"), &[]), ([Some(0), None], "[1]\n".to_owned(), Vec::new()));
     }
 }
 
