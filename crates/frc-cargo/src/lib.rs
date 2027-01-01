@@ -12,6 +12,8 @@ pub mod config;
 pub mod facts;
 pub mod graph;
 pub mod json;
+#[cfg(unix)]
+pub mod listing;
 pub mod manifest;
 pub mod script;
 mod store;

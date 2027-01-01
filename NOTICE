@@ -812,6 +812,13 @@ crates/frc-cargo/src/config.rs
     Which files of configuration count, how they are merged, and where flags and linkers come from.
     Only the settings that reach rustc.
 
+crates/frc-cargo/src/listing.rs
+    from src/sources/path.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    Which files of a package a build script may have read. Asks git itself instead of reading the
+    repository, does not look at `include` and `exclude`, and counts a file where Cargo's answer is
+    not sure.
+
 crates/frc-cargo/src/manifest.rs
     from src/workspace/manifest.rs
     from src/workspace/parser/mod.rs

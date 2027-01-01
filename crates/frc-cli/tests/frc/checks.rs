@@ -4,6 +4,7 @@
 use crate::both::{Ran, cargo, frc};
 use crate::place::Place;
 use std::os::unix::fs::symlink;
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 use std::{fs, thread};
 
@@ -106,6 +107,98 @@ fn what_changed_is_built_again_and_nothing_else() {
         assert_eq!(ours.built(), by_us, "{file}: {}", ours.all());
         ours.assert_says(&[&format!(": {} compiled, {} build scripts run, ", count.0, count.1)]);
         same(&place, check, &[]).assert_says(NOTHING);
+    }
+}
+
+/// Files that a build script can read although they lie in unusual places. Each case changes one file, and then both have to
+/// do the same: run the script again, or not.
+#[test]
+fn a_script_runs_again_for_the_same_files_as_with_cargo() {
+    let manifest = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    for (name, has_git, script, cases) in [
+        // Nothing is known about what it reads.
+        (
+            "silent",
+            true,
+            "fn main() {}\n",
+            &[
+                (".settings", true),
+                ("data/target/a.txt", true),
+                ("data/.b.txt", true),
+                ("far/a.txt", true),
+                ("far/.b.txt", true),
+                ("a.log", false),
+                ("kept.log", true),
+                ("inner/src/lib.rs", false),
+                ("target/made.txt", false),
+                (".git/description", false),
+            ][..],
+        ),
+        (
+            "silent without git",
+            false,
+            "fn main() {}\n",
+            &[
+                (".settings", false),
+                ("data/target/a.txt", true),
+                ("data/.b.txt", false),
+                ("far/a.txt", true),
+                ("a.log", true),
+                ("inner/src/lib.rs", false),
+                ("target/made.txt", false),
+            ][..],
+        ),
+        (
+            "says it",
+            true,
+            "fn main() { println!(\"cargo::rerun-if-changed=data\"); }\n",
+            &[
+                ("data/.b.txt", true),
+                ("data/target/a.txt", true),
+                ("data/again/far/a.txt", true),
+                ("data/again/far/new.txt", true),
+                ("data/inner/src/lib.rs", true),
+                (".settings", false),
+                ("kept.log", false),
+            ],
+        ),
+    ] {
+        let place = Place::with(&format!("script {name}"), &[("../far/a.txt", "")]);
+        place.write("work/Cargo.toml", &(manifest("app") + "[workspace]\n"));
+        place.write("work/build.rs", script);
+        place.write("work/.gitignore", "*.log\n");
+        for file in ["src/lib.rs", "a.log", "kept.log", ".settings", "data/.b.txt", "data/target/a.txt", "data/again/b"]
+        {
+            place.write(&format!("work/{file}"), "");
+        }
+        for inner in ["inner", "data/inner"] {
+            place.write(&format!("work/{inner}/Cargo.toml"), &manifest("inner"));
+            place.write(&format!("work/{inner}/src/lib.rs"), "");
+        }
+        symlink("../far", place.work().join("far")).expect("a link");
+        symlink("../../../far", place.work().join("data/again/far")).expect("a link");
+        // This never ends. Cargo warns if it finds one among the files of the package, and we do not. So it is in another one.
+        symlink("..", place.work().join("data/inner/up")).expect("a link");
+        if has_git {
+            for arguments in [&["init", "-q"][..], &["add", "."], &["add", "-f", "kept.log"]] {
+                let git = Command::new("git").args(arguments).current_dir(place.work()).status();
+                assert!(git.expect("git is installed").success(), "git {arguments:?}");
+            }
+        }
+        thread::sleep(Duration::from_millis(60));
+        let check = &["check"][..];
+        same(&place, check, &[]).assert_says(&[": 2 compiled, 1 build scripts run, "]);
+        same(&place, check, &[]).assert_says(NOTHING);
+        for &(file, runs) in cases {
+            thread::sleep(Duration::from_millis(20));
+            place.write(&format!("work/{file}"), "another");
+            thread::sleep(Duration::from_millis(60));
+            let (ours, theirs) = (frc(&place, check, &[]), cargo(&place, check, &[]));
+            let ran = |ran: &Ran| (ran.code, !ran.built().is_empty());
+            assert_eq!(ran(&theirs), (Some(0), runs), "{name}: {file}: {}", theirs.all());
+            assert_eq!(ran(&ours), (Some(0), runs), "{name}: {file}: {}", ours.all());
+            same(&place, check, &[]).assert_says(NOTHING);
+        }
     }
 }
 

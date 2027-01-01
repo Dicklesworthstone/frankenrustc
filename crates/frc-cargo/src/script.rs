@@ -214,6 +214,7 @@ mod tests {
             links: Some("native".into()),
             has_library: true,
             has_c_library: true,
+            has_include: false,
             targets: vec![(Kind::Program, "tool".into())],
             without_harness: Vec::new(),
         }

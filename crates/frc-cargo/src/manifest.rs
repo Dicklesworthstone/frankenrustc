@@ -41,6 +41,8 @@ pub struct Package {
     pub has_library: bool,
     /// Whether its library is also made as a shared one for C.
     pub has_c_library: bool,
+    /// Whether the manifest says which files belong to it.
+    pub has_include: bool,
     /// The names of its programs, examples, tests and benchmarks.
     pub targets: Vec<(Kind, String)>,
     /// Targets that bring a `main` of their own for tests.
@@ -152,6 +154,7 @@ impl Own<'_, '_> {
             links: self.package.at(&["links"]).and_then(Value::text).map(str::to_owned),
             has_library,
             has_c_library,
+            has_include: self.field("include").and_then(Value::list).is_some_and(|files| !files.is_empty()),
             targets,
             without_harness: self.without_harness(name),
         })

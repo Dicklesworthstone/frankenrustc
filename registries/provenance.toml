@@ -146,6 +146,13 @@ paths = ["crates/cargo-platform/src/cfg.rs", "crates/cargo-util-config/src/confi
 changes = "Which files of configuration count, how they are merged, and where flags and linkers come from. Only the settings that reach rustc."
 
 [[port]]
+file = "crates/frc-cargo/src/listing.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["src/sources/path.rs"]
+changes = "Which files of a package a build script may have read. Asks git itself instead of reading the repository, does not look at `include` and `exclude`, and counts a file where Cargo's answer is not sure."
+
+[[port]]
 file = "crates/frc-cargo/src/manifest.rs"
 from = "Cargo"
 commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"

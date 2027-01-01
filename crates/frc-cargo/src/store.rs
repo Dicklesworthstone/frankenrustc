@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The version of the format. Another one is not read.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// The file for one request.
 pub struct Store {
@@ -165,6 +165,7 @@ fn write_package(package: &Package) -> Value<'static> {
         ("links", perhaps(&package.links)),
         ("has_library", Value::Bool(package.has_library)),
         ("has_c_library", Value::Bool(package.has_c_library)),
+        ("has_include", Value::Bool(package.has_include)),
         ("targets", targets(&package.targets)),
         ("without_harness", targets(&package.without_harness)),
     ]))
@@ -182,6 +183,7 @@ fn read_package(package: &Value) -> Option<Package> {
         links: package.at(&["links"])?.text().map(str::to_owned),
         has_library: package.at(&["has_library"])?.bool()?,
         has_c_library: package.at(&["has_c_library"])?.bool()?,
+        has_include: package.at(&["has_include"])?.bool()?,
         targets: read_targets(package.at(&["targets"])?)?,
         without_harness: read_targets(package.at(&["without_harness"])?)?,
     })

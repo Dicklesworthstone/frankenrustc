@@ -8,12 +8,14 @@ use crate::report::Diagnostic;
 use crate::tools::replace;
 use frc_cargo::facts::digest;
 use frc_cargo::json;
+use frc_cargo::listing::leads_back;
 use frc_cargo::value::{Table, Value};
 use std::collections::BTreeMap;
+use std::fs::{self, Metadata};
 use std::io;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use std::{fs, str};
 
 /// The length of a file and when it was last changed, in nanoseconds.
 pub type Stamp = (u64, u128);
@@ -28,16 +30,6 @@ pub struct Source {
     pub stamp: Option<Stamp>,
 }
 
-/// The files of a package, for a build script that does not say what it reads.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Whole {
-    pub folder: PathBuf,
-    /// Cargo's folder for results, which does not count.
-    pub target: PathBuf,
-    /// How all of it looked. Empty if it cannot be trusted.
-    pub look: String,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Record {
     /// A digest of the command and of everything that was built before, by [`Record::id`].
@@ -47,9 +39,10 @@ pub struct Record {
     pub sources: Vec<Source>,
     /// What these variables said, if they were there.
     pub variables: Vec<(String, Option<String>)>,
-    /// For a build script: what it wants to be looked at, and how that looked.
+    /// For a build script: what it wants to be looked at, and how that looked, by [`look`].
     pub watched: Vec<(PathBuf, String)>,
-    pub package: Option<Whole>,
+    /// For a build script that does not say what it reads: how all files of its package looked, by [`look`].
+    pub package: Option<String>,
     pub results: Vec<(PathBuf, Stamp)>,
     /// What a build script printed for Cargo.
     pub said: String,
@@ -58,7 +51,10 @@ pub struct Record {
 }
 
 pub fn stamp(path: &Path) -> Option<Stamp> {
-    let data = fs::metadata(path).ok()?;
+    stamp_of(&fs::metadata(path).ok()?)
+}
+
+fn stamp_of(data: &Metadata) -> Option<Stamp> {
     Some((data.len(), since_1970(data.modified().ok()?)))
 }
 
@@ -66,25 +62,23 @@ fn since_1970(time: SystemTime) -> u128 {
     time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()
 }
 
-/// The stamp of a file that was read after a moment. None if it was changed since then, as far as its time can tell.
-fn stamp_before(path: &Path, start: SystemTime) -> Option<Stamp> {
+/// Whether something that was read after a moment has not been changed since then, as far as its time can tell.
+fn is_before((_, time): &Stamp, start: SystemTime) -> bool {
     // The clock for files runs in steps. In some file systems these are whole seconds.
-    let sure = |(_, time): &Stamp| {
-        let step = if time.is_multiple_of(1_000_000_000) { Duration::from_secs(2) } else { Duration::from_millis(50) };
-        time + step.as_nanos() < since_1970(start)
-    };
-    stamp(path).filter(sure)
+    let step = if time.is_multiple_of(1_000_000_000) { Duration::from_secs(2) } else { Duration::from_millis(50) };
+    time + step.as_nanos() < since_1970(start)
 }
 
 impl Record {
-    /// Whether everything is as it was. `variable` knows the variables that the program would get now.
+    /// Whether everything is as it was, except the files of the package, if there is a [`Record::package`]. `variable` knows
+    /// the variables that the program would get now.
     pub fn holds<'v>(&self, inputs: &str, variable: impl Fn(&str) -> Option<&'v String>) -> bool {
+        let is_same = |(path, before): &(PathBuf, String)| !before.is_empty() && look(&all_in(path), None) == *before;
         self.inputs == inputs
             && self.variables.iter().all(|(name, value)| variable(name) == value.as_ref())
             && self.results.iter().all(|(path, before)| stamp(path) == Some(*before))
             && self.sources.iter().all(Source::holds)
-            && self.watched.iter().all(|(path, before)| look(path).is_some_and(|now| now == *before))
-            && self.package.as_ref().is_none_or(|package| look_around(&package.folder, &package.target) == package.look)
+            && self.watched.iter().all(is_same)
     }
 
     /// Reads a record. None if there is no complete one.
@@ -123,9 +117,7 @@ impl Record {
                 .collect::<Option<_>>()?,
             package: match &record.at(&["package"])?.texts()?[..] {
                 [] => None,
-                [folder, target, look] => {
-                    Some(Whole { folder: folder.into(), target: target.into(), look: look.clone() })
-                }
+                [look] => Some(look.clone()),
                 _ => return None,
             },
             results: list("results")?
@@ -158,8 +150,6 @@ impl Record {
         let variables =
             self.variables.iter().map(|(name, value)| list([name.clone()].into_iter().chain(value.clone())));
         let watched = self.watched.iter().map(|(watched, look)| list([path(watched), look.clone()]));
-        let package = self.package.iter();
-        let package = package.flat_map(|whole| [path(&whole.folder), path(&whole.target), whole.look.clone()]);
         let results =
             self.results.iter().map(|(file, (length, time))| list([path(file), length.to_string(), time.to_string()]));
         let diagnostics = self.diagnostics.iter().map(|Diagnostic { level, text, can_fix }| {
@@ -171,7 +161,7 @@ impl Record {
             ("sources".into(), Value::List(sources.collect())),
             ("variables".into(), Value::List(variables.collect())),
             ("watched".into(), Value::List(watched.collect())),
-            ("package".into(), list(package)),
+            ("package".into(), list(self.package.clone())),
             ("results".into(), Value::List(results.collect())),
             ("said".into(), Value::Text(self.said.as_str().into())),
             ("diagnostics".into(), Value::List(diagnostics.collect())),
@@ -202,7 +192,7 @@ impl Record {
             }
         }
         for (path, known) in digests.into_iter().filter(|_| can_change) {
-            let stamp = stamp_before(&path, start);
+            let stamp = stamp(&path).filter(|stamp| is_before(stamp, start));
             // If rustc does not know the digest, the file is read again. Then it must not have changed.
             let digest = match known {
                 Some(digest) => digest,
@@ -217,29 +207,11 @@ impl Record {
     /// Notes how the files and folders look that a build script wants to be run again for. One that is not there, or that was
     /// changed while the script ran, never looks the same again, as with Cargo.
     pub fn watch(&mut self, paths: impl IntoIterator<Item = PathBuf>, start: SystemTime) {
-        for path in paths {
-            let mut is_sure = true;
-            walk(&path, &mut |file, _| is_sure &= stamp_before(file, start).is_some());
-            let look = look(&path).filter(|_| is_sure).unwrap_or_default();
-            self.watched.push((path, look));
-        }
+        self.watched.extend(paths.into_iter().map(|path| {
+            let look = look(&all_in(&path), Some(start));
+            (path, look)
+        }));
     }
-
-    /// Does the same for all files of a package. A link to nothing is no change there, as with Cargo, until something is at
-    /// its end.
-    pub fn watch_package(&mut self, folder: &Path, target: &Path, start: SystemTime) {
-        let is_sure = |file: &PathBuf| stamp(file).is_none() || stamp_before(file, start).is_some();
-        let is_sure = package_files(folder, target).iter().all(is_sure);
-        let look = if is_sure { look_around(folder, target) } else { String::new() };
-        self.package = Some(Whole { folder: folder.to_owned(), target: target.to_owned(), look });
-    }
-}
-
-/// How all files of a package look.
-fn look_around(folder: &Path, target: &Path) -> String {
-    let files = package_files(folder, target);
-    let lines = files.iter().map(|file| format!("{}\n{:?}\n", file.display(), stamp(file)));
-    digest(lines.collect::<String>().as_bytes())
 }
 
 impl Source {
@@ -249,45 +221,50 @@ impl Source {
     }
 }
 
-/// How a file or a folder with everything in it looks. None if nothing is there.
-fn look(path: &Path) -> Option<String> {
+/// A digest of the names of files and folders, their lengths and when they were changed. For a link this is both the link
+/// and what is at its end. A link to nothing is no change until something is there.
+///
+/// Empty if nothing was given, or if something has changed since `start`. A program that started then may have read it
+/// before or after that.
+pub fn look(files: &[PathBuf], start: Option<SystemTime>) -> String {
     let mut all = String::new();
-    walk(path, &mut |file, (length, time)| all.push_str(&format!("{}\n{length} {time}\n", file.display())));
-    (!all.is_empty()).then(|| digest(all.as_bytes()))
+    for file in files {
+        let own = fs::symlink_metadata(file).ok();
+        let end = own.as_ref().filter(|own| own.is_symlink()).map(|_| fs::metadata(file).ok());
+        for data in iter::once(own).chain(end) {
+            // The time of a folder changes if something in it gets a name. Its length says nothing.
+            let stamp = data.and_then(|data| Some((if data.is_dir() { 0 } else { data.len() }, stamp_of(&data)?.1)));
+            if stamp.is_some_and(|stamp| start.is_some_and(|start| !is_before(&stamp, start))) {
+                return String::new();
+            }
+            all.push_str(&format!("{}\n{stamp:?}\n", file.display()));
+        }
+    }
+    if all.is_empty() { all } else { digest(all.as_bytes()) }
 }
 
-/// Calls something for a file, or for each file and folder below a folder and itself, in the order of their names.
-fn walk(path: &Path, each: &mut impl FnMut(&Path, Stamp)) {
-    let Some(stamp) = stamp(path) else { return };
-    let is_folder = path.is_dir();
-    // The time of a folder changes if something in it gets a name. Its length says nothing.
-    each(path, if is_folder { (0, stamp.1) } else { stamp });
-    if is_folder {
+/// A file, or a folder and everything in it, in an order that is always the same. Nothing if it is not there.
+fn all_in(path: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if path.exists() {
+        walk(path, 0, usize::MAX, &mut found);
+    }
+    found
+}
+
+/// Adds a file, or a folder and everything in it, also behind links, until there are as many as `most`. `depth` says how far
+/// we are below the first folder.
+fn walk(path: &Path, depth: usize, most: usize, found: &mut Vec<PathBuf>) {
+    if found.len() == most {
+        return;
+    }
+    found.push(path.to_owned());
+    if path.is_dir() && !leads_back(path, depth) {
         let mut inside: Vec<PathBuf> =
             fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
         inside.sort();
-        // A link to a folder further up would never end.
-        inside.iter().filter(|path| !(path.is_symlink() && path.is_dir())).for_each(|path| walk(path, each));
+        inside.iter().for_each(|path| walk(path, depth + 1, most, found));
     }
-}
-
-/// The files of a package. What other programs keep in it does not count, and neither do packages inside it.
-fn package_files(folder: &Path, target: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let (path, name) = (entry.path(), entry.file_name());
-        let is_hidden = name.as_encoded_bytes().starts_with(b".");
-        if is_hidden || path == target || name == "target" {
-            continue;
-        }
-        if !path.is_dir() {
-            found.push(path);
-        } else if !path.is_symlink() && !path.join("Cargo.toml").exists() {
-            found.extend(package_files(&path, target));
-        }
-    }
-    found.sort();
-    found
 }
 
 /// Takes the marks out of a variable that rustc wrote into a comment.
@@ -308,24 +285,27 @@ fn whole(text: &str) -> String {
     whole
 }
 
-/// A digest of all that is in a folder, if it is not much: of the names and of what the files say.
+/// How many files and folders [`contents`] looks at.
+const MANY: usize = 10_000;
+
+/// A digest of all that is in a folder, if it is not much: of the names and of what the files say. None if it is more than
+/// `most` bytes, or if something cannot be read.
 pub fn contents(folder: &Path, most: u64) -> Option<String> {
+    let mut found = Vec::new();
+    // A link may lead to any folder of the machine.
+    walk(folder, 0, MANY, &mut found);
     let mut all = Vec::new();
     let mut left = most;
-    let mut is_complete = true;
-    walk(folder, &mut |path, (length, _)| {
+    for path in found.iter().take_while(|_| found.len() < MANY) {
         let inside = path.strip_prefix(folder).unwrap_or(path);
         all.extend_from_slice(format!("{}\n", inside.display()).as_bytes());
-        if path.is_dir() || !is_complete {
-            return;
+        // A link to nothing has only a name.
+        let Ok(data) = fs::metadata(path) else { continue };
+        if !data.is_dir() {
+            // Reading anything else than a file may wait for ever.
+            left = left.checked_sub(data.len()).filter(|_| data.is_file())?;
+            all.extend_from_slice(digest(&fs::read(path).ok()?).as_bytes());
         }
-        match left.checked_sub(length).and_then(|now| Some((now, fs::read(path).ok()?))) {
-            Some((now, bytes)) => {
-                left = now;
-                all.extend_from_slice(digest(&bytes).as_bytes());
-            }
-            None => is_complete = false,
-        }
-    });
-    is_complete.then(|| digest(&all))
+    }
+    (found.len() < MANY).then(|| digest(&all))
 }

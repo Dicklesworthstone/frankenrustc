@@ -3,7 +3,7 @@
 use crate::child::run;
 use crate::linker;
 use crate::publish::{publish, remove};
-use crate::record::{Record, contents, stamp};
+use crate::record::{Record, contents, look, stamp};
 use crate::report::{Diagnostic, Report};
 use crate::tools::{LIBRARY_PATH, Tools, add_folder};
 use asupersync::channel::mpsc::UnboundedSender;
@@ -13,6 +13,7 @@ use frc_cargo::command::{Command, Folders};
 use frc_cargo::config::Environment;
 use frc_cargo::facts::digest;
 use frc_cargo::graph::Mode;
+use frc_cargo::listing::files;
 use frc_cargo::manifest::Package;
 use frc_cargo::script::{Said, folder_of};
 use std::path::{Path, PathBuf};
@@ -174,7 +175,7 @@ impl Shared {
         self.folders.units.join("records").join(format!("{}.json", job.name))
     }
 
-    /// The record of a job, if nothing has changed since then.
+    /// The record of a job, if nothing has changed since then. A [`Record::package`] has to be looked at besides.
     fn old(&self, job: &Job, inputs: &str) -> Option<Record> {
         Record::read(&self.record(job)).filter(|record| record.holds(inputs, |name| self.variable(&job.command, name)))
     }
@@ -317,7 +318,12 @@ async fn script(
 ) -> Result<Outcome, String> {
     let package = shared.build.package(job.n);
     let inputs = shared.inputs(job);
-    if let Some(record) = shared.old(job, &inputs) {
+    let mut old = shared.old(job, &inputs);
+    if old.as_ref().is_some_and(|record| record.package.is_some()) {
+        let now = look(&files(cx, package, &shared.folders.target, &shared.environment).await, None);
+        old = old.filter(|record| record.package.as_ref() == Some(&now));
+    }
+    if let Some(record) = old {
         let said = Said::read(record.said.as_bytes(), package)?;
         let report = Report { diagnostics: warnings(&said, package), ..Report::default() };
         return Ok(Outcome {
@@ -356,7 +362,8 @@ async fn script(
     }
     let says_nothing = said.rerun_if_changed.is_empty() && said.rerun_if_variable_changed.is_empty();
     if says_nothing && package.is_local {
-        record.watch_package(&package.folder, &shared.folders.target, began);
+        let files = files(cx, package, &shared.folders.target, &shared.environment).await;
+        record.package = Some(look(&files, Some(began)));
     }
     record.said = printed;
     let file = shared.record(job);

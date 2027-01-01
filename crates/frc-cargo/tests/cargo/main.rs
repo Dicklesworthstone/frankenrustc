@@ -4,5 +4,7 @@
 mod calls;
 mod commands;
 mod kept;
+#[cfg(unix)]
+mod listing;
 mod place;
 mod real;
