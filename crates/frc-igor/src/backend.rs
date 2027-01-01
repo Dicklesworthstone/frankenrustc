@@ -262,6 +262,12 @@ impl Part {
     }
 }
 
+/// The file in which the crate starts, as a line of its own. The debug information of each part names it, and rustc does not
+/// notice that a part depends on it.
+fn source(session: &Session) -> String {
+    format!("{:?}\n", session.local_crate_source_file())
+}
+
 /// What an earlier build has left.
 struct Before {
     folder: PathBuf,
@@ -273,6 +279,7 @@ impl Before {
         let folder = tcx.incr_comp_session?.old_session_directory.as_deref()?.to_path_buf();
         let product = tcx.dep_graph.previous_work_product(&WorkProductId::from_cgu_name(ABOUT))?;
         let text = std::fs::read_to_string(folder.join(product.saved_files.get("txt")?)).ok()?;
+        let text = text.strip_prefix(&source(tcx.sess))?;
         let mut about: HashMap<String, About> = HashMap::new();
         let mut last = "";
         for line in text.lines() {
@@ -303,7 +310,7 @@ impl Before {
 
 /// Keeps the object files for the next build.
 fn keep(session: &Session, into: &mut IncrCompSession, parts: &[Part]) {
-    let mut text = String::new();
+    let mut text = source(session);
     // `#[export_name]` allows any symbol. A part with one that this file could not tell from the rest is made each time.
     let is_plain = |(symbol, _): &(String, Why)| !symbol.contains(": ") && !symbol.contains('\n');
     for Part { name, object, about, .. } in parts.iter().filter(|part| part.about.left.iter().all(is_plain)) {

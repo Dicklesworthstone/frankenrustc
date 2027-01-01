@@ -2065,12 +2065,14 @@ fn after_an_edit_the_program_is_the_one_built_from_nothing() {
         odd,
         odd,
         ("", ""),
+        // The same text in a file with another name, which is in the debug information of all parts.
+        ("", ""),
     ];
     let folder = scratch(&format!("run/parts-{}", std::process::id()));
-    let (source, program) = (folder.join("connected.rs"), folder.join("connected"));
-    let build = |mut compiler: Command, kept: &str| {
-        compiler.env("RUSTC_ICE", "0").env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", "sinew").arg(&source);
-        compiler.args(["--edition=2024", "-g", "-o"]).arg(&program);
+    let (program, last) = (folder.join("connected"), edits.len() - 1);
+    let build = |mut compiler: Command, source: &Path, kept: &str| {
+        compiler.env("RUSTC_ICE", "0").env("FRC_IGOR_TIME", "1").env("FRC_IGOR_CODEGEN", "sinew").arg(source);
+        compiler.args(["--crate-name=connected", "--edition=2024", "-g", "-o"]).arg(&program);
         let output = compiler.arg(format!("-Cincremental={}", folder.join(kept).display())).output().unwrap();
         let messages = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{messages}");
@@ -2080,15 +2082,16 @@ fn after_an_edit_the_program_is_the_one_built_from_nothing() {
         let found = CONNECTED.matches(before).count();
         assert!(before.is_empty() || found > 0, "{before}");
         let text = if before.is_empty() { CONNECTED.to_owned() } else { CONNECTED.replace(before, after) };
+        let source = folder.join(if n < last { "connected.rs" } else { "renamed.rs" });
         std::fs::write(&source, text).unwrap();
         let mut igor = igor_program();
         igor.arg("-Zincremental-verify-ich");
-        let (ours, does, messages) = build(igor, "kept");
-        let (fresh, _, _) = build(igor_program(), &format!("fresh-{n}"));
-        assert!(ours == fresh, "{after}: other bytes than from nothing: {messages}");
-        assert_eq!(does, build(plain_rustc(), "rustc").1, "{after}: {messages}");
+        let (ours, does, messages) = build(igor, &source, "kept");
+        let (fresh, _, _) = build(igor_program(), &source, &format!("fresh-{n}"));
+        assert!(ours == fresh, "{n} {after}: other bytes than from nothing: {messages}");
+        assert_eq!(does, build(plain_rustc(), &source, "rustc").1, "{after}: {messages}");
         // No edit concerns what this program has of the standard library.
-        assert_eq!(messages.contains(" parts are old"), n > 0, "{after}: {messages}");
+        assert_eq!(messages.contains(" parts are old"), n > 0 && n < last, "{after}: {messages}");
         let left = messages.contains("the directive `.byte`");
         assert_eq!(left, after.contains(".byte"), "{after}: {messages}");
     }
