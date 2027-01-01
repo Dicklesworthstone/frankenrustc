@@ -68,6 +68,17 @@ impl<W: World> Names<W> {
         }
     }
 
+    /// What the call makes will have no `macro_rules!` for what comes behind it. So that need not wait for it.
+    pub fn pass(&mut self, expansion: Expansion) {
+        let site = self.calls[expansion.0 as usize].as_mut().expect("the walk has met it");
+        site.rules = Some(site.place.rules);
+    }
+
+    /// The `macro_rules!` that what stands behind a call gets to see, if that is known.
+    pub(crate) fn rules_behind(&self, expansion: Expansion) -> Option<RulesId> {
+        self.call_site(expansion).rules
+    }
+
     /// A call that the walk meets. `declares` says whether it can make items of the module, or members of the trait or enum.
     pub fn call(&mut self, place: &Place, expansion: Expansion, declares: bool) {
         if declares {

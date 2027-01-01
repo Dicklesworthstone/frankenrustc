@@ -34,6 +34,7 @@ impl Slot {
 pub(super) struct EntryId(pub u32);
 
 /// A name in a module.
+#[derive(Clone)]
 pub(super) struct Entry {
     pub slot: Slot,
     /// The entry before it with the same name, in any module.
@@ -75,7 +76,7 @@ pub(super) struct OfName {
 }
 
 /// The entries of all modules of the crate.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Table {
     pub entries: Vec<Entry>,
     /// Numbers of entries plus one, at the place that the hash says or behind it. 0 is free.

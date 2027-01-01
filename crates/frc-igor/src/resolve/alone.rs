@@ -4,7 +4,7 @@
 //! gets what the functions of macro crates made for rustc. Each piece of the crate must say the same as the piece that rustc
 //! made of the same call, and in the end all names must mean the same, also those in signatures and bodies.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -41,6 +41,7 @@ use rustc_span::{Span, Symbol};
 use rustc_structures::CrateType;
 
 use super::Wrong;
+use super::again::{Again, Measured};
 use super::bodies::{self, Events, Meanings};
 use super::kept;
 use super::lifetimes;
@@ -90,6 +91,8 @@ pub struct Outcome {
     pub lifetimes: Option<lifetimes::Found>,
     /// What the expansion took, and the walk through signatures and bodies.
     pub spent: [Duration; 2],
+    /// The same without rustc and without comparing, see [`again`].
+    pub again: Measured,
     /// Why Scalpel leaves the crate to rustc.
     pub left: Option<String>,
     pub findings: Vec<(&'static str, String)>,
@@ -107,6 +110,8 @@ struct Alone<'a, 'tcx> {
     edition: Edition,
     /// So many literals of rustc were compared.
     literals: usize,
+    /// The unstable features that Scalpel asked for.
+    features: HashMap<String, bool>,
     result: Outcome,
 }
 
@@ -135,6 +140,7 @@ pub fn expand<'tcx>(
         derives: HashSet::new(),
         edition: setup.edition,
         literals: 0,
+        features: HashMap::new(),
         result: Outcome::default(),
     };
     let files = Files::new(setup.edition, Box::new(Disk));
@@ -156,7 +162,19 @@ pub fn expand<'tcx>(
             (spent[1], meanings) = compare_bodies(&mut krate, theirs);
         }
     }
-    let outcome = Outcome { spent, ..std::mem::take(&mut krate.names.world.result) };
+    let mut again = Measured::default();
+    if let Some(meanings) = &meanings
+        && super::tries() > 0
+    {
+        let Alone { world, features, .. } = &krate.names.world;
+        let (steps, words) = (world.log.as_slice(), &world.words);
+        let once_more = Again { root, setup, rules, deepest, steps, features, words };
+        match once_more.measure(super::tries(), |result| result.is_of(&krate, meanings)) {
+            Ok(measured) => again = measured,
+            Err(what) => krate.names.world.result.findings.push(("another result in a replay", what)),
+        }
+    }
+    let outcome = Outcome { spent, again, ..std::mem::take(&mut krate.names.world.result) };
     let found = meanings.map(|meanings| {
         let (expanded, alone) = krate.finish(meanings);
         kept::Found { expanded, world: alone.world, numbers: alone.numbers }
@@ -207,6 +225,48 @@ impl Alone<'_, '_> {
         };
         let written = write(tokens, edition, &mut |context| world.context(context, contexts), base);
         if is_too_large { Err(Left::TooLarge) } else { written.map_err(|why| Left::Unknown(why.to_owned())) }
+    }
+
+    /// A macro of another crate, from its metadata.
+    fn load_macro(&mut self, of_macro: Def, files: &mut Files, contexts: &mut Contexts) -> Result<Loaded, Left> {
+        let (tcx, def) = (self.world.tcx, self.world.def_id(of_macro));
+        let loaded = CStore::from_tcx(tcx).load_macro_untracked(tcx, def);
+        let (definition, attributes, their_edition) = match loaded {
+            LoadedMacro::ProcMacro(extension) => {
+                let edition = edition(extension.edition);
+                return Ok(Loaded { what: What::Function, edition, is_local_inside: false, allows: [].into() });
+            }
+            LoadedMacro::MacroDef { def, attrs, edition, .. } => (def, attrs, edition),
+        };
+        let edition = edition(their_edition);
+        let what = match self.world.facts(of_macro).builtin {
+            Some(name) => What::Compiler(name),
+            None => {
+                let written = self.write(&definition.body.tokens, edition, files, contexts)?;
+                let how = find_attr!(&attributes, RustcMacroTransparency(how) => *how);
+                let len = written.tokens.len();
+                let sources = Sources { texts: Texts::All(&files.texts), made: "" };
+                let definition = Definition {
+                    tokens: written.tokens.view(0..len, sources),
+                    from: 0,
+                    to: len as u32 - 1,
+                    edition,
+                    is_macro_rules: definition.macro_rules,
+                    transparency: match how.unwrap_or(Transparency::fallback(definition.macro_rules)) {
+                        Transparency::Transparent => OurTransparency::Transparent,
+                        Transparency::SemiOpaque => OurTransparency::SemiOpaque,
+                        Transparency::Opaque => OurTransparency::Opaque,
+                    },
+                };
+                What::Rules(Arc::new(define(definition, &contexts.hygiene).map_err(Left::Definition)?))
+            }
+        };
+        let allows = find_attr!(&attributes, AllowInternalUnstable(features, _) => {
+            features.iter().map(|&(feature, _)| feature).collect::<Vec<_>>()
+        });
+        let allows = allows.unwrap_or_default().into_iter().map(|feature| self.world.name(feature)).collect();
+        let is_local_inside = find_attr!(&attributes, MacroExport { local_inner_macros, .. } => *local_inner_macros);
+        Ok(Loaded { what, edition, is_local_inside: is_local_inside.unwrap_or(false), allows })
     }
 
     /// Compares a piece with that of the same call in rustc.
@@ -296,7 +356,9 @@ impl World for Alone<'_, '_> {
     }
 
     fn lifetimes(&mut self, of: Def) -> u32 {
-        self.world.lifetimes(of)
+        let count = self.world.lifetimes(of);
+        self.world.log.push(Step::Lifetimes(count));
+        count
     }
 }
 
@@ -306,44 +368,10 @@ impl Others for Alone<'_, '_> {
     }
 
     fn load(&mut self, of_macro: Def, files: &mut Files, contexts: &mut Contexts) -> Result<Loaded, Left> {
-        let (tcx, def) = (self.world.tcx, self.world.def_id(of_macro));
-        let loaded = CStore::from_tcx(tcx).load_macro_untracked(tcx, def);
-        let (definition, attributes, their_edition) = match loaded {
-            LoadedMacro::ProcMacro(extension) => {
-                let edition = edition(extension.edition);
-                return Ok(Loaded { what: What::Function, edition, is_local_inside: false, allows: [].into() });
-            }
-            LoadedMacro::MacroDef { def, attrs, edition, .. } => (def, attrs, edition),
-        };
-        let edition = edition(their_edition);
-        let what = match self.world.builtin(of_macro) {
-            Some(name) => What::Compiler(name),
-            None => {
-                let written = self.write(&definition.body.tokens, edition, files, contexts)?;
-                let how = find_attr!(&attributes, RustcMacroTransparency(how) => *how);
-                let len = written.tokens.len();
-                let sources = Sources { texts: Texts::All(&files.texts), made: "" };
-                let definition = Definition {
-                    tokens: written.tokens.view(0..len, sources),
-                    from: 0,
-                    to: len as u32 - 1,
-                    edition,
-                    is_macro_rules: definition.macro_rules,
-                    transparency: match how.unwrap_or(Transparency::fallback(definition.macro_rules)) {
-                        Transparency::Transparent => OurTransparency::Transparent,
-                        Transparency::SemiOpaque => OurTransparency::SemiOpaque,
-                        Transparency::Opaque => OurTransparency::Opaque,
-                    },
-                };
-                What::Rules(Arc::new(define(definition, &contexts.hygiene).map_err(Left::Definition)?))
-            }
-        };
-        let allows = find_attr!(&attributes, AllowInternalUnstable(features, _) => {
-            features.iter().map(|&(feature, _)| feature).collect::<Vec<_>>()
-        });
-        let allows = allows.unwrap_or_default().into_iter().map(|feature| self.world.name(feature)).collect();
-        let is_local_inside = find_attr!(&attributes, MacroExport { local_inner_macros, .. } => *local_inner_macros);
-        Ok(Loaded { what, edition, is_local_inside: is_local_inside.unwrap_or(false), allows })
+        let before = files.texts.len();
+        let loaded = self.load_macro(of_macro, files, contexts)?;
+        self.world.log.push(Step::Loaded(added(files, before), loaded.clone()));
+        Ok(loaded)
     }
 
     fn run(
@@ -358,11 +386,13 @@ impl Others for Alone<'_, '_> {
         let Some(tokens) = id.and_then(|id| self.theirs.made.get(id)) else {
             return Err(Left::Unknown("a function that made nothing in rustc".to_owned()));
         };
+        let before = files.texts.len();
         let written = self.write(tokens, self.edition, files, contexts)?;
         let first = output.tokens.len();
-        output.tokens.list.extend(written.tokens.list);
-        output.tokens.starts.extend(written.tokens.starts);
-        output.tokens.marks.extend(written.tokens.marks);
+        output.tokens.list.extend_from_slice(&written.tokens.list);
+        output.tokens.starts.extend_from_slice(&written.tokens.starts);
+        output.tokens.marks.extend_from_slice(&written.tokens.marks);
+        self.world.log.push(Step::Made(added(files, before), written.tokens));
         Ok(first..output.tokens.len())
     }
 
@@ -375,7 +405,8 @@ impl Others for Alone<'_, '_> {
     }
 
     fn has_feature(&mut self, name: &str) -> bool {
-        self.world.tcx.features().enabled(Symbol::intern(name))
+        let has = self.world.tcx.features().enabled(Symbol::intern(name));
+        *self.features.entry(name.to_owned()).or_insert(has)
     }
 
     fn literal(&mut self, ours: Literal<'_>) {
@@ -418,6 +449,11 @@ impl Others for Alone<'_, '_> {
             self.find("another piece", format!("{place}: {what}"));
         }
     }
+}
+
+/// The texts that were added since there were so many.
+fn added(files: &Files, before: usize) -> Vec<Arc<Text>> {
+    files.texts[before..].iter().map(|(_, text)| text.clone()).collect()
 }
 
 /// Whether a literal is the same in both, or `false` if Scalpel does not know what it says. If it is not, this shows what

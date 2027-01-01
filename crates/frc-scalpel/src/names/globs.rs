@@ -20,7 +20,7 @@ pub(super) struct Noted {
 }
 
 /// All of these globs, in the order in which they count.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Globs {
     noted: Vec<Noted>,
     /// The modules of other crates among them, each once.

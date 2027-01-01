@@ -33,7 +33,7 @@ use crate::names::{Answer, Def, DefKind, Ident, Name, Space, Use};
 use crate::parse::{self, Argument, Assembly, Operand, Slot, Tree, meta};
 use crate::piece::{Call, Called, Grown, Hint, Input, Piece, Seen, Spot, Step, Value, Wrong};
 use crate::text::Text;
-use crate::token::{Fragment, Kind, Mark, Spacing, Token, Word};
+use crate::token::{self, Fragment, Kind, Mark, Spacing, Token, Word};
 use crate::tree::{Node, NodeKind, children};
 use crate::{format, literal, print};
 
@@ -965,10 +965,14 @@ impl<'c, 'r, W: super::Others> Written<'c, 'r, W> {
     }
 
     /// Rust with `$crate`. All of it is the compiler's own, and `other` writes what a `$` alone stands for.
-    fn text(&mut self, text: &str, mut other: impl FnMut(&mut Crate<'r, W>)) {
+    fn text(&mut self, text: &str, other: impl FnMut(&mut Crate<'r, W>)) {
         let text = Text::from_str(text);
-        let tokens = lex(&text, Edition::E2024);
-        let view = tokens.view(&text);
+        self.lexed(&text, &lex(&text, Edition::E2024), other);
+    }
+
+    /// The same once it is lexed.
+    fn lexed(&mut self, text: &Text, tokens: &token::Tokens, mut other: impl FnMut(&mut Crate<'r, W>)) {
+        let view = tokens.view(text);
         let mark = Mark::new(self.own, self.edition, Spacing::Alone);
         let mut list = view.list.iter().zip(0..).take_while(|(token, _)| token.kind != Kind::Eof).peekable();
         while let Some((&token, at)) = list.next() {

@@ -18,15 +18,17 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
 
-use super::super::{Crate, Left, Open, Others, Tokens};
+use super::super::rounds::{Raw, Writer, cut};
+use super::super::{Crate, Left, Open, Others};
 use super::Written;
-use crate::hygiene::Expansion;
-use crate::lex::Edition;
+use crate::crew::{Crew, each};
+use crate::lex::{Edition, lex};
 use crate::macros::bare;
-use crate::parse::{self, Parsed, Slot, Stop, Why, meta};
-use crate::piece::{Call, Called, Input, Piece, Spot, Walk};
-use crate::token::{Kind, Texts, Token, View, Word};
-use crate::tree::{GLOBAL, NAMED, NodeKind, OF_TRAIT, SECOND, SEGMENTS, SEMI, TUPLE, TYPED, parts};
+use crate::parse::{Parsed, Slot, Stop, Why, meta};
+use crate::piece::{Call, Called, Input, Walk};
+use crate::text::Text;
+use crate::token::{Kind, Token, View, Word};
+use crate::tree::{GLOBAL, NAMED, NodeKind, OF_TRAIT, SECOND, SEGMENTS, TUPLE, TYPED, parts};
 
 /// A trait whose `impl` is written here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1030,56 +1032,65 @@ impl Code<'_, '_> {
 
 impl<W: Others> Crate<'_, W> {
     /// Writes the `impl`s of all derives that were called.
-    pub(in crate::expand) fn write_impls(&mut self) -> Result<(), Left> {
-        for derive in std::mem::take(&mut self.impls) {
-            self.last = derive.open.expansion;
+    pub(in crate::expand) fn write_impls(&mut self, crew: &dyn Crew) -> Result<(), Left> {
+        let impls = std::mem::take(&mut self.impls);
+        let call = |derive: &Derive| {
             let part = &self.parts[derive.open.part as usize];
-            let (call, depth) = (part.piece.calls[derive.open.call as usize].clone(), part.depth);
-            let piece = self.derive(&derive, &call)?;
+            (part.piece.calls[derive.open.call as usize].clone(), part.depth)
+        };
+        let calls: Vec<(Call, u32)> = impls.iter().map(call).collect();
+
+        self.names.world.words().share();
+        let words = self.names.world.words().clone();
+        let ground = self.ground();
+        let parts = cut(impls.iter().map(|_| USUAL));
+        let codes = each(crew, parts.len(), |at| {
+            let mut words = words.clone();
+            let write = |(derive, (call, _)): (&Derive, &(Call, u32))| {
+                let &Called::Derive { node } = &call.what else { unreachable!("it is one") };
+                let mut code = (String::new(), Vec::new());
+                ground.walk(&mut words, call.input, call, false, |walk, on| {
+                    code = written(walk, on, node, derive)?;
+                    Ok(())
+                })?;
+                let text = Text::from_str(&code.0);
+                let tokens = lex(&text, Edition::E2024);
+                Ok((text, tokens, code.1))
+            };
+            impls[parts[at].clone()].iter().zip(&calls[parts[at].clone()]).map(write).collect::<Vec<Parsed<_>>>()
+        });
+        drop(words);
+
+        let mut raw = Vec::with_capacity(impls.len());
+        for ((derive, (call, _)), code) in impls.iter().zip(&calls).zip(codes.into_iter().flatten()) {
+            let by = derive.open.expansion;
+            self.last = by;
+            let (text, tokens, parts) = code?;
+            let mut parts = parts.into_iter();
+            let mut written = Written::new(self, by, call.input);
+            written.lexed(&text, &tokens, |on| {
+                let Part { from, to, signs } = parts.next().expect("there is one for each `$`");
+                on.copy(call.input, from..to);
+                for _ in 0..signs {
+                    on.copy(call.input, to..to + 1);
+                    *on.output.tokens.list.last_mut().expect("it was just added") = Token::sign(Kind::Gt);
+                }
+            });
+            let tokens = written.end();
+            let writer = if derive.what == Trait::Hash { Writer::Hash } else { Writer::Compiler };
+            raw.push(Raw { by, call: call.clone(), tokens, slot: Slot::Items, writer });
+        }
+        let pieces = self.read_raw(&raw, crew, |this, text| this.derived.push(text))?;
+        for ((derive, (_, depth)), piece) in impls.iter().zip(calls).zip(pieces) {
+            self.last = derive.open.expansion;
             self.take(piece, derive.open.expansion, depth + 1)?;
         }
         Ok(())
     }
-
-    fn derive(&mut self, derive: &Derive, call: &Call) -> Result<Piece, Left> {
-        let (&Called::Derive { node }, by) = (&call.what, derive.open.expansion) else { unreachable!("it is one") };
-        let mut code = (String::new(), Vec::new());
-        self.walk(call.input, call, false, |walk, on| {
-            code = written(walk, on, node, derive)?;
-            Ok(())
-        })?;
-        let (text, parts) = code;
-        let mut parts = parts.into_iter();
-        let mut written = Written::new(self, by, call.input);
-        written.text(&text, |on| {
-            let Part { from, to, signs } = parts.next().expect("there is one for each `$`");
-            on.copy(call.input, from..to);
-            for _ in 0..signs {
-                on.copy(call.input, to..to + 1);
-                *on.output.tokens.list.last_mut().expect("it was just added") = Token::sign(Kind::Gt);
-            }
-        });
-        let tokens = written.end();
-        // What is unstable in the type was reported where it stands, and the compiler itself may write everything.
-        let mut tree = parse::made(self.output.view(tokens.clone(), Texts::All(&self.files.texts)), Slot::Items)?;
-        if derive.what == Trait::Hash {
-            // rustc makes these statements without a `;`, which nobody can write.
-            tree.nodes.iter_mut().filter(|node| node.kind == NodeKind::Call).for_each(|node| node.flags &= !SEMI);
-        }
-        let text = self.add(Tokens::Made(tokens), tree, by, self.file_of(call.input))?;
-        self.derived.push(text);
-        self.walk_items(text, call, by)
-    }
-
-    /// Walks over what a derive made.
-    fn walk_items(&mut self, text: u32, call: &Call, by: Expansion) -> Result<Piece, Left> {
-        let in_attribute = self.names.is_in_attribute(by);
-        self.walk(text, call, in_attribute, |walk, on| match call.spot {
-            Spot::Statements => walk.items_in_block(on),
-            spot => walk.made(on, spot),
-        })
-    }
 }
+
+/// An `impl` counts like so many tokens where the work is cut into parts.
+const USUAL: usize = 64;
 
 fn written(walk: &mut Walk, on: &Input, node: usize, derive: &Derive) -> Parsed<(String, Vec<Part>)> {
     let of = Type::read(walk, on, node)?;

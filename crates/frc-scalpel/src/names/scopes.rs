@@ -485,8 +485,13 @@ impl<'a, W: World> Scopes<'a, W> {
             return (known.decl != NONE).then_some(First::Declared(DeclId(known.decl)));
         }
         let place = Place { module, expansion: Expansion::ROOT, rules: RulesId(0) };
+        let complaints = |names: &Names<W>| (names.faults.len(), names.lints.len());
+        let before = complaints(self.names);
         let found = self.names.find(name, Range::All(space), &place, how).ok();
-        if let Some(which) = which {
+        // Whoever uses the name again has to complain again, whatever came in between.
+        if let Some(which) = which
+            && before == complaints(self.names)
+        {
             let decl = found.map_or(NONE, |decl| decl.0);
             self.of_name(name.name).known[which] = Known { module: module.0, context: name.context, decl };
         }

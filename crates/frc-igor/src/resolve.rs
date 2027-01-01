@@ -5,6 +5,7 @@
 //! must have the same meaning for every import, and the same names in every module, with the imports that lead there. Then
 //! every path in a signature or body is compared, see [`bodies`].
 
+mod again;
 mod alone;
 mod bodies;
 mod functions;
@@ -146,6 +147,8 @@ struct Seen {
     left_alone: u64,
     /// What the expansion took, and the walk through signatures and bodies.
     alone_time: [Duration; 2],
+    /// The same without rustc and without comparing, see [`again`].
+    again: again::Measured,
     /// Modules of other crates that Scalpel looked into, and the names in them.
     opened: [usize; 2],
     /// What the tables of these modules took.
@@ -225,7 +228,8 @@ pub fn text(crate_name: &str) -> String {
         text += &format!(
             "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}\t\
              alone pieces {}\talone steps {}\talone names {}\tliterals {}\tmade literals {}\tunknown literals {}\t\
-             derived {}\tlifetimes {}\ttraits {}\tleft alone {}\talone ns {}\talone body ns {}",
+             derived {}\tlifetimes {}\ttraits {}\tleft alone {}\talone ns {}\talone body ns {}\t\
+             tries {}\trounds {}\tforced {}\tagain ns {}\tagain body ns {}",
             seen.own_steps,
             seen.own_calls,
             seen.files,
@@ -244,7 +248,16 @@ pub fn text(crate_name: &str) -> String {
             seen.left_alone,
             seen.alone_time[0].as_nanos(),
             seen.alone_time[1].as_nanos(),
+            seen.again.effort.tries,
+            seen.again.effort.rounds,
+            seen.again.effort.forced,
+            seen.again.alone[0].as_nanos(),
+            seen.again.alone[1].as_nanos(),
         );
+        for (team, spent) in &seen.again.together {
+            let [read, expanded, walked] = spent.map(|spent| spent.as_nanos());
+            text += &format!("\tagain by {team} {read}+{expanded}+{walked}");
+        }
         text += "\n";
         for line in seen.findings.iter().chain(&seen.shown) {
             text += &format!("{line}\n");
@@ -475,6 +488,7 @@ impl<'tcx> Resolve<'tcx> {
             seen.literals = outcome.literals;
             seen.derived = outcome.derived;
             seen.alone_time = outcome.spent;
+            seen.again = outcome.again;
             if let Some(why) = outcome.left {
                 seen.left_alone += 1;
                 seen.shown.push(format!("left to rustc alone\t\t{}", why.replace('\n', "\\n")));

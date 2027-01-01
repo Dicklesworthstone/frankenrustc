@@ -16,7 +16,7 @@ use crate::files::Directory;
 use crate::format;
 use crate::hygiene::{Context, Expansion, Transparency};
 use crate::lex::Edition;
-use crate::names::{Constructor, Def, Ident, Name, Names, Place, Space, Tree, Use, Vis, World, WrittenVis};
+use crate::names::{Constructor, Def, Ident, Name, Names, Place, Space, Tree, TreeKind, Use, Vis, World, WrittenVis};
 use crate::parse::{Gate, Slot};
 
 /// A visibility as it is written. The path is a range of [`Piece::idents`].
@@ -342,6 +342,69 @@ impl Piece {
         let path = first..self.idents.len() as u32;
         self.grown.push(Grown::Call(self.calls.len() as u32));
         self.calls.push(Call { what: Called::Derive { node }, path, writers, ..of.clone() });
+    }
+
+    /// Gives each name another number.
+    pub(crate) fn rename(&mut self, new: &mut dyn FnMut(Name) -> Name) {
+        fn tree(one: &mut Tree, new: &mut dyn FnMut(Name) -> Name) {
+            one.path.iter_mut().for_each(|ident| ident.name = new(ident.name));
+            match &mut one.kind {
+                TreeKind::Simple(Some(ident)) => ident.name = new(ident.name),
+                TreeKind::Simple(None) | TreeKind::Glob(_) => {}
+                TreeKind::Nested(all) => all.iter_mut().for_each(|one| tree(one, new)),
+            }
+        }
+        // All fields are listed, so that nobody forgets one that comes later.
+        let Piece {
+            steps,
+            macros,
+            uses,
+            idents,
+            calls: _,
+            paths: _,
+            writers: _,
+            fields: _,
+            gates: _,
+            mixed: _,
+            wrong: _,
+            lifetimes: _,
+            hints: _,
+            fates: _,
+            grown: _,
+        } = self;
+        for step in steps {
+            match step {
+                Step::Declare { name, .. }
+                | Step::Structure { name, .. }
+                | Step::OpenModule { name, .. }
+                | Step::MacroRules { name, .. }
+                | Step::MacroItem { name, .. }
+                | Step::ProceduralMacro { name, .. }
+                | Step::Attribute(name) => name.name = new(name.name),
+                Step::ExternCrate { original, name, .. } => {
+                    name.name = new(name.name);
+                    *original = original.map(&mut *new);
+                }
+                Step::ItemCall(_)
+                | Step::Call(..)
+                | Step::AttributeCall(_)
+                | Step::Visibility(_)
+                | Step::OpenBlock(..)
+                | Step::Close
+                | Step::CloseAndKeep
+                | Step::Use(..)
+                | Step::UsePrelude(_) => {}
+            }
+        }
+        uses.iter_mut().for_each(|one| tree(one, new));
+        idents.iter_mut().for_each(|ident| ident.name = new(ident.name));
+        for Defined { allows, builtin, .. } in macros {
+            allows.iter_mut().for_each(|name| *name = new(*name));
+            if let Some((name, helpers)) = builtin {
+                *name = new(*name);
+                helpers.iter_mut().for_each(|name| *name = new(*name));
+            }
+        }
     }
 
     /// What became of the node with this number, if it is not just there.

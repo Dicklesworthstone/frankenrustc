@@ -470,7 +470,7 @@ fn measure<Caps: Send + Sync + 'static>(
 }
 
 /// Keeps the lane busy for a moment. It starts its threads only when there is work for them.
-fn start_all(w: &Worker, team: usize) {
+pub(crate) fn start_all(w: &Worker, team: usize) {
     const MOMENT: Duration = Duration::from_micros(200);
     let wait = |_: &Worker, _: &u8| {
         let start = Instant::now();

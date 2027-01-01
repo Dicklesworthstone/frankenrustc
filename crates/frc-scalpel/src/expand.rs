@@ -1,8 +1,9 @@
 //! Expands all macros of a crate (plan §9.4).
 //!
 //! [`Crate::expand`] starts at the first file. Each [`Piece`] tells the [`Names`] what it declares, and its calls are looked
-//! up one after the other. What a call makes is parsed and is the next piece. A call that cannot be looked up yet, because
-//! an import or another call could still bring a nearer macro, waits until all others are done.
+//! up one after the other. What a call makes is parsed and is another piece, which several workers can do for many calls at
+//! once (see [`rounds`]). A call that cannot be looked up yet, because an import or another call could still bring a nearer
+//! macro, waits until all others are done.
 //!
 //! Macros that are written as rules are expanded here, and so are those of the compiler, see `compiler.rs`. What a function
 //! of a macro crate makes comes from outside, and so do the macros of other crates: that is [`Others`].
@@ -12,6 +13,8 @@
 
 mod bodies;
 mod compiler;
+mod rounds;
+mod units;
 mod whole;
 
 use std::collections::{HashMap, HashSet};
@@ -22,7 +25,9 @@ use std::sync::Arc;
 pub use self::bodies::{Item, Meanings};
 pub use self::compiler::writes;
 use self::compiler::{Derive, Derives, Native, Test};
+use self::rounds::{Raw, Writer, read_made};
 pub use self::whole::{At, Expanded, There, Whole};
+use crate::crew::{Alone, Crew};
 use crate::files::{Directory, File, Files, Trouble};
 use crate::format;
 use crate::hygiene::{Context, Expansion, ExpansionData, Transparency};
@@ -108,6 +113,13 @@ pub trait Others: World {
     fn literal(&mut self, _literal: Literal<'_>) {}
 }
 
+/// A world that several workers can ask at once, each with one of its own.
+pub trait Shared: Others + Sync {
+    type Own: Others;
+    /// A world for one worker, which says the same. Its first words are all that [`Others::words`] shares.
+    fn own(&self) -> Self::Own;
+}
+
 /// A literal, and where it comes from.
 #[derive(Clone, Copy)]
 pub enum Literal<'a> {
@@ -189,6 +201,26 @@ struct Part {
     first_call: u32,
 }
 
+/// So many tokens are read at once. This bounds what a macro without end makes before it is too deep.
+const MOST: usize = if cfg!(test) { 1 << 10 } else { 1 << 18 };
+
+/// How much it took to expand a crate. No time is in it, so it is the same each time.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Effort {
+    /// How often a call was tried, also in vain.
+    pub tries: u32,
+    /// How often several workers read what calls had made.
+    pub rounds: u32,
+    /// How often no call could be expanded, so that what was not found counted as not there.
+    pub forced: u32,
+}
+
+/// What a call makes.
+enum Makes {
+    Piece(Piece),
+    Text(Box<Raw>),
+}
+
 /// A call that is not done.
 #[derive(Clone, Copy)]
 struct Open {
@@ -238,6 +270,7 @@ pub struct Crate<'r, W> {
     derives: HashMap<Expansion, Derives>,
     /// The call that was tried last, for who wants to say where something went wrong.
     pub last: Expansion,
+    pub effort: Effort,
 }
 
 impl<'r, W: Others> Crate<'r, W> {
@@ -264,11 +297,18 @@ impl<'r, W: Others> Crate<'r, W> {
             derived: Vec::new(),
             derives: HashMap::new(),
             last: Expansion::ROOT,
+            effort: Effort::default(),
         }
     }
 
     /// Expands everything, from the first file on. Afterwards all imports are resolved.
     pub fn expand(&mut self, root: &Path) -> Result<(), Left> {
+        self.expand_with(root, &Alone)
+    }
+
+    /// The same with several workers.
+    pub fn expand_with(&mut self, root: &Path, crew: &dyn Crew) -> Result<(), Left> {
+        self.files.read_ahead(root, &self.rules.config, crew);
         // The compiler puts its library in front of the crate.
         let library = self.of_compiler(ModuleId::EMPTY);
         let added = [Transparency::Opaque, Transparency::Transparent]
@@ -285,26 +325,73 @@ impl<'r, W: Others> Crate<'r, W> {
         let mut waiting = Vec::new();
         let (mut progress, mut force) = (false, false);
         loop {
-            let Some(mut open) = self.next.pop() else {
-                self.names.resolve_imports();
-                if waiting.is_empty() && !self.impls.is_empty() {
-                    self.write_impls()?;
-                    continue;
-                }
-                if waiting.is_empty() {
-                    return if self.rules.is_test { self.harness(file.number, directory) } else { Ok(()) };
-                }
+            progress |= self.calls(&mut waiting, force, crew)?;
+            self.names.resolve_imports();
+            if !waiting.is_empty() {
                 std::mem::swap(&mut self.next, &mut waiting);
-                force = !progress;
-                progress = false;
-                continue;
-            };
-            if self.make(&mut open, force)? {
-                progress = true;
+                force = !std::mem::take(&mut progress);
+                self.effort.forced += u32::from(force);
+            } else if !self.impls.is_empty() {
+                self.write_impls(crew)?;
             } else {
-                waiting.push(open);
+                return if self.rules.is_test { self.harness(file.number, directory) } else { Ok(()) };
             }
         }
+    }
+
+    /// Expands all calls that are open, and those in what they make. Those that have to wait go to `waiting`. Returns whether
+    /// there was another one.
+    ///
+    /// One thread looks the calls up and applies the macros, depth first, as in rustc. What a call made is read at once if it
+    /// may say something about the next call. Everything else is collected and then read by all workers (see [`rounds`]).
+    fn calls(&mut self, waiting: &mut Vec<Open>, force: bool, crew: &dyn Crew) -> Result<bool, Left> {
+        let mut progress = false;
+        let (mut unread, mut size): (Vec<(Open, Raw)>, usize) = (Vec::new(), 0);
+        loop {
+            while size < MOST
+                && let Some(mut open) = self.next.pop()
+            {
+                self.effort.tries += 1;
+                let Some(what) = self.make(&mut open, force)? else {
+                    waiting.push(open);
+                    continue;
+                };
+                progress = true;
+                let piece = match what {
+                    Makes::Piece(piece) => piece,
+                    // With `force`, a call may fail because of what is not there yet, so each one counts for the next.
+                    Makes::Text(raw) if !force && self.is_quiet(&raw) => {
+                        self.names.pass(open.expansion);
+                        size += raw.tokens.len();
+                        unread.push((open, *raw));
+                        continue;
+                    }
+                    Makes::Text(raw) => self.read(raw.tokens, raw.slot, raw.call.spot, &raw.call, raw.by)?,
+                };
+                self.take_from(&open, piece)?;
+            }
+            if unread.is_empty() {
+                return Ok(progress);
+            }
+            size = 0;
+            let (opens, raw): (Vec<Open>, Vec<Raw>) = std::mem::take(&mut unread).into_iter().unzip();
+            let pieces = self.read_raw(&raw, crew, |_, _| {})?;
+            self.effort.rounds += 1;
+            let first = self.next.len();
+            for (open, piece) in opens.iter().zip(pieces) {
+                let calls = self.next.len();
+                self.take_from(open, piece)?;
+                self.next[calls..].reverse();
+            }
+            // The calls of the first one come first, so they stand last.
+            self.next[first..].reverse();
+        }
+    }
+
+    /// Takes in what a call made.
+    fn take_from(&mut self, open: &Open, piece: Piece) -> Result<(), Left> {
+        self.last = open.expansion;
+        self.take(piece, open.expansion, self.parts[open.part as usize].depth + 1)
     }
 
     /// A call that nobody wrote, for what the compiler adds. What it writes can name what stands in `home`.
@@ -336,7 +423,12 @@ impl<'r, W: Others> Crate<'r, W> {
             }
         }
         self.define(&piece)?;
+        let passed = self.names.rules_behind(expansion).filter(|_| expansion != Expansion::ROOT);
         let first = self.names.take(&piece, expansion);
+        if passed.is_some() && passed != self.names.rules_behind(expansion) {
+            // `is_quiet` was wrong, so other calls may have got the wrong macro.
+            return Err(Left::Unknown("a macro that nobody expected".to_owned()));
+        }
         self.names.world.taken(expansion, first, &piece, &self.names.contexts);
         let part = self.parts.len() as u32;
         if let Some(Expansion(first)) = first {
@@ -411,14 +503,7 @@ impl<'r, W: Others> Crate<'r, W> {
     // Texts.
 
     fn hold(&self, text: u32) -> Held {
-        let file = match text & MADE {
-            0 => Some(text),
-            _ => match self.made(text).tokens {
-                Tokens::File(file) => Some(file),
-                Tokens::Made(_) => None,
-            },
-        };
-        Held { file: file.map(|file| self.files.list[file as usize].clone()), texts: self.files.texts.clone() }
+        self.ground().hold(text)
     }
 
     fn made(&self, text: u32) -> &Made {
@@ -508,25 +593,28 @@ impl<'r, W: Others> Crate<'r, W> {
     ) -> Result<Piece, Left> {
         let text = self.parse(tokens, slot, site, by)?;
         let in_attribute = self.names.is_in_attribute(by);
-        self.walk(text, site, in_attribute, |walk, on| match (slot, spot) {
-            (Slot::Items, Spot::Statements) => walk.items_in_block(on),
-            _ => walk.made(on, spot),
-        })
+        self.walk(text, site, in_attribute, |walk, on| read_made(walk, on, slot, spot))
     }
 
     fn parse(&mut self, tokens: Range<usize>, slot: Slot, site: &Call, by: Expansion) -> Result<u32, Left> {
         let tree = parse::made(self.output.view(tokens.clone(), Texts::All(&self.files.texts)), slot)?;
+        self.allow_all(&tree, &tokens)?;
+        self.add(Tokens::Made(tokens), tree, by, self.file_of(site.input))
+    }
+
+    /// Looks for unstable syntax in what a call made.
+    fn allow_all(&mut self, tree: &Tree, tokens: &Range<usize>) -> Result<(), Left> {
         for &(gate, token) in tree.gates.iter().filter(|(gate, _)| !gate.is_late()) {
             let writer = self.output.view(tokens.clone(), Texts::All(&self.files.texts)).writer(token);
             self.allow(gate, writer)?;
         }
-        self.add(Tokens::Made(tokens), tree, by, self.file_of(site.input))
+        Ok(())
     }
 
     // Calls.
 
-    /// Expands a call. Returns whether that was possible now.
-    fn make(&mut self, open: &mut Open, force: bool) -> Result<bool, Left> {
+    /// Expands a call, if that is possible now.
+    fn make(&mut self, open: &mut Open, force: bool) -> Result<Option<Makes>, Left> {
         self.last = open.expansion;
         let Part { ref piece, expansion: parent, depth, .. } = self.parts[open.part as usize];
         let call = piece.calls[open.call as usize].clone();
@@ -544,7 +632,7 @@ impl<'r, W: Others> Crate<'r, W> {
                 };
                 let found = self.names.resolve_macro(open.expansion, open.expansion, path, how, &derives, force);
                 match found {
-                    Answer::NotYet => return Ok(false),
+                    Answer::NotYet => return Ok(None),
                     Answer::Nothing => return Err(Left::NoMacro(shown(self.names.world.words(), path))),
                     Answer::Found(def) => def,
                 }
@@ -564,12 +652,11 @@ impl<'r, W: Others> Crate<'r, W> {
         if depth >= self.deepest {
             return Err(Left::TooDeep);
         }
-        let piece = match &known.does {
-            Does::Nothing => self.again(&call, open.expansion)?,
+        let (tokens, slot) = match &known.does {
+            Does::Nothing => return Ok(Some(Makes::Piece(self.again(&call, open.expansion)?))),
             Does::Rules(rules) => {
                 let slot = call.spot.slot().ok_or_else(|| Left::Unknown("rules in this place".to_owned()))?;
-                let tokens = self.apply(rules, open.expansion, &call)?;
-                self.read(tokens, slot, call.spot, &call, open.expansion)?
+                (self.apply(rules, open.expansion, &call)?, slot)
             }
             Does::Function => {
                 let Crate { names: Names { world, contexts, .. }, files, output, .. } = self;
@@ -580,15 +667,12 @@ impl<'r, W: Others> Crate<'r, W> {
                     Spot::MaybeExpr => Slot::MaybeExpr,
                     spot => spot.slot().ok_or_else(|| Left::Unknown("a function in this place".to_owned()))?,
                 };
-                self.read(tokens, slot, call.spot, &call, open.expansion)?
+                (tokens, slot)
             }
-            Does::Compiler(native) => match self.compile(native, &call, open, force)? {
-                Some(piece) => piece,
-                None => return Ok(false),
-            },
+            Does::Compiler(native) => return Ok(self.compile(native, &call, open, force)?.map(Makes::Piece)),
         };
-        self.take(piece, open.expansion, depth + 1)?;
-        Ok(true)
+        let raw = Raw { by: open.expansion, call, tokens, slot, writer: Writer::Macro };
+        Ok(Some(Makes::Text(Box::new(raw))))
     }
 
     /// The macro behind a name.

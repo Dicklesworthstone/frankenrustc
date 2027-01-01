@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 
-use super::whole::{At, Whole, by_call, is_name, may_differ, name_of, number, parts, roots};
-use super::{Crate, Left, Literal, Others, Part};
+use super::units::{Chunk, Done, Unit};
+use super::whole::{At, Settled, Whole, is_name, may_differ, name_of, number, parts};
+use super::{Literal, Others, Part};
 use crate::lex::Edition;
 use crate::macros::bare;
 use crate::names::{
-    Around, Def, DefKind, Fault, Few, Ident, Lifetime, Lifetimes, Name, PathUse, Resolved, Scope, Scopes, Space,
+    Around, Def, DefKind, Fault, Few, Ident, Lifetime, Lifetimes, ModuleId, Name, Names, PathUse, Resolved, Scope,
+    Scopes, Space,
 };
 use crate::parse::{Stop, Why};
 use crate::piece::{Fate, Grown, Input};
@@ -24,7 +26,7 @@ use crate::tree::{
 };
 
 /// What [`Crate::bodies`] finds. A node is given by its number in the crate, see [`Input::first_node`].
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq, Debug)]
 pub struct Meanings {
     /// What each path, each parameter and each name in a pattern stands for, in the order of the walk. A new variable has the
     /// number of its node. For `self` without a type there are two: the variable, and `Self`.
@@ -65,7 +67,8 @@ pub struct Item {
 }
 
 /// The unstable features that change what a name can mean.
-struct Features {
+#[derive(Clone, Copy)]
+pub(super) struct Features {
     non_lifetime_binders: bool,
     generic_const_parameter_types: bool,
     const_params_of_any_type: bool,
@@ -108,8 +111,8 @@ struct OfSelf {
     lifetimes: Few,
 }
 
-struct Bodies<'a, W> {
-    scopes: Scopes<'a, W>,
+pub(super) struct Bodies<'a, 'n, W> {
+    scopes: Scopes<'n, W>,
     whole: Whole<'a>,
     /// The one that the walk is in.
     part: &'a Part,
@@ -126,8 +129,10 @@ struct Bodies<'a, W> {
     /// A name that Scalpel cannot compare with others.
     unknown: Option<Stop>,
     lifetimes: Lifetimes,
-    /// How many lifetimes each type and trait has, and for a type in a trait, how many that trait has.
-    counts: HashMap<Def, u32>,
+    /// How many lifetimes each type and trait of the crate has, and for a type in a trait, how many that trait has. The
+    /// second one is for other crates.
+    counts: &'n HashMap<Def, u32>,
+    other_counts: HashMap<Def, u32>,
     /// What the `impl` is for, if that is a struct or the like and nothing else.
     own_type: Option<Def>,
     /// The type of `self` that the walk is in.
@@ -136,60 +141,23 @@ struct Bodies<'a, W> {
     underscore: Name,
     /// The item around the members that come now.
     parent: Option<u32>,
+    /// The module of the last [`Unit`].
+    module: ModuleId,
 }
 
 /// What is done with a node that is there.
-type Inside<'f, 'a, W> = dyn FnMut(&mut Bodies<'a, W>, &Input<'a>, usize) + 'f;
+type Inside<'f, 'a, 'n, W> = dyn FnMut(&mut Bodies<'a, 'n, W>, &Input<'a>, usize) + 'f;
 
-impl<W: Others> Crate<'_, W> {
-    /// Finds out what all names in signatures and bodies mean. [`Names::finish`](crate::names::Names::finish) comes before.
-    pub fn bodies(&mut self) -> Result<Meanings, Left> {
-        let mut has = |name| self.names.world.has_feature(name);
-        let features = Features {
+impl Features {
+    pub fn of(world: &mut impl Others) -> Features {
+        let mut has = |name| world.has_feature(name);
+        Features {
             non_lifetime_binders: has("non_lifetime_binders"),
             generic_const_parameter_types: has("generic_const_parameter_types"),
             const_params_of_any_type: has("min_adt_const_params") || has("adt_const_params"),
             generic_const_exprs: has("generic_const_exprs"),
             generic_const_args: has("gca_min_const_items") || has("gca_adts"),
             never_patterns: has("never_patterns"),
-        };
-        let Crate { names, files, output, made, parts, .. } = self;
-        let whole = Whole { files, output, made, parts, by_call: &by_call(parts) };
-        let mut counts = HashMap::new();
-        for &(def, count) in parts.iter().flat_map(|part| &part.piece.lifetimes) {
-            counts.insert(def, count);
-            if def.kind == DefKind::Trait {
-                counts.extend(names.types_in(def).map(|inner| (inner, count)));
-            }
-        }
-        let underscore = names.world.words().add("'_");
-        let mut bodies = Bodies {
-            scopes: Scopes::new(names),
-            whole,
-            part: &parts[0],
-            features,
-            found: Meanings::default(),
-            words: Vec::new(),
-            in_type: false,
-            in_params: false,
-            last_macro: None,
-            unknown: None,
-            lifetimes: Lifetimes::default(),
-            counts,
-            own_type: None,
-            of_self: None,
-            underscore,
-            parent: None,
-        };
-        for part in roots(parts) {
-            bodies.part = part;
-            bodies.grown(&mut |this, on, node| this.item(on, node));
-        }
-        let Lifetimes { hidden, faults, .. } = bodies.lifetimes;
-        let lists = bodies.scopes.into_traits();
-        match bodies.unknown {
-            None => Ok(Meanings { hidden, faults, lists, ..bodies.found }),
-            Some(stop) => Err(Left::Syntax(stop)),
         }
     }
 }
@@ -216,18 +184,85 @@ fn mode_of(flags: u16) -> (bool, u8) {
     (flags & (REF | MUT) == 0, by_ref * 2 + has(MUT))
 }
 
-impl<'a, W: Others> Bodies<'a, W> {
+impl<'a, 'n, W: Others> Bodies<'a, 'n, W> {
+    /// `part` is any one.
+    pub fn new(
+        names: &'n mut Names<W>,
+        whole: Whole<'a>,
+        part: &'a Part,
+        features: Features,
+        counts: &'n HashMap<Def, u32>,
+    ) -> Self {
+        let underscore = names.world.words().add("'_");
+        Bodies {
+            scopes: Scopes::new(names),
+            whole,
+            part,
+            features,
+            found: Meanings::default(),
+            words: Vec::new(),
+            in_type: false,
+            in_params: false,
+            last_macro: None,
+            unknown: None,
+            lifetimes: Lifetimes::default(),
+            counts,
+            other_counts: HashMap::new(),
+            own_type: None,
+            of_self: None,
+            underscore,
+            parent: None,
+            module: ModuleId::ROOT,
+        }
+    }
+
+    /// Walks over some units. Nothing that came before them counts.
+    pub fn units(&mut self, units: &[Unit<'a>]) -> Chunk {
+        for &Unit { what, module, last_macro } in units {
+            if self.module != module {
+                if self.module != ModuleId::ROOT {
+                    self.scopes.close();
+                }
+                if module != ModuleId::ROOT {
+                    self.scopes.open(Scope::Module(module));
+                }
+                self.module = module;
+            }
+            let (Settled::Node(At { part, .. }) | Settled::Other(part, _)) = what;
+            self.part = part;
+            self.last_macro(last_macro);
+            match what {
+                // What stands in it has units of its own.
+                Settled::Node(at) if at.kind() == NodeKind::Mod => self.add_item(&at.on, at.node),
+                Settled::Node(at) => self.item(&at.on, at.node),
+                Settled::Other(_, grown) => self.other(grown),
+            }
+        }
+        let Lifetimes { hidden, faults, .. } = &mut self.lifetimes;
+        let found = std::mem::take(&mut self.found);
+        Chunk {
+            found: Meanings { hidden: std::mem::take(hidden), faults: std::mem::take(faults), ..found },
+            complaints: self.scopes.names.complaints(),
+            unknown: self.unknown.take(),
+        }
+    }
+
+    /// Ends the walk of a worker.
+    pub fn done(self, chunks: Vec<(usize, Chunk)>) -> Done {
+        Done { chunks, lists: self.scopes.into_traits() }
+    }
+
     // Where the walk is.
 
     /// Goes to all that a call of this part made.
-    fn call_of(&mut self, call: u32, inside: &mut Inside<'_, 'a, W>) {
+    fn call_of(&mut self, call: u32, inside: &mut Inside<'_, 'a, 'n, W>) {
         if let Some(part) = self.whole.made_by(self.part, call) {
             self.in_part(part, |this| this.grown(inside));
         }
     }
 
     /// Goes to all that stands in the place of a call.
-    fn grown(&mut self, inside: &mut Inside<'_, 'a, W>) {
+    fn grown(&mut self, inside: &mut Inside<'_, 'a, 'n, W>) {
         for grown in &self.part.piece.grown {
             match *grown {
                 Grown::Nodes { text, ref nodes } => {
@@ -239,17 +274,24 @@ impl<'a, W: Others> Bodies<'a, W> {
                     }
                 }
                 Grown::Call(call) => self.call_of(call, inside),
-                Grown::Value(ref value) => self.scopes.names.world.literal(Literal::Value(value)),
-                Grown::Format(ref pieces) => self.scopes.names.world.literal(Literal::Format(pieces)),
-                Grown::Assembly => {}
-                Grown::Constant { text, node } => self.constant(&self.whole.input(text), node, Constant::Free),
-                Grown::Symbol { text, node } => {
-                    self.scope(Scope::Symbol, |this| this.path(&this.whole.input(text), node, PathUse::Value));
-                }
-                Grown::Opaque { text, ref nodes } => {
-                    for &node in nodes {
-                        self.ask(&self.whole.input(text), node, PathUse::Opaque);
-                    }
+                ref other => self.other(other),
+            }
+        }
+    }
+
+    /// Goes to what a macro of the compiler made that is no node.
+    fn other(&mut self, grown: &'a Grown) {
+        match *grown {
+            Grown::Nodes { .. } | Grown::Call(_) | Grown::Assembly => {}
+            Grown::Value(ref value) => self.scopes.names.world.literal(Literal::Value(value)),
+            Grown::Format(ref pieces) => self.scopes.names.world.literal(Literal::Format(pieces)),
+            Grown::Constant { text, node } => self.constant(&self.whole.input(text), node, Constant::Free),
+            Grown::Symbol { text, node } => {
+                self.scope(Scope::Symbol, |this| this.path(&this.whole.input(text), node, PathUse::Value));
+            }
+            Grown::Opaque { text, ref nodes } => {
+                for &node in nodes {
+                    self.ask(&self.whole.input(text), node, PathUse::Opaque);
                 }
             }
         }
@@ -262,7 +304,7 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     /// Goes to a node if it is there, and else to what stands in its place.
-    fn each(&mut self, on: &Input<'a>, node: usize, inside: &mut Inside<'_, 'a, W>) {
+    fn each(&mut self, on: &Input<'a>, node: usize, inside: &mut Inside<'_, 'a, 'n, W>) {
         let fate = if may_differ(on, node) { self.part.piece.fate(number(on, node)) } else { None };
         match fate {
             None | Some(Fate::Open) => inside(self, on, node),
@@ -388,7 +430,10 @@ impl<'a, W: Others> Bodies<'a, W> {
             return;
         }
         let world = &mut self.scopes.names.world;
-        let count = *self.counts.entry(found.def).or_insert_with(|| world.lifetimes(found.def));
+        let count = match self.counts.get(&found.def) {
+            Some(&count) => count,
+            None => *self.other_counts.entry(found.def).or_insert_with(|| world.lifetimes(found.def)),
+        };
         if count == 0 {
             return;
         }
@@ -875,7 +920,7 @@ impl<'a, W: Others> Bodies<'a, W> {
     // Items.
 
     /// Goes to the items in a node that stand behind another one.
-    fn items_in(&mut self, on: &Input<'a>, node: usize, before: usize, inside: &mut Inside<'_, 'a, W>) {
+    fn items_in(&mut self, on: &Input<'a>, node: usize, before: usize, inside: &mut Inside<'_, 'a, 'n, W>) {
         for child in children(on.nodes, node).filter(|&child| child > before) {
             if on.kind(child).is_item() || on.kind(child) == NodeKind::MacroCall {
                 self.each(on, child, inside);
@@ -985,7 +1030,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         let module = self.scopes.names.known_module(Self::def(on, node, DefKind::Module));
         let before = self.last_macro;
         self.scope(Scope::Module(module.expect("the crate is expanded")), |this| {
-            let item: &mut Inside<'_, 'a, W> = &mut |this, on, node| this.item(on, node);
+            let item: &mut Inside<'_, 'a, 'n, W> = &mut |this, on, node| this.item(on, node);
             if on.nodes[node].has(LOADED) {
                 this.items_in(on, node, node, item);
             } else {

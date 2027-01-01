@@ -238,6 +238,14 @@ impl<'a> At<'a> {
     }
 }
 
+/// Something in the place of a call.
+#[derive(Clone, Copy)]
+pub(super) enum Settled<'a> {
+    Node(At<'a>),
+    /// What a macro of the compiler made that is no node.
+    Other(&'a Part, &'a Grown),
+}
+
 impl<'a> Whole<'a> {
     pub(super) fn input(&self, text: u32) -> Input<'a> {
         if text & MADE == 0 {
@@ -262,30 +270,45 @@ impl<'a> Whole<'a> {
         At { on: self.input(item.text), node: item.node as usize, part: &self.parts[item.part as usize] }
     }
 
-    /// Goes to a node if it is there, and else to what stands in its place.
+    /// Goes to a node if it is there, and else to the nodes that stand in its place.
     pub fn settle(&self, at: At<'a>, inside: &mut dyn FnMut(At<'a>)) {
+        self.settle_all(at, &mut |settled| {
+            if let Settled::Node(at) = settled {
+                inside(at);
+            }
+        });
+    }
+
+    /// Goes to a node if it is there, and else to everything that stands in its place.
+    pub(super) fn settle_all(&self, at: At<'a>, inside: &mut dyn FnMut(Settled<'a>)) {
         let fate = if may_differ(&at.on, at.node) { at.part.piece.fate(at.number()) } else { None };
         match fate {
-            None | Some(Fate::Open) => inside(at),
+            None | Some(Fate::Open) => inside(Settled::Node(at)),
             Some(Fate::Gone) => {}
             Some(Fate::Call(call)) => self.settle_call(at.part, call, inside),
         }
     }
 
-    fn settle_call(&self, part: &Part, call: u32, inside: &mut dyn FnMut(At<'a>)) {
-        let Some(part) = self.made_by(part, call) else { return };
+    fn settle_call(&self, part: &Part, call: u32, inside: &mut dyn FnMut(Settled<'a>)) {
+        if let Some(part) = self.made_by(part, call) {
+            self.settle_part(part, inside);
+        }
+    }
+
+    /// Goes to all that is in a part.
+    pub(super) fn settle_part(&self, part: &'a Part, inside: &mut dyn FnMut(Settled<'a>)) {
         for grown in &part.piece.grown {
             match *grown {
                 Grown::Nodes { text, ref nodes } => {
                     let on = self.input(text);
                     let mut node = nodes.start;
                     while node < nodes.end {
-                        self.settle(At { on, node, part }, inside);
+                        self.settle_all(At { on, node, part }, inside);
                         node += on.nodes[node].size as usize;
                     }
                 }
                 Grown::Call(call) => self.settle_call(part, call, inside),
-                _ => {}
+                ref other => inside(Settled::Other(part, other)),
             }
         }
     }

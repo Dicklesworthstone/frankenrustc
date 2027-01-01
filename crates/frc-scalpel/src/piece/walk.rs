@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::{Call, Called, Defined, Fate, Grown, Hint, Piece, Seen, Spot, Step};
 use crate::config::Config;
-use crate::files::{Directory, File, Files, MOST_NODES, Trouble};
+use crate::files::{Directory, File, MOST_NODES, Modules, Trouble};
 use crate::hygiene::{Context, Transparency};
 use crate::lex::Edition;
 use crate::literal;
@@ -72,7 +72,7 @@ pub struct Input<'t> {
 pub struct Walk<'w> {
     rules: &'w Rules,
     words: &'w mut Words,
-    files: &'w mut Files,
+    files: &'w mut dyn Modules,
     /// The attributes that are known to be marks for others, by the numbers of their text and of the first token of their
     /// path.
     marks: &'w HashSet<(u32, u32)>,
@@ -156,7 +156,7 @@ impl<'w> Walk<'w> {
     pub fn new(
         rules: &'w Rules,
         words: &'w mut Words,
-        files: &'w mut Files,
+        files: &'w mut dyn Modules,
         marks: &'w HashSet<(u32, u32)>,
         directory: Arc<Directory>,
     ) -> Walk<'w> {
@@ -1539,7 +1539,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::files::Memory;
+    use crate::files::{Files, Memory};
 
     const ATTRIBUTES: &str = "allow cfg cfg_attr crate_name crate_type doc inline macro_export macro_use no_core no_std \
                               non_exhaustive path proc_macro proc_macro_derive prelude_import";

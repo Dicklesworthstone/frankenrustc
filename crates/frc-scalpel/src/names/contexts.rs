@@ -29,6 +29,7 @@ pub struct Origin {
 }
 
 /// All contexts of the crate, with what lookups need to know of them.
+#[derive(Clone)]
 pub struct Contexts {
     pub hygiene: Hygiene,
     /// By the number of the expansion.

@@ -2,13 +2,16 @@
 //!
 //! After `rustc_expand/src/module.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
-use std::collections::HashMap;
+mod ahead;
+
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use crate::lex::{Edition, lex};
-use crate::parse::{self, Parsed, Stop, Tree};
+use self::ahead::Ready;
+use crate::lex::Edition;
+use crate::parse::{self, Stop, Tree};
 use crate::text::Text;
 use crate::token::{self, Fault, MADE, Tokens};
 
@@ -107,11 +110,59 @@ pub struct Files {
     pub nodes: u32,
     edition: Edition,
     source: Box<dyn Source>,
+    /// What was read before anybody asked for it, see [`Files::read_ahead`].
+    ahead: HashMap<PathBuf, Ready>,
+    /// The files that were found then by the name of their module. There is none in the other place for such a file.
+    lone: HashSet<PathBuf>,
+}
+
+/// Who a walk asks for the files of modules.
+pub trait Modules {
+    /// The file of the module that this node is, and where its own modules are.
+    fn module(
+        &mut self,
+        node: u32,
+        name: &str,
+        attribute: Option<&str>,
+        outside: &Directory,
+    ) -> Result<(Arc<File>, Arc<Directory>), Trouble>;
+}
+
+impl Modules for Files {
+    fn module(
+        &mut self,
+        node: u32,
+        name: &str,
+        attribute: Option<&str>,
+        outside: &Directory,
+    ) -> Result<(Arc<File>, Arc<Directory>), Trouble> {
+        if let Some((file, inside)) = self.known.get(&node) {
+            return Ok((self.list[*file as usize].clone(), inside.clone()));
+        }
+        let is_there = |path: &Path, other: &Path| {
+            let is_lone = self.lone.contains(path);
+            is_lone || !self.lone.contains(other) && self.source.exists(path)
+        };
+        let inside = Arc::new(outside.module(name, attribute, is_there)?);
+        let file = self.open(inside.file())?;
+        self.known.insert(node, (file.number, inside.clone()));
+        Ok((file, inside))
+    }
 }
 
 impl Files {
     pub fn new(edition: Edition, source: Box<dyn Source>) -> Files {
-        Files { list: Vec::new(), texts: Arc::default(), known: HashMap::new(), nodes: 0, edition, source }
+        let (list, known) = (Vec::new(), HashMap::new());
+        Files {
+            list,
+            texts: Arc::default(),
+            known,
+            nodes: 0,
+            edition,
+            source,
+            ahead: HashMap::new(),
+            lone: HashSet::new(),
+        }
     }
 
     pub fn edition(&self) -> Edition {
@@ -120,12 +171,16 @@ impl Files {
 
     /// Reads a file as a whole.
     pub fn open(&mut self, path: &Path) -> Result<Arc<File>, Trouble> {
-        self.add(path, |text, tokens, edition| parse::file(text, tokens, edition, true))
+        let ready = match self.ahead.remove(path) {
+            Some(ready) => ready,
+            None => Ready::module(&*self.source, path, self.edition)?,
+        };
+        self.add(path, ready)
     }
 
     /// Reads a file that is one expression.
     pub fn open_expression(&mut self, path: &Path) -> Result<Arc<File>, Trouble> {
-        self.add(path, parse::expression)
+        self.add(path, Ready::read(&*self.source, path, self.edition, parse::expression)?)
     }
 
     pub fn exists(&self, path: &Path) -> bool {
@@ -144,18 +199,8 @@ impl Files {
         String::from_utf8(self.source.read(path).ok()?).ok()
     }
 
-    fn add(
-        &mut self,
-        path: &Path,
-        parse: impl FnOnce(&Text, &Tokens, Edition) -> Parsed<Tree>,
-    ) -> Result<Arc<File>, Trouble> {
-        let bytes = self.source.read(path).map_err(|why| Trouble::Unreadable(path.into(), why.kind()))?;
-        let text = Text::new(bytes).map_err(|_| Trouble::Unreadable(path.into(), io::ErrorKind::InvalidData))?;
-        let mut tokens = lex(&text, self.edition);
-        if let Some(&fault) = tokens.faults.first() {
-            return Err(Trouble::Lexer(path.into(), fault));
-        }
-        let tree = parse(&text, &tokens, self.edition).map_err(|why| Trouble::Parser(path.into(), why))?;
+    /// Gives a file its numbers.
+    fn add(&mut self, path: &Path, Ready { text, mut tokens, tree }: Ready) -> Result<Arc<File>, Trouble> {
         let first_node = self.add_nodes(tree.nodes.len()).ok_or(Trouble::TooLarge)?;
         let text = Arc::new(text);
         let base = self.add_text(text.clone()).ok_or(Trouble::TooLarge)?;
@@ -182,24 +227,6 @@ impl Files {
         let first = self.nodes;
         self.nodes = first.checked_add(u32::try_from(count).ok()?).filter(|&after| after <= MOST_NODES)?;
         Some(first)
-    }
-
-    /// The file of the module that this node is, and where its own modules are.
-    pub fn module(
-        &mut self,
-        node: u32,
-        name: &str,
-        attribute: Option<&str>,
-        outside: &Directory,
-    ) -> Result<(Arc<File>, Arc<Directory>), Trouble> {
-        if let Some((file, inside)) = self.known.get(&node) {
-            return Ok((self.list[*file as usize].clone(), inside.clone()));
-        }
-        let inside = Arc::new(outside.module(name, attribute, &*self.source)?);
-        let path = inside.files.last().expect("the module has a file");
-        let file = self.open(path)?;
-        self.known.insert(node, (file.number, inside.clone()));
-        Ok((file, inside))
     }
 
     /// The same once it is known, or `None` if nobody asked for it.
@@ -260,8 +287,19 @@ impl Directory {
         Directory { path, home, files }
     }
 
-    /// Inside of `mod name;`. The last one of `files` is its own.
-    fn module(&self, name: &str, attribute: Option<&str>, source: &dyn Source) -> Result<Directory, Trouble> {
+    /// The file that this is in.
+    fn file(&self) -> &Path {
+        self.files.last().expect("the root is a file")
+    }
+
+    /// Inside of `mod name;`. The last one of `files` is its own. `is_there` says whether there is a file, and gets to know
+    /// the other place too where it could be.
+    fn module(
+        &self,
+        name: &str,
+        attribute: Option<&str>,
+        is_there: impl Fn(&Path, &Path) -> bool,
+    ) -> Result<Directory, Trouble> {
         let (file, home) = if let Some(attribute) = attribute {
             (self.path.join(attribute), Home::Whole)
         } else {
@@ -271,7 +309,7 @@ impl Directory {
                 Home::Block => return Err(Trouble::InBlock),
             };
             let (short, long) = (inside.join(format!("{name}.rs")), inside.join(name).join("mod.rs"));
-            match (source.exists(&short), source.exists(&long)) {
+            match (is_there(&short, &long), is_there(&long, &short)) {
                 (true, false) => (short, Home::Named(name.into())),
                 (false, true) => (long, Home::Whole),
                 (false, false) => return Err(Trouble::Missing(short, long)),

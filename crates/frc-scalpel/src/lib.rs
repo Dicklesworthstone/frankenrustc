@@ -8,6 +8,7 @@
 //! so a fault that it does not share costs time and nothing else.
 
 pub mod config;
+pub mod crew;
 pub mod expand;
 pub mod files;
 pub mod format;

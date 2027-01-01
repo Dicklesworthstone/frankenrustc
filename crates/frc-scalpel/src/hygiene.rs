@@ -42,6 +42,7 @@ pub enum Transparency {
     Opaque,
 }
 
+#[derive(Clone)]
 struct ContextData {
     parent: Context,
     expansion: Expansion,
@@ -61,6 +62,7 @@ pub struct ExpansionData {
 }
 
 /// All contexts and expansions of a crate.
+#[derive(Clone)]
 pub struct Hygiene {
     contexts: Vec<ContextData>,
     expansions: Vec<ExpansionData>,
@@ -92,6 +94,11 @@ impl Hygiene {
     /// Corrects what was said of an expansion before anything was written by it.
     pub fn set_expansion(&mut self, expansion: Expansion, data: ExpansionData) {
         self.expansions[expansion.0 as usize] = data;
+    }
+
+    /// How many contexts and expansions there are.
+    pub fn counts(&self) -> [usize; 2] {
+        [self.contexts.len(), self.expansions.len()]
     }
 
     fn data(&self, context: Context) -> &ContextData {

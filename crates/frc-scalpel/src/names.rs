@@ -26,6 +26,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod traits;
+mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -43,6 +44,7 @@ pub(crate) use self::lifetimes::{Around, Few, Lifetimes};
 pub use self::scopes::{PathUse, Resolved, Scope, Scopes};
 pub use self::table::Key;
 use self::table::{EntryId, Slot, Table};
+pub use self::words::Words;
 use crate::hygiene::{Context, Expansion};
 use crate::lex::Edition;
 
@@ -132,38 +134,6 @@ impl Name {
     /// Whether it says where a path starts, so that no item can have this name.
     pub(crate) fn is_path_word(self) -> bool {
         self <= Name::SELF_TYPE
-    }
-}
-
-/// Gives each word its number.
-pub struct Words {
-    known: HashMap<Box<str>, Name>,
-    texts: Vec<Box<str>>,
-}
-
-impl Default for Words {
-    fn default() -> Words {
-        let mut words = Words { known: HashMap::new(), texts: Vec::new() };
-        for text in FIXED {
-            words.add(text);
-        }
-        words
-    }
-}
-
-impl Words {
-    pub fn add(&mut self, text: &str) -> Name {
-        if let Some(&known) = self.known.get(text) {
-            return known;
-        }
-        let name = Name(self.texts.len() as u32);
-        self.texts.push(text.into());
-        self.known.insert(text.into(), name);
-        name
-    }
-
-    pub fn text(&self, name: Name) -> &str {
-        &self.texts[name.0 as usize]
     }
 }
 
@@ -347,6 +317,7 @@ enum ModuleKind {
 }
 
 /// Anything with names in it.
+#[derive(Clone)]
 struct Module {
     kind: ModuleKind,
     /// [`Def::ERROR`] for a block.
@@ -450,6 +421,7 @@ enum ImportKind {
     MacroExport,
 }
 
+#[derive(Clone)]
 struct Import {
     kind: ImportKind,
     place: Place,
@@ -493,7 +465,7 @@ pub struct Place {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct RulesId(u32);
+pub(crate) struct RulesId(u32);
 
 /// `macro_rules!` counts from where it stands to the end of the module, like `let` in a block.
 #[derive(Clone, Copy, Debug)]
@@ -509,6 +481,7 @@ enum Rules {
 }
 
 /// A macro call that was seen.
+#[derive(Clone)]
 struct CallSite {
     place: Place,
     /// Whether it counts in [`Module::open_calls`].
@@ -524,6 +497,7 @@ struct CallSite {
 }
 
 /// What a crate can be reached by without an import.
+#[derive(Clone)]
 struct CrateName {
     /// `extern crate`, and whether it is what introduces the name.
     item: Option<(DeclId, bool)>,
@@ -650,6 +624,9 @@ pub struct Options<'a> {
     /// `#![feature(import_trait_associated_functions)]`.
     pub imports_members: bool,
 }
+
+/// [`Names::faults`] and [`Names::lints`].
+pub(crate) type Complaints = (Vec<Fault>, Vec<(Lint, Name)>);
 
 /// The names of one crate.
 pub struct Names<W> {
@@ -827,6 +804,48 @@ impl<W: World> Names<W> {
     /// The module that a definition is, if the walk or a lookup came past it.
     pub fn known_module(&self, def: Def) -> Option<ModuleId> {
         self.known.get(&def).copied()
+    }
+
+    /// The same names with another world, for lookups in signatures and bodies. It starts without complaints.
+    pub(crate) fn fork<V>(&self, world: V) -> Names<V> {
+        Names {
+            world,
+            contexts: self.contexts.clone(),
+            faults: Vec::new(),
+            lints: Vec::new(),
+            edition: self.edition,
+            imports_members: self.imports_members,
+            modules: self.modules.clone(),
+            known: self.known.clone(),
+            blocks: self.blocks.clone(),
+            table: self.table.clone(),
+            globs: self.globs.clone(),
+            decls: self.decls.clone(),
+            imports: self.imports.clone(),
+            round: self.round,
+            paths: self.paths.clone(),
+            rules: self.rules.clone(),
+            passed: self.passed.clone(),
+            calls: self.calls.clone(),
+            homes: self.homes.clone(),
+            procedural: self.procedural.clone(),
+            crates: self.crates.clone(),
+            prelude: self.prelude,
+            tools: self.tools.clone(),
+            nothing: self.nothing,
+            open: Vec::new(),
+            done: Vec::new(),
+            before_failure: None,
+            failed_glob: self.failed_glob,
+            running: Vec::new(),
+            checks: calls::Checks::default(),
+            may_change: self.may_change,
+        }
+    }
+
+    /// What was complained about until now. Nobody finds it here any more.
+    pub(crate) fn complaints(&mut self) -> Complaints {
+        (std::mem::take(&mut self.faults), std::mem::take(&mut self.lints))
     }
 
     fn module_mut(&mut self, id: ModuleId) -> &mut Module {

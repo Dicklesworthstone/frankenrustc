@@ -9,12 +9,15 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use frc_scalpel::expand::Loaded;
 use frc_scalpel::hygiene::{Context, Expansion, ExpansionData, Transparency};
 use frc_scalpel::lex::Edition;
 use frc_scalpel::names::{
     Answer, Children, Constructor, Contexts, Def, Fault, ForeignModule, Home, Ident, Name, Named, Names, Options,
     Origin, Place, Space, Tree, Use, Vis, World, WrittenVis,
 };
+use frc_scalpel::text::Text;
+use frc_scalpel::token::Stream;
 use rustc_ast as ast;
 use rustc_span::SyntaxContext;
 use rustc_span::hygiene::LocalExpnId;
@@ -122,6 +125,11 @@ pub enum Step {
     Home(Def),
     Helpers(Vec<Name>),
     Builtin(Option<Name>),
+    Lifetimes(u32),
+    /// A macro, and the texts of its tokens.
+    Loaded(Vec<Arc<Text>>, Loaded),
+    /// What a function of a macro crate made, and the texts of these tokens.
+    Made(Vec<Arc<Text>>, Stream),
 }
 
 impl Step {
@@ -149,7 +157,7 @@ impl Step {
     }
 
     /// Does what changes the contexts. Returns whether this is such a step.
-    fn change(&self, contexts: &mut Contexts) -> bool {
+    pub(super) fn change(&self, contexts: &mut Contexts) -> bool {
         match *self {
             Step::AddOpen => {
                 contexts.add_open();
@@ -490,24 +498,27 @@ fn say(names: &mut Names<Replay<'_>>, step: &Step) {
         | Step::Home(_)
         | Step::Helpers(_)
         | Step::Builtin(_)
+        | Step::Lifetimes(_)
+        | Step::Loaded(..)
+        | Step::Made(..)
         | Step::ConstantInputs(_) => unreachable!("an answer that nobody asked for"),
     }
 }
 
 /// Gives the answers that rustc gave before.
-struct Replay<'a> {
-    steps: &'a [Step],
-    next: usize,
+pub(super) struct Replay<'a> {
+    pub steps: &'a [Step],
+    pub next: usize,
 }
 
 impl<'a> Replay<'a> {
-    fn answer(&mut self) -> &'a Step {
+    pub fn answer(&mut self) -> &'a Step {
         self.next += 1;
         &self.steps[self.next - 1]
     }
 
     /// The same, after what the answer changed in the contexts.
-    fn answer_in(&mut self, contexts: &mut Contexts) -> &'a Step {
+    pub fn answer_in(&mut self, contexts: &mut Contexts) -> &'a Step {
         loop {
             let step = self.answer();
             if !step.change(contexts) {
