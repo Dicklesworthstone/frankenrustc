@@ -25,6 +25,7 @@ mod scopes;
 mod table;
 #[cfg(test)]
 mod tests;
+mod traits;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -691,6 +692,10 @@ pub struct Names<W> {
     checks: calls::Checks,
     /// Set by exceptions that let a later lookup find something else.
     may_change: bool,
+}
+
+fn is_trait(def: Def) -> bool {
+    matches!(def.kind, DefKind::Trait | DefKind::TraitAlias)
 }
 
 /// `HashMap::insert` in a table by numbers.

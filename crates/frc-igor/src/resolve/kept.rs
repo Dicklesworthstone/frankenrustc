@@ -91,9 +91,10 @@ fn is_read(kind: NodeKind) -> bool {
 }
 
 impl Resolve<'_> {
-    /// Keeps the tree. The first number in `lifetimes` says whether a parameter is written.
+    /// Keeps the tree if somebody reads it. The first number in `lifetimes` says whether a parameter is written.
     pub(super) fn keep(&mut self, lifetimes: &Pairs<(bool, u32)>) {
-        let Some(Found { expanded, world, mut numbers, arguments }) = self.found.take() else { return };
+        let found = self.found.take().filter(|_| crate::phases().items);
+        let Some(Found { expanded, world, mut numbers, arguments }) = found else { return };
         let whole = expanded.whole();
         let items = expanded.meanings.items.iter().map(|item| whole.item(item));
         let items: Vec<_> = items.filter(|at| is_read(at.kind())).map(|at| (at.kind(), at.number())).collect();

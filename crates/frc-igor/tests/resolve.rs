@@ -418,6 +418,18 @@ fn what_scalpel_is_told_wrongly_is_noticed() {
 }
 
 #[test]
+fn the_same_traits_are_in_scope_in_both() {
+    for edition in [2018, 2021, 2024] {
+        let right = run("traits", edition, None);
+        expands(&right);
+        // Counted by hand.
+        assert_eq!(right.numbers["traits"], 27, "{:?}", right.numbers);
+    }
+    let wrong = run("traits", 2021, Some("traits"));
+    assert!(wrong.findings.contains_key("other traits alone"), "{:#?}", wrong.findings);
+}
+
+#[test]
 fn lifetimes_stand_for_the_same_in_both() {
     let right = run("lifetimes", 2021, None);
     expands(&right);

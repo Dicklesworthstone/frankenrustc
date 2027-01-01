@@ -144,7 +144,7 @@ impl<W: World> Names<W> {
     }
 
     /// Enums and traits are no scopes for what stands in them.
-    fn around_items(&self, module: ModuleId) -> ModuleId {
+    pub(super) fn around_items(&self, module: ModuleId) -> ModuleId {
         let data = self.module(module);
         match data.kind {
             ModuleKind::Enum | ModuleKind::Trait => data.parent.expect("it stands in a module"),
@@ -217,16 +217,26 @@ impl<W: World> Names<W> {
     }
 
     /// The module around this one, as far as names can be seen through it: from a block, and from what a `macro` wrote.
-    fn outside(&mut self, module: ModuleId, way: &mut Way) -> Option<ModuleId> {
+    pub(super) fn module_outside(&mut self, module: ModuleId, context: &mut Context) -> Option<ModuleId> {
         let data = self.module(module);
-        let last = self.contexts.last(way.context);
+        let last = self.contexts.last(*context);
         if last != Expansion::ROOT && !self.contexts.is_inside(data.expansion, last) {
-            let taken = self.contexts.take_last(&mut way.context);
+            let taken = self.contexts.take_last(context);
             return Some(self.home(taken));
         }
         if data.kind == ModuleKind::Block {
             return Some(self.around_items(data.parent.expect("a block stands in a module")));
         }
+        None
+    }
+
+    /// The same for a lookup that also knows old derives.
+    fn outside(&mut self, module: ModuleId, way: &mut Way) -> Option<ModuleId> {
+        if let Some(outside) = self.module_outside(module, &mut way.context) {
+            return Some(outside);
+        }
+        let data = self.module(module);
+        let last = self.contexts.last(way.context);
         // Old derives make a module without `use super::*;` and still name things from outside of it.
         if way.is_late
             && data.expansion != Expansion::ROOT

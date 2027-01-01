@@ -38,6 +38,11 @@ pub struct Meanings {
     pub hidden: Vec<u32>,
     /// What is wrong with the lifetimes.
     pub faults: Vec<Fault>,
+    /// For each `a.b()` and each path whose last name is a value that is found by its type: the traits in scope that have
+    /// something of this name, as a place in [`Meanings::lists`]. They are in the order of the walk, a call before what is
+    /// in it.
+    pub traits: Vec<(u32, u32)>,
+    pub lists: Vec<Vec<Def>>,
     /// All items, also those in bodies, and each one behind the one around it.
     pub items: Vec<Item>,
     /// Each `impl` type, and each constant that is an argument or a length. They are definitions without a name.
@@ -176,8 +181,9 @@ impl<W: Others> Crate<'_, W> {
             bodies.grown(&mut |this, on, node| this.item(on, node));
         }
         let Lifetimes { hidden, faults, .. } = bodies.lifetimes;
+        let lists = bodies.scopes.into_traits();
         match bodies.unknown {
-            None => Ok(Meanings { hidden, faults, ..bodies.found }),
+            None => Ok(Meanings { hidden, faults, lists, ..bodies.found }),
             Some(stop) => Err(Left::Syntax(stop)),
         }
     }
@@ -439,10 +445,19 @@ impl<'a, W: Others> Bodies<'a, W> {
             self.scopes.path(&self.words, how)
         };
         self.found(on, node, found);
+        if found.left > 0 && matches!(how, PathUse::Value | PathUse::Pattern | PathUse::TuplePattern) {
+            let name = *self.words.last().expect("a path has a name");
+            self.traits(on, node, name);
+        }
         if matches!(how, PathUse::Type | PathUse::Trait | PathUse::Bound) {
             self.lifetimes_of_path(on, node, found, |place| name_of(on, node, place)?.1);
         }
         found
+    }
+
+    fn traits(&mut self, on: &Input<'a>, node: usize, name: Ident) {
+        let list = self.scopes.traits(name);
+        self.found.traits.push((number(on, node), list));
     }
 
     fn path(&mut self, on: &Input<'a>, node: usize, how: PathUse) {
@@ -1496,6 +1511,8 @@ impl<'a, W: Others> Bodies<'a, W> {
             }
             NodeKind::Call => self.call(on, node),
             NodeKind::MethodCall => {
+                let name = self.ident(on, on.nodes[node].token);
+                self.traits(on, node, name);
                 self.expr(on, next());
                 if on.nodes[node].has(TURBOFISH) {
                     self.arguments(on, next());

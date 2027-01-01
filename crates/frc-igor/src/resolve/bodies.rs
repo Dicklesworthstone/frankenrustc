@@ -102,6 +102,8 @@ pub struct Events {
     pub literals: Vec<(Literal, Span)>,
     /// Where lifetimes are or may be left out, except for the same.
     pub lifetimes: Vec<(Site, Span)>,
+    /// The method calls, and the paths whose last name may be a value that is found by its type. Except for the same.
+    pub traits: Vec<(NodeId, Span)>,
     /// The items that Cortex reads, then each `impl` type and each constant that is an argument or a length. Except for the
     /// same.
     pub items: Vec<(NodeKind, NodeId)>,
@@ -294,6 +296,12 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
         }
     }
 
+    fn traits(&mut self, node: NodeId, span: Span) {
+        if !self.in_unwritten {
+            self.events.traits.push((node, span));
+        }
+    }
+
     fn add_item(&mut self, kind: Option<NodeKind>, node: NodeId) {
         if let Some(kind) = kind.filter(|_| !self.in_unwritten) {
             self.events.items.push((kind, node));
@@ -341,6 +349,9 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
     fn path(&mut self, node: NodeId, of_type: &Option<Box<ast::QSelf>>, path: &ast::Path, how: PathUse) {
         if matches!(how, PathUse::Type | PathUse::Trait | PathUse::Bound) {
             self.lifetimes_of_path(path);
+        }
+        if matches!(how, PathUse::Value | PathUse::Pattern | PathUse::TuplePattern) {
+            self.traits(node, path.span);
         }
         let node = self.node(node, path.span);
         let words = self.words(path);
@@ -1097,6 +1108,10 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
             }
             ExprKind::Path(of_type, path) => {
                 self.path(expr.id, of_type, path, PathUse::Value);
+                visit::walk_expr(self, expr);
+            }
+            ExprKind::MethodCall(..) => {
+                self.traits(expr.id, expr.span);
                 visit::walk_expr(self, expr);
             }
             ExprKind::Struct(made) => {

@@ -1031,7 +1031,7 @@ The first version was too slow: `rustc` needed only 1.5 to 2.3 times as long for
 
 Another 8,162 paths in 209 crates of `tests/ui` belong to unstable syntax for delegation and are left to `rustc`. Wrong programs count as well. In `tests/ui`, 1,069 errors with a number, counted once per crate and number, come from both sides. The rest has known causes. Only `rustc` has those about lifetimes, unstable syntax for delegation and return types, the constructor `Self` of an outer item, which its type checker refuses, and one about a visibility. Only Scalpel has those in crates that `rustc` gives up for another reason, such as a missing library or a syntax error, and one where `rustc` says it in another way. Of the crates that `rustc` accepts, Scalpel still finds a fault only in `imports/dummy-import-ice`. One test has expected meanings that were written by hand before any program had seen its text, and a planted fault, constants in patterns taken for variables, is noticed. Twice while these tests were written, the expectation was wrong and Scalpel right.
 
-Not there yet: which traits a method call can see, links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other.
+Not there yet: links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other.
 
 In this comparison `rustc`'s tree says what stands in signatures and bodies. The next one does without that tree. After its own expansion (§9.4), Scalpel walks over its own trees, and where a call stood, over what it made. The piece of each call says which nodes a condition took away and which became another call, so nothing is decided twice. All names, new variables, targets of labels and complaints must be the same as before, in the same order. Only the `impl`s of the compiler's derives are left out on both sides, because Scalpel does not write them yet.
 
@@ -1056,6 +1056,17 @@ How long it takes: 69 ms for ripgrep with its libraries in the first repetition 
 | `rustc`'s own `tests/ui`, with helper crates | 19,984 | 54,982 | 0 |
 
 Lifetimes that an expression leaves out, as in `f::<u8>(x)`, are always found later and are not in these numbers. The first run found one mistake: in `where 'a: 'b`, the walk had forgotten `'a`. It also found that `'r#static` is `'static`. The errors count as well. In `tests/ui`, both sides find the same set of errors about lifetimes in each crate, with one exception: `rustc` refuses a lifetime in `const { … }` only as it checks types, if an unstable feature for constants is on. Whether a parameter is bound early or late is decided in Cortex, which now reads these lifetimes (§11.10) and decides it as `rustc` does. Lints about lifetimes are missing.
+
+**Traits in scope, what exists** `[OBSERVED]`. In `a.b()` and in `a::b`, only types decide which `b` is meant. But whether a trait is in scope has nothing to do with types, so the walk notes for each such name which traits can be seen there and have a member called `b` (`SCL.07`). Most places in a module ask for the same few names, so each answer is kept for its module and each list exists once: the type checker gets the number of a list. Foreign globs are read in full only when the first method call asks. Igor compares each list with the one that `rustc` gives its type checker. The order does not count, because two traits that fit are an error in any order.
+
+| Compared | Crates | Lists of traits | Different |
+|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 1,444,969 | 0 |
+| Four of them with `--all-targets`, so with tests | 404 | 337,027 | 0 |
+| The standard library | 31 | 67,669 | 0 |
+| `rustc`'s own `tests/ui`, with helper crates | 19,732 | 52,474 | 0 |
+
+The first version kept the traits in the order in which it found them. That was the order of `rustc` everywhere but in 529 lists of nushell, where a foreign glob was read later. Lists are now sorted, and the lint about traits from two globs that disagree is missing.
 
 **Glob imports and shadowing** follow `rustc`'s rules, including the ambiguity errors that arise when an expansion later introduces a conflicting name. The resolver keeps the reason for each binding so that a late conflict is reported exactly.
 

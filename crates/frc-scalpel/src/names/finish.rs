@@ -79,7 +79,7 @@ impl<W: World> Names<W> {
     }
 
     /// The first declaration on the way that another glob disagrees with, and what that one brings.
-    fn first_rival(&self, mut decl: DeclId) -> Option<(DeclId, DeclId)> {
+    pub(super) fn first_rival(&self, mut decl: DeclId) -> Option<(DeclId, DeclId)> {
         loop {
             let data = self.decl(decl);
             if let Some((rival, _)) = data.rival {

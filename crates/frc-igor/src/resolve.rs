@@ -14,6 +14,7 @@ mod outside;
 mod own;
 mod replay;
 mod show;
+mod traits;
 mod walk;
 
 use std::collections::BTreeMap;
@@ -71,6 +72,8 @@ pub enum Wrong {
     Cfg,
     /// No type of another crate has lifetimes.
     Lifetimes,
+    /// The last trait in scope is missing.
+    Traits,
 }
 
 impl Wrong {
@@ -84,6 +87,7 @@ impl Wrong {
             "constants" => Wrong::Constants,
             "cfg" => Wrong::Cfg,
             "lifetimes" => Wrong::Lifetimes,
+            "traits" => Wrong::Traits,
             other => panic!("FRC_IGOR_WRONG_NAMES={other} is unknown"),
         })
     }
@@ -132,6 +136,8 @@ struct Seen {
     literals: [usize; 3],
     /// Lifetimes that stand for the same there.
     lifetimes: usize,
+    /// Method calls and paths there with the same traits in scope.
+    traits: usize,
     left_alone: u64,
     /// What the expansion took, and the walk through signatures and bodies.
     alone_time: [Duration; 2],
@@ -214,7 +220,7 @@ pub fn text(crate_name: &str) -> String {
         text += &format!(
             "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}\t\
              alone pieces {}\talone steps {}\talone names {}\tliterals {}\tmade literals {}\tunknown literals {}\t\
-             lifetimes {}\tleft alone {}\talone ns {}\talone body ns {}",
+             lifetimes {}\ttraits {}\tleft alone {}\talone ns {}\talone body ns {}",
             seen.own_steps,
             seen.own_calls,
             seen.files,
@@ -228,6 +234,7 @@ pub fn text(crate_name: &str) -> String {
             seen.literals[1],
             seen.literals[2],
             seen.lifetimes,
+            seen.traits,
             seen.left_alone,
             seen.alone_time[0].as_nanos(),
             seen.alone_time[1].as_nanos(),
@@ -454,7 +461,7 @@ impl<'tcx> Resolve<'tcx> {
         });
         let (mut outcome, found) =
             outcome.unwrap_or_else(|why| (alone::Outcome { left: Some(why), ..Default::default() }, None));
-        self.found = found.filter(|_| crate::phases().items);
+        self.found = found;
         self.lifetimes = outcome.lifetimes.take();
         with_seen(|seen| {
             (seen.alone_pieces, seen.alone_steps) = (outcome.pieces, outcome.steps);
@@ -680,6 +687,7 @@ impl Observer for Resolve<'_> {
         self.compare_imports(nodes);
         self.compare_modules(all);
         self.compare_bodies(nodes);
+        self.compare_traits(nodes);
         self.compare_lifetimes(nodes);
         self.compare_faults(nodes);
         with_seen(|seen| {

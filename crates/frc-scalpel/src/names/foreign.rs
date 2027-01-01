@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::{Child, DeclId, Key, ModuleId, Name, Names, Space, Vis, World};
+use super::{Child, DeclId, Def, Key, ModuleId, Name, Names, Space, Vis, World, is_trait};
 use crate::hygiene::{Expansion, Hygiene};
 
 /// The names in a module of another crate.
@@ -70,6 +70,19 @@ impl Children {
             }
             at = (at + 1) & mask;
         }
+    }
+
+    /// All traits with their names, also those that another glob there disagrees about.
+    pub(super) fn traits(&self) -> impl Iterator<Item = (Name, Def)> {
+        self.list.iter().filter_map(|child| {
+            let rival = child.rival.map(|(rival, _)| rival);
+            let def = [Some(child.def), rival].into_iter().flatten().find(|&def| is_trait(def))?;
+            Some((child.name.name, def))
+        })
+    }
+
+    pub(super) fn has_value(&self, name: Name) -> bool {
+        self.list[self.named(name)].iter().any(|child| child.space == Space::Values)
     }
 
     /// All names, those that stand for several things more than once.

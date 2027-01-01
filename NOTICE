@@ -509,6 +509,12 @@ crates/frc-scalpel/src/names/scopes.rs
     mean nothing. One chain of bindings for each name in place of a table for each scope, and no
     suggestions.
 
+crates/frc-scalpel/src/names/traits.rs
+    from compiler/rustc_resolve/src/lib.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    Which traits can be seen where a name is found by its type, from `traits_in_scope`. Keeps each
+    list once and sorted, and the answers for each module.
+
 crates/frc-scalpel/src/parse.rs
     from compiler/rustc_ast/src/token.rs
     from compiler/rustc_expand/src/expand.rs

@@ -128,6 +128,16 @@ impl<W: World> Names<W> {
         }
     }
 
+    /// Brings all traits, because `a.b()` can use one that nobody has asked for.
+    pub(super) fn bring_traits(&mut self) {
+        for at in 0..self.globs.foreign.len() {
+            let names: Vec<_> = self.children(self.globs.foreign[at]).traits().map(|(name, _)| name).collect();
+            for name in names {
+                self.bring(name);
+            }
+        }
+    }
+
     /// Brings every name.
     pub(super) fn bring_all(&mut self) {
         for at in 0..self.globs.foreign.len() {

@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use super::lookup::{Check, How, Miss, Path, Range};
+use super::traits::Traits;
 use super::{
     DeclId, Def, DefKind, Expansion, Home, Ident, ModuleId, ModuleKind, Name, Names, Place, Rules, RulesId, Space,
     What, Within, World,
@@ -257,12 +258,13 @@ pub struct Scopes<'a, W> {
     /// The parts that are open, each with its first name in `coming`.
     parts: Vec<(Part, u32)>,
     /// The `impl`s that are open: the trait, if there is one, and its first member in `members`.
-    impls: Vec<(Option<Def>, u32)>,
+    pub(super) impls: Vec<(Option<Def>, u32)>,
     members: Vec<Def>,
     /// The number of the last `macro_rules!` that counts here.
     last_macro: Option<u32>,
     /// What [`World::constant_inputs`] said.
     constant_inputs: HashMap<Def, Vec<u32>>,
+    pub(super) traits: Traits,
 }
 
 impl<'a, W: World> Scopes<'a, W> {
@@ -283,6 +285,7 @@ impl<'a, W: World> Scopes<'a, W> {
             members: Vec::new(),
             last_macro: None,
             constant_inputs: HashMap::new(),
+            traits: Traits::default(),
         };
         scopes.open(Scope::Module(ModuleId::ROOT));
         scopes
@@ -425,7 +428,7 @@ impl<'a, W: World> Scopes<'a, W> {
         None
     }
 
-    fn place(&self) -> Place {
+    pub(super) fn place(&self) -> Place {
         let &(outer, module) = self.modules.last().expect("the root is always open");
         let module = self.blocks.last().filter(|block| block.0 > outer).map_or(module, |block| block.1);
         Place { module, expansion: Expansion::ROOT, rules: RulesId(0) }

@@ -114,6 +114,19 @@ impl Table {
         all
     }
 
+    /// Whether a module has a value with this name.
+    pub fn has_value(&self, module: ModuleId, name: Name) -> bool {
+        let mut next = self.of_name(name).last;
+        while let Some(id) = next {
+            let Entry { slot, before, .. } = *self.entry(id);
+            if slot.module == module && slot.space == Space::Values {
+                return true;
+            }
+            next = before;
+        }
+        false
+    }
+
     pub fn get(&self, slot: Slot) -> Option<EntryId> {
         self.of_name(slot.key.name).last?;
         let mask = self.index.len() - 1;

@@ -433,21 +433,20 @@ impl<'r, W: Others> Crate<'r, W> {
     /// The text that a node belongs to, and its token there.
     fn token_of(&self, node: u32) -> (View<'_>, u32) {
         let token = |first: u32, nodes: &[Node]| Some(nodes.get(node.checked_sub(first)? as usize)?.token);
-        for file in &self.files.list {
-            if let Some(token) = token(file.first_node, &file.tree.nodes) {
-                return (file.input().tokens, token);
-            }
+        // Both lists are in the order of the numbers, and a text without nodes has the number of the next one.
+        let file = self.files.list.partition_point(|file| file.first_node <= node).checked_sub(1);
+        if let Some(file) = file.map(|at| &self.files.list[at])
+            && let Some(token) = token(file.first_node, &file.tree.nodes)
+        {
+            return (file.input().tokens, token);
         }
-        for made in &self.made {
-            if let Some(token) = token(made.first_node, &made.tree.nodes) {
-                let tokens = match &made.tokens {
-                    Tokens::File(file) => self.files.list[*file as usize].input().tokens,
-                    Tokens::Made(range) => self.output.view(range.clone(), Texts::All(&self.files.texts)),
-                };
-                return (tokens, token);
-            }
-        }
-        unreachable!("each node belongs to a text")
+        let made = self.made.partition_point(|made| made.first_node <= node) - 1;
+        let made = &self.made[made];
+        let tokens = match &made.tokens {
+            Tokens::File(file) => self.files.list[*file as usize].input().tokens,
+            Tokens::Made(range) => self.output.view(range.clone(), Texts::All(&self.files.texts)),
+        };
+        (tokens, token(made.first_node, &made.tree.nodes).expect("each node belongs to a text"))
     }
 
     /// The file where the outermost call of a text stands.
