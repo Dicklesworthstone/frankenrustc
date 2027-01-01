@@ -1,6 +1,6 @@
 //! Compares how Scalpel reads the text of `format_args!` with `rustc_parse_format`, on random texts.
 
-use frc_scalpel::format::{Align, Argument, Count, Hex, Part, Sign, Which, parts};
+use frc_scalpel::format::{Align, Argument, Count, Hex, How, Part, Sign, Which, parts};
 use rustc_parse_format::{self as theirs, Alignment, DebugHex, ParseMode, Piece, Position};
 
 use super::groups::Random;
@@ -123,12 +123,8 @@ fn read_by_rustc(text: &str) -> Option<Vec<Part<'_>>> {
     parser.errors.is_empty().then_some(found)
 }
 
-fn of_rustc<'t>(argument: &theirs::Argument<'t>) -> Option<Argument<'t>> {
+fn of_rustc<'t>(argument: &theirs::Argument<'t>) -> Option<Argument<Which<'t>>> {
     let theirs::Argument { position, format, .. } = argument;
-    // The parser takes any word here, and `format_args!` complains.
-    if !matches!(format.ty, "" | "?" | "x" | "X" | "o" | "b" | "e" | "E" | "p") {
-        return None;
-    }
     let count = |count: &theirs::Count<'t>| match *count {
         theirs::Count::CountIs(number) => Some(Count::Is(number)),
         theirs::Count::CountIsName(name, _) => Some(Count::Of(Which::Name(name))),
@@ -161,7 +157,19 @@ fn of_rustc<'t>(argument: &theirs::Argument<'t>) -> Option<Argument<'t>> {
         }),
         width: count(&format.width),
         precision: count(&format.precision),
-        how: format.ty,
+        how: match format.ty {
+            "" => How::Display,
+            "?" => How::Debug,
+            "x" => How::LowerHex,
+            "X" => How::UpperHex,
+            "o" => How::Octal,
+            "b" => How::Binary,
+            "e" => How::LowerExp,
+            "E" => How::UpperExp,
+            "p" => How::Pointer,
+            // The parser takes any word here, and `format_args!` complains.
+            _ => return None,
+        },
     })
 }
 

@@ -365,9 +365,11 @@ crates/frc-scalpel/src/config.rs
 
 crates/frc-scalpel/src/expand.rs
     from compiler/rustc_expand/src/expand.rs
+    from compiler/rustc_span/src/hygiene.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    In which order macros are expanded and when a call has to wait. Works on lists of steps and
-    calls, changes no syntax tree, and does not wait for the derives of the compiler.
+    In which order macros are expanded, when a call has to wait, and where the outermost call
+    stands, from `expansion_cause`. Works on lists of steps and calls, changes no syntax tree, and
+    does not wait for the derives of the compiler.
 
 crates/frc-scalpel/src/expand/bodies.rs
     from compiler/rustc_resolve/src/late.rs
@@ -379,21 +381,23 @@ crates/frc-scalpel/src/expand/compiler.rs
     from compiler/rustc_builtin_macros/src/alloc_error_handler.rs
     from compiler/rustc_builtin_macros/src/assert.rs
     from compiler/rustc_builtin_macros/src/concat.rs
+    from compiler/rustc_builtin_macros/src/concat_bytes.rs
     from compiler/rustc_builtin_macros/src/derive.rs
     from compiler/rustc_builtin_macros/src/edition_panic.rs
     from compiler/rustc_builtin_macros/src/env.rs
     from compiler/rustc_builtin_macros/src/global_allocator.rs
     from compiler/rustc_builtin_macros/src/source_util.rs
+    from compiler/rustc_span/src/source_map.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    What the macros of the compiler want, which other macros they call, and which names their
-    results declare. Makes only the tokens that a name can be found in.
+    What the macros of the compiler want, which other macros they call, what they say, and how
+    `file!` shows a path. Makes values and lists of parts in place of syntax trees.
 
 crates/frc-scalpel/src/expand/compiler/harness.rs
     from compiler/rustc_builtin_macros/src/test.rs
     from compiler/rustc_builtin_macros/src/test_harness.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What `#[test]` and `#[bench]` make, and the `main` that runs all tests. Writes tokens in place
-    of syntax trees. The texts and places in the description of a test are empty.
+    of syntax trees.
 
 crates/frc-scalpel/src/files.rs
     from compiler/rustc_expand/src/module.rs
@@ -432,7 +436,8 @@ crates/frc-scalpel/src/literal.rs
     from compiler/rustc_ast/src/literal.rs
     from compiler/rustc_builtin_macros/src/concat.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    Which suffixes a literal can have, and how `concat!` writes it.
+    What a literal stands for, which suffixes it can have, and how `concat!` writes it. Takes the
+    escapes out of texts that the lexer has checked.
 
 crates/frc-scalpel/src/macros/define.rs
     from compiler/rustc_expand/src/mbe/macro_check.rs
@@ -564,6 +569,13 @@ crates/frc-scalpel/src/piece/walk.rs
     In which order a crate is walked, which attribute is a call, what goes away with `cfg`, and what
     each piece of syntax declares. One walk over the flat tree in place of several. It writes down
     steps and changes no tree.
+
+crates/frc-scalpel/src/print.rs
+    from compiler/rustc_ast_pretty/src/pp.rs
+    from compiler/rustc_ast_pretty/src/pprust/state.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    How tokens are written as text, and where long lines end. For tokens only, and with one list of
+    parts in place of a ring of tokens.
 
 crates/frc-scalpel/src/text.rs
     from compiler/rustc_span/src/lib.rs

@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{Call, Called, Defined, Fate, Grown, Piece, Seen, Spot, Step};
@@ -40,6 +41,10 @@ pub struct Rules {
     pub builtins: HashMap<Name, Uses>,
     /// The crate's own edition.
     pub edition: Edition,
+    pub crate_name: String,
+    /// What the start of a path is replaced with where a program says it (`--remap-path-prefix`). The last one that fits
+    /// counts.
+    pub remaps: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Something that rustc would complain about. The token says where.
@@ -516,7 +521,7 @@ impl<'w> Walk<'w> {
         let Attr { token, is_inner, ref path, .. } = attributes[first];
         let derives = paths..self.piece.paths.len() as u32;
         let what = Called::Attribute { text: on.number, token, node, is_inner, derives };
-        self.call(on, node, what, path.clone(), [on.tokens.writer(token); 2], spot);
+        self.call(on, [node, token as usize], what, path.clone(), [on.tokens.writer(token); 2], spot);
         Ok(true)
     }
 
@@ -583,7 +588,15 @@ impl<'w> Walk<'w> {
     }
 
     /// Writes a call down, which takes the place of a node.
-    fn call(&mut self, on: &Input, node: usize, what: Called, path: Range<u32>, writers: [Context; 2], spot: Spot) {
+    fn call(
+        &mut self,
+        on: &Input,
+        [node, first]: [usize; 2],
+        what: Called,
+        path: Range<u32>,
+        writers: [Context; 2],
+        spot: Spot,
+    ) {
         let number = self.piece.calls.len() as u32;
         self.note(on, node, Fate::Call(number));
         self.piece.calls.push(Call {
@@ -591,6 +604,7 @@ impl<'w> Walk<'w> {
             spot,
             path,
             writers,
+            first: first as u32,
             input: on.number,
             directory: self.directory.clone(),
             is_in_block: self.is_in_block,
@@ -679,8 +693,9 @@ impl<'w> Walk<'w> {
             }
         }
         let path = path.expect("a call has a path");
+        let first = (on.nodes[path].token - u32::from(on.nodes[path].has(GLOBAL))) as usize;
         let (writers, path) = (on.writers_of_path(path), self.path(on, path)?);
-        self.call(on, node, Called::Bang { group: group.expect("a call has brackets") }, path, writers, spot);
+        self.call(on, [node, first], Called::Bang { group: group.expect("a call has brackets") }, path, writers, spot);
         Ok(())
     }
 
@@ -1460,8 +1475,16 @@ mod tests {
         let mut config = Config::new([1, 90, 0]);
         config.set("yes", None);
         let attributes = ATTRIBUTES.split(' ').map(|name| words.add(name)).collect();
-        let rules =
-            Rules { config, is_test: false, aborts_tests: false, attributes, builtins: HashMap::new(), edition };
+        let rules = Rules {
+            config,
+            is_test: false,
+            aborts_tests: false,
+            attributes,
+            builtins: HashMap::new(),
+            edition,
+            crate_name: String::new(),
+            remaps: Vec::new(),
+        };
         let made = files.iter().map(|(path, text)| (path.into(), text.to_string())).collect();
         let mut all = Files::new(edition, Box::new(Memory(made)));
         let root = Path::new(files[0].0);

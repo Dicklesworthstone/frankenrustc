@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use frc_scalpel::names::{Def, DefKind, Ident, Name, Names, PathUse, Resolved, Scope, Scopes, Space, World};
+use rustc_ast::token;
 use rustc_ast::visit::{self, AssocCtxt, BoundKind, FnKind, Visitor};
 use rustc_ast::{
     self as ast, AssocItemKind, ExprKind, GenericParamKind, ItemKind, NodeId, PatKind, StmtKind, TyKind,
@@ -18,7 +19,7 @@ use rustc_hir::def::Res;
 use rustc_middle::middle::resolve::ResolverAstLowering;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
-use rustc_span::{Span, sym};
+use rustc_span::{ByteSymbol, Span, sym};
 
 use super::outside::local;
 use super::replay::Told;
@@ -94,6 +95,17 @@ pub struct Events {
     others: FxHashSet<u32>,
     /// What Scalpel is not asked, because it is unstable and its rules can still change.
     left: FxHashSet<u32>,
+    /// All literals, except for those in what Scalpel does not write yet.
+    pub literals: Vec<(Literal, Span)>,
+}
+
+#[derive(Clone)]
+pub enum Literal {
+    Written(token::Lit),
+    /// What `include_bytes!` makes.
+    Bytes(ByteSymbol),
+    /// What a format says.
+    Format(Vec<ast::FormatArgsPiece>),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -242,11 +254,14 @@ pub struct Bodies<'a, 'tcx> {
     in_params: bool,
     /// The number of the last `macro_rules!` that counts here.
     last_macro: Option<u32>,
+    /// Whether this is in something that Scalpel does not write yet.
+    in_unwritten: bool,
 }
 
 /// All that is to be said about a crate.
 pub fn events(names: &mut Told<'_>, krate: &ast::Crate) -> Events {
-    let mut bodies = Bodies { names, events: Events::default(), in_type: false, in_params: false, last_macro: None };
+    let events = Events::default();
+    let mut bodies = Bodies { names, events, in_type: false, in_params: false, last_macro: None, in_unwritten: false };
     visit::walk_crate(&mut bodies, krate);
     bodies.events
 }
@@ -254,6 +269,12 @@ pub fn events(names: &mut Told<'_>, krate: &ast::Crate) -> Events {
 impl<'ast, 'tcx> Bodies<'_, 'tcx> {
     fn say(&mut self, event: Event) {
         self.events.said.push(event);
+    }
+
+    fn literal(&mut self, literal: Literal, span: Span) {
+        if !self.in_unwritten {
+            self.events.literals.push((literal, span));
+        }
     }
 
     /// Notes where a node stands that gets an answer.
@@ -628,6 +649,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
         let is_unwritten = is_unwritten(self.names, item);
         if is_unwritten {
             self.say(Event::StartUnwritten);
+            self.in_unwritten = true;
         }
         self.visit_vis(&item.vis);
         match &item.kind {
@@ -715,6 +737,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
         }
         if is_unwritten {
             self.say(Event::EndUnwritten);
+            self.in_unwritten = false;
         }
     }
 
@@ -992,6 +1015,12 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         match &expr.kind {
+            &ExprKind::Lit(literal) => self.literal(Literal::Written(literal), expr.span),
+            &ExprKind::IncludedBytes(bytes) => self.literal(Literal::Bytes(bytes), expr.span),
+            ExprKind::FormatArgs(format) => {
+                self.literal(Literal::Format(format.template.clone()), expr.span);
+                visit::walk_expr(self, expr);
+            }
             ExprKind::Path(of_type, path) => {
                 self.path(expr.id, of_type, path, PathUse::Value);
                 visit::walk_expr(self, expr);
@@ -1058,7 +1087,9 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                 self.say(Event::StartCall);
                 for (at, input) in inputs.iter().enumerate() {
                     // A literal has no names.
-                    if !matches!(input.kind, ExprKind::Lit(_)) {
+                    if matches!(input.kind, ExprKind::Lit(_)) {
+                        self.visit_expr(input);
+                    } else {
                         self.say(Event::StartInput(at as u32, self.may_have_params(input)));
                         self.visit_expr(input);
                         self.say(Event::EndInput);

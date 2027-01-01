@@ -129,6 +129,65 @@ impl Kind {
         (Kind::Eq as u8..=Kind::Question as u8).contains(&(self as u8))
     }
 
+    /// How a sign or bracket is written.
+    pub fn sign(self) -> &'static str {
+        match self {
+            Kind::OpenParen => "(",
+            Kind::OpenBracket => "[",
+            Kind::OpenBrace => "{",
+            Kind::CloseParen => ")",
+            Kind::CloseBracket => "]",
+            Kind::CloseBrace => "}",
+            Kind::Eq => "=",
+            Kind::Lt => "<",
+            Kind::Le => "<=",
+            Kind::EqEq => "==",
+            Kind::Ne => "!=",
+            Kind::Ge => ">=",
+            Kind::Gt => ">",
+            Kind::AndAnd => "&&",
+            Kind::OrOr => "||",
+            Kind::Bang => "!",
+            Kind::Tilde => "~",
+            Kind::Plus => "+",
+            Kind::Minus => "-",
+            Kind::Star => "*",
+            Kind::Slash => "/",
+            Kind::Percent => "%",
+            Kind::Caret => "^",
+            Kind::And => "&",
+            Kind::Or => "|",
+            Kind::Shl => "<<",
+            Kind::Shr => ">>",
+            Kind::PlusEq => "+=",
+            Kind::MinusEq => "-=",
+            Kind::StarEq => "*=",
+            Kind::SlashEq => "/=",
+            Kind::PercentEq => "%=",
+            Kind::CaretEq => "^=",
+            Kind::AndEq => "&=",
+            Kind::OrEq => "|=",
+            Kind::ShlEq => "<<=",
+            Kind::ShrEq => ">>=",
+            Kind::At => "@",
+            Kind::Dot => ".",
+            Kind::DotDot => "..",
+            Kind::DotDotDot => "...",
+            Kind::DotDotEq => "..=",
+            Kind::Comma => ",",
+            Kind::Semi => ";",
+            Kind::Colon => ":",
+            Kind::PathSep => "::",
+            Kind::RArrow => "->",
+            Kind::LArrow => "<-",
+            Kind::FatArrow => "=>",
+            Kind::Pound => "#",
+            Kind::Dollar => "$",
+            Kind::Question => "?",
+            _ => "",
+        }
+    }
+
     /// The bracket that closes this one.
     pub fn partner(self) -> Option<Kind> {
         Some(match self {
@@ -258,6 +317,17 @@ pub struct Token {
 }
 
 impl Token {
+    /// A literal of the compiler's own whose text nobody knows here. It is empty, which no other one is.
+    pub(crate) fn unknown(kind: Kind) -> Token {
+        debug_assert!(kind.is_literal());
+        Token { kind, detail: 0, short: 0, payload: 0 }
+    }
+
+    pub fn is_unknown(self) -> bool {
+        // Documentation can say nothing.
+        self.kind.is_literal() && self.kind != Kind::DocStr && self.payload == 0
+    }
+
     /// The word that a name is. `None` for raw names, and for everything else.
     #[inline]
     pub fn word(self) -> Word {

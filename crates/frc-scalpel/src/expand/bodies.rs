@@ -6,7 +6,7 @@
 //!
 //! The order and the rules are those of `rustc_resolve/src/late.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
-use super::{Crate, Left, MADE, Made, Others, Part, Tokens};
+use super::{Crate, Left, Literal, MADE, Made, Others, Part, Tokens};
 use crate::files::Files;
 use crate::hygiene::Expansion;
 use crate::lex::Edition;
@@ -235,6 +235,8 @@ impl<'a, W: Others> Bodies<'a, W> {
                     }
                 }
                 Grown::Call(call) => self.call_of(call, inside),
+                Grown::Value(ref value) => self.scopes.names.world.literal(Literal::Value(value)),
+                Grown::Format(ref pieces) => self.scopes.names.world.literal(Literal::Format(pieces)),
                 Grown::Constant { text, node } => self.constant(&self.input(text), node, Constant::Free),
                 Grown::Symbol { text, node } => {
                     self.scope(Scope::Symbol, |this| this.path(&this.input(text), node, PathUse::Value));
@@ -944,8 +946,10 @@ impl<'a, W: Others> Bodies<'a, W> {
             NodeKind::Fn => self.function(on, node, Scope::Item, true, |_| ()),
             NodeKind::TypeAlias => self.item_of(on, node, Scope::Item, |this, params| this.alias(on, node, params)),
             _ => self.scope(Scope::Item, |this| {
-                let ty = parts(on, node).find(|&part| on.kind(part) != NodeKind::Visibility);
-                this.ty(on, ty.expect("it has a type"));
+                let mut all = parts(on, node).filter(|&part| on.kind(part) != NodeKind::Visibility);
+                this.ty(on, all.next().expect("it has a type"));
+                // A value is wrong here, but its names are looked up.
+                all.for_each(|value| this.expr(on, value));
             }),
         }
     }
@@ -1216,7 +1220,10 @@ impl<'a, W: Others> Bodies<'a, W> {
         let mut all = parts(on, node);
         let mut next = || all.next().expect("the tree says that it is there");
         match on.kind(node) {
-            NodeKind::Literal | NodeKind::Underscore => {}
+            NodeKind::Literal => {
+                self.scopes.names.world.literal(Literal::Token(on.tokens, on.nodes[node].token));
+            }
+            NodeKind::Underscore => {}
             NodeKind::Path | NodeKind::QPath => self.path(on, node, PathUse::Value),
             NodeKind::Block => self.block_expr(on, node),
             NodeKind::StructLiteral => {
@@ -1368,15 +1375,34 @@ impl<'a, W: Others> Bodies<'a, W> {
         }
         let mut index = 0;
         for input in all {
+            let is_constant = constants.contains(&index);
+            index += u32::from(self.is_there(on, input, self.part));
             self.each(on, input, &mut |this, on, node| {
-                if constants.contains(&index) {
+                if is_constant {
                     let scope = Scope::Constant { sees: [this.may_have_params(on, node); 2], is_item: false };
                     this.scope(scope, |this| this.this_expr(on, node));
                 } else {
                     this.this_expr(on, node);
                 }
-                index += 1;
             });
+        }
+    }
+
+    /// Whether anything stands in the place of an argument. It is one expression then, whatever a macro of the compiler
+    /// says about it.
+    fn is_there(&self, on: &Input<'a>, node: usize, part: &Part) -> bool {
+        let fate = if may_differ(on, node) { part.piece.fate(number(on, node)) } else { None };
+        match fate {
+            None | Some(Fate::Open) => true,
+            Some(Fate::Gone) => false,
+            Some(Fate::Call(call)) => self.made_by(part, call).is_none_or(|part| {
+                part.piece.grown.iter().any(|grown| match grown {
+                    Grown::Nodes { text, nodes } => {
+                        !nodes.is_empty() && self.is_there(&self.input(*text), nodes.start, part)
+                    }
+                    _ => true,
+                })
+            }),
         }
     }
 }

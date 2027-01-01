@@ -5,12 +5,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::super::{Crate, Left, Others};
-use super::{Native, Written, says, unknown};
+use super::super::{Crate, Left, MADE, Others};
+use super::{Native, Written, says, shown_name, unknown};
 use crate::files::Directory;
 use crate::hygiene::{Context, Expansion, Transparency};
 use crate::literal;
-use crate::macros::bare;
 use crate::names::ModuleId;
 use crate::parse::Slot;
 use crate::piece::{Call, Called, Piece, Spot, Told};
@@ -21,14 +20,15 @@ use crate::tree::{ASYNC, GEN, Node, NodeKind, UNSAFE, children};
 pub(in crate::expand) struct Test {
     /// The call of the attribute.
     by: Expansion,
+    /// With the modules around it.
     name: String,
     /// The name of the value that describes it, as it is written.
     value: (Token, u32, Mark),
 }
 
 impl<W: Others> Crate<'_, W> {
-    /// `#[test] fn f() { … }`, and before it a value for the harness. The name of the test and the place where it stands are
-    /// not written yet, and neither are attributes that say nothing about names.
+    /// `#[test] fn f() { … }`, and before it a value for the harness. Attributes that say nothing about names are not written
+    /// yet.
     pub(super) fn test(&mut self, call: &Call, by: Expansion, is_bench: bool) -> Result<Piece, Left> {
         let &Called::Attribute { node, .. } = &call.what else { unreachable!("it is one") };
         let held = self.hold(call.input);
@@ -65,58 +65,89 @@ impl<W: Others> Crate<'_, W> {
             Ok(())
         })?;
         let on = self.input(&held, call.input);
-        let is_message = |group: u32| {
+        // `(expected = "…")`
+        let message = |group: u32| {
             let kind = |at: u32| on.tokens.list[at as usize].kind;
             let value = group + 3;
             let is_group = kind(value) == Kind::OpenGroup;
             let behind = if is_group { on.tokens.partner(value) + 1 } else { value + 1 };
-            on.tokens.text(group + 1) == "expected"
+            let is_right = on.tokens.text(group + 1) == "expected"
                 && kind(group + 2) == Kind::Eq
-                && literal::string(on.tokens, value + u32::from(is_group)).is_some()
-                && behind + u32::from(kind(behind) == Kind::Comma) == on.tokens.partner(group)
+                && behind + u32::from(kind(behind) == Kind::Comma) == on.tokens.partner(group);
+            literal::string(on.tokens, value + u32::from(is_group)).filter(|_| is_right)
         };
-        let is_right = matches!(said[0], None | Some(Told::Nothing | Told::Text(_)))
-            && match said[1] {
-                Some(Told::Group(group)) => is_message(group),
-                Some(Told::Other) => false,
-                _ => true,
-            };
-        if !is_right {
+        let some = |text: &str| format!("$crate::option::Option::Some({text:?})");
+        let ignore = match &said[0] {
+            None | Some(Told::Nothing) => Some("$crate::option::Option::None".to_owned()),
+            Some(Told::Text(text)) => Some(some(text)),
+            Some(_) => None,
+        };
+        let should_panic = match &said[1] {
+            None => Some("No".to_owned()),
+            Some(Told::Nothing) => Some("Yes".to_owned()),
+            Some(Told::Text(text)) => Some(format!("YesWithMessage({text:?})")),
+            &Some(Told::Group(group)) => message(group).map(|text| format!("YesWithMessage({text:?})")),
+            Some(Told::Other) => None,
+        };
+        let (Some(ignore), Some(should_panic)) = (ignore, should_panic) else {
             return Err(unknown(&Native::Test { is_bench }));
-        }
-        let text = self.description(is_bench, said);
+        };
         let (token, start, mark) = self.name_of(&on, item.token);
-        let name = bare(on.tokens.text(item.token)).to_owned();
+        let mut path = self.modules_of(by);
+        path.push(shown_name(on.tokens.text(item.token), mark.edition()));
+        let name = path[1..].join("::");
+        // A name that a macro of another crate wrote stands in no file here.
+        let place = self.files.at(start).map(|(file, at)| {
+            let end = at + on.tokens.text(item.token).len() as u32;
+            (self.shown_path(&file.path), [at, end].map(|at| file.line_and_column(at)))
+        });
+        let text = self.description(is_bench, &name, place.as_ref(), said[0].is_some(), &ignore, &should_panic);
         let mut written = Written::new(self, by, call.input);
         // The value has the name of the function, but nobody else can use it. The first `$` stands for it.
         let value = (token, start, Mark::new(written.own, mark.edition(), Spacing::Alone));
         if call.spot == Spot::Items {
             written.on.tests.push(Test { by, name, value });
         }
-        let mut next = value.2;
-        written.text(&text, |tokens| tokens.push(token, start, std::mem::replace(&mut next, mark)));
+        let unknown = |kind| (Token::unknown(kind), MADE, mark);
+        let mut others = vec![value];
+        if place.is_none() {
+            others.push(unknown(Kind::Str));
+            others.extend([Kind::Int; 4].map(unknown));
+        }
+        others.push((token, start, mark));
+        let mut others = others.into_iter();
+        written.text(&text, |tokens| {
+            let (token, start, mark) = others.next().expect("there is one for each `$`");
+            tokens.push(token, start, mark);
+        });
         let tokens = written.end();
         let slot = call.spot.slot().expect("items can stand there");
         let made = self.parse(tokens, slot, call, by)?;
         self.again_with(call, by, [Some(made), None])
     }
 
-    /// What the harness gets to know. `said` is what `#[ignore]` and `#[should_panic]` say.
-    fn description(&self, is_bench: bool, [ignore, should_panic]: [Option<Told>; 2]) -> String {
+    /// What the harness gets to know. `place` is where the name of the function starts and ends. Without one, a `$` stands
+    /// for each part of it.
+    fn description(
+        &self,
+        is_bench: bool,
+        name: &str,
+        place: Option<&(String, [(u32, u32); 2])>,
+        is_ignored: bool,
+        message: &str,
+        should_panic: &str,
+    ) -> String {
         let function = if is_bench {
             "test::StaticBenchFn(|__bench| test::assert_test_result($(__bench)))"
         } else {
             "test::StaticTestFn(|| test::assert_test_result($()))"
         };
-        let message = match &ignore {
-            Some(Told::Text(text)) => format!("$crate::option::Option::Some({text:?})"),
-            _ => "$crate::option::Option::None".to_owned(),
-        };
-        let should_panic = match should_panic {
-            None => "No",
-            Some(Told::Nothing) => "Yes",
-            // The text is not written yet.
-            Some(_) => "YesWithMessage(\"\")",
+        let [file, line, column, last_line, last_column] = match place {
+            Some((file, [start, end])) => {
+                let number = |number: u32| format!("{number}usize");
+                [format!("{file:?}"), number(start.0), number(start.1), number(end.0), number(end.1)]
+            }
+            None => ["$"; 5].map(str::to_owned),
         };
         let root = self.files.list[0].path.parent();
         let is_in = |name| root.is_some_and(|root| root.ends_with(name));
@@ -129,14 +160,14 @@ impl<W: Others> Crate<'_, W> {
             "extern crate test;
             pub static $: test::TestDescAndFn = test::TestDescAndFn {{
                 desc: test::TestDesc {{
-                    name: test::StaticTestName(\"\"), ignore: {}, ignore_message: {message},
-                    source_file: \"\", start_line: 0, start_col: 0, end_line: 0, end_col: 0,
+                    name: test::StaticTestName({name:?}), ignore: {is_ignored}, ignore_message: {message},
+                    source_file: {file}, start_line: {line}, start_col: {column},
+                    end_line: {last_line}, end_col: {last_column},
                     compile_fail: false, no_run: false,
                     should_panic: test::ShouldPanic::{should_panic}, test_type: test::TestType::{kind},
                 }},
                 testfn: {function},
-            }};",
-            ignore.is_some()
+            }};"
         )
     }
 
@@ -146,10 +177,9 @@ impl<W: Others> Crate<'_, W> {
         for Test { by, name, value } in std::mem::take(&mut self.tests) {
             let module = self.names.start(by).module;
             // One that stands in a function cannot be named.
-            let Some(around) = self.names.modules_around(module) else { continue };
-            let mut path: Vec<&str> = around.into_iter().map(|def| bare(self.text_of(def.number))).collect();
-            path.push(&name);
-            tests.push((path.join("::"), module, value));
+            if !self.names.is_in_block(module) {
+                tests.push((name, module, value));
+            }
         }
         tests.sort_by(|one, other| one.0.cmp(&other.0));
         // It names the value of a test as if it stood in the module of the test.
@@ -176,6 +206,7 @@ impl<W: Others> Crate<'_, W> {
             spot: Spot::Items,
             path: 0..0,
             writers: [Context::ROOT; 2],
+            first: 0,
             input,
             directory,
             is_in_block: false,

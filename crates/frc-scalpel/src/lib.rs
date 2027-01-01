@@ -19,6 +19,7 @@ pub mod macros;
 pub mod names;
 pub mod parse;
 pub mod piece;
+pub mod print;
 pub mod text;
 pub mod token;
 pub mod tree;

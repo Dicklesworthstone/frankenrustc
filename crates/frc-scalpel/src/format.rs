@@ -9,12 +9,22 @@ pub enum Part<'t> {
     /// Text that is shown as it is. It is never empty, and two can follow each other.
     Text(&'t str),
     /// `{…}`.
-    Argument(Argument<'t>),
+    Argument(Argument<Which<'t>>),
 }
 
+/// A part of a format whose arguments are known. They have numbers: first come those that it was called with, and then the
+/// variables that it names.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Argument<'t> {
-    pub what: Which<'t>,
+pub enum Piece {
+    /// It is never empty, and two never follow each other.
+    Text(String),
+    Argument(Argument<u32>),
+}
+
+/// How an argument is shown. `W` says which one it is.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Argument<W> {
+    pub what: W,
     /// The character that is shown where the value is too short.
     pub fill: Option<char>,
     pub align: Option<Align>,
@@ -25,10 +35,23 @@ pub struct Argument<'t> {
     pub has_zeros: bool,
     /// `x?` and `X?`.
     pub hex: Option<Hex>,
-    pub width: Option<Count<'t>>,
-    pub precision: Option<Count<'t>>,
-    /// Which trait shows it: nothing for `Display`, or one of `?`, `x`, `X`, `o`, `b`, `e`, `E` and `p`.
-    pub how: &'t str,
+    pub width: Option<Count<W>>,
+    pub precision: Option<Count<W>>,
+    pub how: How,
+}
+
+/// Which trait shows an argument.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum How {
+    Display,
+    Debug,
+    LowerExp,
+    UpperExp,
+    Octal,
+    Pointer,
+    Binary,
+    LowerHex,
+    UpperHex,
 }
 
 /// Which argument is meant.
@@ -43,10 +66,10 @@ pub enum Which<'t> {
 
 /// A width or a precision.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Count<'t> {
+pub enum Count<W> {
     Is(u16),
     /// What an argument says. For `.*`, it is [`Which::Next`].
-    Of(Which<'t>),
+    Of(W),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,10 +122,10 @@ pub fn parts(text: &str) -> Option<Vec<Part<'_>>> {
     Some(parts)
 }
 
-/// The names in a format that belong to no argument, each one once, in the order in which rustc adds them. `arguments` has
-/// the names of the arguments. It returns `None` if rustc would complain: two of them have the same name, one without a name
-/// comes behind one with a name, one is missing, or one is not used.
-pub fn variables<'t>(parts: &[Part<'t>], arguments: &[Option<&str>]) -> Option<Vec<&'t str>> {
+/// Finds the arguments of a format. `arguments` has their names. With the pieces come the names that belong to none of them,
+/// each one once: these are variables. It returns `None` if rustc would complain: two arguments have the same name, one
+/// without a name comes behind one with a name, one is missing, or one is not used.
+pub fn resolve<'t>(parts: &[Part<'t>], arguments: &[Option<&str>]) -> Option<(Vec<Piece>, Vec<&'t str>)> {
     let first = arguments.iter().position(Option::is_some).unwrap_or(arguments.len());
     let mut named = arguments[first..].iter().enumerate();
     if named.any(|(at, name)| name.is_none() || arguments[..first + at].contains(name)) {
@@ -117,23 +140,53 @@ pub fn variables<'t>(parts: &[Part<'t>], arguments: &[Option<&str>]) -> Option<V
             Which::Number(at) => at.into(),
             Which::Name(name) => match arguments.iter().position(|&argument| argument == Some(name)) {
                 Some(at) => at,
-                None if found.contains(&name) => return,
-                None => return found.push(name),
+                None => {
+                    let known = found.iter().position(|&known| known == name);
+                    let at = known.unwrap_or_else(|| {
+                        found.push(name);
+                        found.len() - 1
+                    });
+                    return (arguments.len() + at) as u32;
+                }
             },
         };
         is_right &= at < arguments.len();
         is_used.get_mut(at).into_iter().for_each(|is_used| *is_used = true);
+        at as u32
     };
+    let mut pieces = Vec::with_capacity(parts.len());
     for part in parts {
-        let Part::Argument(argument) = part else { continue };
-        look(argument.what);
-        for count in [argument.precision, argument.width] {
-            if let Some(Count::Of(which)) = count {
-                look(which);
+        match part {
+            &Part::Text(text) => match pieces.last_mut() {
+                Some(Piece::Text(before)) => before.push_str(text),
+                _ => pieces.push(Piece::Text(text.to_owned())),
+            },
+            Part::Argument(argument) => {
+                // This is the order in which rustc adds variables.
+                let what = look(argument.what);
+                let mut look = |count| match count {
+                    Count::Is(number) => Count::Is(number),
+                    Count::Of(which) => Count::Of(look(which)),
+                };
+                let precision = argument.precision.map(&mut look);
+                let width = argument.width.map(&mut look);
+                let &Argument { fill, align, sign, is_alternate, has_zeros, hex, how, .. } = argument;
+                pieces.push(Piece::Argument(Argument {
+                    what,
+                    fill,
+                    align,
+                    sign,
+                    is_alternate,
+                    has_zeros,
+                    hex,
+                    width,
+                    precision,
+                    how,
+                }));
             }
         }
     }
-    (is_right && !is_used.contains(&false)).then_some(found)
+    (is_right && !is_used.contains(&false)).then_some((pieces, found))
 }
 
 struct Reader<'t> {
@@ -172,7 +225,7 @@ impl<'t> Reader<'t> {
         Which::Next(self.next - 1)
     }
 
-    fn argument(&mut self) -> Argument<'t> {
+    fn argument(&mut self) -> Argument<Which<'t>> {
         let what = match self.number() {
             Some(number) => Some(Which::Number(number)),
             None => Some(self.word()).filter(|word| !word.is_empty()).map(Which::Name),
@@ -188,7 +241,7 @@ impl<'t> Reader<'t> {
             hex: None,
             width: None,
             precision: None,
-            how: "",
+            how: How::Display,
         };
         if self.eat(':') {
             self.rest(&mut argument);
@@ -199,7 +252,7 @@ impl<'t> Reader<'t> {
     }
 
     /// What stands behind the `:`.
-    fn rest(&mut self, argument: &mut Argument<'t>) {
+    fn rest(&mut self, argument: &mut Argument<Which<'t>>) {
         let mut ahead = self.text[self.at..].chars();
         if let (Some(fill), Some('<' | '>' | '^')) = (ahead.next(), ahead.next()) {
             self.eat(fill);
@@ -225,25 +278,34 @@ impl<'t> Reader<'t> {
         if self.eat('.') {
             argument.precision = if self.eat('*') { Some(Count::Of(self.take_next())) } else { self.count() };
         }
-        let start = self.at;
-        for (sign, hex) in [('x', Hex::Lower), ('X', Hex::Upper)] {
+        for (sign, hex, how) in [('x', Hex::Lower, How::LowerHex), ('X', Hex::Upper, How::UpperHex)] {
             if self.eat(sign) {
-                argument.hex = (self.peek() == Some('?')).then_some(hex);
-                argument.how = &self.text[start + usize::from(argument.hex.is_some())..][..1];
-                self.eat('?');
+                let is_debug = self.eat('?');
+                argument.hex = is_debug.then_some(hex);
+                argument.how = if is_debug { How::Debug } else { how };
                 return;
             }
         }
         if self.eat('?') {
-            argument.how = "?";
+            argument.how = How::Debug;
             self.is_wrong |= matches!(self.peek(), Some('#' | 'x' | 'X'));
         } else {
-            argument.how = self.word();
-            self.is_wrong |= !matches!(argument.how, "" | "o" | "b" | "e" | "E" | "p");
+            argument.how = match self.word() {
+                "" => How::Display,
+                "o" => How::Octal,
+                "b" => How::Binary,
+                "e" => How::LowerExp,
+                "E" => How::UpperExp,
+                "p" => How::Pointer,
+                _ => {
+                    self.is_wrong = true;
+                    How::Display
+                }
+            };
         }
     }
 
-    fn count(&mut self) -> Option<Count<'t>> {
+    fn count(&mut self) -> Option<Count<Which<'t>>> {
         if let Some(number) = self.number() {
             return Some(if self.eat('$') { Count::Of(Which::Number(number)) } else { Count::Is(number) });
         }
@@ -291,7 +353,7 @@ mod tests {
             Which::Number(number) => format!("number {number}"),
             Which::Name(name) => name.to_owned(),
         };
-        let count = |count: Count| match count {
+        let count = |count: Count<Which>| match count {
             Count::Is(number) => number.to_string(),
             Count::Of(argument) => format!("as {} says", which(argument)),
         };
@@ -307,8 +369,8 @@ mod tests {
                 all.extend(argument.width.map(|width| format!("width {}", count(width))));
                 all.extend(argument.precision.map(|precision| format!("precision {}", count(precision))));
                 all.extend(argument.hex.map(|hex| format!("{hex:?} hex")));
-                all.push(argument.how.to_owned());
-                all.join(", ").trim_end_matches([',', ' ']).to_owned()
+                all.extend((argument.how != How::Display).then(|| format!("{:?}", argument.how)));
+                all.join(", ")
             }
         });
         Some(parts.collect::<Vec<_>>().join("; "))
@@ -323,14 +385,20 @@ mod tests {
             ("{}{0}{}{x}", Some("next 0; number 0; next 1; x")),
             ("{ x : ? }", None),
             ("{ x :? }", None),
-            ("{x :? }", Some("x, ?")),
+            ("{x :? }", Some("x, Debug")),
             ("{ }", Some("next 0")),
             ("{{x}}", Some(r#""{x"; "}""#)),
             ("{{{x}}}", Some(r#""{"; x; "}""#)),
-            ("{:*^+#012.3e}", Some("next 0, fill '*', Center, Plus, alternate, zeros, width 12, precision 3, e")),
+            (
+                "{:*^+#012.3e}",
+                Some("next 0, fill '*', Center, Plus, alternate, zeros, width 12, precision 3, LowerExp"),
+            ),
             ("{:}>5}", Some("next 0, fill '}', Right, width 5")),
-            ("{:<-x?}", Some("next 0, Left, Minus, Lower hex, ?")),
-            ("{:#X?} {:x} {:X}", Some(r#"next 0, alternate, Upper hex, ?; " "; next 1, x; " "; next 2, X"#)),
+            ("{:<-x?}", Some("next 0, Left, Minus, Lower hex, Debug")),
+            (
+                "{:#X?} {:x} {:X}",
+                Some(r#"next 0, alternate, Upper hex, Debug; " "; next 1, LowerHex; " "; next 2, UpperHex"#),
+            ),
             (
                 "{:0$}{:00$}{:01$}",
                 Some(
@@ -338,7 +406,7 @@ mod tests {
                 ),
             ),
             ("{:.*}{:.*}", Some("next 1, precision as next 0 says; next 3, precision as next 2 says")),
-            ("{x:w$.p$?}", Some("x, width as w says, precision as p says, ?")),
+            ("{x:w$.p$?}", Some("x, width as w says, precision as p says, Debug")),
             ("{:.}", Some("next 0")),
             ("{é}", Some("é")),
             ("{", None),
@@ -364,16 +432,33 @@ mod tests {
 
     #[test]
     fn variables_are_the_names_of_no_argument() {
-        let parts = parts("{a} {b:c$.d$} {a:?} {e:1$} {c}").unwrap();
-        assert_eq!(variables(&parts, &[None, None, Some("b")]), None, "nobody uses the first one");
-        assert_eq!(variables(&parts, &[Some("b")]), None, "there is no second one");
-        let named = [Some("b"), Some("e")];
-        assert_eq!(variables(&parts, &named).unwrap(), ["a", "d", "c"]);
-        assert_eq!(variables(&parts, &[Some("b"), None]), None);
-        assert_eq!(variables(&parts, &[Some("b"), Some("e"), Some("e")]), None);
-        let parts = super::parts("{} {} {0} {:.*}").unwrap();
-        assert_eq!(variables(&parts, &[None; 4]).unwrap(), [""; 0]);
-        assert_eq!(variables(&parts, &[None; 3]), None);
-        assert_eq!(variables(&parts, &[None; 5]), None);
+        let resolve = |text, arguments: &[_]| resolve(&parts(text).unwrap(), arguments);
+        let variables = |text, arguments: &[_]| resolve(text, arguments).map(|(_, variables)| variables.join(" "));
+        let text = "{a} {b:c$.d$} {a:?} {e:1$} {c}";
+        assert_eq!(variables(text, &[None, None, Some("b")]), None, "nobody uses the first one");
+        assert_eq!(variables(text, &[Some("b")]), None, "there is no second one");
+        assert_eq!(variables(text, &[Some("b"), Some("e")]).as_deref(), Some("a d c"));
+        assert_eq!(variables(text, &[Some("b"), None]), None);
+        assert_eq!(variables(text, &[Some("b"), Some("e"), Some("e")]), None);
+        let text = "{} {} {0} {:.*}";
+        assert_eq!(variables(text, &[None; 4]).as_deref(), Some(""));
+        assert_eq!(variables(text, &[None; 3]), None);
+        assert_eq!(variables(text, &[None; 5]), None);
+    }
+
+    #[test]
+    fn arguments_have_the_numbers_of_rustc() {
+        let numbers = |text, arguments: &[_]| {
+            let (pieces, _) = resolve(&parts(text).unwrap(), arguments).unwrap();
+            let pieces = pieces.into_iter().map(|piece| match piece {
+                Piece::Text(text) => format!("{text:?}"),
+                Piece::Argument(Argument { what, width, precision, .. }) => format!("{what} {width:?} {precision:?}"),
+            });
+            pieces.collect::<Vec<_>>().join("; ")
+        };
+        assert_eq!(
+            numbers("a{{b}}{x}{:y$.*}{y}{z:3.x$}", &[None, None, Some("z")]),
+            "\"a{b}\"; 3 None None; 1 Some(Of(4)) Some(Of(0)); 4 None None; 2 Some(Is(3)) Some(Of(3))"
+        );
     }
 }

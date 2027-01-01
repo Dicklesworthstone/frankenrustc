@@ -21,7 +21,8 @@ use rustc_attr_ir::RustcVersion;
 use rustc_expand::expand::{Invocation, InvocationKind};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::Input;
-use rustc_span::{BytePos, FileName, Symbol, kw};
+use rustc_span::def_id::LOCAL_CRATE;
+use rustc_span::{BytePos, FileName, RemapPathScopeComponents, Symbol, kw};
 
 use super::replay::Step;
 
@@ -61,7 +62,15 @@ pub fn rules(
     let attributes = rustc_feature::BUILTIN_ATTRIBUTES.iter().map(|name| words.add(name.as_str())).collect();
     let is_test = tcx.sess.is_test_crate();
     let aborts_tests = !tcx.sess.panic_strategy().unwinds() && tcx.sess.opts.unstable_opts.panic_abort_tests;
-    Ok((path.clone(), Rules { config, is_test, aborts_tests, attributes, builtins, edition }))
+    let crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
+    let mut remaps = Vec::new();
+    let options = &tcx.sess.opts;
+    if options.remap_path_scope.contains(RemapPathScopeComponents::MACRO) {
+        remaps.clone_from(&options.remap_path_prefix);
+        let here = std::env::current_dir().ok();
+        remaps.extend(here.zip(options.unstable_opts.remap_cwd_prefix.clone()));
+    }
+    Ok((path.clone(), Rules { config, is_test, aborts_tests, attributes, builtins, edition, crate_name, remaps }))
 }
 
 /// The files of the crate.

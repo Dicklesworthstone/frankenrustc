@@ -7,7 +7,8 @@
 //! Macros that are written as rules are expanded here, and so are those of the compiler, see `compiler.rs`. What a function
 //! of a macro crate makes comes from outside, and so do the macros of other crates: that is [`Others`].
 //!
-//! After `fully_expand_fragment` and `expand_invoc` in `rustc_expand/src/expand.rs` at 6f5af70d5 (MIT or Apache-2.0).
+//! After `fully_expand_fragment` and `expand_invoc` in `rustc_expand/src/expand.rs`, and `expansion_cause` in
+//! `rustc_span/src/hygiene.rs`, at 6f5af70d5 (MIT or Apache-2.0).
 
 mod bodies;
 mod compiler;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 pub use self::bodies::Meanings;
 use self::compiler::{Native, Test};
 use crate::files::{Directory, File, Files, Trouble};
+use crate::format;
 use crate::hygiene::{Context, Expansion, ExpansionData, Transparency};
 use crate::lex::Edition;
 use crate::macros::{self, Definition, Expander, Macro, Miss, Output, define};
@@ -27,7 +29,7 @@ use crate::names::{
     Answer, Contexts, Def, DefKind, Home, Ident, ModuleId, Name, Names, Options, Origin, Use, Words, World,
 };
 use crate::parse::{self, Gate, Parsed, Slot, Stop, Tree};
-use crate::piece::{self, Call, Called, Input, Piece, Rules, Spot, Walk, Wrong, both};
+use crate::piece::{self, Call, Called, Input, Piece, Rules, Spot, Value, Walk, Wrong, both};
 use crate::token::{Kind, Source, Texts, View};
 use crate::tree::Node;
 
@@ -98,10 +100,25 @@ pub trait Others: World {
     fn has_feature(&mut self, name: &str) -> bool;
     /// Hears of each piece when [`Names`] has it. The calls in it have the numbers from `first` on.
     fn taken(&mut self, _expansion: Expansion, _first: Option<Expansion>, _piece: &Piece, _contexts: &Contexts) {}
+    /// Hears of each literal in a signature or body.
+    fn literal(&mut self, _literal: Literal<'_>) {}
+}
+
+/// A literal, and where it comes from.
+#[derive(Clone, Copy)]
+pub enum Literal<'a> {
+    /// It is written.
+    Token(View<'a>, u32),
+    /// A macro of the compiler made it.
+    Value(&'a Value),
+    Format(&'a [format::Piece]),
 }
 
 /// Marks the numbers of texts that are no files.
 const MADE: u32 = 1 << 31;
+
+/// A position that is in no text.
+const NOWHERE: u32 = u32::MAX;
 
 /// Something that was parsed, and is no file as a whole.
 struct Made {
@@ -198,6 +215,10 @@ pub struct Crate<'r, W> {
     /// The compiler writes a call with `$crate` in its path as if its caller did. For each such `$crate`, that is who
     /// calls.
     callers: HashMap<Context, Context>,
+    /// Where each call stands, by the number of its expansion: the position of its first byte, or [`NOWHERE`].
+    sites: Vec<u32>,
+    /// The calls of something with the name `include`. That is what rustc looks at.
+    includes: HashSet<Expansion>,
     /// So many files were asked for unstable syntax.
     checked: usize,
     /// Those that can be looked up, the next one last.
@@ -225,6 +246,8 @@ impl<'r, W: Others> Crate<'r, W> {
             tests: Vec::new(),
             allowed: HashMap::new(),
             callers: HashMap::new(),
+            sites: Vec::new(),
+            includes: HashSet::new(),
             checked: 0,
             next: Vec::new(),
             impls: Vec::new(),
@@ -399,18 +422,25 @@ impl<'r, W: Others> Crate<'r, W> {
 
     /// What is written at the token of a node, see [`Input::first_node`].
     pub fn text_of(&self, node: u32) -> &str {
+        let (tokens, token) = self.token_of(node);
+        tokens.text(token)
+    }
+
+    /// The text that a node belongs to, and its token there.
+    fn token_of(&self, node: u32) -> (View<'_>, u32) {
         let token = |first: u32, nodes: &[Node]| Some(nodes.get(node.checked_sub(first)? as usize)?.token);
         for file in &self.files.list {
             if let Some(token) = token(file.first_node, &file.tree.nodes) {
-                return file.input().tokens.text(token);
+                return (file.input().tokens, token);
             }
         }
         for made in &self.made {
             if let Some(token) = token(made.first_node, &made.tree.nodes) {
-                return match &made.tokens {
-                    Tokens::File(file) => self.files.list[*file as usize].input().tokens.text(token),
-                    Tokens::Made(range) => self.output.view(range.clone(), Texts::All(&self.files.texts)).text(token),
+                let tokens = match &made.tokens {
+                    Tokens::File(file) => self.files.list[*file as usize].input().tokens,
+                    Tokens::Made(range) => self.output.view(range.clone(), Texts::All(&self.files.texts)),
                 };
+                return (tokens, token);
             }
         }
         unreachable!("each node belongs to a text")
@@ -494,8 +524,13 @@ impl<'r, W: Others> Crate<'r, W> {
         let known = self.known(def)?;
         if open.found.is_none() {
             open.found = Some(def);
-            let written = self.writer_of(&call, def)?;
-            self.begin(open.expansion, def, &known, how, parent, written);
+            let site = self.site_of(&call, def)?;
+            self.begin(open.expansion, def, &known, how, parent, site);
+            if matches!(call.what, Called::Bang { .. })
+                && let [Ident { name: Name::INCLUDE, .. }] = piece_of(&self.parts, open).list(&call.path)
+            {
+                self.includes.insert(open.expansion);
+            }
         }
         if depth >= self.deepest {
             return Err(Left::TooDeep);
@@ -549,12 +584,13 @@ impl<'r, W: Others> Crate<'r, W> {
         Ok(known)
     }
 
-    /// Who wrote a call of this macro.
-    fn writer_of(&self, call: &Call, of_macro: Def) -> Result<Context, Left> {
-        let (text, ends) = match call.what {
+    /// Who wrote a call of this macro, and where it starts.
+    fn site_of(&self, call: &Call, of_macro: Def) -> Result<(Context, u32), Left> {
+        let (text, ends, first) = match call.what {
             Called::Bang { group } => {
                 if let Some(&caller) = self.callers.get(&call.writers[0]) {
-                    return Ok(caller);
+                    let last = self.names.contexts.hygiene.without_last(call.writers[0]);
+                    return Ok((caller, last.map_or(NOWHERE, |(_, by, _)| self.site(by))));
                 }
                 let held = self.hold(call.input);
                 let tokens = self.input(&held, call.input).tokens;
@@ -562,7 +598,10 @@ impl<'r, W: Others> Crate<'r, W> {
                 // The path has a place of its own first.
                 let path = both(call.writers);
                 let is_path = self.is_sure(call.input, call.writers);
-                (call.input, if is_path { [path, close] } else { call.writers })
+                // Of two places in different contexts, only one counts.
+                let first = if path == both([path, close]) { call.first } else { group };
+                let first = if call.writers[0] == call.writers[1] { tokens.starts[first as usize] } else { NOWHERE };
+                (call.input, if is_path { [path, close] } else { call.writers }, first)
             }
             Called::Attribute { text, token, .. } => {
                 let held = self.hold(text);
@@ -584,23 +623,57 @@ impl<'r, W: Others> Crate<'r, W> {
                     open -= 1;
                     [if kind(open - 1) == Kind::Bang { open - 2 } else { open - 1 }, tokens.partner(open)]
                 };
-                (text, ends.map(|at| tokens.writer(at)))
+                let writers = ends.map(|at| tokens.writer(at));
+                let is_one = writers[0] == writers[1];
+                (text, writers, if is_one { tokens.starts[ends[0] as usize] } else { NOWHERE })
             }
-            Called::Derive { .. } => (call.input, call.writers),
+            Called::Derive { .. } => (call.input, call.writers, NOWHERE),
         };
         let is_same = || {
             let [first, last] = ends.map(|context| self.names.contexts.hygiene.of_macros(context));
             first == last && !self.needs_writer(of_macro)
         };
         if self.is_sure(text, ends) || is_same() {
-            Ok(both(ends))
+            Ok((both(ends), first))
         } else {
             Err(Left::Unknown("a call in two macros".to_owned()))
         }
     }
 
+    fn site(&self, by: Expansion) -> u32 {
+        self.sites.get(by.0 as usize).copied().unwrap_or(NOWHERE)
+    }
+
+    /// The file and the byte in it where somebody wrote the outermost of the calls that led to this one. `None` if that is
+    /// in no file.
+    ///
+    /// After `expansion_cause` in `rustc_span/src/hygiene.rs` at 6f5af70d5 (MIT or Apache-2.0).
+    fn cause(&self, mut by: Expansion) -> Option<(&File, u32)> {
+        let mut site = NOWHERE;
+        // An included file has places of its own.
+        while by != Expansion::ROOT && !self.includes.contains(&by) {
+            site = self.site(by);
+            let hygiene = &self.names.contexts.hygiene;
+            by = hygiene.without_last(hygiene.call_of(by)).map_or(Expansion::ROOT, |(_, outer, _)| outer);
+        }
+        self.files.at(site)
+    }
+
     /// Notes what an expansion is one of, before it writes anything.
-    fn begin(&mut self, expansion: Expansion, def: Def, known: &Known, how: Use, parent: Expansion, call: Context) {
+    fn begin(
+        &mut self,
+        expansion: Expansion,
+        def: Def,
+        known: &Known,
+        how: Use,
+        parent: Expansion,
+        (call, start): (Context, u32),
+    ) {
+        let number = expansion.0 as usize;
+        if self.sites.len() <= number {
+            self.sites.resize(number + 1, NOWHERE);
+        }
+        self.sites[number] = start;
         let is_macro = !matches!(known.does, Does::Nothing);
         let home = if is_macro { Home::Macro(def) } else { Home::Module(ModuleId::ROOT) };
         let how = if how == Use::Mark { Use::Attribute } else { how };

@@ -7,11 +7,13 @@
 mod walk;
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) use self::walk::both;
 pub use self::walk::{Input, Rules, Told, Walk, Wrong};
 use crate::files::Directory;
+use crate::format;
 use crate::hygiene::{Context, Expansion, Transparency};
 use crate::lex::Edition;
 use crate::names::{Constructor, Def, Ident, Name, Names, Place, Space, Tree, Use, Vis, World, WrittenVis};
@@ -174,6 +176,8 @@ pub struct Call {
     pub path: Range<u32>,
     /// Who wrote the start and the end of that path where it stands.
     pub writers: [Context; 2],
+    /// Its first token. For a derive, that of the attribute.
+    pub first: u32,
     /// The number of the text that its tokens stand in, see [`walk::Input::number`].
     pub input: u32,
     /// Where the files of modules are that it makes.
@@ -203,6 +207,26 @@ pub enum Fate {
     Open,
 }
 
+/// What a macro of the compiler says that makes a literal, or what an argument of one says.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Value {
+    Text(String),
+    /// With the type `u32`.
+    Number(u32),
+    Bool(bool),
+    Bytes(Vec<u8>),
+    /// The text of this file.
+    TextOf(PathBuf),
+    /// Its bytes.
+    BytesOf(PathBuf),
+    /// A literal, but nobody knows here what it says.
+    Unknown,
+    /// An argument that is a literal and no text, as `concat!` writes it.
+    Literal(String),
+    /// An argument that is something else.
+    Other,
+}
+
 /// Something that a piece was made of: what stands in the place of its call, or in the crate.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Grown {
@@ -213,6 +237,9 @@ pub enum Grown {
     },
     /// What another call of the piece made.
     Call(u32),
+    Value(Value),
+    /// What a format says. Its arguments are the nodes behind it.
+    Format(Vec<format::Piece>),
     /// The value of a `const` or the path of a `sym` in `asm!`.
     Constant {
         text: u32,
@@ -274,6 +301,11 @@ pub struct Piece {
 }
 
 impl Piece {
+    /// What a macro made that is a literal and nothing else.
+    pub fn of_value(value: Value) -> Piece {
+        Piece { grown: vec![Grown::Value(value)], ..Piece::default() }
+    }
+
     pub fn list(&self, range: &Range<u32>) -> &[Ident] {
         &self.idents[range.start as usize..range.end as usize]
     }

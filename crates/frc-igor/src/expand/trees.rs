@@ -198,7 +198,9 @@ pub fn compare(made: &TokenStream, written: &Written, has_groups: bool, slot: Sl
         let at = numbers.iter().position(|&number| number == token).unwrap_or(0);
         return different("another tree", format!("{slot:?}: {one:?} and not {other:?}: {}", around(at as u32)));
     }
-    let (gates, their_gates) = (theirs::our_gates(&ours, &written.plain), theirs::gates(&session));
+    let (mut gates, their_gates) = (theirs::our_gates(&ours, &written.plain), theirs::gates(&session));
+    // rustc asks for this one when it reads a file, and here it reads none.
+    gates.retain(|gate| gate != "forced_keywords");
     if gates != their_gates {
         return different("other unstable features", format!("{slot:?}: {gates:?} and not {their_gates:?}"));
     }

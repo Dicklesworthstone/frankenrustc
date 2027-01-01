@@ -977,7 +977,7 @@ These two are mutually recursive: expansion adds names, and names decide which m
 
 **Hygiene.** Names carry a syntax context as `rustc` defines it: mixed-site for `macro_rules!`, call-site and def-site for procedural macros. A context is a handle, and equality is one compare.
 
-**What exists** `[OBSERVED, busy host]`. `crates/frc-scalpel` expands single calls of `macro_rules!` and `macro`: definitions with all of `rustc`'s checks, fragments, metavariable expressions and syntax contexts. Igor's phase `macros` gives it each definition and each call that `rustc` expands, and compares the rule that was taken and every token with its spacing, edition and context. Of 732,485 calls in ripgrep, just, fd, hyperfine, eza, nushell, asupersync and the libraries of each, 732,446 make the same tokens and none makes others. The other 39 call macros whose definition is left to `rustc`. So do 4,201 of 4,258 calls in three folders of `tests/ui`. Of the other 57, 20 have tokens that the comparison cannot write down, 14 are left to `rustc`, and 23 call macros whose definition is wrong or left to `rustc`. A program that hands every kind of fragment on to every other one adds 68,000 calls, three quarters of them wrong, and 320 of these are left to `rustc`: it repeats the attributes of some statements. A wrong edition, context, name or spacing, planted into the input, is noticed.
+**What exists** `[OBSERVED, busy host]`. `crates/frc-scalpel` expands single calls of `macro_rules!` and `macro`: definitions with all of `rustc`'s checks, fragments, metavariable expressions and syntax contexts. Igor's phase `macros` gives it each definition and each call that `rustc` expands, and compares the rule that was taken and every token with its spacing, edition and context. All 732,485 calls in ripgrep, just, fd, hyperfine, eza, nushell, asupersync and the libraries of each make the same tokens. So do 4,201 of 4,258 calls in three folders of `tests/ui`. Of the other 57, 20 have tokens that the comparison cannot write down, 14 are left to `rustc`, and 23 call macros whose definition is wrong or left to `rustc`. A program that hands every kind of fragment on to every other one adds 68,000 calls, three quarters of them wrong, and 320 of these are left to `rustc`: it repeats the attributes of some statements. A wrong edition, context, name or spacing, planted into the input, is noticed.
 
 A call costs 0.9 to 1.4 µs, and `rustc` needs 6.6 times as long in ripgrep, 5.1 times in just and 4.6 to 5.8 times in the other five projects. The first version, which tried rule after rule and all ways at once, took twice as long. A definition costs 10 to 14 µs. That is as long as in `rustc` for ripgrep, and `rustc` needs 1.35 times as long for just. This section first gave 2.2 to 2.6 times for definitions. That came from reading each one a single time, so it showed the state of the caches and not the work. All of this is too little, because parsing and expanding together have to cost 28 times less than in `rustc` (K9, §26.3). For definitions the way there is to read each macro once: `rustc` reads those of a library again in every crate that uses them, and one process for the whole graph does not have to. Nobody has counted yet how much that saves. The worklist and parallel calls do not exist.
 
@@ -999,14 +999,25 @@ In this comparison `rustc`'s syntax tree says what the crate declares. The next 
 
 | Compared | Crates | Pieces | Steps | Different | Crates left to `rustc` |
 |---|---|---|---|---|---|
-| The seven projects with their libraries | 1,342 | 1,052,294 | 3,532,695 | 0 | 1 |
+| The seven projects with their libraries | 1,342 | 1,060,025 | 3,553,819 | 0 | 0 |
 | Five of them with `--all-targets`, so with tests | 586 | 440,229 | 1,302,509 | 0 | 0 |
-| The standard library | 31 | 49,330 | 311,310 | 0 | 1 |
-| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 100,560 | 491,646 | 0 | 1,963 |
+| The standard library | 31 | 50,202 | 316,170 | 0 | 0 |
+| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 102,529 | 496,440 | 0 | 1,963 |
 
-In `tests/ui`, `rustc` rejects 1,710 of the crates that are left to it. The other 253 have almost only unstable syntax and macros in them, some headers before the first item and marks for the direction of text, attributes from the command, or macros nested too deep. The two crates outside of `tests/ui` are `rmcp` and `std`. Both have a format whose text comes from `module_path!()` or from `stringify!` with more than a word, and Scalpel does not know yet what these say. It could go on without that, but then it would not notice a format that does not fit its arguments.
+In `tests/ui`, `rustc` rejects 1,710 of the crates that are left to it. The other 253 have almost only unstable syntax and macros in them, some headers before the first item and marks for the direction of text, attributes from the command, or macros nested too deep. Outside of `tests/ui`, no crate is left.
 
-Not there yet: calling the functions of macro crates (Marionette, §10), the worklist and parallel calls, closing S1 module by module (§9.10), `cfg_accessible`, and `macro_rules!` with rules for attributes and derives. The macros of the compiler say only what a name can find, so the `impl`s of derives and the parts of a `format_args!` are still missing (`SCL.06`). Scalpel does read the text of a format: it knows which variables are named in it, and whether the arguments fit. In 50,000,000 random texts, 6,652,406 of them right and with an argument, it found the same parts as `rustc_parse_format`. How long all of this takes was not compared with `rustc`.
+Not there yet: calling the functions of macro crates (Marionette, §10), the worklist and parallel calls, closing S1 module by module (§9.10), `cfg_accessible`, and `macro_rules!` with rules for attributes and derives. The `impl`s of the compiler's derives and the calls that a `format_args!` becomes are still missing (`SCL.06`). How long all of this takes was not compared with `rustc`.
+
+**Literals and formats, what exists** `[OBSERVED, busy host]`. Scalpel knows what `concat!`, `concat_bytes!`, `env!`, `option_env!`, `stringify!`, `include_str!`, `include_bytes!`, `line!`, `column!`, `file!`, `module_path!` and `cfg!` say, also when one of them is an argument of another macro. For `stringify!` that takes `rustc`'s printer for tokens, with its rules about spaces and long lines, and for `line!` the outermost call. A `format_args!` becomes a list of texts and arguments, each with the number of the argument, its trait, width and precision. A test build describes each test by its name, its place and the message of `#[ignore]`. Igor compares every literal in every body with the one in `rustc`'s expanded tree, by its value and by how it is written, and every format part by part.
+
+| Compared | Literals and formats | Of these made by macros of the compiler | Different | Text not known |
+|---|---|---|---|---|
+| The seven projects with their libraries | 2,355,425 | 79,638 | 0 | 8,359 |
+| Five of them with `--all-targets`, so with tests | 876,697 | 34,701 | 0 | 3,632 |
+| The standard library | 84,851 | 2,660 | 0 | 689 |
+| `rustc`'s own `tests/ui`, with helper crates | 135,348 | 5,390 | 0 | 2,648 |
+
+"Not known" means that Scalpel says so itself. In eza, all 1,632 of these are the text of an `assert!` without a message, which `rustc` prints from the syntax tree of the condition. The first run over `tests/ui` found six differences, among them two rules of `stringify!`, wrong literals in `concat_bytes!`, and the value of a foreign `static`, whose names `rustc` looks up although no value may stand there. In 55,000,000 random formats, both sides found the same parts and took the same texts for wrong.
 
 The first version was too slow: `rustc` needed only 1.5 to 2.3 times as long for the imports, and 3.4 to 3.9 times for the questions about macros. Three things changed since. All that is known about a name lies in one place, so most lookups end after one step. A glob brings a name when somebody asks for it, and not before. And names are no longer copied from module to module. The way to measure changed too. Both sides used to take turns within one run, question by question, and each pushed the other's data out of the caches. Now Igor writes down what it told Scalpel and repeats it afterwards without `rustc` in between. That helps Scalpel, and `rustc`'s own times still come from the run where both take turns. In the first repetition `rustc` takes 5.6 to 12.0 times as long for the imports of the seven projects and 4.2 to 9.6 times for the questions, and in the fastest of several 7.0 to 16.0 and 7.0 to 13.4 times. The host was busy. Three parts are not compared yet: Scalpel is told what there is, while `rustc` walks over its syntax tree for that. Reading the tables of other crates is counted apart. And the last checks of all imports take Scalpel 14 to 470 ms per project, for which there is no number from `rustc` alone.
 
@@ -1026,12 +1037,12 @@ In this comparison `rustc`'s tree says what stands in signatures and bodies. The
 
 | Compared | Crates | Names in signatures and bodies | Different | Crates left to `rustc` |
 |---|---|---|---|---|
-| The seven projects with their libraries | 1,342 | 10,398,689 | 0 | 1 |
+| The seven projects with their libraries | 1,342 | 10,530,952 | 0 | 0 |
 | Five of them with `--all-targets`, so with tests | 586 | 3,503,299 | 0 | 0 |
-| The standard library | 31 | 608,125 | 0 | 1 |
-| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 707,864 | 0 | 1,963 |
+| The standard library | 31 | 657,799 | 0 | 0 |
+| `rustc`'s own `tests/ui`, with helper crates | 21,947 | 608,464 | 0 | 1,963 |
 
-These are the crates of §9.4, and those that are left are the same. Of the others in `tests/ui`, `rustc` accepts 10,116 and rejects 9,868. The first run over them found 33 differences. Most of them were labels in complaints, and two were rules that nobody had thought of: a constant like `{ empty! {} N }` is still a single name once the macro is gone, and a `$a:expr` that stands where a pattern should be stays an expression. This walk has not been made fast, and its time was not compared with `rustc`.
+These are the crates of §9.4, and those that are left are the same. Of the others in `tests/ui`, `rustc` accepts 10,117 and rejects 9,867. The first run over them found 33 differences. Most of them were labels in complaints, and two were rules that nobody had thought of: a constant like `{ empty! {} N }` is still a single name once the macro is gone, and a `$a:expr` that stands where a pattern should be stays an expression. This walk has not been made fast, and its time was not compared with `rustc`.
 
 How long it takes: 69 ms for ripgrep with its libraries in the first repetition and 61 ms in the fastest of three, 175 and 155 ms for just, 298 and 247 ms for eza, 141 and 126 ms for hyperfine, 95 and 83 ms for fd. By its own report, `rustc` needs 554, 1,282, 1,976, 1,591 and 711 ms for its pass `late_resolve_crate`, in runs right before these. That is 6.6 to 9.1 times as long, but not for the same work: `rustc`'s pass also walks over the tree, resolves lifetimes, collects the traits in scope and finds unused labels. The host was busy, so this supports no claim.
 

@@ -47,7 +47,7 @@ use crate::lex::Edition;
 pub struct Name(pub u32);
 
 /// The words that have a fixed number, in the order of these numbers.
-const FIXED: [&str; 30] = [
+const FIXED: [&str; 31] = [
     "{{root}}",
     "crate",
     "$crate",
@@ -78,6 +78,7 @@ const FIXED: [&str; 30] = [
     "allow_internal_unstable",
     "rustc_macro_transparency",
     "edition_panic",
+    "include",
 ];
 
 impl Name {
@@ -112,6 +113,7 @@ impl Name {
     pub(crate) const ALLOW_INTERNAL_UNSTABLE: Name = Name(27);
     pub(crate) const RUSTC_MACRO_TRANSPARENCY: Name = Name(28);
     pub(crate) const EDITION_PANIC: Name = Name(29);
+    pub(crate) const INCLUDE: Name = Name(30);
 
     /// Whether it says where a path starts, so that no item can have this name.
     pub(crate) fn is_path_word(self) -> bool {
@@ -770,18 +772,29 @@ impl<W: World> Names<W> {
     }
 
     /// The `mod`s around a module and itself, from the root on but without it, or `None` if there is a block among them.
-    pub(crate) fn modules_around(&self, id: ModuleId) -> Option<Vec<Def>> {
+    pub(crate) fn modules_around(&self, id: ModuleId) -> Vec<Def> {
         let mut found = Vec::new();
         let mut next = self.module(id);
         while let Some(parent) = next.parent {
-            if next.kind != ModuleKind::Module {
-                return None;
+            if next.kind == ModuleKind::Module {
+                found.push(next.def);
             }
-            found.push(next.def);
             next = self.module(parent);
         }
         found.reverse();
-        Some(found)
+        found
+    }
+
+    /// Whether it stands in a block, however deep.
+    pub(crate) fn is_in_block(&self, id: ModuleId) -> bool {
+        let mut next = self.module(id);
+        while let Some(parent) = next.parent {
+            if next.kind == ModuleKind::Block {
+                return true;
+            }
+            next = self.module(parent);
+        }
+        false
     }
 
     /// The module that a definition is, if the walk or a lookup came past it.

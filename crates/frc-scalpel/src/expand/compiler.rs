@@ -1,15 +1,18 @@
-//! The macros that the compiler expands by itself, as far as names go (`SCL.06`).
+//! The macros that the compiler expands by itself (`SCL.06`).
 //!
-//! What such a macro makes is seldom made of tokens here. `format_args!` is its arguments, and a built-in derive says
-//! nothing that a name could find, so it makes nothing at all: what its `impl` says is decided by the type that it stands
-//! on. A panic and an assertion with a message call another macro, and that call is made as rustc makes it.
+//! What such a macro makes is seldom made of tokens here. `concat!`, `env!`, `line!` and the like are a [`Value`], and
+//! `format_args!` is its arguments and the parts of its text. A built-in derive says nothing that a name could find, so it
+//! makes nothing at all: what its `impl` says is decided by the type that it stands on. A panic and an assertion with a
+//! message call another macro, and that call is made as rustc makes it.
 //!
 //! Some macros want to know what their arguments say before they do anything. If one of these is a call, it is expanded
 //! first, on the side: no name can be declared in it.
 //!
 //! After `rustc_builtin_macros/src/alloc_error_handler.rs`, `rustc_builtin_macros/src/assert.rs`,
-//! `rustc_builtin_macros/src/concat.rs`, `rustc_builtin_macros/src/derive.rs`, `rustc_builtin_macros/src/edition_panic.rs`,
-//! `rustc_builtin_macros/src/env.rs` and `rustc_builtin_macros/src/source_util.rs` at 6f5af70d5 (MIT or Apache-2.0).
+//! `rustc_builtin_macros/src/concat.rs`, `rustc_builtin_macros/src/concat_bytes.rs`, `rustc_builtin_macros/src/derive.rs`,
+//! `rustc_builtin_macros/src/edition_panic.rs`, `rustc_builtin_macros/src/env.rs` and
+//! `rustc_builtin_macros/src/source_util.rs`, and for the names of files after `rustc_span/src/source_map.rs`, at 6f5af70d5
+//! (MIT or Apache-2.0).
 
 mod harness;
 
@@ -20,14 +23,15 @@ pub(super) use self::harness::Test;
 use super::{Crate, Does, Known, Left, MADE, Made, Open, Tokens, piece_of};
 use crate::hygiene::{Context, Expansion, Transparency};
 use crate::lex::{Edition, lex};
-use crate::macros::bare;
-use crate::names::{Answer, Name, Space, Use};
+use crate::literal::Meaning;
+use crate::macros::{bare, mark_of};
+use crate::names::{Answer, Ident, Name, Space, Use};
 use crate::parse::{self, Argument, Assembly, Operand, Slot, Tree, meta};
-use crate::piece::{Call, Called, Grown, Input, Piece, Seen, Spot, Step, Wrong};
+use crate::piece::{Call, Called, Grown, Input, Piece, Seen, Spot, Step, Value, Wrong};
 use crate::text::Text;
 use crate::token::{Fragment, Kind, Mark, Spacing, Stream, Token, Word};
 use crate::tree::{Node, NodeKind, children};
-use crate::{format, literal};
+use crate::{format, literal, print};
 
 /// What the compiler does for a macro.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -42,10 +46,13 @@ pub(super) enum Native {
     /// A literal that says what the tokens are.
     Stringify,
     /// A literal that says where the call stands.
-    Place,
+    Place(Place),
     Cfg,
     CfgSelect,
-    Format,
+    /// With whether a new line comes at the end.
+    Format {
+        ends_line: bool,
+    },
     Assert,
     /// Calls a macro of this name in the same crate, with the edition of the caller behind it.
     Panic(&'static str),
@@ -75,18 +82,12 @@ pub(super) enum Native {
     Unknown(Box<str>),
 }
 
-/// What an argument says, once everything in it is expanded.
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum Value {
-    Text(String),
-    /// A literal that is no text, as `concat!` writes it.
-    Literal(String),
-    /// The text of this file.
-    File(PathBuf),
-    /// A literal, but nobody knows here what it says.
-    Unknown,
-    /// No literal.
-    Other,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Place {
+    Line,
+    Column,
+    File,
+    Module,
 }
 
 impl Native {
@@ -98,10 +99,14 @@ impl Native {
             "include_str" => Native::IncludeText,
             "include_bytes" => Native::IncludeBytes,
             "stringify" => Native::Stringify,
-            "line" | "column" | "file" | "module_path" => Native::Place,
+            "line" => Native::Place(Place::Line),
+            "column" => Native::Place(Place::Column),
+            "file" => Native::Place(Place::File),
+            "module_path" => Native::Place(Place::Module),
             "cfg" => Native::Cfg,
             "cfg_select" => Native::CfgSelect,
-            "format_args" | "format_args_nl" | "const_format_args" => Native::Format,
+            "format_args" | "const_format_args" => Native::Format { ends_line: false },
+            "format_args_nl" => Native::Format { ends_line: true },
             "assert" => Native::Assert,
             "core_panic" | "std_panic" => Native::Panic("panic"),
             "unreachable" => Native::Panic("unreachable"),
@@ -150,47 +155,32 @@ impl<W: super::Others> Crate<'_, W> {
             }
             Called::Derive { .. } => return Err(unknown(native)),
         };
-        let nothing = Ok(Some(Piece::default()));
         match native {
-            Native::Concat | Native::Env | Native::IncludeText | Native::IncludeBytes => {
-                Ok(self.literal(native, call, group, by, force)?.map(|_| Piece::default()))
+            Native::Concat
+            | Native::ConcatBytes
+            | Native::Env
+            | Native::IncludeText
+            | Native::IncludeBytes
+            | Native::Stringify
+            | Native::Place(_)
+            | Native::Cfg => {
+                if !matches!(call.spot.slot(), Some(Slot::Expr | Slot::Statements | Slot::Pattern)) {
+                    return Err(Left::Unknown("a literal in this place".to_owned()));
+                }
+                let value = self.literal(native, call, group, by, force)?;
+                Ok(value.map(Piece::of_value))
             }
             Native::OptionEnv => match self.literal(native, call, group, by, force)? {
                 None => Ok(None),
                 Some(value) => {
                     let text = match value {
-                        // What it says is not written yet.
-                        Value::Text(_) => "$crate::option::Option::Some(\"\")",
-                        _ => "$crate::option::Option::None::<&'static str>",
+                        Value::Text(text) => format!("$crate::option::Option::Some({text:?})"),
+                        _ => "$crate::option::Option::None::<&'static str>".to_owned(),
                     };
-                    let tokens = self.write(by, call.input, text);
+                    let tokens = self.write(by, call.input, &text);
                     Ok(Some(self.read(tokens, Slot::Expr, expression(call.spot), call, by)?))
                 }
             },
-            Native::Stringify => nothing,
-            Native::ConcatBytes => {
-                // It takes no macros.
-                let (text, _) = self.arguments(call, group, false)?;
-                let is_literal = |kind| matches!(kind, NodeKind::Literal | NodeKind::Array | NodeKind::Repeat);
-                if self.made(text).tree.nodes.iter().all(|node| is_literal(node.kind)) {
-                    nothing
-                } else {
-                    Err(unknown(native))
-                }
-            }
-            Native::Place if self.is_empty(call.input, group) => nothing,
-            Native::Cfg => {
-                let mut piece = Piece::default();
-                let held = self.hold(call.input);
-                let tokens = self.input(&held, call.input).tokens;
-                let said = meta::cfg(tokens, self.rules.edition, group, &self.rules.config)?;
-                if said.is_wrong {
-                    return Err(Left::Wrong(Wrong::Cfg(group)));
-                }
-                let on = self.input(&held, call.input);
-                piece.gates = said.gates.iter().map(|&(gate, token)| (gate, on.context(token))).collect();
-                Ok(Some(piece))
-            }
             Native::CfgSelect => {
                 let held = self.hold(call.input);
                 let tokens = self.input(&held, call.input).tokens;
@@ -209,19 +199,24 @@ impl<W: super::Others> Crate<'_, W> {
                 piece.gates.extend(gates);
                 Ok(Some(piece))
             }
-            Native::Format => {
+            &Native::Format { ends_line } => {
                 let (text, arguments) = self.arguments(call, group, true)?;
                 let Some((&first, others)) = arguments.split_first() else { return Err(unknown(native)) };
-                let template = match self.value(text, first.node, call, by, force, 0)? {
+                let mut template = match self.value(text, first.node, call, by, force, 0)? {
                     None => return Ok(None),
                     Some(Value::Text(template)) => template,
-                    Some(Value::File(path)) => self.text_of_file(&path)?,
+                    Some(Value::TextOf(path)) => self.text_of_file(&path)?,
                     Some(Value::Unknown) => return Err(Left::Unknown("a format that is not known".to_owned())),
                     Some(_) => return Err(Left::Unknown("a format that is no text".to_owned())),
                 };
                 let nodes: Vec<usize> = others.iter().map(|argument| argument.node).collect();
+                if ends_line {
+                    template.push('\n');
+                }
                 let mut piece = self.walk_all(text, &nodes, call, by)?;
-                piece.grown.extend(self.variables(text, first.node, others, &template, by)?);
+                let (format, variables) = self.format(text, first.node, others, &template, by)?;
+                piece.grown.insert(0, Grown::Format(format));
+                piece.grown.extend(variables);
                 Ok(Some(piece))
             }
             Native::Assert => self.assert(call, group, by).map(Some),
@@ -332,28 +327,23 @@ impl<W: super::Others> Crate<'_, W> {
         Ok(Grown::Opaque { text, nodes })
     }
 
-    fn is_empty(&self, text: u32, group: u32) -> bool {
-        let held = self.hold(text);
-        self.input(&held, text).tokens.partner(group) == group + 1
-    }
-
-    /// Writes the variables that a format names. They come after its arguments.
-    fn variables(
+    /// Reads a format, and writes the variables that it names.
+    fn format(
         &mut self,
         text: u32,
         format: usize,
         arguments: &[Argument],
         template: &str,
         by: Expansion,
-    ) -> Result<Option<Grown>, Left> {
+    ) -> Result<(Vec<format::Piece>, Option<Grown>), Left> {
         let parts = format::parts(template).ok_or_else(|| Left::Unknown("a format that says nothing".to_owned()))?;
         let held = self.hold(text);
         let on = self.input(&held, text);
         let names = arguments.iter().map(|argument| Some(bare(on.tokens.text(argument.name?))));
-        let names = format::variables(&parts, &names.collect::<Vec<_>>());
-        let names = names.ok_or_else(|| Left::Unknown("a format with other arguments".to_owned()))?;
+        let found = format::resolve(&parts, &names.collect::<Vec<_>>());
+        let (pieces, names) = found.ok_or_else(|| Left::Unknown("a format with other arguments".to_owned()))?;
         if names.is_empty() {
-            return Ok(None);
+            return Ok((pieces, None));
         }
         if on.nodes[format].kind != NodeKind::Literal || !names.iter().all(|name| name.is_ascii()) {
             // Only a text that stands there itself can name variables.
@@ -370,7 +360,7 @@ impl<W: super::Others> Crate<'_, W> {
         let tree = Tree { nodes: (0..names.len() as u32).map(path).collect(), gates: Vec::new() };
         let file = self.file_of(text);
         let text = self.add(Tokens::Made(first..self.output.tokens.len()), tree, by, file)?;
-        Ok(Some(Grown::Nodes { text, nodes: 0..names.len() }))
+        Ok((pieces, Some(Grown::Nodes { text, nodes: 0..names.len() })))
     }
 
     /// Parses the arguments of a call. Returns them with the number of the new text.
@@ -414,7 +404,35 @@ impl<W: super::Others> Crate<'_, W> {
         by: Expansion,
         force: bool,
     ) -> Result<Option<Value>, Left> {
+        let held = self.hold(call.input);
+        let on = self.input(&held, call.input);
+        match native {
+            Native::Stringify => {
+                let inside = group + 1..on.tokens.partner(group);
+                return Ok(Some(Value::Text(print::tokens(on.tokens, self.rules.edition, inside))));
+            }
+            &Native::Place(place) => {
+                let is_empty = on.tokens.partner(group) == group + 1;
+                return if is_empty { Ok(Some(self.place(place, by))) } else { Err(unknown(native)) };
+            }
+            Native::Cfg => {
+                let said = meta::cfg(on.tokens, self.rules.edition, group, &self.rules.config)?;
+                if said.is_wrong {
+                    return Err(Left::Wrong(Wrong::Cfg(group)));
+                }
+                for &(gate, token) in &said.gates {
+                    let writer = self.input(&held, call.input).context(token);
+                    self.allow(gate, writer)?;
+                }
+                return Ok(Some(Value::Bool(said.found)));
+            }
+            _ => {}
+        }
         let (text, arguments) = self.arguments(call, group, false)?;
+        if *native == Native::ConcatBytes {
+            let bytes = self.bytes(text, &arguments, call, by, force)?;
+            return Ok(bytes.map(Value::Bytes));
+        }
         let mut values = Vec::new();
         for argument in arguments {
             match self.value(text, argument.node, call, by, force, 0)? {
@@ -422,7 +440,7 @@ impl<W: super::Others> Crate<'_, W> {
                 Some(value) => values.push(value),
             }
         }
-        if values.contains(&Value::Other) {
+        if values.iter().any(|value| matches!(value, Value::Other | Value::Bytes(_) | Value::BytesOf(_))) {
             return Err(Left::Unknown("an argument that is no literal".to_owned()));
         }
         Ok(Some(match (native, &values[..]) {
@@ -431,8 +449,12 @@ impl<W: super::Others> Crate<'_, W> {
                 for value in values {
                     match value {
                         Value::Text(text) | Value::Literal(text) => all.push_str(text),
-                        Value::File(path) => all.push_str(&self.text_of_file(path)?),
-                        Value::Unknown | Value::Other => return Ok(Some(Value::Unknown)),
+                        Value::TextOf(path) => all.push_str(&self.text_of_file(path)?),
+                        Value::Number(number) => all += &number.to_string(),
+                        Value::Bool(value) => all += &value.to_string(),
+                        Value::Unknown | Value::Bytes(_) | Value::BytesOf(_) | Value::Other => {
+                            return Ok(Some(Value::Unknown));
+                        }
                     }
                 }
                 Value::Text(all)
@@ -451,10 +473,95 @@ impl<W: super::Others> Crate<'_, W> {
                 if !self.files.exists(&path) {
                     return Err(Left::Unknown("a file that is not there".to_owned()));
                 }
-                if matches!(native, Native::IncludeText) { Value::File(path) } else { Value::Other }
+                if matches!(native, Native::IncludeText) { Value::TextOf(path) } else { Value::BytesOf(path) }
             }
             _ => return Err(unknown(native)),
         }))
+    }
+
+    /// What `concat_bytes!` makes of its arguments. `None` if it has to wait.
+    fn bytes(
+        &mut self,
+        text: u32,
+        arguments: &[Argument],
+        call: &Call,
+        by: Expansion,
+        force: bool,
+    ) -> Result<Option<Vec<u8>>, Left> {
+        let wrong = || Left::Unknown("an argument that is no byte".to_owned());
+        let mut all = Vec::new();
+        for argument in arguments {
+            let held = self.hold(text);
+            let on = self.input(&held, text);
+            let kind = on.nodes[argument.node].kind;
+            if !matches!(kind, NodeKind::Array | NodeKind::Repeat) {
+                match self.value(text, argument.node, call, by, force, 0)? {
+                    None => return Ok(None),
+                    Some(Value::Bytes(bytes)) => all.extend(bytes),
+                    Some(_) => return Err(wrong()),
+                }
+                continue;
+            }
+            let literal = |node: usize| {
+                let is_literal = on.nodes[node].kind == NodeKind::Literal;
+                is_literal.then(|| literal::value(on.tokens, on.nodes[node].token)).flatten()
+            };
+            let byte = |node| match literal(node) {
+                Some(Meaning::Byte(byte)) => Ok(byte),
+                Some(Meaning::Int(number, "" | "u8")) => u8::try_from(number).map_err(|_| wrong()),
+                _ => Err(wrong()),
+            };
+            let mut parts = children(on.nodes, argument.node);
+            if kind == NodeKind::Array {
+                for part in parts {
+                    all.push(byte(part)?);
+                }
+            } else {
+                let part = byte(parts.next().ok_or_else(wrong)?)?;
+                let count = parts.next().and_then(literal);
+                let Some(Meaning::Int(count @ 0..=0xff_ffff, _)) = count else { return Err(wrong()) };
+                all.resize(all.len() + count as usize, part);
+            }
+        }
+        Ok(Some(all))
+    }
+
+    /// What `line!()` and the like say in this call.
+    fn place(&self, place: Place, by: Expansion) -> Value {
+        if place == Place::Module {
+            return Value::Text(self.modules_of(by).join("::"));
+        }
+        let Some((file, at)) = self.cause(by) else { return Value::Unknown };
+        match place {
+            Place::Line => Value::Number(file.line_and_column(at).0),
+            Place::Column => Value::Number(file.line_and_column(at).1),
+            _ => Value::Text(self.shown_path(&file.path)),
+        }
+    }
+
+    /// The names of the crate and of the modules around a call.
+    fn modules_of(&self, by: Expansion) -> Vec<String> {
+        let edition = self.rules.edition;
+        let around = self.names.modules_around(self.names.start(by).module);
+        let names = around.into_iter().map(|def| {
+            let (tokens, token) = self.token_of(def.number);
+            shown_name(tokens.text(token), mark_of(tokens, token, edition).edition())
+        });
+        std::iter::once(shown_name(&self.rules.crate_name, edition)).chain(names).collect()
+    }
+
+    /// A path of a file as the program says it.
+    ///
+    /// After `map_prefix` in `rustc_span/src/source_map.rs` at 6f5af70d5 (MIT or Apache-2.0).
+    fn shown_path(&self, path: &Path) -> String {
+        let found = self.rules.remaps.iter().rev().find_map(|(from, to)| Some((path.strip_prefix(from).ok()?, to)));
+        let path = match found {
+            // An empty path would leave a `/` at the end.
+            Some((rest, to)) if rest.as_os_str().is_empty() => to.clone(),
+            Some((rest, to)) => to.join(rest),
+            None => path.to_owned(),
+        };
+        path.to_string_lossy().into_owned()
     }
 
     fn text_of_file(&self, path: &Path) -> Result<String, Left> {
@@ -481,17 +588,18 @@ impl<W: super::Others> Crate<'_, W> {
         let on = self.input(&held, text);
         match on.nodes[node].kind {
             NodeKind::Literal => {
-                let token = on.nodes[node].token;
-                return Ok(Some(match literal::string(on.tokens, token) {
-                    Some(text) => Value::Text(text.into_owned()),
-                    None => literal::shown(on.tokens, token).map_or(Value::Other, Value::Literal),
+                return Ok(Some(match literal::value(on.tokens, on.nodes[node].token) {
+                    Some(Meaning::Text(text)) => Value::Text(text.into_owned()),
+                    Some(Meaning::Bytes(bytes)) => Value::Bytes(bytes.into_owned()),
+                    Some(Meaning::Byte(byte)) => Value::Bytes(vec![byte]),
+                    value => value.and_then(literal::shown).map_or(Value::Other, Value::Literal),
                 }));
             }
             NodeKind::MacroCall => {}
             NodeKind::Neg if on.nodes[node + 1].kind == NodeKind::Literal => {
                 let token = on.nodes[node + 1].token;
                 let is_number = matches!(on.tokens.list[token as usize].kind, Kind::Int | Kind::Float);
-                let number = literal::shown(on.tokens, token).filter(|_| is_number);
+                let number = literal::value(on.tokens, token).filter(|_| is_number).and_then(literal::shown);
                 return Ok(Some(number.map_or(Value::Other, |number| Value::Literal(format!("-{number}")))));
             }
             _ => return Ok(Some(Value::Other)),
@@ -513,9 +621,13 @@ impl<W: super::Others> Crate<'_, W> {
             return Err(Left::NoMacro(super::shown(self.names.world.words(), path)));
         };
         let known = self.known(def)?;
-        let written = self.writer_of(call, def)?;
+        let is_include = matches!(path, [Ident { name: Name::INCLUDE, .. }]);
+        let site = self.site_of(call, def)?;
         let parent = self.names.contexts.origin(by).parent;
-        self.begin(inner, def, &known, Use::Call, parent, written);
+        self.begin(inner, def, &known, Use::Call, parent, site);
+        if is_include {
+            self.includes.insert(inner);
+        }
         match &known {
             Known { does: Does::Rules(rules), .. } => {
                 let tokens = self.apply(rules, inner, call)?;
@@ -523,32 +635,16 @@ impl<W: super::Others> Crate<'_, W> {
                 self.value(made, 0, call, by, true, depth + 1)
             }
             Known { does: Does::Compiler(native), .. } => match native {
-                Native::Concat | Native::Env | Native::IncludeText | Native::IncludeBytes => {
-                    self.literal(native, call, *group, inner, true)
-                }
+                Native::Concat
+                | Native::ConcatBytes
+                | Native::Env
+                | Native::IncludeText
+                | Native::IncludeBytes
+                | Native::Stringify
+                | Native::Place(_)
+                | Native::Cfg => self.literal(native, call, *group, inner, true),
                 // It is an `Option`.
                 Native::OptionEnv => self.literal(native, call, *group, inner, true).map(|_| Some(Value::Other)),
-                Native::Stringify => {
-                    let on = self.input(&held, text);
-                    let kind = |at: u32| on.tokens.list[at as usize].kind;
-                    let mut around = *group;
-                    // What a macro had `$x` for has no signs of its own.
-                    while kind(around + 1) == Kind::OpenGroup
-                        && on.tokens.partner(around + 1) + 1 == on.tokens.partner(around)
-                    {
-                        around += 1;
-                    }
-                    // How rustc writes more than a word is not known here.
-                    let word = around + 1;
-                    let is_word = kind(word) == Kind::Ident || kind(word).is_literal();
-                    let is_simple = on.tokens.partner(around) == word + 1
-                        && is_word
-                        && !on.tokens.list[word as usize].is(Word::DollarCrate);
-                    let text = || on.tokens.text(word).to_owned();
-                    Ok(Some(if is_simple { Value::Text(text()) } else { Value::Unknown }))
-                }
-                Native::Cfg => Ok(Some(Value::Unknown)),
-                Native::Place if self.is_empty(text, *group) => Ok(Some(Value::Unknown)),
                 native => Err(unknown(native)),
             },
             _ => Err(Left::Unknown("a function in an argument".to_owned())),
@@ -586,8 +682,8 @@ impl<W: super::Others> Crate<'_, W> {
         for &node in &texts {
             match self.value(text, node, call, by, force, 0)? {
                 None => return Ok(None),
-                Some(Value::Other) => return Err(Left::Unknown("assembly that is no text".to_owned())),
-                Some(_) => {}
+                Some(Value::Text(_) | Value::TextOf(_) | Value::Unknown) => {}
+                Some(_) => return Err(Left::Unknown("assembly that is no text".to_owned())),
             }
         }
         if texts.is_empty() || !conditions.wrong.is_empty() {
@@ -706,8 +802,11 @@ impl<W: super::Others> Crate<'_, W> {
         written.group(Fragment::Expr, group + 1..end);
         written.sign(Kind::OpenBrace);
         if end == close || message == close {
-            // It should say what the condition is, but that is not written yet.
-            written.text("$crate::panicking::panic(\"\")", |_| unreachable!("there is no `$` alone"));
+            // It says what the condition is, but how rustc writes that is not known here yet.
+            let (caller, edition) = (written.caller, written.edition);
+            written.text("$crate::panicking::panic($)", |tokens| {
+                tokens.push(Token::unknown(Kind::Str), MADE, Mark::new(caller, edition, Spacing::Alone));
+            });
         } else if written.is_2021 {
             written.call("panic", message..close);
         } else {
@@ -755,6 +854,13 @@ impl<W: super::Others> Crate<'_, W> {
         }
         hygiene.edition(context) >= Edition::E2021
     }
+}
+
+/// A name as rustc shows it: with `r#` if it would be a word of the language.
+fn shown_name(name: &str, edition: Edition) -> String {
+    let name = bare(name);
+    let word = Token::name(name).word();
+    if parse::is_reserved(word, || edition) { format!("r#{name}") } else { name.to_owned() }
 }
 
 /// Whether an attribute of an item has this word somewhere.

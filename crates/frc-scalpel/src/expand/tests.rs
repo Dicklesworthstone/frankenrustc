@@ -13,6 +13,10 @@ struct Alone {
     declared: HashMap<Def, (Name, Vec<Name>)>,
     /// The modules in blocks.
     inner: Vec<String>,
+    /// The literals in bodies.
+    literals: Vec<String>,
+    /// The inputs that have to be constants, of every function.
+    constant_inputs: Vec<u32>,
 }
 
 impl World for Alone {
@@ -45,7 +49,7 @@ impl World for Alone {
     }
 
     fn constant_inputs(&mut self, _: Def) -> Vec<u32> {
-        Vec::new()
+        self.constant_inputs.clone()
     }
 }
 
@@ -75,6 +79,18 @@ impl Others for Alone {
         !name.starts_with("generic_") && !name.starts_with("gca_")
     }
 
+    fn literal(&mut self, literal: Literal<'_>) {
+        self.literals.push(match literal {
+            Literal::Token(tokens, token) if tokens.list[token as usize].is_unknown() => "?".to_owned(),
+            Literal::Token(tokens, token) => tokens.text(token).to_owned(),
+            Literal::Value(Value::Text(text)) => format!("={text}"),
+            Literal::Value(Value::Number(number)) => format!("={number}"),
+            Literal::Value(Value::Bool(value)) => format!("={value}"),
+            Literal::Value(value) => format!("{value:?}"),
+            Literal::Format(pieces) => format!("{pieces:?}"),
+        });
+    }
+
     fn taken(&mut self, _: Expansion, _: Option<Expansion>, piece: &Piece, _: &Contexts) {
         let mut is_in_block = false;
         for step in &piece.steps {
@@ -97,6 +113,12 @@ mod library {
     #[rustc_builtin_macro] macro_rules! include { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! include_str { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! stringify { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! concat_bytes { ($($x:tt)*) => {} }
+    #[rustc_builtin_macro] macro_rules! line { () => {} }
+    #[rustc_builtin_macro] macro_rules! column { () => {} }
+    #[rustc_builtin_macro] macro_rules! file { () => {} }
+    #[rustc_builtin_macro] macro_rules! module_path { () => {} }
+    #[rustc_builtin_macro] macro_rules! cfg { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! cfg_select { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! format_args { ($($x:tt)*) => {} }
     #[rustc_builtin_macro] macro_rules! assert { ($($x:tt)*) => {} }
@@ -118,18 +140,23 @@ fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<C
     let mut config = Config::new([1, 90, 0]);
     config.set("yes", None);
     let add = |name: &str, world: &mut Alone| world.words.add(name);
-    let names = "allow allow_internal_unstable cfg cfg_attr doc macro_export macro_use no_core path rustc_builtin_macro \
-                 rustc_macro_transparency";
+    let names = "allow allow_internal_unstable cfg cfg_attr doc ignore macro_export macro_use no_core path \
+                 rustc_builtin_macro rustc_macro_transparency should_panic";
     let attributes: Vec<Name> = names.split(' ').map(|name| add(name, &mut world)).collect();
-    let builtins =
-        [("derive", Uses::ATTRIBUTE), ("test", Uses::ATTRIBUTE), ("Clone", Uses::DERIVE), ("Default", Uses::DERIVE)]
-            .into_iter()
-            .chain(
-                ["concat", "env", "include", "include_str", "stringify", "cfg_select", "format_args", "assert"]
-                    .map(|name| (name, Uses::CALL)),
-            )
-            .map(|(name, uses)| (add(name, &mut world), uses))
-            .collect();
+    let builtins = [
+        ("derive", Uses::ATTRIBUTE),
+        ("test", Uses::ATTRIBUTE),
+        ("Clone", Uses::DERIVE),
+        ("Default", Uses::DERIVE),
+    ]
+    .into_iter()
+    .chain(
+        "concat concat_bytes env include include_str stringify line column file module_path cfg cfg_select format_args assert"
+            .split(' ')
+            .map(|name| (name, Uses::CALL)),
+    )
+    .map(|(name, uses)| (add(name, &mut world), uses))
+    .collect();
     let rules = Box::leak(Box::new(Rules {
         config,
         is_test,
@@ -137,6 +164,8 @@ fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<C
         attributes: attributes.iter().copied().collect(),
         builtins,
         edition,
+        crate_name: "krate".to_owned(),
+        remaps: vec![("old".into(), "new".into())],
     }));
     let options = Options {
         edition,
@@ -345,11 +374,91 @@ fn what_cannot_be_expanded_is_left() {
     assert!(matches!(fails("macro_rules! m { () => { fn } } m!();"), Left::Syntax(_)));
 }
 
+/// The literals in the bodies of a file that is a module `a`, with `=` before those that a macro made.
+fn literals(text: &str, others: &[(&str, &str)]) -> String {
+    let files = [&[("old/lib.rs", "mod a;"), ("old/a.rs", text)], others].concat();
+    let krate = crate_of(Edition::E2021, false, &files);
+    let mut krate = krate.unwrap_or_else(|left| panic!("{text}: {left:?}"));
+    krate.names.finish();
+    krate.bodies().expect("all names are plain");
+    krate.names.world.literals.join("; ")
+}
+
+#[test]
+fn a_macro_says_where_the_outermost_call_stands() {
+    let text = "macro_rules! m { ($x:expr) => { ($x, line!(), column!()) } } fn f() {
+        1; line!(); (file!(), column!());
+        /* é */ line!(); column!();
+        m!(line!());
+            m!(column!());
+        include!(\"b.rs\");
+        concat!(line!(), ':', file!())
+    }";
+    assert_eq!(
+        literals(text, &[("old/b.rs", "(line!(),\n m!(file!()))")]),
+        "1; =2; =new/a.rs; =31; =3; =26; =4; =4; =9; =16; =5; =13; =1; =new/b.rs; =2; =2; =7:new/a.rs"
+    );
+}
+
+#[test]
+fn a_macro_says_which_modules_are_around_it() {
+    let text = "mod r#async { fn f() { module_path!(); mod b { fn g() { module_path!() } } } }
+        fn f() { include!(\"b.rs\") }
+        macro_rules! m { ($x:expr) => { mod c { fn f() { ($x, module_path!()) } } } }
+        m!(module_path!());";
+    assert_eq!(
+        literals(text, &[("old/b.rs", "module_path!()")]),
+        "=krate::a::r#async; =krate::a::r#async::b; =krate::a; =krate::a::c; =krate::a::c"
+    );
+}
+
+#[test]
+fn a_macro_says_what_it_is_called_with() {
+    let text = r#"macro_rules! m { (#[$x:meta]) => { stringify!($x) }; ($x:expr) => { stringify!($x, $x) } } fn f() {
+        stringify!(a+b , "c"  'd');
+        concat!(stringify!(a :: b), 1, -2, 'c', true, include_str!("b.txt"), env!("OUT"), cfg!(yes));
+        cfg!(no);
+        m!(a + b);
+        include_str!("b.txt");
+        assert!(true);
+        m!(/** say "a" */);
+        concat_bytes!(b'a', b"\xff", [1, b'\n'], [2u8; 3]);
+    }"#;
+    assert_eq!(
+        literals(text, &[("old/b.txt", "é\n")]),
+        "=a+b, \"c\" 'd'; =a :: b1-2ctrueé\nouttrue; =false; =a + b, a + b; TextOf(\"old/b.txt\"); true; ?; =doc = r#\" say \"a\" \"#; \
+         Bytes([97, 255, 1, 10, 2, 2, 2])"
+    );
+}
+
+#[test]
+fn a_test_says_its_name_and_its_place() {
+    let text = "mod r#async { use crate::test;
+          #[test] #[should_panic(expected = \"a\\\"b\")] fn long() {}
+          #[test] #[ignore = \"c\"] fn r#fn() {}
+        }";
+    let krate = crate_of(Edition::E2021, true, &[("old/lib.rs", "mod a;"), ("old/a.rs", text)]);
+    let mut krate = krate.unwrap_or_else(|left| panic!("{left:?}"));
+    krate.names.finish();
+    krate.bodies().expect("all names are plain");
+    assert_eq!(
+        krate.names.world.literals.join(" "),
+        "\"a::r#async::long\" false \"new/a.rs\" 2usize 57usize 2usize 61usize false false \"a\\\"b\" \
+         \"a::r#async::r#fn\" true \"c\" \"new/a.rs\" 3usize 38usize 3usize 42usize false false"
+    );
+}
+
 /// What the names in signatures and bodies mean, in the order of the walk. Each variable and parameter has a number, and `?`
 /// means nothing.
 fn meanings(files: &[(&str, &str)]) -> String {
+    meanings_with(files, &[])
+}
+
+/// The same if some inputs of each function that is called are constants.
+fn meanings_with(files: &[(&str, &str)], constant_inputs: &[u32]) -> String {
     let krate = crate_of(Edition::E2021, false, files);
     let mut krate = krate.unwrap_or_else(|left| panic!("{files:?}: {left:?}"));
+    krate.names.world.constant_inputs = constant_inputs.to_vec();
     krate.names.finish();
     let found = krate.bodies().expect("all names are plain");
     let mut numbers = HashMap::new();
@@ -366,6 +475,17 @@ fn meanings(files: &[(&str, &str)]) -> String {
         format!("{}{what}", krate.text_of(node))
     });
     shown.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn each_argument_counts_once_if_it_is_there() {
+    let text = "
+        macro_rules! same { ($x:expr) => { $x } }
+        fn f(a: S) { f(line!(), a, a); f(format_args!(\"{a} {}\", a), a, a); f(#[cfg(no)] a, same!(a), a, a); }";
+    assert_eq!(
+        meanings_with(&[("lib.rs", text)], &[1]),
+        "a1 S? f=Function a? a1 f=Function a1 a1 a? a1 f=Function a1 a? a1"
+    );
 }
 
 #[test]

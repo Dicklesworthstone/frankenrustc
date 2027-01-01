@@ -160,6 +160,19 @@ impl Reader<'_> {
         self.mark(at).edition()
     }
 
+    /// The edition that says what `expr` and `pat` mean. If a person wrote the word, that is the one of the definition, even
+    /// if the word comes from another crate.
+    ///
+    /// For a word that came as `$x:ident`, it is that of the macro with the `$x`, and nothing says which one that was. So all
+    /// that it could be have to agree.
+    fn edition_of_fragment(&self, at: u32) -> Parsed<Edition> {
+        let (mark, own) = (self.mark(at), self.definition.edition);
+        if mark.is_fragment() && [mark, self.mark(at - 1)].iter().any(|mark| mark.edition() != own) {
+            return self.stop(Why::Unknown, at);
+        }
+        Ok(if mark.context() == Context::ROOT { own } else { mark.edition() })
+    }
+
     /// Whether a macro had `$x` where this name or lifetime stands.
     pub(super) fn is_fragment(&self, at: u32) -> bool {
         self.mark(at).is_fragment()
@@ -306,9 +319,12 @@ impl Reader<'_> {
                     return self.wrong(dollar);
                 }
                 let is_name = matches!(self.token(takes).kind, Kind::Ident | Kind::RawIdent);
-                let Some(found) = is_name.then(|| takes_of(self.name(takes), self.edition(takes))).flatten() else {
-                    return self.wrong(takes);
+                let word = if is_name { self.name(takes) } else { "" };
+                let edition = match word {
+                    "expr" | "pat" => self.edition_of_fragment(takes)?,
+                    _ => self.definition.edition,
                 };
+                let Some(found) = takes_of(word, edition) else { return self.wrong(takes) };
                 if found == Takes::Fragment(Fragment::Guard) {
                     self.gate(Gate::MacroGuardMatcher, takes);
                 }

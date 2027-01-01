@@ -5,32 +5,40 @@
 //! made of the same call, and in the end all names must mean the same, also those in signatures and bodies.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use frc_scalpel::expand::{Crate, Left, Loaded, Others, What};
+use frc_scalpel::expand::{Crate, Left, Literal, Loaded, Others, What};
 use frc_scalpel::files::{Disk, Files};
+use frc_scalpel::format::{self, Align, Count, Hex, How, Sign};
 use frc_scalpel::hygiene::{Context, Expansion, Hygiene, Transparency as OurTransparency};
 use frc_scalpel::lex::Edition;
+use frc_scalpel::literal;
 use frc_scalpel::macros::{Definition, Output, define};
 use frc_scalpel::names::{
     Children, Contexts, Def, DefKind, Fault, ForeignModule, Home, Ident, Link, Lint, Meaning, ModuleId, Name, Named,
     Names, Use, Vis, Words, World,
 };
-use frc_scalpel::piece::{Called, Piece, Rules};
+use frc_scalpel::piece::{Called, Piece, Rules, Value};
 use frc_scalpel::text::Text;
 use frc_scalpel::token::{Kind, Sources, Texts};
+use rustc_ast::literal::LitError;
 use rustc_ast::tokenstream::TokenStream;
+use rustc_ast::{
+    FormatAlignment, FormatArgPosition, FormatArgsPiece, FormatCount, FormatDebugHex, FormatOptions, FormatSign,
+    FormatTrait, LitFloatType, LitIntType, LitKind, UintTy,
+};
 use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_metadata::creader::{CStore, LoadedMacro};
-use rustc_span::Symbol;
 use rustc_span::hygiene::{LocalExpnId, Transparency};
+use rustc_span::{Span, Symbol};
 use rustc_structures::CrateType;
 
-use super::bodies::{Events, Meanings};
+use super::bodies::{self, Events, Meanings};
 use super::outside::{Facts, Outside};
 use super::own::{Class, Lines, Pairs, compare};
 use super::replay::{Setup, Step};
@@ -69,6 +77,8 @@ pub struct Outcome {
     pub steps: usize,
     /// Names in signatures and bodies.
     pub names: usize,
+    /// Literals that say the same there, those of them that a macro made, and those that Scalpel does not know.
+    pub literals: [usize; 3],
     /// What the expansion took, and the walk through signatures and bodies.
     pub spent: [Duration; 2],
     /// Why Scalpel leaves the crate to rustc.
@@ -86,6 +96,8 @@ struct Alone<'a, 'tcx> {
     numbers: Pairs<(Class, u32)>,
     derives: HashSet<Expansion>,
     edition: Edition,
+    /// So many literals of rustc were compared.
+    literals: usize,
     result: Outcome,
 }
 
@@ -107,6 +119,7 @@ pub fn expand<'tcx>(
         numbers: Pairs::new([(Class::Module, 0), (Class::Def, 0), (Class::Call, 0)]),
         derives: HashSet::new(),
         edition: setup.edition,
+        literals: 0,
         result: Outcome::default(),
     };
     let files = Files::new(setup.edition, Box::new(Disk));
@@ -340,6 +353,37 @@ impl Others for Alone<'_, '_> {
         self.world.tcx.features().enabled(Symbol::intern(name))
     }
 
+    fn literal(&mut self, ours: Literal<'_>) {
+        // After the first difference, nothing says what belongs together.
+        if !self.result.findings.is_empty() {
+            return;
+        }
+        let there = self.theirs.events.literals.get(self.literals);
+        self.literals += 1;
+        let place = || {
+            let place = |(_, span): &(_, Span)| self.world.tcx.sess.source_map().span_to_diagnostic_string(*span);
+            there.map_or("the end".to_owned(), place)
+        };
+        let [same, made, unknown] = &mut self.result.literals;
+        let what = match (says_same(ours, there.map(|(literal, _)| literal)), ours) {
+            (Ok(true), _) => {
+                *same += 1;
+                *made += usize::from(matches!(ours, Literal::Value(_)));
+                return;
+            }
+            (Ok(false), _) => {
+                *unknown += 1;
+                return;
+            }
+            (Err(theirs), Literal::Token(tokens, token)) => {
+                format!("{}: {}, and {theirs} in rustc", place(), tokens.text(token))
+            }
+            (Err(theirs), Literal::Value(value)) => format!("{}: {value:?}, and {theirs} in rustc", place()),
+            (Err(theirs), Literal::Format(pieces)) => format!("{}: {pieces:?}, and {theirs} in rustc", place()),
+        };
+        self.find("another literal alone", what);
+    }
+
     fn taken(&mut self, expansion: Expansion, first: Option<Expansion>, piece: &Piece, contexts: &Contexts) {
         // After the first difference, nothing says what belongs together.
         if self.result.findings.is_empty()
@@ -349,6 +393,133 @@ impl Others for Alone<'_, '_> {
             self.find("another piece", format!("{place}: {what}"));
         }
     }
+}
+
+/// Whether a literal is the same in both, or `false` if Scalpel does not know what it says. If it is not, this shows what
+/// rustc has.
+fn says_same(ours: Literal<'_>, theirs: Option<&bodies::Literal>) -> Result<bool, String> {
+    let Some(theirs) = theirs else { return Err("nothing".to_owned()) };
+    let written = match theirs {
+        &bodies::Literal::Written(written) => written,
+        bodies::Literal::Format(theirs) => {
+            let theirs: Vec<_> = theirs.iter().map(piece_of_rustc).collect();
+            return if matches!(ours, Literal::Format(ours) if ours == theirs) {
+                Ok(true)
+            } else {
+                Err(format!("{theirs:?}"))
+            };
+        }
+        bodies::Literal::Bytes(bytes) => {
+            return match ours {
+                Literal::Value(Value::BytesOf(path))
+                    if fs::read(path).is_ok_and(|ours| ours == bytes.as_byte_str()) =>
+                {
+                    Ok(true)
+                }
+                _ => Err(format!("{} bytes", bytes.as_byte_str().len())),
+            };
+        }
+    };
+    let value = LitKind::from_token_lit(written);
+    let text = || if let Ok(LitKind::Str(text, _)) = value { Some(text) } else { None };
+    let is_text = |ours: &str| text().is_some_and(|text| text.as_str() == ours);
+    let is_same = match ours {
+        Literal::Token(tokens, token) => {
+            let what = tokens.list[token as usize];
+            if what.is_unknown() {
+                return Ok(false);
+            }
+            // The text of documentation stands there without quotes.
+            let is_same = what.kind == Kind::DocStr || written.to_string() == tokens.text(token);
+            is_same && means_same(literal::value(tokens, token), &value)
+        }
+        Literal::Value(Value::Text(text)) => is_text(text),
+        Literal::Value(Value::Bytes(bytes)) => means_same(Some(literal::Meaning::Bytes(bytes.into())), &value),
+        Literal::Value(Value::TextOf(path)) => fs::read_to_string(path).is_ok_and(|text| is_text(&text)),
+        Literal::Value(&Value::Number(number)) => {
+            matches!(value, Ok(LitKind::Int(theirs, LitIntType::Unsigned(UintTy::U32))) if theirs.0 == number.into())
+        }
+        Literal::Value(&Value::Bool(ours)) => matches!(value, Ok(LitKind::Bool(theirs)) if theirs == ours),
+        Literal::Value(Value::Unknown) => return Ok(false),
+        Literal::Value(Value::BytesOf(_) | Value::Literal(_) | Value::Other) | Literal::Format(_) => false,
+    };
+    if is_same { Ok(true) } else { Err(written.to_string()) }
+}
+
+/// Whether a literal has the same value in both. It has none if something is wrong with it.
+fn means_same(ours: Option<literal::Meaning<'_>>, theirs: &Result<LitKind, LitError>) -> bool {
+    match (ours, theirs) {
+        (None, Err(_)) => true,
+        (Some(ours), Ok(theirs)) => match (ours, theirs) {
+            (literal::Meaning::Text(ours), LitKind::Str(theirs, _)) => ours == theirs.as_str(),
+            (literal::Meaning::Bytes(ours), LitKind::ByteStr(theirs, _)) => &*ours == theirs.as_byte_str(),
+            (literal::Meaning::CText(ours), LitKind::CStr(theirs, _)) => ours == theirs.as_byte_str(),
+            (literal::Meaning::Byte(ours), LitKind::Byte(theirs)) => ours == *theirs,
+            (literal::Meaning::Char(ours), LitKind::Char(theirs)) => ours == *theirs,
+            (literal::Meaning::Bool(ours), LitKind::Bool(theirs)) => ours == *theirs,
+            (literal::Meaning::Int(ours, suffix), LitKind::Int(theirs, ty)) => {
+                let ty = match ty {
+                    LitIntType::Signed(ty) => ty.name_str(),
+                    LitIntType::Unsigned(ty) => ty.name_str(),
+                    LitIntType::Unsuffixed => "",
+                };
+                ours == theirs.0 && suffix == ty
+            }
+            (literal::Meaning::Float(ours, suffix), LitKind::Float(theirs, ty)) => {
+                let ty = if let LitFloatType::Suffixed(ty) = ty { ty.name_str() } else { "" };
+                ours == theirs.as_str() && suffix == ty
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A part of a format in our terms.
+fn piece_of_rustc(piece: &FormatArgsPiece) -> format::Piece {
+    let place = match piece {
+        FormatArgsPiece::Literal(text) => return format::Piece::Text(text.to_string()),
+        FormatArgsPiece::Placeholder(place) => place,
+    };
+    let number = |of: &FormatArgPosition| of.index.unwrap_or(usize::MAX) as u32;
+    let count = |count: &FormatCount| match count {
+        &FormatCount::Literal(number) => Count::Is(number),
+        FormatCount::Argument(of) => Count::Of(number(of)),
+    };
+    let FormatOptions { width, precision, alignment, fill, sign, alternate, zero_pad, debug_hex } =
+        &place.format_options;
+    format::Piece::Argument(format::Argument {
+        what: number(&place.argument),
+        fill: *fill,
+        align: alignment.map(|align| match align {
+            FormatAlignment::Left => Align::Left,
+            FormatAlignment::Right => Align::Right,
+            FormatAlignment::Center => Align::Center,
+        }),
+        sign: sign.map(|sign| match sign {
+            FormatSign::Plus => Sign::Plus,
+            FormatSign::Minus => Sign::Minus,
+        }),
+        is_alternate: *alternate,
+        has_zeros: *zero_pad,
+        hex: debug_hex.map(|hex| match hex {
+            FormatDebugHex::Lower => Hex::Lower,
+            FormatDebugHex::Upper => Hex::Upper,
+        }),
+        width: width.as_ref().map(count),
+        precision: precision.as_ref().map(count),
+        how: match place.format_trait {
+            FormatTrait::Display => How::Display,
+            FormatTrait::Debug => How::Debug,
+            FormatTrait::LowerExp => How::LowerExp,
+            FormatTrait::UpperExp => How::UpperExp,
+            FormatTrait::Octal => How::Octal,
+            FormatTrait::Pointer => How::Pointer,
+            FormatTrait::Binary => How::Binary,
+            FormatTrait::LowerHex => How::LowerHex,
+            FormatTrait::UpperHex => How::UpperHex,
+        },
+    })
 }
 
 /// How things are called in one of the two, so that both can be compared.
@@ -539,6 +710,8 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
         }
     };
     let mut pairs = std::mem::replace(&mut krate.names.world.numbers, Pairs::new([]));
+    let one_findings = std::mem::take(&mut krate.names.world.result.findings);
+    let literals = krate.names.world.literals;
     let (one, other) = (&krate.names.world.world, &theirs.names.world);
     let mut is_same = |ours: Def, theirs: Def| {
         ours.kind == theirs.kind
@@ -557,7 +730,11 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
             }
     };
     let place = |node| theirs.events.text_of(one.tcx, node);
-    let mut findings = Vec::new();
+    let mut findings = one_findings;
+    if findings.is_empty() && literals != theirs.events.literals.len() {
+        let what = format!("{literals}, and {} in rustc", theirs.events.literals.len());
+        findings.push(("other literals alone", what));
+    }
     let mut names = 0;
     let (mut ours, mut others) = (found.paths.iter(), written(&theirs.meanings.paths, 0, theirs.meanings, 0));
     loop {

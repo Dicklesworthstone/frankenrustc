@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::lex::{Edition, lex};
 use crate::parse::{self, Parsed, Stop, Tree};
@@ -24,6 +24,22 @@ pub struct File {
     pub first_node: u32,
     /// Its place in [`Files::list`].
     pub number: u32,
+    /// Where its lines start, once somebody has asked.
+    lines: OnceLock<Vec<u32>>,
+}
+
+impl File {
+    /// The number of the line that a byte stands in, and of its character there. Both start at 1.
+    pub fn line_and_column(&self, at: u32) -> (u32, u32) {
+        let text = self.text.as_str();
+        let lines = self.lines.get_or_init(|| {
+            let ends = text.bytes().zip(1..).filter(|&(byte, _)| byte == b'\n').map(|(_, next)| next);
+            std::iter::once(0).chain(ends).collect()
+        });
+        let line = lines.partition_point(|&start| start <= at);
+        let before = &text[lines[line - 1] as usize..at as usize];
+        (line as u32, before.chars().count() as u32 + 1)
+    }
 }
 
 /// Why a module has no file that can be used.
@@ -116,6 +132,13 @@ impl Files {
         self.source.exists(path)
     }
 
+    /// The file with this byte, by the positions of all texts, and where it is there. `None` if it is in no file.
+    pub fn at(&self, position: u32) -> Option<(&File, u32)> {
+        let after = self.list.partition_point(|file| file.base <= position);
+        let file: &File = &self.list[after.checked_sub(1)?];
+        Some((file, position - file.base)).filter(|&(_, at)| at as usize <= file.text.len())
+    }
+
     /// What a file says that is no program. `None` if it cannot be read, or is not UTF-8.
     pub fn text(&self, path: &Path) -> Option<String> {
         String::from_utf8(self.source.read(path).ok()?).ok()
@@ -140,7 +163,8 @@ impl Files {
             tokens.starts.iter_mut().for_each(|start| *start += base);
         }
         let number = self.list.len() as u32;
-        self.list.push(Arc::new(File { path: path.into(), text, base, tokens, tree, first_node, number }));
+        let lines = OnceLock::new();
+        self.list.push(Arc::new(File { path: path.into(), text, base, tokens, tree, first_node, number, lines }));
         Ok(self.list[number as usize].clone())
     }
 
