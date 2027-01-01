@@ -3,7 +3,7 @@
 //! If Scalpel's own expansion is the same as rustc's, Cortex can read the crate off Scalpel's tree. Nothing in this tree has
 //! a number of rustc, so what belongs together is written down here, as the comparison has learned it.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use frc_scalpel::expand::Expanded;
 use frc_scalpel::names::{Def, DefKind};
@@ -17,7 +17,7 @@ use super::outside::Outside;
 use super::own::{Class, Pairs};
 use super::{Resolve, with_seen};
 
-static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+static KEPT: Mutex<Option<Arc<Kept>>> = Mutex::new(None);
 
 pub struct Kept {
     pub expanded: Expanded,
@@ -31,9 +31,9 @@ pub struct Kept {
     pub arguments: Vec<(u32, Span)>,
 }
 
-/// Takes what was kept, if all was the same.
-pub fn take() -> Option<Kept> {
-    KEPT.lock().unwrap_or_else(PoisonError::into_inner).take()
+/// What was kept, if all was the same.
+pub fn kept() -> Option<Arc<Kept>> {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// What is left of Scalpel's own expansion.
@@ -93,7 +93,7 @@ fn is_read(kind: NodeKind) -> bool {
 impl Resolve<'_> {
     /// Keeps the tree if somebody reads it. The first number in `lifetimes` says whether a parameter is written.
     pub(super) fn keep(&mut self, lifetimes: &Pairs<(bool, u32)>) {
-        let found = self.found.take().filter(|_| crate::phases().items);
+        let found = self.found.take().filter(|_| crate::phases().items || crate::phases().types);
         let Some(Found { expanded, world, mut numbers, arguments }) = found else { return };
         let whole = expanded.whole();
         let items = expanded.meanings.items.iter().map(|item| whole.item(item));
@@ -104,7 +104,8 @@ impl Resolve<'_> {
             .zip(&self.events.items)
             .position(|(ours, theirs)| ours.0 != theirs.0 || !are(ours.1, theirs.1.as_u32()));
         let unnamed = &expanded.meanings.unnamed;
-        let another = unnamed.iter().zip(&self.events.unnamed).position(|(&ours, theirs)| !are(ours, theirs.as_u32()));
+        let another = unnamed.iter().map(|one| whole.item(one).number()).zip(&self.events.unnamed);
+        let another = { another }.position(|(ours, theirs)| !are(ours, theirs.as_u32()));
         let counts = [items.len(), self.events.items.len(), unnamed.len(), self.events.unnamed.len()];
         if other.is_some() || another.is_some() || counts[0] != counts[1] || counts[2] != counts[3] {
             let what = format!("{other:?} of the items, {another:?} of those without a name, and there are {counts:?}");
@@ -128,11 +129,12 @@ impl Resolve<'_> {
                 hidden[ours as usize] = Some(local(theirs));
             }
         }
-        let foreign = expanded.meanings.paths.iter().map(|(_, found)| found.def);
+        let traits = expanded.meanings.lists.iter().flatten().copied();
+        let foreign = expanded.meanings.paths.iter().map(|(_, found)| found.def).chain(traits);
         // The others have no definition in any crate, and their numbers say something else.
         let foreign = foreign.filter(|&def| has_definition(def.kind) && world.is_foreign(def));
         let foreign = foreign.map(|def| (def, world.def_id(def))).collect();
         let kept = Kept { expanded, nodes, hidden, foreign, arguments };
-        *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept);
+        *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(kept));
     }
 }

@@ -104,8 +104,8 @@ pub struct Events {
     pub lifetimes: Vec<(Site, Span)>,
     /// The method calls, and the paths whose last name may be a value that is found by its type. Except for the same.
     pub traits: Vec<(NodeId, Span)>,
-    /// The items that Cortex reads, then each `impl` type and each constant that is an argument or a length. Except for the
-    /// same.
+    /// The items that Cortex reads, then each `impl` type, closure and `async` block, and each constant that is an argument,
+    /// a length or the value of a variant. Except for the same.
     pub items: Vec<(NodeKind, NodeId)>,
     pub unnamed: Vec<NodeId>,
     /// Names that are arguments.
@@ -997,7 +997,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
         self.visit_vis(&variant.vis);
         self.visit_variant_data(&variant.data);
         if let Some(value) = &variant.disr_expr {
-            self.constant(&value.value, Constant::Discriminant);
+            self.argument(value, Constant::Discriminant);
         }
     }
 
@@ -1159,13 +1159,19 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                     this.labeled(*label, expr.id, |this| this.visit_block(body));
                 });
             }
-            ExprKind::Closure(closure) => match &closure.binder {
-                ast::ClosureBinder::NotPresent => visit::walk_expr(self, expr),
-                ast::ClosureBinder::For { generic_params, .. } => {
-                    self.binder(generic_params, |this| visit::walk_expr(this, expr));
+            ExprKind::Closure(closure) => {
+                self.unnamed(expr.id);
+                match &closure.binder {
+                    ast::ClosureBinder::NotPresent => visit::walk_expr(self, expr),
+                    ast::ClosureBinder::For { generic_params, .. } => {
+                        self.binder(generic_params, |this| visit::walk_expr(this, expr));
+                    }
                 }
-            },
-            ExprKind::Gen(..) => self.scope(Scope::Function, |this| visit::walk_expr(this, expr)),
+            }
+            ExprKind::Gen(..) => {
+                self.unnamed(expr.id);
+                self.scope(Scope::Function, |this| visit::walk_expr(this, expr));
+            }
             ExprKind::Repeat(element, length) => {
                 self.visit_expr(element);
                 self.argument(length, Constant::Repeated);

@@ -15,14 +15,15 @@
 //! - `FRC_IGOR_PHASES`: which bodies to export, from `checked`, `elaborated` and `runtime`, separated by commas. The
 //!   default is `checked,runtime`. With `none`, Igor writes no export: this is what its cost is measured against.
 //!   `goals` is not a body: it leaves a second file ending in `.goals`, with the trait goals of type checking. `types`
-//!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's. `borrows` leaves one ending
-//!   in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`. `names`
-//!   leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items` leaves
-//!   one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one ending in
-//!   `.built`, with a comparison of the bodies that Custody and rustc build. `macros` leaves one ending in `.macros`,
-//!   with a comparison of what each `macro_rules!` call expands to in Scalpel and in rustc, as tokens and as a tree.
-//!   `resolve` leaves one ending in `.resolve`, with a comparison of what Scalpel and rustc find for every macro call,
-//!   import and name in a module.
+//!   leaves one ending in `.types`, with a comparison of Cortex's type checker and rustc's. With `resolve,types`, Cortex
+//!   checks what it reads off Scalpel's trees, as far as it can and that is the same as in HIR. `borrows` leaves one
+//!   ending in `.borrows`, with a comparison of Custody's borrow checker and rustc's, and one ending in `.facts`.
+//!   `names` leaves one ending in `.names`, with what it costs Scalpel to find the items in the crate's files. `items`
+//!   leaves one ending in `.items`, with what rustc spends on signatures and on checking items. `built` leaves one
+//!   ending in `.built`, with a comparison of the bodies that Custody and rustc build. `macros` leaves one ending in
+//!   `.macros`, with a comparison of what each `macro_rules!` call expands to in Scalpel and in rustc, as tokens and as
+//!   a tree. `resolve` leaves one ending in `.resolve`, with a comparison of what Scalpel and rustc find for every macro
+//!   call, import and name in a module.
 //! - `FRC_IGOR_ALL_FEATURES`: set to compare the checks of `items` also in crates with unstable features that Cortex does
 //!   not know. That says something about crates without errors, such as the standard library.
 //! - `FRC_IGOR_BORROWS_FIRST`: set to let Custody check each function before rustc does, for `borrows`. Then it finds the
@@ -48,6 +49,9 @@
 //! - `FRC_IGOR_WRONG_NAMES`: `cfg`, `chain`, `constants`, `hygiene`, `imports`, `lifetimes`, `rules` or `vis`. With
 //!   `resolve`, tells Scalpel something wrong of that kind about the crate, or asks it too late. The comparison has to
 //!   notice it.
+//! - `FRC_IGOR_WRONG_TYPES`: `1`, `backwards`, `nature`, `replay` or `tree`. With `types`, makes numbers without a type
+//!   `i64`, some answers about types wrong, or a borrow in each body from Scalpel's trees one of the other kind. The
+//!   comparison has to notice it.
 
 #![feature(rustc_private)]
 

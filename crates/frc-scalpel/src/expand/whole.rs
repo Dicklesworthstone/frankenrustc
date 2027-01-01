@@ -4,17 +4,20 @@
 //! and lifetimes at these numbers mean. Nothing is copied: a place is a node in its text, together with the piece that
 //! says what became of it.
 
+use std::ops::Range;
+
 use super::bodies::{Item, Meanings};
 use super::{Crate, MADE, Made, NOWHERE, Others, Part, Tokens};
 use crate::files::Files;
+use crate::format;
 use crate::hygiene::{Expansion, Hygiene};
 use crate::lex::Edition;
 use crate::literal;
 use crate::macros::{Output, bare};
 use crate::names::{Def, DefKind, Lifetime, Name, Resolved, Words};
-use crate::piece::{Fate, Grown, Hint, Input};
+use crate::piece::{Called, Fate, Grown, Hint, Input, Value};
 use crate::token::{Texts, View};
-use crate::tree::{ASYNC, CONST, GEN, GLOBAL, NodeKind, OF_TRAIT, SEGMENTS, SEMI, TRY, children};
+use crate::tree::{ASYNC, CONST, GEN, GLOBAL, NodeKind, OF_TRAIT, SECOND, SEGMENTS, SEMI, TRY, children};
 
 /// What is left of a [`Crate`] once all its names are known.
 pub struct Expanded {
@@ -29,6 +32,9 @@ pub struct Expanded {
     /// For each node, where [`Meanings::paths`] says what it means, and where its first lifetime is.
     paths: ByNode,
     lifetimes: ByNode,
+    /// [`Meanings::jumps`] and [`Meanings::traits`], sorted by nodes.
+    jumps: Vec<(u32, u32)>,
+    traits: Vec<(u32, u32)>,
 }
 
 /// Places in a list by the number of a node, and [`NOWHERE`] for the others.
@@ -53,14 +59,25 @@ impl ByNode {
     }
 }
 
+/// What belongs to a node, in a list that is sorted by nodes.
+fn of_node(all: &[(u32, u32)], node: u32) -> Option<u32> {
+    all.binary_search_by_key(&node, |&(other, _)| other).ok().map(|at| all[at].1)
+}
+
 impl<W: Others> Crate<'_, W> {
     /// Keeps what later stages need. `meanings` are those of [`Crate::bodies`].
     pub fn finish(self, meanings: Meanings) -> (Expanded, W) {
         let Crate { mut names, files, output, made, parts, .. } = self;
+        let mut jumps: Vec<_> = meanings.jumps.iter().filter_map(|&(node, to)| Some((node, to?))).collect();
+        let mut traits = meanings.traits.clone();
+        jumps.sort_unstable();
+        traits.sort_unstable();
         let all = Expanded {
             by_call: by_call(&parts),
             paths: ByNode::new(meanings.paths.iter().map(|&(node, _)| node), false),
             lifetimes: ByNode::new(meanings.lifetimes.iter().map(|&(node, _)| node), true),
+            jumps,
+            traits,
             hygiene: names.contexts.hygiene,
             words: std::mem::take(names.world.words()),
             files,
@@ -81,6 +98,16 @@ impl Expanded {
     /// What a name, a path or a parameter means. For `self`, that is its type.
     pub fn meaning(&self, node: u32) -> Option<Resolved> {
         self.paths.get(node).map(|at| self.meanings.paths[at].1)
+    }
+
+    /// The loop or block that `break 'a` or `continue 'a` means.
+    pub fn target(&self, node: u32) -> Option<u32> {
+        of_node(&self.jumps, node)
+    }
+
+    /// The traits in scope that have something of the name that `a.b()` or the end of a path asks for.
+    pub fn traits(&self, node: u32) -> &[Def] {
+        of_node(&self.traits, node).map_or(&[], |list| &self.meanings.lists[list as usize])
     }
 
     /// The name of `u8` or another type of the language.
@@ -135,6 +162,17 @@ pub struct At<'a> {
     pub(super) part: &'a Part,
 }
 
+/// What stands in the place of an expression, a pattern or a statement.
+#[derive(Clone)]
+pub enum There<'a> {
+    Node(At<'a>),
+    /// A literal that a macro of the compiler made.
+    Value(&'a Value),
+    /// A format, with the arguments that the macro was called with and the variables that the format names.
+    Format(&'a [format::Piece], Vec<At<'a>>),
+    Assembly,
+}
+
 impl<'a> At<'a> {
     pub fn kind(&self) -> NodeKind {
         self.on.kind(self.node)
@@ -154,9 +192,24 @@ impl<'a> At<'a> {
         bare(self.on.tokens.text(self.token().1))
     }
 
+    /// The name or number of a field. In `x.0.1`, one token has both numbers.
+    pub fn field(&self) -> &'a str {
+        let text = self.text();
+        match text.split_once('.') {
+            Some((_, last)) if self.has(SECOND) => last,
+            Some((first, _)) => first,
+            None => text,
+        }
+    }
+
     /// What a string says.
     pub fn string(&self) -> Option<String> {
         literal::string(self.on.tokens, self.token().1).map(Into::into)
+    }
+
+    /// Whether a loop or block has a label, or `break` names one.
+    pub fn has_label(&self) -> bool {
+        children(self.on.nodes, self.node).any(|child| self.on.kind(child) == NodeKind::Label)
     }
 
     /// Whether it is a path of one name and nothing else.
@@ -263,49 +316,84 @@ impl<'a> Whole<'a> {
         found
     }
 
-    /// Adds what stands in the place of a node to the list, and whether a `;` ends it.
-    pub(super) fn add_all(&self, at: At<'a>, found: &mut Vec<(At<'a>, bool)>) {
+    /// Adds what stands in the place of a node to the list, and whether a `;` ends it. If a call made nothing, a `;` behind
+    /// it ends the call itself.
+    pub fn add_all(&self, at: At<'a>, found: &mut Vec<(There<'a>, bool)>) {
         let has_end = at.has(SEMI);
         let fate = if may_differ(&at.on, at.node) { at.part.piece.fate(at.number()) } else { None };
         match fate {
-            None | Some(Fate::Open) => found.push((at, has_end)),
+            None | Some(Fate::Open) => found.push((There::Node(at), has_end)),
             Some(Fate::Gone) => {}
             Some(Fate::Call(call)) => {
                 let before = found.len();
-                let part = self.made_by(at.part, call);
-                for grown in part.iter().flat_map(|part| &part.piece.grown) {
-                    let (Some(part), Grown::Nodes { text, nodes }) = (part, grown) else { continue };
-                    let on = self.input(*text);
-                    let mut next = nodes.start;
-                    while next < nodes.end {
-                        self.add_all(At { on, node: next, part }, found);
-                        next += on.nodes[next].size as usize;
-                    }
-                }
-                if has_end {
+                self.add_call(at.part, call, found);
+                // What an attribute gives back has the `;` in it.
+                let is_macro = matches!(at.part.piece.calls[call as usize].what, Called::Bang { .. });
+                if has_end && is_macro {
                     // It ends the last of these. If there is none, or it has an end, this is a statement of its own.
                     match found[before..].last_mut() {
                         Some((_, has_end @ false)) => *has_end = true,
-                        _ => found.push((at, true)),
+                        _ => found.push((There::Node(at), true)),
                     }
                 }
             }
         }
     }
 
+    fn add_call(&self, part: &Part, call: u32, found: &mut Vec<(There<'a>, bool)>) {
+        let Some(part) = self.made_by(part, call) else { return };
+        let mut all = part.piece.grown.iter();
+        while let Some(grown) = all.next() {
+            match grown {
+                &Grown::Nodes { text, ref nodes } => {
+                    self.nodes(text, nodes.clone(), part).for_each(|at| self.add_all(at, found));
+                }
+                &Grown::Call(call) => self.add_call(part, call, found),
+                Grown::Value(value) => found.push((There::Value(value), false)),
+                Grown::Format(pieces) => {
+                    let arguments = all.by_ref().filter_map(|grown| match grown {
+                        &Grown::Nodes { text, ref nodes } => Some(self.nodes(text, nodes.clone(), part)),
+                        _ => None,
+                    });
+                    found.push((There::Format(pieces, arguments.flatten().collect()), false));
+                }
+                Grown::Assembly => return found.push((There::Assembly, false)),
+                Grown::Constant { .. } | Grown::Symbol { .. } | Grown::Opaque { .. } => {}
+            }
+        }
+    }
+
+    fn nodes(&self, text: u32, nodes: Range<usize>, part: &'a Part) -> impl Iterator<Item = At<'a>> + use<'a> {
+        let on = self.input(text);
+        let mut next = nodes.start;
+        std::iter::from_fn(move || {
+            let node = (next < nodes.end).then_some(next)?;
+            next += on.nodes[node].size as usize;
+            Some(At { on, node, part })
+        })
+    }
+
+    /// The one thing that stands in the place of a node.
+    pub fn there(&self, at: At<'a>) -> Option<There<'a>> {
+        if !may_differ(&at.on, at.node) {
+            return Some(There::Node(at));
+        }
+        let mut found = Vec::new();
+        self.add_all(at, &mut found);
+        if found.len() == 1 { found.pop().map(|(there, _)| there) } else { None }
+    }
+
     /// The one node that stands in the place of others, and whether there is a `;` behind it.
     pub(super) fn one(&self, nodes: impl Iterator<Item = At<'a>>) -> Option<(At<'a>, bool)> {
         let mut found = Vec::new();
         nodes.for_each(|at| self.add_all(at, &mut found));
-        if let [one] = found[..] { Some(one) } else { None }
+        if let [(There::Node(one), has_end)] = found[..] { Some((one, has_end)) } else { None }
     }
 
     /// The name that a value is, perhaps in a block. `None` if it is more than that.
     pub fn only_name(&self, at: At<'a>) -> Option<At<'a>> {
         let (at, _) = self.one([at].into_iter())?;
-        let is_block = at.kind() == NodeKind::Block
-            && !at.has(CONST | ASYNC | GEN | TRY)
-            && children(at.on.nodes, at.node).all(|child| at.on.kind(child) != NodeKind::Label);
+        let is_block = at.kind() == NodeKind::Block && !at.has(CONST | ASYNC | GEN | TRY) && !at.has_label();
         let (name, has_end) =
             if is_block { self.one(parts(&at.on, at.node).map(|node| At { node, ..at }))? } else { (at, false) };
         (!has_end && is_name(&name.on, name.node)).then_some(name)

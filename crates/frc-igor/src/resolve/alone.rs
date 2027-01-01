@@ -443,8 +443,8 @@ fn says_same(ours: Literal<'_>, theirs: Option<&bodies::Literal>) -> Result<bool
             if what.is_unknown() {
                 return Ok(false);
             }
-            // The text of documentation stands there without quotes.
-            let is_same = what.kind == Kind::DocStr || written.to_string() == tokens.text(token);
+            // A text can be written in more than one way: rustc does not copy what it says in documentation or `#[ignore]`.
+            let is_same = text().is_some() || written.to_string() == tokens.text(token);
             is_same && means_same(literal::value(tokens, token), &value)
         }
         Literal::Value(Value::Text(text)) => is_text(text),
@@ -454,8 +454,16 @@ fn says_same(ours: Literal<'_>, theirs: Option<&bodies::Literal>) -> Result<bool
             matches!(value, Ok(LitKind::Int(theirs, LitIntType::Unsigned(UintTy::U32))) if theirs.0 == number.into())
         }
         Literal::Value(&Value::Bool(ours)) => matches!(value, Ok(LitKind::Bool(theirs)) if theirs == ours),
-        Literal::Value(Value::Unknown) => return Ok(false),
-        Literal::Value(Value::BytesOf(_) | Value::Literal(_) | Value::Other) | Literal::Format(_) => false,
+        Literal::Value(Value::Unknown) if matches!(value, Ok(LitKind::Str(..))) => return Ok(false),
+        Literal::Value(Value::UnknownNumber)
+            if matches!(value, Ok(LitKind::Int(_, LitIntType::Unsigned(UintTy::U32)))) =>
+        {
+            return Ok(false);
+        }
+        Literal::Value(
+            Value::Unknown | Value::UnknownNumber | Value::BytesOf(_) | Value::Literal(_) | Value::Other,
+        )
+        | Literal::Format(_) => false,
     };
     if is_same { Ok(true) } else { Err(written.to_string()) }
 }

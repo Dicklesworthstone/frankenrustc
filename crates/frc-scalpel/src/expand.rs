@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 pub use self::bodies::{Item, Meanings};
 use self::compiler::{Native, Test};
-pub use self::whole::{At, Expanded, Whole};
+pub use self::whole::{At, Expanded, There, Whole};
 use crate::files::{Directory, File, Files, Trouble};
 use crate::format;
 use crate::hygiene::{Context, Expansion, ExpansionData, Transparency};

@@ -279,6 +279,27 @@ paths = ["compiler/rustc_ast_lowering/src/item.rs", "compiler/rustc_ast_lowering
 changes = "The order of parameters, clauses and arguments, and what a path leaves out. Reads Scalpel's tree instead of `rustc`'s syntax tree, and leaves out what Cortex does not know."
 
 [[port]]
+file = "crates/frc-cortex/src/read/bodies.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast_lowering/src/block.rs", "compiler/rustc_ast_lowering/src/expr.rs", "compiler/rustc_ast_lowering/src/item.rs"]
+changes = "What `for`, `?`, `.await` and the like stand for, and the order of what they become. Reads Scalpel's tree, makes Cortex's own form of a body, and says why when it leaves one to `rustc`."
+
+[[port]]
+file = "crates/frc-cortex/src/read/bodies/formats.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast_lowering/src/format.rs"]
+changes = "What `format_args!` stands for. Counts the bytes of an encoded format, which are a part of its type, and does not write them."
+
+[[port]]
+file = "crates/frc-cortex/src/read/bodies/patterns.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_ast_lowering/src/expr.rs", "compiler/rustc_ast_lowering/src/pat.rs"]
+changes = "What patterns mean, and what stands on the left of `=`. Reads Scalpel's tree and makes Cortex's own patterns."
+
+[[port]]
 file = "crates/frc-cortex/src/settle.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"

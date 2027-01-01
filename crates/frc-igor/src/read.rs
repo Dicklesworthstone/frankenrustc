@@ -1,4 +1,4 @@
-//! Lets Cortex read the items of a crate off Scalpel's tree (`CTX.04/1`).
+//! Lets Cortex read the items of a crate and their bodies off Scalpel's tree (`CTX.04`).
 //!
 //! Cortex asks for what is not in the tree, such as the number of a definition and the values of constants. The `impl`s that
 //! the compiler's derives make are not in the tree yet, so they come from rustc's HIR. Everything that is compared about
@@ -6,22 +6,29 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::Instant;
 
-use frc_base::Term;
+use frc_base::{Interner, Term, Terms};
+use frc_cortex::collect::Collector;
+use frc_cortex::facts::{Clause, Lookup, World};
+use frc_cortex::read::bodies::{Bodies, Constructor, Found, Library};
 use frc_cortex::read::{Outside, read};
 use frc_cortex::types::{Def, Kind, Name};
 use frc_cortex::written::Const;
 use frc_scalpel::names;
 use rustc_abi::ExternAbi;
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
-use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CRATE_DEF_ID, LocalDefId};
-use rustc_hir::{PrimTy, Safety};
+use rustc_hir::def::{CtorKind, DefKind};
+use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
+use rustc_hir::{ExprKind, PrimTy, Safety};
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
 use rustc_span::{Span, Symbol};
 
 use crate::facts::{Items, sort};
+use crate::outline;
 use crate::resolve::Kept;
 use crate::written::{self, Read};
 
@@ -47,14 +54,21 @@ pub struct How {
     pub faults: Vec<String>,
 }
 
+impl<'a, 'tcx, 's> Elsewhere<'a, 'tcx, 's> {
+    fn new(items: &'a Items<'tcx, 's>, kept: &'a Kept) -> Self {
+        let tcx = items.tcx;
+        let constants: Vec<_> = tcx.hir_body_owners().filter(|&def| tcx.def_kind(def) == DefKind::AnonConst).collect();
+        let arguments = arguments(items, kept, &constants);
+        let constants = constants.into_iter().collect();
+        Elsewhere { items, kept, arguments, constants, missing: RefCell::default(), spent: Cell::new(0) }
+    }
+}
+
 pub fn items(items: &Items<'_, '_>, kept: &Kept) -> (Read, How) {
     let tcx = items.tcx;
-    let constants: Vec<_> = tcx.hir_body_owners().filter(|&def| tcx.def_kind(def) == DefKind::AnonConst).collect();
-    let arguments = arguments(items, kept, &constants);
-    let constants = constants.into_iter().collect();
-    let elsewhere = Elsewhere { items, kept, arguments, constants, missing: RefCell::default(), spent: Cell::new(0) };
+    let elsewhere = Elsewhere::new(items, kept);
     let start = Instant::now();
-    let written = read(&kept.expanded, &elsewhere);
+    let (written, _) = read(&kept.expanded, &elsewhere);
     let time = start.elapsed().as_nanos() as u64 - elsewhere.spent.get();
     let defs: Vec<_> = written.items.iter().map(|item| items.def_id(item.def).expect_local()).collect();
     let first = defs.len();
@@ -74,6 +88,48 @@ pub fn items(items: &Items<'_, '_>, kept: &Kept) -> (Read, How) {
     }
     let counts = [first, read.items.len() - first];
     (read, How { counts, time, faults })
+}
+
+/// What was read of each body in the tree, or why it is left to rustc.
+type ByItem = FxHashMap<LocalDefId, Result<Found, &'static str>>;
+
+/// Reads the bodies of all items and constants, and tells how many nanoseconds that took with the facts about other items at hand.
+pub fn bodies<'tcx>(world: &World<Items<'tcx, '_>>, terms: &Terms, kept: &Kept) -> (ByItem, u64) {
+    let items = &world.loader;
+    let elsewhere = Elsewhere::new(items, kept);
+    let mut found = ByItem::default();
+    let Some(outline) = outline::Elsewhere::outline(items) else { return (found, 0) };
+    let (written, declared) = read(&kept.expanded, &elsewhere);
+    elsewhere.missing.take();
+    let (whole, unnamed) = (kept.expanded.whole(), &kept.expanded.meanings.unnamed);
+    let unnamed: Vec<_> = unnamed.iter().map(|one| whole.item(one).number()).collect();
+    let mut time = 0;
+    // The second time, all facts are there.
+    for _ in 0..2 {
+        let collector = Collector::new(&written, &outline, Interner::new(terms));
+        let mut bodies = Bodies::new(&kept.expanded, &elsewhere, &declared, collector, world, terms);
+        elsewhere.spent.set(0);
+        outline.abroad.spent.set(0);
+        let start = Instant::now();
+        let mut add = |def, body| {
+            let is_whole = elsewhere.missing.take().is_empty();
+            found.insert(def, if is_whole { body } else { Err("a node that is nothing in rustc") });
+        };
+        for (item, place) in declared.items.iter().zip(0..) {
+            let Some(item) = item else { continue };
+            let def = items.def_id(written.item(*item).def).expect_local();
+            add(def, bodies.body(place));
+        }
+        for (node, place) in unnamed.iter().zip(0..) {
+            if let Some(&def) = kept.nodes.get(node)
+                && let Some(body) = bodies.constant(place)
+            {
+                add(def, body);
+            }
+        }
+        time = start.elapsed().as_nanos() as u64 - elsewhere.spent.get() - outline.abroad.spent.get();
+    }
+    (found, time)
 }
 
 /// The definitions of arguments that are the name of a constant. rustc makes them so late that only their places say which
@@ -155,5 +211,78 @@ impl Outside for Elsewhere<'_, '_, '_> {
 
     fn target_features_are_unsafe(&self) -> bool {
         !self.items.tcx.sess.target.is_like_wasm
+    }
+}
+
+impl Library for Elsewhere<'_, '_, '_> {
+    fn lang(&self, name: &str) -> Option<Def> {
+        let item = LangItem::from_name(Symbol::intern(name))?;
+        self.items.tcx.lang_items().get(item).map(|def| self.items.def(def))
+    }
+
+    fn lang_variant(&self, name: &str) -> Option<(Def, u32)> {
+        self.lang(name).map(|def| self.variant_of(self.items.def_id(def)))
+    }
+
+    fn variant(&self, def: names::Def) -> (Def, u32) {
+        self.variant_of(self.items.def_id(self.def(def)))
+    }
+
+    fn variant_named(&self, of: Def, name: &str) -> Option<u32> {
+        let adt = self.items.tcx.adt_def(self.items.def_id(of));
+        let place = adt.variants().iter().position(|variant| variant.name.as_str() == name);
+        place.filter(|_| adt.is_enum()).map(|place| place as u32)
+    }
+
+    fn constructor(&self, of: Def, variant: u32) -> Constructor {
+        match self.items.tcx.adt_def(self.items.def_id(of)).variant(variant.into()).ctor {
+            Some((CtorKind::Fn, def)) => Constructor::Function(self.items.def(def)),
+            Some((CtorKind::Const, _)) => Constructor::Unit,
+            None => Constructor::None,
+        }
+    }
+
+    fn parent(&self, of: Def) -> Def {
+        self.items.def(self.items.tcx.parent(self.items.def_id(of)))
+    }
+
+    fn environment(&self, of: Def) -> Vec<Clause> {
+        self.items.environment(self.items.def_id(of))
+    }
+
+    fn lookup(&self, name: &str, traits: &[names::Def]) -> Lookup {
+        let traits = traits.iter().map(|&of| self.items.def_id(self.def(of))).collect();
+        self.items.lookup(Symbol::intern(name), traits)
+    }
+
+    fn coroutine(&self, function: u32) -> Option<Def> {
+        let function = *self.kept.nodes.get(&function)?;
+        match self.items.tcx.hir_maybe_body_owned_by(function)?.value.kind {
+            ExprKind::Closure(closure) => Some(self.items.def(closure.def_id.to_def_id())),
+            _ => None,
+        }
+    }
+
+    fn has_constant_inputs(&self, function: Def) -> bool {
+        find_attr!(self.items.tcx, self.items.def_id(function), RustcLegacyConstGenerics { .. })
+    }
+
+    fn size_of(&self, file: &Path) -> Option<usize> {
+        std::fs::metadata(file).ok().map(|file| file.len() as usize)
+    }
+}
+
+impl Elsewhere<'_, '_, '_> {
+    /// The type and the number of a variant, which a struct has too, or of what has its constructor.
+    fn variant_of(&self, mut def: DefId) -> (Def, u32) {
+        let tcx = self.items.tcx;
+        if let DefKind::Ctor(..) = tcx.def_kind(def) {
+            def = tcx.parent(def);
+        }
+        if tcx.def_kind(def) != DefKind::Variant {
+            return (self.items.def(def), 0);
+        }
+        let of = tcx.parent(def);
+        (self.items.def(of), tcx.adt_def(of).variant_index_with_id(def).as_u32())
     }
 }

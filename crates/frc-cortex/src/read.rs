@@ -8,6 +8,7 @@
 //! `rustc_ast_lowering/src/item.rs`, `rustc_ast_lowering/src/path.rs` and `rustc_ast_lowering/src/lib.rs` at 6f5af70d5 (MIT
 //! or Apache-2.0).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use frc_base::Term;
@@ -16,6 +17,8 @@ use frc_scalpel::lex::Edition;
 use frc_scalpel::names::{self, DefKind, Resolved};
 use frc_scalpel::piece::Hint;
 use frc_scalpel::tree::{self, NodeKind};
+
+pub mod bodies;
 
 use crate::facts::{Fast, ParamKind};
 use crate::types::{Def, Name};
@@ -57,24 +60,33 @@ struct Reader<'a, O> {
     whole: Whole<'a>,
     outside: &'a O,
     written: Written,
+    declared: Cow<'a, Declared>,
+    /// By their places in [`Meanings::items`](frc_scalpel::expand::Meanings::items): where each is among the members of its
+    /// parent.
+    members: Vec<u32>,
+    /// Each member behind the item that it is in, and in this order.
+    inside: Vec<(u32, u32)>,
+    /// The function whose `impl Trait` is being read.
+    in_impl_trait: Option<u32>,
+    /// Whether the arguments of the next name are inferred if none are written.
+    is_open: bool,
+}
+
+/// Where items and their parameters are declared.
+#[derive(Clone, Default, Debug)]
+pub struct Declared {
     /// By the number of its node. The `Self` of a trait has that of the trait.
     params: HashMap<u32, ParamId, Fast>,
     /// The lifetimes that nobody wrote, each with the node that it belongs to, and in this order.
     by_owner: Vec<(u32, u32)>,
     /// By their places in [`Meanings::hidden`](frc_scalpel::expand::Meanings::hidden).
     hidden: Vec<Option<ParamId>>,
-    /// By their places in [`Meanings::items`](frc_scalpel::expand::Meanings::items): each item that was read, and where it is
-    /// among the members of its parent.
-    ids: Vec<Option<ItemId>>,
-    members: Vec<u32>,
-    /// Each member behind the item that it is in, and in this order.
-    inside: Vec<(u32, u32)>,
-    /// The function whose `impl Trait` is being read.
-    in_impl_trait: Option<u32>,
+    /// Each item that was read, by its place in [`Meanings::items`](frc_scalpel::expand::Meanings::items).
+    pub items: Vec<Option<ItemId>>,
 }
 
 /// Reads all items. The caller adds the `impl`s that the compiler's derives make, which Scalpel does not write yet.
-pub fn read(all: &Expanded, outside: &impl Outside) -> Written {
+pub fn read(all: &Expanded, outside: &impl Outside) -> (Written, Declared) {
     let items = &all.meanings.items;
     let mut by_owner: Vec<_> = all.meanings.hidden.iter().copied().zip(0..).collect();
     by_owner.sort_unstable();
@@ -85,18 +97,21 @@ pub fn read(all: &Expanded, outside: &impl Outside) -> Written {
         whole: all.whole(),
         outside,
         written: Written::default(),
-        params: HashMap::default(),
-        by_owner,
-        hidden: vec![None; all.meanings.hidden.len()],
-        ids: vec![None; items.len()],
+        declared: Cow::Owned(Declared {
+            params: HashMap::default(),
+            by_owner,
+            hidden: vec![None; all.meanings.hidden.len()],
+            items: vec![None; items.len()],
+        }),
         members: vec![NOWHERE; items.len()],
         inside,
         in_impl_trait: None,
+        is_open: false,
     };
     for (item, place) in items.iter().zip(0..) {
         reader.item(reader.whole.item(item), place, item.parent);
     }
-    reader.written
+    (reader.written, reader.declared.into_owned())
 }
 
 /// What stands behind a key in a sorted list.
@@ -123,7 +138,7 @@ impl<'a, O: Outside> Reader<'a, O> {
         let around = parent.map(|parent| self.whole.item(&self.all.meanings.items[parent as usize]));
         let in_trait = around.is_some_and(|around| around.kind() == NodeKind::Trait);
         let block = around.filter(|around| around.kind() == NodeKind::ForeignMod);
-        let parent = parent.and_then(|parent| self.ids[parent as usize]);
+        let parent = parent.and_then(|parent| self.declared.items[parent as usize]);
         let parts = match at.kind() {
             NodeKind::Static
             | NodeKind::Const
@@ -171,7 +186,7 @@ impl<'a, O: Outside> Reader<'a, O> {
             NodeKind::Impl => self.add(at, parent, &parts, &[], |this| this.implementation(at, place, &parts)),
             _ => self.adt(at, &parts),
         };
-        self.ids[place as usize] = Some(id);
+        self.declared.to_mut().items[place as usize] = Some(id);
     }
 
     /// The type of something that has one.
@@ -195,9 +210,13 @@ impl<'a, O: Outside> Reader<'a, O> {
         let written = find(parts, NodeKind::Generics).map_or_else(Vec::new, |generics| self.whole.list(&generics));
         // First the declarations alone, so that types can mention them.
         let is_trait = at.kind() == NodeKind::Trait;
-        let itself = is_trait.then_some((number, Param { def: own, kind: ParamKind::Type, default: None, ty: None }));
+        let itself = is_trait.then_some((number, param(own, ParamKind::Type)));
         let declared = itself.into_iter().chain(written.iter().map(|param| self.declared(param)));
-        let declared: Vec<_> = declared.chain(impls.iter().map(|one| self.param_at(one, ParamKind::Type))).collect();
+        let declared = declared.chain(impls.iter().map(|one| {
+            let (number, param) = self.param_at(one, ParamKind::Type);
+            (number, Param { is_impl: true, ..param })
+        }));
+        let declared: Vec<_> = declared.collect();
         let (first, last) = declared.split_at(declared.len() - impls.len());
         let params = self.declare(first, number, last);
         for (param, place) in written.iter().zip(params.places().skip(usize::from(is_trait))) {
@@ -218,7 +237,7 @@ impl<'a, O: Outside> Reader<'a, O> {
         }
         let mut wheres = Vec::new();
         for param in &written {
-            let Some(&id) = self.params.get(&param.number()) else { continue };
+            let Some(&id) = self.declared.params.get(&param.number()) else { continue };
             let bounds: Vec<_> = match param.kind() {
                 NodeKind::LifetimeParam => self.whole.list(param),
                 NodeKind::TypeParam => {
@@ -247,7 +266,7 @@ impl<'a, O: Outside> Reader<'a, O> {
         for one in impls {
             let bounds = self.whole.list(one);
             if !bounds.is_empty() {
-                let of = Bounded::Type(self.written.add_type(Ty::Param(self.params[&one.number()])));
+                let of = Bounded::Type(self.written.add_type(Ty::Param(self.declared.params[&one.number()])));
                 wheres.push(Where { of, bounds: self.all_bounds(&bounds), binds: Many::NONE });
             }
         }
@@ -263,7 +282,7 @@ impl<'a, O: Outside> Reader<'a, O> {
     }
 
     fn param_at(&self, at: &At<'a>, kind: ParamKind) -> (u32, Param) {
-        (at.number(), Param { def: self.outside.node(at.number()), kind, default: None, ty: None })
+        (at.number(), param(self.outside.node(at.number()), kind))
     }
 
     fn declared(&self, param: &At<'a>) -> (u32, Param) {
@@ -277,29 +296,36 @@ impl<'a, O: Outside> Reader<'a, O> {
 
     /// Adds the parameters of a node. Behind the first ones come the lifetimes that nobody wrote.
     fn declare(&mut self, first: &[(u32, Param)], owner: u32, last: &[(u32, Param)]) -> Many<Param> {
-        let hidden: Vec<_> = behind(&self.by_owner, owner).collect();
+        if self.written.is_body {
+            return Many::NONE;
+        }
+        let declared = self.declared.to_mut();
+        let hidden: Vec<_> = behind(&declared.by_owner, owner).collect();
         let outside = self.outside;
-        let new = |&place: &u32| Param { def: outside.hidden(place), kind: ParamKind::Region, default: None, ty: None };
+        let new = |&place: &u32| param(outside.hidden(place), ParamKind::Region);
         let written = |all: &[(u32, Param)]| all.iter().map(|&(_, param)| param).collect::<Vec<_>>();
         let all = written(first).into_iter().chain(hidden.iter().map(new)).chain(written(last));
         let params = self.written.params.add(all);
         let start = params.places().start;
         for (&(node, _), id) in first.iter().zip(start..) {
-            self.params.insert(node, ParamId(id));
+            declared.params.insert(node, ParamId(id));
         }
         let start = start + first.len() as u32;
         for (&place, id) in hidden.iter().zip(start..) {
-            self.hidden[place as usize] = Some(ParamId(id));
+            declared.hidden[place as usize] = Some(ParamId(id));
         }
         let start = start + hidden.len() as u32;
         for (&(node, _), id) in last.iter().zip(start..) {
-            self.params.insert(node, ParamId(id));
+            declared.params.insert(node, ParamId(id));
         }
         params
     }
 
     /// The lifetimes of `for<'a>` in front of something, and those that it leaves out.
     fn binder(&mut self, at: At<'a>) -> Many<Param> {
+        if self.written.is_body {
+            return Many::NONE;
+        }
         let written = find(&self.whole.list(&at), NodeKind::Binder);
         let written = written.map_or_else(Vec::new, |binder| self.whole.list(&binder));
         // rustc decides about `for<T>`, and whatever mentions `T` goes there.
@@ -480,6 +506,7 @@ impl<'a, O: Outside> Reader<'a, O> {
             let (mut all, is_variadic) = this.signature(parts);
             if at.has(tree::ASYNC | tree::GEN) {
                 // What is written is not what it returns.
+                all.pop();
                 all.push(this.written.add_type(Ty::Other("a hidden type")));
             }
             let sort = this.outside.sort(&abi, is_variadic, is_unsafe);
@@ -606,7 +633,7 @@ impl<'a, O: Outside> Reader<'a, O> {
                 Ty::FnPtr(self.written.lists.add(all), sort.ok_or("an ABI that is not known")?, binds)
             }
             NodeKind::ImplType => {
-                let param = self.params.get(&at.number());
+                let param = self.declared.params.get(&at.number());
                 Ty::Param(*param.ok_or("a hidden type")?)
             }
             NodeKind::DynType => {
@@ -622,8 +649,9 @@ impl<'a, O: Outside> Reader<'a, O> {
                         _ => return Err("another part of a `dyn` type"),
                     }
                 }
-                Ty::Dyn(self.written.bounds.add(bounds), lifetime.unwrap_or(Lifetime::Default))
+                Ty::Dyn(self.written.bounds.add(bounds), lifetime.unwrap_or(self.default_lifetime()))
             }
+            NodeKind::InferType if self.written.is_body => Ty::Hole,
             NodeKind::InferType => return Err("a type that is left out"),
             NodeKind::Internal => return Err("a pattern type"),
             _ => return Err("another written type"),
@@ -650,21 +678,34 @@ impl<'a, O: Outside> Reader<'a, O> {
     }
 
     fn path(&mut self, at: At<'a>) -> Reads<Ty> {
+        self.path_before(at, 0)
+    }
+
+    /// The type that stands in front of the `last` names of a path.
+    fn path_before(&mut self, at: At<'a>, last: u32) -> Reads<Ty> {
         let found = self.all.meaning(at.number()).ok_or("a path without a meaning")?;
         let left = found.left;
         let of = if at.kind() == NodeKind::QPath { self.whole.list(&at).first().copied() } else { None };
         let mut ty = match of {
             // `<T>::A`.
-            Some(of) if !at.has(tree::OF_TRAIT) => self.read_type(of)?,
+            Some(of) if !at.has(tree::OF_TRAIT) => self.complete(|this| this.read_type(of))?,
             _ => self.named(at, of, found)?,
         };
-        for place in (0..left).rev() {
+        for place in (last..left).rev() {
             let (name, arguments) = at.name(place).ok_or("a path that is too short")?;
             let args = self.args(arguments, &[], false)?;
             let of = self.written.add_type(ty);
             ty = Ty::Shorthand { of, item: self.outside.name(name), args };
         }
         Ok(ty)
+    }
+
+    /// Reads something in which no argument can be left out, whatever is around it.
+    fn complete<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let is_open = std::mem::take(&mut self.is_open);
+        let found = read(self);
+        self.is_open = is_open;
+        found
     }
 
     /// The type that a path names, without the names behind it that are found later. `of` is that in `<of as a>::b`.
@@ -684,7 +725,7 @@ impl<'a, O: Outside> Reader<'a, O> {
             return Ok(ty);
         }
         let all = self.all;
-        let elided: Vec<_> = all.lifetimes(at.number()).collect();
+        let elided = self.elided(at);
         let arguments = |place| at.name(place).and_then(|(_, arguments)| arguments);
         Ok(match def.kind {
             DefKind::Primitive => Ty::Leaf(self.outside.primitive(all.primitive(def).ok_or("a type without a name")?)),
@@ -694,8 +735,10 @@ impl<'a, O: Outside> Reader<'a, O> {
             DefKind::Alias => Ty::Alias(self.outside.def(def), self.args(arguments(left), &elided, false)?),
             DefKind::ForeignType => Ty::Leaf(self.outside.foreign_type(self.outside.def(def))),
             DefKind::MemberType => {
-                let of = self.ty(of.ok_or("an associated type of nothing")?);
-                let trait_args = self.args(arguments(left + 1), &elided, false)?;
+                let of = of.ok_or("an associated type of nothing")?;
+                let (of, trait_args) =
+                    self.complete(|this| (this.ty(of), this.args(arguments(left + 1), &elided, false)));
+                let trait_args = trait_args?;
                 let args = self.args(arguments(left), &[], false)?;
                 let (of_trait, item) = (self.outside.trait_of(def), self.outside.def(def));
                 Ty::Projection { of, of_trait, trait_args, item, args }
@@ -706,17 +749,29 @@ impl<'a, O: Outside> Reader<'a, O> {
                 }
                 let binds = self.declare(&[], at.number(), &[]);
                 let (def, args) = self.trait_path(at)?;
-                Ty::Dyn(self.written.bounds.add([Bound::Trait(def, args, binds)]), Lifetime::Default)
+                Ty::Dyn(self.written.bounds.add([Bound::Trait(def, args, binds)]), self.default_lifetime())
             }
             _ => return Err("another path"),
         })
     }
 
     fn param(&self, node: u32) -> Reads<ParamId> {
-        self.params.get(&node).copied().ok_or("a parameter that nobody declared")
+        self.declared.params.get(&node).copied().ok_or("a parameter that nobody declared")
+    }
+
+    /// The lifetimes that a path leaves out.
+    fn elided(&self, at: At<'a>) -> Vec<names::Lifetime> {
+        if self.written.is_body { Vec::new() } else { self.all.lifetimes(at.number()).collect() }
+    }
+
+    fn default_lifetime(&self) -> Lifetime {
+        if self.written.is_body { Lifetime::Static } else { Lifetime::Default }
     }
 
     fn lifetime(&self, node: u32) -> Reads<Lifetime> {
+        if self.written.is_body {
+            return Ok(Lifetime::Static);
+        }
         self.lifetime_of(self.all.lifetimes(node).next().ok_or("a lifetime without a meaning")?)
     }
 
@@ -729,7 +784,7 @@ impl<'a, O: Outside> Reader<'a, O> {
                 if self.in_impl_trait == Some(owner) && !self.outside.has_feature("anonymous_lifetime_in_impl_trait") {
                     return Err("a lifetime without a name in `impl Trait`");
                 }
-                Lifetime::Param(self.hidden[place as usize].ok_or("a parameter that nobody declared")?)
+                Lifetime::Param(self.declared.hidden[place as usize].ok_or("a parameter that nobody declared")?)
             }
             names::Lifetime::Inferred | names::Lifetime::Error => return Err("a lifetime that is left out"),
         })
@@ -739,6 +794,11 @@ impl<'a, O: Outside> Reader<'a, O> {
 
     /// The arguments of a name, behind the lifetimes that it leaves out. Only a trait can have those of a function.
     fn args(&mut self, at: Option<At<'a>>, elided: &[names::Lifetime], is_trait: bool) -> Reads<Args> {
+        let args = self.complete(|this| this.written_args(at, elided, is_trait))?;
+        Ok(Args { is_open: self.is_open && args.list.is_empty(), ..args })
+    }
+
+    fn written_args(&mut self, at: Option<At<'a>>, elided: &[names::Lifetime], is_trait: bool) -> Reads<Args> {
         let mut list = Vec::with_capacity(elided.len());
         for &lifetime in elided {
             list.push(Arg::Lifetime(self.lifetime_of(lifetime)?));
@@ -754,8 +814,10 @@ impl<'a, O: Outside> Reader<'a, O> {
                             constraints.push(self.constraint(part)?);
                             continue;
                         }
+                        NodeKind::Lifetime if self.written.is_body => continue,
                         NodeKind::Lifetime => Arg::Lifetime(self.lifetime(part.number())?),
                         NodeKind::ConstArg => Arg::Const(self.constant_in(part)),
+                        NodeKind::InferType if self.written.is_body => Arg::Hole,
                         NodeKind::InferType => return Err("an argument that is left out"),
                         _ => self.type_or_constant(part),
                     });
@@ -783,7 +845,11 @@ impl<'a, O: Outside> Reader<'a, O> {
             Some(NodeKind::ElidedArgs) => return Err("the type that a function returns"),
             Some(_) => return Err("arguments of a function for something else"),
         }
-        Ok(Args { list: self.written.args.add(list), constraints: self.written.constraints.add(constraints) })
+        Ok(Args {
+            list: self.written.args.add(list),
+            constraints: self.written.constraints.add(constraints),
+            is_open: false,
+        })
     }
 
     /// A name alone can be that of a constant.
@@ -873,7 +939,7 @@ impl<'a, O: Outside> Reader<'a, O> {
         if (1..at.names()).any(|place| at.name(place).is_some_and(|(_, arguments)| arguments.is_some())) {
             return Err("arguments of something that has none");
         }
-        let elided: Vec<_> = self.all.lifetimes(at.number()).collect();
+        let elided = self.elided(at);
         let arguments = at.name(0).and_then(|(_, arguments)| arguments);
         Ok((self.outside.def(found.def), self.args(arguments, &elided, true)?))
     }
@@ -894,10 +960,15 @@ impl<'a, O: Outside> Reader<'a, O> {
             Some(def) if def.kind == DefKind::ConstantParam => {
                 self.param(def.number).map_or_else(Const::Other, Const::Param)
             }
+            _ if at.kind() == NodeKind::Underscore && self.written.is_body => Const::Hole,
             _ if at.kind() == NodeKind::Underscore => Const::Other("a constant that is an argument"),
             _ => self.outside.constant(at.number()),
         }
     }
+}
+
+fn param(def: Def, kind: ParamKind) -> Param {
+    Param { def, kind, default: None, ty: None, is_impl: false }
 }
 
 fn is_param(at: &At<'_>) -> bool {

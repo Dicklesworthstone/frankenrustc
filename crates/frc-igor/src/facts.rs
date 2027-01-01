@@ -184,7 +184,10 @@ impl<'tcx, 's> Items<'tcx, 's> {
         Name(number(self.numbers.borrow_mut().names.insert_full(name).0))
     }
 
-    pub fn lookup(&self, name: Symbol, traits: Vec<DefId>) -> Lookup {
+    /// The order of the traits means nothing.
+    pub fn lookup(&self, name: Symbol, mut traits: Vec<DefId>) -> Lookup {
+        traits.sort_unstable_by_key(|of| (of.krate.as_u32(), of.index.as_u32()));
+        traits.dedup();
         Lookup(number(self.numbers.borrow_mut().lookups.insert_full((name, traits)).0))
     }
 

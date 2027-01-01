@@ -45,7 +45,7 @@ use rustc_span::{Symbol, sym};
 use self::alone::{Asked, Theirs};
 use self::bodies::{Events, Meanings};
 use self::functions::Functions;
-pub use self::kept::{Kept, take};
+pub use self::kept::{Kept, kept};
 use self::outside::{Numbers, Outside, local, node_of};
 use self::own::Own;
 use self::replay::{Replayed, Setup, Told};

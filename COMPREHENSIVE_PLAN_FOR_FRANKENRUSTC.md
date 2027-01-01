@@ -1350,6 +1350,7 @@ Paths at the pinned commit. Sizes `[OBSERVED]`.
 | Casts, operators, calls | `cast.rs`, `op.rs`, `callee.rs` | 165 | F-02, F-10, F-15 |
 | Lowering written types | `rustc_hir_analysis/src/hir_ty_lowering/` | 330 | F-05 to F-08 |
 | The order of parameters, clauses and arguments | `rustc_ast_lowering/src/item.rs`, `path.rs`, `lib.rs` | 252 | F-05 |
+| What `for`, `?`, `.await`, patterns and formats stand for | `rustc_ast_lowering/src/expr.rs`, `block.rs`, `pat.rs`, `format.rs` | 150 | F-02, F-13 |
 | Well-formedness | `rustc_hir_analysis/src/check/wfcheck.rs` | 122 | F-05, F-06 |
 | Impl items against trait items | `check/compare_impl_item.rs` | 116 | F-06, F-19 |
 | Lifetime binding | `collect/resolve_bound_vars.rs` | 118 | F-21 |
@@ -1368,6 +1369,19 @@ Paths at the pinned commit. Sizes `[OBSERVED]`.
 The items from `rustc` are the `impl`s of the compiler's derives, which Scalpel does not write yet (`SCL.06`). What the projects leave out are functions that return a hidden type, such as `impl Iterator` or that of an `async fn` (`CTX.14`). The standard library also has the `rust-call` ABI, pattern types, aliases of traits and `const` bounds. In each of these crates both ways lead to the same verdicts about items, for the same reasons. In `tests/ui`, 23,396 crates were compared, and Scalpel's tree could be read in 18,524 of them. The counts differ in 207. In all but one of the differences between reasons, the new reader leaves an item out, and nothing is accepted that was not accepted before. All 207 are tests with errors or with unstable features, such as pinned references. `rustc` still computes the constants in types, such as the length of an array.
 
 `tests/ui` found five mistakes in the first version that the projects and the standard library had not shown. The worst one: an `impl Debug` that only stands inside the length of an array became a parameter of the function around it.
+
+**From Scalpel's trees to bodies, what exists** `[OBSERVED]`. The prototype from K7 got each body from `rustc`'s HIR. `frc-cortex/src/read/bodies.rs` now reads the bodies of functions and constants off the expanded tree instead, with the meaning of names, the traits in scope and the lifetimes that Scalpel found. `for`, `?`, `.await`, `format_args!`, `let … else` and some others become what they stand for, in the same order as in `rustc`'s lowering, because the order decides what is inferred. Cortex checks each body as before. The type of every expression, each coercion and each chosen method is compared with `rustc`'s.
+
+| Compared | Crates | Bodies | From Scalpel | From `rustc`: derives | From `rustc`: others | The same as in `rustc` | Left out by Cortex | Different |
+|---|---|---|---|---|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 803,959 | 702,071 | 100,852 | 1,036 | 803,672 | 287 | 0 |
+| The standard library | 31 | 65,471 | 59,955 | 4,531 | 985 | 65,339 | 113 | 19 |
+
+The functions of derives will come from Scalpel once it writes them (`SCL.06/1`). The other 1,036 bodies of the projects are left to `rustc` because a function wants one of its arguments to be a constant (433), because of inline assembly (278), because the crate `ahash` turns on the unstable `min_specialization` (305), and for other reasons (20). A crate that uses one of 47 unstable features which Scalpel's rules do not cover goes to `rustc` as a whole. In the standard library, which was read in spite of its features, Cortex gives the same answers from both trees. The 19 that differ there are types with a pattern in them, such as `1..`.
+
+In `tests/ui`, 23,320 crates have 89,285 bodies, and 61,080 of these come from Scalpel. What counts there is that a wrong program stays wrong: compared with a run that reads HIR, no body went from rejected to accepted. In 16 crates a reason is worded differently or a goal stays open instead. Three crates were in only one of the runs. In two of them, both with procedural macros that the same crate calls, Igor stops with a panic. In the third, `type-alias/lack-of-wfcheck`, the run never ended, because it asked for the value of `{ loop {} }` in an alias that nobody uses. That is repaired.
+
+A planted mistake, a borrow of the other kind in each body, is noticed in every body that has a borrow.
 
 ### 11.11 Where an independent checker silently differs
 

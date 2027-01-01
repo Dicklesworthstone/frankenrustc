@@ -45,8 +45,10 @@ pub struct Meanings {
     pub lists: Vec<Vec<Def>>,
     /// All items, also those in bodies, and each one behind the one around it.
     pub items: Vec<Item>,
-    /// Each `impl` type, and each constant that is an argument or a length. They are definitions without a name.
-    pub unnamed: Vec<u32>,
+    /// Each `impl` type, closure and `async` block, and each constant that is an argument, a length or the value of a
+    /// variant. They are definitions without a name. Their parent is the item or the member around them. The constants of a
+    /// pattern type have none.
+    pub unnamed: Vec<Item>,
 }
 
 /// An item, or a member of a trait or `impl`.
@@ -236,6 +238,7 @@ impl<'a, W: Others> Bodies<'a, W> {
                 Grown::Call(call) => self.call_of(call, inside),
                 Grown::Value(ref value) => self.scopes.names.world.literal(Literal::Value(value)),
                 Grown::Format(ref pieces) => self.scopes.names.world.literal(Literal::Format(pieces)),
+                Grown::Assembly => {}
                 Grown::Constant { text, node } => self.constant(&self.whole.input(text), node, Constant::Free),
                 Grown::Symbol { text, node } => {
                     self.scope(Scope::Symbol, |this| this.path(&this.whole.input(text), node, PathUse::Value));
@@ -592,7 +595,7 @@ impl<'a, W: Others> Bodies<'a, W> {
                 });
             }
             NodeKind::ImplType => {
-                self.found.unnamed.push(number(on, node));
+                self.add_unnamed(on, node);
                 self.around(Around::ImplType, |this| this.bounds(on, node));
             }
             NodeKind::DynType => self.bounds(on, node),
@@ -628,7 +631,11 @@ impl<'a, W: Others> Bodies<'a, W> {
     /// The pattern in `k#pattern_type`.
     fn type_pattern(&mut self, on: &Input<'a>, node: usize) {
         match on.kind(node) {
-            NodeKind::RangePat => parts(on, node).for_each(|end| self.constant(on, end, Constant::Argument)),
+            NodeKind::RangePat => {
+                let parent = self.parent.take();
+                parts(on, node).for_each(|end| self.constant(on, end, Constant::Argument));
+                self.parent = parent;
+            }
             _ => parts(on, node).for_each(|part| self.type_pattern(on, part)),
         }
     }
@@ -833,8 +840,8 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     fn constant(&mut self, on: &Input<'a>, node: usize, constant: Constant) {
-        if matches!(constant, Constant::Argument | Constant::Repeated) {
-            self.found.unnamed.push(number(on, node));
+        if matches!(constant, Constant::Argument | Constant::Repeated | Constant::Discriminant) {
+            self.add_unnamed(on, node);
         }
         let sees = match constant {
             Constant::Discriminant => [false; 2],
@@ -897,9 +904,16 @@ impl<'a, W: Others> Bodies<'a, W> {
         self.parent = outside;
     }
 
+    fn here(&self, on: &Input<'a>, node: usize) -> Item {
+        Item { part: self.part.number, text: on.number, node: node as u32, parent: self.parent }
+    }
+
     fn add_item(&mut self, on: &Input<'a>, node: usize) {
-        let item = Item { part: self.part.number, text: on.number, node: node as u32, parent: self.parent };
-        self.found.items.push(item);
+        self.found.items.push(self.here(on, node));
+    }
+
+    fn add_unnamed(&mut self, on: &Input<'a>, node: usize) {
+        self.found.unnamed.push(self.here(on, node));
     }
 
     fn item_inside(&mut self, on: &Input<'a>, node: usize) {
@@ -1539,6 +1553,9 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     fn block_expr(&mut self, on: &Input<'a>, node: usize) {
         let block = on.nodes[node];
+        if block.has(ASYNC | GEN) {
+            self.add_unnamed(on, node);
+        }
         if block.has(CONST) {
             self.constant_scope([true; 2], false, |this| this.block(on, node));
         } else if block.has(ASYNC | GEN) {
@@ -1575,6 +1592,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         let binder = part_of(on, node, NodeKind::Binder);
         let params = self.params_in(on, binder);
         let owner = number(on, node);
+        self.add_unnamed(on, node);
         let inside = |this: &mut Self| {
             this.scope(Scope::Function, |this| {
                 this.parts_of_params(&params, this.in_type);

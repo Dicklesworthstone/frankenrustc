@@ -21,7 +21,7 @@ use rustc_middle::mir::interpret::ErrorHandled;
 use rustc_middle::ty::trait_def::TraitSpecializationKind;
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_span::{Span, sym};
+use rustc_span::{DUMMY_SP, Span, sym};
 
 use crate::facts::{Aliases, Items, sort};
 
@@ -127,11 +127,22 @@ pub fn primitive(items: &Items<'_, '_>, ty: PrimTy) -> Term {
 /// The value of a constant that is an argument or a length.
 pub fn anonymous(items: &Items<'_, '_>, of: LocalDefId) -> Const {
     let tcx = items.tcx;
+    if tcx.def_kind(tcx.local_parent(of)) == DefKind::TyAlias && never_ends(tcx, of) {
+        // rustc asks for its value when somebody uses the alias, and not before.
+        return Const::Other("a constant in a type alias that has no value");
+    }
     if has_wrong_value(tcx, of) {
         return Const::Other("a constant with an error in it");
     }
     let kind = ty::AliasConstKind::Anon { def_id: of.to_def_id() };
     let value = ty::AliasConst::new(tcx, kind, ty::GenericArgs::identity_for_item(tcx, of));
+    if let ty::AnonConstKind::RepeatExprCount = tcx.anon_const_kind(of) {
+        // It can use no parameter, although it is where there are some. So it has a value.
+        let env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, of);
+        if let Ok(Ok(value)) = tcx.const_eval_resolve_for_typeck(env, value, DUMMY_SP) {
+            return Const::Value(items.constant(ty::Const::new_value(tcx, value, tcx.types.usize)));
+        }
+    }
     Const::Value(items.constant(ty::Const::new_alias(tcx, ty::IsRigid::No, value)))
 }
 
@@ -172,6 +183,17 @@ pub fn has_wrong_value(tcx: TyCtxt<'_>, constant: LocalDefId) -> bool {
     tcx.typeck(constant).tainted_by_errors.is_some()
         || !matches!(tcx.def_kind(constant), DefKind::Static { .. })
             && matches!(tcx.const_eval_poly(constant.to_def_id()), Err(ErrorHandled::Reported(..)))
+}
+
+/// Whether a constant cannot have a value, such as `panic!()` or `{ loop {} }`.
+fn never_ends(tcx: TyCtxt<'_>, constant: LocalDefId) -> bool {
+    let mut value = tcx.hir_body_owned_by(constant).value;
+    while let hir::ExprKind::Block(&hir::Block { expr: Some(last), .. }, _) | hir::ExprKind::DropTemps(last) =
+        value.kind
+    {
+        value = last;
+    }
+    tcx.typeck(constant).expr_ty_opt(value).is_some_and(|ty| ty.is_never())
 }
 
 /// Whether the hints for the layout of a type, or its discriminants, need rules that Cortex does not have.
@@ -347,7 +369,7 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
         // First the declarations alone, so that types can mention them.
         let mut params = Vec::with_capacity(generics.params.len() + usize::from(is_trait));
         if is_trait {
-            params.push(Param { def: own, kind: ParamKind::Type, default: None, ty: None });
+            params.push(Param { def: own, kind: ParamKind::Type, default: None, ty: None, is_impl: false });
         }
         params.extend(generics.params.iter().map(|param| self.declared(param)));
         let params = self.written.params.add(params);
@@ -387,7 +409,8 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             hir::GenericParamKind::Type { .. } => ParamKind::Type,
             hir::GenericParamKind::Const { .. } => ParamKind::Const,
         };
-        Param { def: self.items.def(param.def_id.to_def_id()), kind, default: None, ty: None }
+        let is_impl = matches!(param.kind, hir::GenericParamKind::Type { synthetic: true, .. });
+        Param { def: self.items.def(param.def_id.to_def_id()), kind, default: None, ty: None, is_impl }
     }
 
     /// The lifetimes of `for<'a>`.
@@ -586,7 +609,8 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
                 },
             });
         }
-        Ok(Args { list: self.written.args.add(list), constraints: self.written.constraints.add(constraints) })
+        let (list, constraints) = (self.written.args.add(list), self.written.constraints.add(constraints));
+        Ok(Args { list, constraints, is_open: false })
     }
 
     fn bounds(&mut self, bounds: hir::GenericBounds<'tcx>) -> Many<Bound> {

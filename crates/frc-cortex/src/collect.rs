@@ -113,6 +113,8 @@ pub struct Param {
     pub def: Def,
     pub kind: ParamKind,
     pub has_default: bool,
+    /// Written as `impl Trait`, so nobody can say what it is.
+    pub is_impl: bool,
     pub object: ObjectDefault,
 }
 
@@ -389,6 +391,8 @@ pub struct Collector<'w, 's, A> {
     /// How many parameters an item has, with those of the item around it.
     counts: Vec<u32>,
     seen: Vec<u8>,
+    /// Whether the output of the last function seen has a hidden type in it. That can mention lifetimes too.
+    is_hidden: bool,
     now: Scratch,
     spare: Vec<Scratch>,
     /// Who is waiting for an answer.
@@ -403,6 +407,8 @@ pub struct Collector<'w, 's, A> {
     item: ItemId,
     /// Stands for the `Self` of a `dyn` type.
     dummy: Term,
+    /// How many holes the types of this body have so far.
+    holes: u32,
 }
 
 enum Step {
@@ -453,7 +459,7 @@ fn walk(types: &Types<'_>, term: Term, inside: Inside, visit: &mut impl FnMut(St
 impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     pub fn new(written: &'w Written, outline: &'w Outline<A>, terms: Interner<'s>) -> Self {
         let mut types = Types::new(terms);
-        let dummy = types.leaf(Kind::Hole, 0);
+        let dummy = types.leaf(Kind::Hole, u32::MAX);
         Collector {
             written,
             outline,
@@ -461,6 +467,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             numbers: vec![LATE; written.params.len()],
             counts: vec![NOT_YET; written.items.len()],
             seen: vec![0; written.params.len()],
+            is_hidden: false,
             now: Scratch::default(),
             spare: Vec::new(),
             open: Vec::new(),
@@ -469,7 +476,77 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             depths: vec![OUTSIDE; written.params.len()],
             item: ItemId(0),
             dummy,
+            holes: 0,
         }
+    }
+
+    // Bodies. What is written there is in a [`Written`] of its own.
+
+    /// From now on, types are in the body of this item, which is given back.
+    pub fn enter(&mut self, item: ItemId) -> Collects<Def> {
+        (self.item, self.holes) = (item, 0);
+        self.now.clear();
+        self.number(item).map(|_| self.written.item(item).def)
+    }
+
+    /// Each one has its own number, because a type alias may use its parameter in several places.
+    pub fn hole(&mut self) -> Term {
+        self.holes += 1;
+        self.types.leaf(Kind::Hole, self.holes - 1)
+    }
+
+    /// A type in a body.
+    pub fn type_in(&mut self, body: &Written, ty: TyId) -> Collects<Term> {
+        let ty = self.ty(body, ty, Some(Region::Static));
+        self.now.clear();
+        ty
+    }
+
+    /// The arguments of an item that a body names. For one in a trait, the trait comes first, with its `Self` unless that is
+    /// to be inferred.
+    pub fn args_in(
+        &mut self,
+        body: &Written,
+        of_trait: Option<(Option<TyId>, Def, Args)>,
+        item: Def,
+        args: Args,
+    ) -> Collects<Vec<Term>> {
+        self.now.clear();
+        if let Some((of, of_trait, trait_args)) = of_trait {
+            let of = match of {
+                Some(of) => self.ty(body, of, Some(Region::Static))?,
+                None => self.hole(),
+            };
+            self.now.push(of, 0);
+            self.own_args(body, of_trait, trait_args, 0)?;
+        }
+        self.own_args(body, item, args, 0)?;
+        let found = self.now.args.clone();
+        self.now.clear();
+        Ok(found)
+    }
+
+    /// Arguments for an item that nobody knows yet.
+    pub fn args_alone(&mut self, body: &Written, args: Args) -> Collects<Vec<Term>> {
+        let all = body.args[args.list].iter().map(|arg| match *arg {
+            Arg::Lifetime(_) => Err("a lifetime as an argument"),
+            Arg::Type(ty) => self.type_in(body, ty),
+            Arg::Const(value) => self.constant(value),
+            Arg::Hole => Ok(self.hole()),
+        });
+        all.collect()
+    }
+
+    pub fn constant_in(&mut self, value: Const) -> Collects<Term> {
+        self.constant(value)
+    }
+
+    /// The type of a constant that is a parameter.
+    pub fn type_of_param(&mut self, param: ParamId) -> Collects<Term> {
+        let written = self.written;
+        let ty = self.ty(written, written.params[param.0].ty.ok_or("a constant without a type")?, None);
+        self.now.clear();
+        ty
     }
 
     /// Everything about the outline of an item. If it fails, some of its facts may still be there.
@@ -559,7 +636,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 }
                 _ => return Err("an item that is not a type"),
             };
-            let term = this.ty(ty, Some(Region::Static))?;
+            let term = this.ty(written, ty, Some(Region::Static))?;
             Ok(Whole { term, regions: this.now.regions.clone() })
         })?;
         Ok(outline.wholes.get(def.0, || whole))
@@ -579,7 +656,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 let itself = this.whole(def)?;
                 this.now.regions.extend_from_slice(&itself.regions);
                 this.now.push(itself.term, 0);
-                this.own_args(of, args, 0)?;
+                this.own_args(this.written, of, args, 0)?;
                 let term = this.types.make(Kind::Trait, of.0, &this.now.args);
                 Ok(Whole { term, regions: this.now.regions.clone() })
             })?),
@@ -637,7 +714,13 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let all = own.clone().map(|place| {
             let param = &written.params[place];
             let object = if param.kind == ParamKind::Type { object(place) } else { ObjectDefault::Static };
-            Param { def: param.def, kind: param.kind, has_default: param.default.is_some(), object }
+            Param {
+                def: param.def,
+                kind: param.kind,
+                has_default: param.default.is_some(),
+                is_impl: param.is_impl,
+                object,
+            }
         });
         all.collect()
     }
@@ -674,6 +757,9 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         places.clone().filter(|&place| is_self(place)).for_each(&mut give);
         for place in places.clone().filter(|&place| kind(place) == ParamKind::Region) {
             let seen = self.seen[place as usize];
+            if function.is_some() && seen == 0 && self.is_hidden {
+                return Err("a hidden type that decides about a lifetime");
+            }
             let is_late = seen & seen::WHERE == 0 && (seen & seen::INPUT != 0 || seen & seen::OUTPUT == 0);
             if function.is_none() || !is_late {
                 give(place);
@@ -691,6 +777,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         for &input in inputs {
             self.see(input, seen::INPUT)?;
         }
+        self.is_hidden = false;
         self.see(output, seen::OUTPUT)?;
         let item = written.item(id);
         for one in &written.wheres[item.wheres] {
@@ -712,7 +799,8 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     fn see(&mut self, id: TyId, place: u8) -> Collects<()> {
         let written = self.written;
         match written.ty(id) {
-            Ty::Leaf(_) | Ty::Param(_) | Ty::SelfType(_) | Ty::Other(_) => {}
+            Ty::Leaf(_) | Ty::Param(_) | Ty::SelfType(_) | Ty::Hole => {}
+            Ty::Other(_) => self.is_hidden |= place == seen::OUTPUT,
             // An input that mentions a lifetime only there does not decide it.
             Ty::Projection { .. } | Ty::Shorthand { .. } if place == seen::INPUT => {}
             Ty::Projection { of, trait_args, args, .. } => {
@@ -755,7 +843,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         match arg {
             Arg::Lifetime(one) => self.see_lifetime(one, place),
             Arg::Type(ty) => self.see(ty, place)?,
-            Arg::Const(_) => {}
+            Arg::Const(_) | Arg::Hole => {}
         }
         Ok(())
     }
@@ -886,16 +974,18 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         match value {
             Const::Param(param) => self.param(param),
             Const::Value(term) => Ok(term),
+            Const::Hole => Ok(self.hole()),
             Const::Other(why) => Err(why),
         }
     }
 
-    /// Makes a type and adds its lifetimes. `object` is that of a `dyn` type without one.
-    fn ty(&mut self, id: TyId, object: Option<Region>) -> Collects<Term> {
-        let written = self.written;
+    /// Makes a type and adds its lifetimes. It is in `text`, with everything in it. `object` is that of a `dyn` type without
+    /// one.
+    fn ty(&mut self, text: &Written, id: TyId, object: Option<Region>) -> Collects<Term> {
         let base = self.now.args.len();
-        let term = match written.ty(id) {
+        let term = match text.ty(id) {
             Ty::Leaf(term) => return Ok(term),
+            Ty::Hole => return Ok(self.hole()),
             Ty::Param(param) => return self.param(param),
             Ty::SelfType(of) => {
                 let whole = self.whole(of)?;
@@ -905,30 +995,30 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             Ty::Ref(lifetime, to, mutable) => {
                 let region = self.region(lifetime, None)?;
                 self.now.regions.push(region);
-                let to = self.ty(to, Some(region))?;
+                let to = self.ty(text, to, Some(region))?;
                 return Ok(self.types.reference(to, mutable));
             }
             Ty::Ptr(to, mutable) => {
-                let to = self.ty(to, object)?;
+                let to = self.ty(text, to, object)?;
                 return Ok(self.types.pointer(to, mutable));
             }
             Ty::Slice(of) => {
-                let of = self.ty(of, object)?;
+                let of = self.ty(text, of, object)?;
                 return Ok(self.types.slice(of));
             }
             Ty::Array(of, count) => {
-                let of = self.ty(of, object)?;
+                let of = self.ty(text, of, object)?;
                 let count = self.constant(count)?;
                 return Ok(self.types.make(Kind::Array, 0, &[of, count]));
             }
             Ty::Tuple(all) => {
-                self.all(&written.lists[all], object)?;
+                self.all(text, all, object)?;
                 self.types.make(Kind::Tuple, 0, &self.now.args[base..])
             }
             Ty::FnPtr(all, sort, binds) => {
                 self.deeper()?;
                 self.declare(binds);
-                self.all(&written.lists[all], object.map(|one| one.moved(0, 1)))?;
+                self.all(text, all, object.map(|one| one.moved(0, 1)))?;
                 self.depth -= 1;
                 let output = self.now.args.len() - 1;
                 let (start, end) = self.now.ranges[output];
@@ -936,12 +1026,12 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 self.types.make(Kind::FnPtr, sort, &self.now.args[base..])
             }
             Ty::Adt(def, args) => {
-                self.own_args(def, args, base)?;
+                self.own_args(text, def, args, base)?;
                 self.types.make(Kind::Adt, def.0, &self.now.args[base..])
             }
             Ty::Alias(def, args) => {
                 let start = self.now.at();
-                self.own_args(def, args, base)?;
+                self.own_args(text, def, args, base)?;
                 let whole = self.whole(def)?;
                 let end = self.now.at();
                 let term = self.put(whole.term, &whole.regions, base);
@@ -950,39 +1040,39 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             }
             Ty::Projection { of, of_trait, trait_args, item, args } => {
                 let default = self.params(of_trait)?.first().ok_or("a trait without `Self`")?.object;
-                let object = self.object(default, trait_args)?;
+                let object = self.object(text, default, trait_args)?;
                 let start = self.now.at();
-                let of = self.ty(of, object)?;
+                let of = self.ty(text, of, object)?;
                 self.now.push(of, start);
-                self.own_args(of_trait, trait_args, base)?;
-                self.own_args(item, args, base)?;
+                self.own_args(text, of_trait, trait_args, base)?;
+                self.own_args(text, item, args, base)?;
                 self.types.make(Kind::Alias, item.0, &self.now.args[base..])
             }
             Ty::Shorthand { of, item, args } => {
-                let item = self.named(of, item)?;
-                self.args_with(item, args, base, Objects::All(None))?;
+                let item = self.named(text.ty(of), item)?;
+                self.args_with(text, item, args, base, Objects::All(None))?;
                 self.types.make(Kind::Alias, item.0, &self.now.args[base..])
             }
-            Ty::Dyn(bounds, lifetime) => self.dynamic(bounds, lifetime, object)?,
+            Ty::Dyn(bounds, lifetime) => self.dynamic(text, bounds, lifetime, object)?,
             Ty::Other(why) => return Err(why),
         };
         self.now.truncate(base);
         Ok(term)
     }
 
-    fn all(&mut self, list: &[TyId], object: Option<Region>) -> Collects<()> {
-        for &one in list {
+    fn all(&mut self, text: &Written, list: Many<TyId>, object: Option<Region>) -> Collects<()> {
+        for &one in &text.lists[list] {
             let start = self.now.at();
-            let ty = self.ty(one, object)?;
+            let ty = self.ty(text, one, object)?;
             self.now.push(ty, start);
         }
         Ok(())
     }
 
-    fn object(&self, default: ObjectDefault, args: Args) -> Collects<Option<Region>> {
+    fn object(&self, text: &Written, default: ObjectDefault, args: Args) -> Collects<Option<Region>> {
         match default {
             ObjectDefault::Static => Ok(Some(Region::Static)),
-            ObjectDefault::Arg(place) => match self.written.args[args.list].get(place as usize) {
+            ObjectDefault::Arg(place) => match text.args[args.list].get(place as usize) {
                 Some(&Arg::Lifetime(one)) => self.region(one, None).map(Some),
                 _ => Ok(None),
             },
@@ -992,17 +1082,27 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
 
     /// Adds the arguments for the parameters that `of` itself declares. Those of the item around it are there from `base` on,
     /// and so is the `Self` of a trait.
-    fn own_args(&mut self, of: Def, args: Args, base: usize) -> Collects<()> {
-        self.args_with(of, args, base, Objects::OfParams)
+    fn own_args(&mut self, text: &Written, of: Def, args: Args, base: usize) -> Collects<()> {
+        self.args_with(text, of, args, base, Objects::OfParams)
     }
 
-    fn args_with(&mut self, of: Def, args: Args, base: usize, objects: Objects) -> Collects<()> {
-        let written = self.written;
+    fn args_with(&mut self, text: &Written, of: Def, args: Args, base: usize, objects: Objects) -> Collects<()> {
         let params = self.params(of)?;
-        let mut list = written.args[args.list].iter();
+        let mut list = text.args[args.list].iter();
         for param in params.iter().filter(|param| param.def != of) {
             let start = self.now.at();
-            let arg = match (param.kind, list.next()) {
+            if text.is_body && param.kind == ParamKind::Region {
+                // Some of a function are found out only when it is called, and are no arguments of it.
+                if !self.is_late(of, param.def)? {
+                    self.now.regions.push(Region::Static);
+                    self.now.push(self.types.common.erased, start);
+                }
+                continue;
+            }
+            let given = if param.is_impl { None } else { list.next() };
+            let arg = match (param.kind, given) {
+                (_, Some(Arg::Hole)) => self.hole(),
+                (_, None) if args.is_open || param.is_impl && text.is_body => self.hole(),
                 (ParamKind::Region, Some(&Arg::Lifetime(one))) => {
                     let region = self.region(one, None)?;
                     self.now.regions.push(region);
@@ -1011,10 +1111,10 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 (ParamKind::Region, _) => return Err("a lifetime is missing"),
                 (ParamKind::Type, Some(&Arg::Type(ty))) => {
                     let object = match objects {
-                        Objects::OfParams => self.object(param.object, args)?,
+                        Objects::OfParams => self.object(text, param.object, args)?,
                         Objects::All(object) => object,
                     };
-                    self.ty(ty, object)?
+                    self.ty(text, ty, object)?
                 }
                 (ParamKind::Const, Some(&Arg::Const(value))) => self.constant(value)?,
                 (_, None) if param.has_default => {
@@ -1027,6 +1127,14 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             self.now.push(arg, start);
         }
         if list.next().is_some() { Err("too many arguments") } else { Ok(()) }
+    }
+
+    /// Whether a lifetime of a function of this crate has no number.
+    fn is_late(&mut self, of: Def, param: Def) -> Collects<bool> {
+        let Some(Place::Item(of)) = self.written.find(of) else { return Ok(false) };
+        self.number(of)?;
+        let Some(Place::Param(_, param)) = self.written.find(param) else { return Ok(false) };
+        Ok(self.numbers[param.0 as usize] == LATE)
     }
 
     /// Checks what `output` says with lifetimes of `for<'a>`: the arguments `inputs` have to say each of them outside of
@@ -1264,7 +1372,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             let start = self.now.at();
             self.now.copy(of.range());
             self.now.push(of.term, start);
-            self.own_args(def, args, base)?;
+            self.own_args(self.written, def, args, base)?;
             let term = self.types.make(Kind::Trait, def.0, &self.now.args[base..]);
             let fact = Fact::Trait(self.now.part(term, start));
             if def == self.outline.sizes.sized {
@@ -1295,14 +1403,14 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let top = self.now.args.len();
         let start = self.now.at();
         let item = self.climb(of, base, constraint.item)?;
-        let object = self.default_in(constraint, trait_args);
-        self.args_with(item, constraint.args, top, Objects::All(object))?;
+        let object = default_in(self.written, constraint, trait_args);
+        self.args_with(self.written, item, constraint.args, top, Objects::All(object))?;
         let alias = self.types.make(Kind::Alias, item.0, &self.now.args[top..]);
         let alias = self.now.part(alias, start);
         match constraint.says {
             Says::Is(ty) => {
                 let start = self.now.at();
-                let ty = self.ty(ty, object)?;
+                let ty = self.ty(self.written, ty, object)?;
                 self.decided_by(top..self.now.args.len(), start..self.now.at(), &self.binders)?;
                 out.push(Fact::Projection(alias, self.now.part(ty, start)));
             }
@@ -1311,12 +1419,6 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         }
         self.now.truncate(top);
         Ok(())
-    }
-
-    /// The lifetime of a `dyn` type without one behind the `=` of a constraint.
-    fn default_in(&self, constraint: &Constraint, trait_args: Args) -> Option<Region> {
-        let has_lifetimes = |args: Args| matches!(self.written.args[args.list].first(), Some(Arg::Lifetime(_)));
-        (!has_lifetimes(trait_args) && !has_lifetimes(constraint.args)).then_some(Region::Static)
     }
 
     /// Finds the associated type of a trait or of one of its supertraits, and adds the arguments of that trait. Those of the
@@ -1361,11 +1463,11 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     }
 
     /// Finds what `T::Item` means, and adds the arguments of the trait.
-    fn named(&mut self, of: TyId, name: Name) -> Collects<Def> {
+    fn named(&mut self, of: Ty, name: Name) -> Collects<Def> {
         let written = self.written;
         let base = self.now.args.len();
         let start = self.now.at();
-        match written.ty(of) {
+        match of {
             Ty::SelfType(of) => {
                 let header = self.header(of)?.ok_or("a type of an `impl` without a trait")?;
                 self.now.regions.extend_from_slice(&header.regions);
@@ -1440,12 +1542,12 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                 }
                 let (top, middle) = (self.now.args.len(), self.now.at());
                 self.now.push(itself, middle);
-                self.own_args(def, args, top)?;
+                self.own_args(self.written, def, args, top)?;
                 // rustc also reads what the bound says about associated types. It is an error if that needs the bound.
                 let end = self.now.at();
                 for constraint in &written.constraints[args.constraints] {
                     if let Says::Is(ty) = constraint.says {
-                        self.ty(ty, self.default_in(constraint, args))?;
+                        self.ty(self.written, ty, default_in(self.written, constraint, args))?;
                         self.now.regions.truncate(end as usize);
                     }
                 }
@@ -1469,11 +1571,16 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         if is_open { Err("an associated type of a bound with `for<..>`") } else { Ok(item) }
     }
 
-    fn dynamic(&mut self, bounds: Many<Bound>, lifetime: Lifetime, object: Option<Region>) -> Collects<Term> {
-        let written = self.written;
+    fn dynamic(
+        &mut self,
+        text: &Written,
+        bounds: Many<Bound>,
+        lifetime: Lifetime,
+        object: Option<Region>,
+    ) -> Collects<Term> {
         let mut principal = None;
         let mut autos = Vec::new();
-        for &bound in &written.bounds[bounds] {
+        for &bound in &text.bounds[bounds] {
             let Bound::Trait(def, args, binds) = bound else { return Err("another part of a trait object") };
             if self.supers(def)?.is_auto {
                 autos.push(def);
@@ -1489,7 +1596,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         self.deeper()?;
         if let Some((def, args, binds)) = principal {
             self.declare(binds);
-            region = self.with_principal(def, args, binds, base, &mut shape)?;
+            region = self.with_principal(text, (def, args, binds), base, &mut shape)?;
         }
         let region = match (lifetime, region) {
             (Lifetime::Default, Some(region)) => region,
@@ -1504,16 +1611,14 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
     /// Adds the arguments of the trait without `Self`, and its associated types. Returns the lifetime that the trait demands.
     fn with_principal(
         &mut self,
-        def: Def,
-        args: Args,
-        binds: Many<Declared>,
+        text: &Written,
+        (def, args, binds): (Def, Args, Many<Declared>),
         base: usize,
         shape: &mut DynShape,
     ) -> Collects<Option<Region>> {
-        let written = self.written;
         let start = self.now.at();
         self.now.push(self.dummy, start);
-        self.own_args(def, args, base)?;
+        self.own_args(text, def, args, base)?;
         shape.principal = Some(def);
         shape.args = self.now.args.len() - base - 1;
         let facts = self.supers(def)?;
@@ -1523,7 +1628,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
 
         let (top, middle) = (self.now.args.len(), self.now.at());
         let mut given: Vec<(Def, Term, (u32, u32))> = Vec::new();
-        for constraint in &written.constraints[args.constraints] {
+        for constraint in &text.constraints[args.constraints] {
             let from = self.now.at();
             let item = self.climb(def, base, constraint.item)?;
             self.now.truncate(top);
@@ -1532,7 +1637,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             if !constraint.args.list.is_empty() {
                 return Err("a generic associated type of a trait object");
             }
-            let ty = self.ty(ty, self.default_in(constraint, args))?;
+            let ty = self.ty(text, ty, default_in(text, constraint, args))?;
             self.decided_by(base..top, from..self.now.at(), &[binds])?;
             given.push((item, ty, (from, self.now.at())));
         }
@@ -1644,7 +1749,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
                     self.implied(of, sizes, self.outline.sizes.sized, &mut out, front);
                 }
                 ParamKind::Const => {
-                    let ty = self.ty(param.ty.ok_or("a constant without a type")?, None)?;
+                    let ty = self.ty(written, param.ty.ok_or("a constant without a type")?, None)?;
                     out.push(Fact::ConstType(self.numbers[place as usize], ty));
                 }
             }
@@ -1653,7 +1758,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             match one.of {
                 Bounded::Type(ty) => {
                     let start = self.now.at();
-                    let ty = self.ty(ty, Some(Region::Static))?;
+                    let ty = self.ty(written, ty, Some(Region::Static))?;
                     let of = self.now.part(ty, start);
                     // `Self` may be a parameter too.
                     if one.bounds.is_empty() && self.types.kind(ty) != Kind::Param {
@@ -1707,7 +1812,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
         let ItemKind::Function { types, sort, .. } = item.kind else { return Err("a signature of another item") };
         let function = self.apart(Asked::Function, item.def, id, |this| {
             this.number(id)?;
-            this.all(&this.written.lists[types], Some(Region::Static))?;
+            this.all(this.written, types, Some(Region::Static))?;
             let term = this.types.make(Kind::FnPtr, sort, &this.now.args);
             let late = item.params.places().filter(|&place| this.numbers[place as usize] == LATE);
             Ok(Function {
@@ -1730,7 +1835,7 @@ impl<'w, 's, A: Abroad> Collector<'w, 's, A> {
             let mut list = Vec::with_capacity(all.places().len());
             for &one in &this.written.lists[all] {
                 let start = this.now.at();
-                let ty = this.ty(one, Some(Region::Static))?;
+                let ty = this.ty(this.written, one, Some(Region::Static))?;
                 list.push(this.now.part(ty, start));
             }
             Ok(Fields { list, regions: this.now.regions.clone() })
@@ -1805,6 +1910,12 @@ fn exchange(region: Region, regions: &[Region], ranges: &[(u32, u32)]) -> Region
         Region::Param(number) => regions[ranges[number as usize].0 as usize],
         other => other,
     }
+}
+
+/// The lifetime of a `dyn` type without one behind the `=` of a constraint.
+fn default_in(text: &Written, constraint: &Constraint, trait_args: Args) -> Option<Region> {
+    let has_lifetimes = |args: Args| matches!(text.args[args.list].first(), Some(Arg::Lifetime(_)));
+    (!has_lifetimes(trait_args) && !has_lifetimes(constraint.args)).then_some(Region::Static)
 }
 
 fn types_of(members: &[Member]) -> impl Iterator<Item = &Member> {

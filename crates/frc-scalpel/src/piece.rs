@@ -219,8 +219,10 @@ pub enum Value {
     TextOf(PathBuf),
     /// Its bytes.
     BytesOf(PathBuf),
-    /// A literal, but nobody knows here what it says.
+    /// A text, but nobody knows here what it says.
     Unknown,
+    /// The same with a number, such as the line of a call that a procedural macro gave back.
+    UnknownNumber,
     /// An argument that is a literal and no text, as `concat!` writes it.
     Literal(String),
     /// An argument that is something else.
@@ -236,6 +238,8 @@ pub enum Hint {
     ThreadLocal,
     /// The body of a member of a trait counts only for those who allow a feature.
     UnstableBody,
+    /// The body of a function stands in one more block.
+    InBlock,
     /// A member of a trait. Each `impl` must have at least one of all that are named so.
     OneOf(Box<str>),
 }
@@ -253,6 +257,8 @@ pub enum Grown {
     Value(Value),
     /// What a format says. Its arguments are the nodes behind it.
     Format(Vec<format::Piece>),
+    /// `asm!`. The expressions in it are the nodes behind it.
+    Assembly,
     /// The value of a `const` or the path of a `sym` in `asm!`.
     Constant {
         text: u32,

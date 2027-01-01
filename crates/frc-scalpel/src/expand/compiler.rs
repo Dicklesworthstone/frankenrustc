@@ -27,7 +27,7 @@ use crate::literal::Meaning;
 use crate::macros::{bare, mark_of};
 use crate::names::{Answer, Ident, Name, Space, Use};
 use crate::parse::{self, Argument, Assembly, Operand, Slot, Tree, meta};
-use crate::piece::{Call, Called, Grown, Input, Piece, Seen, Spot, Step, Value, Wrong};
+use crate::piece::{Call, Called, Grown, Hint, Input, Piece, Seen, Spot, Step, Value, Wrong};
 use crate::text::Text;
 use crate::token::{Fragment, Kind, Mark, Spacing, Stream, Token, Word};
 use crate::tree::{Node, NodeKind, children};
@@ -278,7 +278,10 @@ impl<W: super::Others> Crate<'_, W> {
                 if !is_function || !has_nothing || self.rules.config.has("doc", None) {
                     return Err(unknown(native));
                 }
-                self.again(call, by).map(Some)
+                let number = self.input(&self.hold(call.input), call.input).first_node + node as u32;
+                let mut piece = self.again(call, by)?;
+                piece.hints.insert(0, (number, Hint::InBlock));
+                Ok(Some(piece))
             }
             Native::GlobalAllocator => self.global_allocator(call, by).map(Some),
             Native::AllocErrorHandler => {
@@ -452,7 +455,7 @@ impl<W: super::Others> Crate<'_, W> {
                         Value::TextOf(path) => all.push_str(&self.text_of_file(path)?),
                         Value::Number(number) => all += &number.to_string(),
                         Value::Bool(value) => all += &value.to_string(),
-                        Value::Unknown | Value::Bytes(_) | Value::BytesOf(_) | Value::Other => {
+                        Value::Unknown | Value::UnknownNumber | Value::Bytes(_) | Value::BytesOf(_) | Value::Other => {
                             return Ok(Some(Value::Unknown));
                         }
                     }
@@ -531,7 +534,9 @@ impl<W: super::Others> Crate<'_, W> {
         if place == Place::Module {
             return Value::Text(self.modules_of(by).join("::"));
         }
-        let Some((file, at)) = self.cause(by) else { return Value::Unknown };
+        let Some((file, at)) = self.cause(by) else {
+            return if place == Place::File { Value::Unknown } else { Value::UnknownNumber };
+        };
         match place {
             Place::Line => Value::Number(file.line_and_column(at).0),
             Place::Column => Value::Number(file.line_and_column(at).1),
@@ -702,6 +707,8 @@ impl<W: super::Others> Crate<'_, W> {
         if is_global {
             // It is an item without a name.
             piece.steps.insert(0, Step::Visibility(Seen::Inherited));
+        } else {
+            piece.grown.insert(0, Grown::Assembly);
         }
         Ok(Some(piece))
     }

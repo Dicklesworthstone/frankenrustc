@@ -5,15 +5,27 @@
 use std::path::Path;
 use std::process::Command;
 
+/// The bodies as rustc's HIR has them.
+const HIR: &[(&str, &str)] = &[("FRC_IGOR_PHASES", "types")];
+
+/// The bodies as Cortex reads them off Scalpel's trees, if they are the same as those.
+const TREES: &[(&str, &str)] = &[("FRC_IGOR_PHASES", "resolve,types"), ("FRC_IGOR_TRIES", "0")];
+
+/// The same, also in a program with features that rustc decides about.
+const ALL_TREES: &[(&str, &str)] =
+    &[("FRC_IGOR_PHASES", "resolve,types"), ("FRC_IGOR_TRIES", "0"), ("FRC_IGOR_ALL_FEATURES", "1")];
+
 /// What Igor writes about a program, and what rustc says.
-fn run(program: &str) -> (String, String) {
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("types-{program}"));
+fn run(program: &str, settings: &[(&str, &str)]) -> (String, String) {
+    let name: String = settings.iter().map(|(_, value)| format!("-{}", value.replace(',', "-"))).collect();
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("types-{program}{name}"));
     std::fs::create_dir_all(&out).unwrap();
     // The folder stays from one run to the next, and an old answer must not count.
     let file = out.join(program).with_extension("types");
     std::fs::write(&file, "").unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
-    igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "types");
+    igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0");
+    igor.envs(settings.iter().copied());
     igor.arg(format!("tests/types/{program}.rs")).args(["--edition=2024", "--crate-type=rlib", "--emit=metadata"]);
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
     let messages = String::from_utf8_lossy(&done.stderr).into_owned();
@@ -31,9 +43,53 @@ fn left_out(text: &str) -> Vec<(&str, &str)> {
     lines.collect()
 }
 
+/// The column that says how many bodies came from Scalpel's trees, and the bodies that did not, each with the reason.
+fn from_trees(text: &str) -> (&str, Vec<(&str, &str)>) {
+    let count = text.lines().next().unwrap().split('\t').find_map(|column| column.strip_suffix(" from Scalpel"));
+    let others =
+        left_out(text).into_iter().filter(|(why, _)| why.starts_with("read from rustc") || *why == "another body");
+    (count.unwrap_or("none"), others.collect())
+}
+
+/// All forms of expressions, patterns and statements but those that `read.rs` names.
+#[test]
+fn bodies_come_from_the_trees_of_scalpel() {
+    let (text, messages) = run("read", ALL_TREES);
+    assert!(!messages.lines().any(|line| line.starts_with("error")), "{messages}");
+    let columns: Vec<_> = text.lines().next().unwrap().split('\t').collect();
+    assert_eq!(columns[1..3], ["58 bodies", "56 compared"], "{text}");
+    let derived = "read from rustc: it is not in the tree";
+    let lifetime = "read from rustc: a hidden type that decides about a lifetime";
+    let ranged = "read from rustc: a constant of a pattern type";
+    let others = [(derived, "<Point"), (derived, "<apart"), (lifetime, "apart"), (ranged, "apart"), (ranged, "apart")];
+    assert_eq!(from_trees(&text), ("51", others.to_vec()), "{text}");
+    let left_out: Vec<_> = left_out(&text).into_iter().filter(|(why, _)| why.starts_with("not converted")).collect();
+    assert_eq!(left_out, [("not converted: another coroutine", "apart"), ("not converted: async closure", "apart")]);
+}
+
+/// Cortex does not know all rules that an unstable feature changes.
+#[test]
+fn a_program_with_such_a_feature_goes_to_rustc() {
+    let (text, _) = run("read", TREES);
+    let others = vec![("read from rustc: the feature `rustc_attrs`", "all")];
+    assert_eq!(from_trees(&text), ("none", others), "{text}");
+}
+
+/// With the first borrow of each body made one of the other kind, all bodies that have one have to be noticed.
+#[test]
+fn a_wrong_tree_is_noticed() {
+    let mut settings = ALL_TREES.to_vec();
+    settings.push(("FRC_IGOR_WRONG_TYPES", "tree"));
+    let (text, _) = run("read", &settings);
+    let (count, others) = from_trees(&text);
+    let others: Vec<_> = others.into_iter().filter(|(why, _)| *why == "another body").map(|(_, what)| what).collect();
+    assert_eq!(others, ["references", "ranges", "loops", "waits", "formats", "checks", "methods", "casts"], "{text}");
+    assert_eq!(count, "43", "{text}");
+}
+
 #[test]
 fn right_bodies_are_accepted_with_the_types_of_rustc() {
-    let (text, messages) = run("right");
+    let (text, messages) = run("right", HIR);
     let columns: Vec<_> = text.lines().next().unwrap().split('\t').collect();
     assert_eq!(columns[1..3], ["30 bodies", "30 compared"], "{text}");
     let left_out: Vec<_> = left_out(&text).into_iter().map(|(why, _)| why).collect();
@@ -98,7 +154,12 @@ fn what_rustc_rejects_is_not_accepted() {
     let mut expected: Vec<_> =
         expected.iter().flat_map(|&(why, names)| names.iter().map(move |&name| (why, name))).collect();
     expected.sort();
-    let (text, messages) = run("wrong");
+    let (text, messages) = run("wrong", HIR);
+    // The trees of Scalpel lead to the same answers. Three of the bodies get no tree, also from HIR.
+    let (other_text, _) = run("wrong", TREES);
+    let other: Vec<_> = other_text.lines().skip(1).collect();
+    assert_eq!(other, text.lines().skip(1).collect::<Vec<_>>());
+    assert!(other_text.lines().next().unwrap().contains("\t83 from Scalpel\t"), "{other_text}");
     let mut found = left_out(&text);
     found.sort();
     assert_eq!(found, expected);

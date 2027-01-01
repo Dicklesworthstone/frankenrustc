@@ -1,4 +1,5 @@
-//! The items of a crate as they are written: names are resolved, and nothing else is decided.
+//! The items of a crate as they are written: names are resolved, and nothing else is decided. The types in a body have the
+//! same form.
 //!
 //! [`crate::read`] makes this from Scalpel's tree. Igor can also make it from rustc's HIR, as for spike K10 (plan §26.3).
 
@@ -55,6 +56,10 @@ impl<T> Default for Arena<T> {
 }
 
 impl<T> Arena<T> {
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub fn add(&mut self, all: impl IntoIterator<Item = T>) -> Many<T> {
         let place = |all: &Vec<T>| u32::try_from(all.len()).expect("fewer than four billion parts");
         let start = place(&self.0);
@@ -146,6 +151,8 @@ pub enum Ty {
     /// The last ones are the lifetimes of its `for<'a>`, with those that are left out.
     FnPtr(Many<TyId>, u32, Many<Param>),
     Dyn(Many<Bound>, Lifetime),
+    /// `_`. Like the next two that have this name, it is only in bodies.
+    Hole,
     /// Nobody handles it yet, for this reason.
     Other(&'static str),
 }
@@ -154,6 +161,7 @@ pub enum Ty {
 pub enum Const {
     Param(ParamId),
     Value(Term),
+    Hole,
     Other(&'static str),
 }
 
@@ -162,10 +170,13 @@ pub enum Const {
 pub struct Args {
     pub list: Many<Arg>,
     pub constraints: Many<Constraint>,
+    /// Whether all but the lifetimes is to be inferred, as in `Vec::new()`.
+    pub is_open: bool,
 }
 
 impl Args {
-    pub const NONE: Self = Args { list: Many::NONE, constraints: Many::NONE };
+    pub const NONE: Self = Args { list: Many::NONE, constraints: Many::NONE, is_open: false };
+    pub const OPEN: Self = Args { is_open: true, ..Args::NONE };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +184,7 @@ pub enum Arg {
     Lifetime(Lifetime),
     Type(TyId),
     Const(Const),
+    Hole,
 }
 
 /// `Item<..> = u8` or `Item<..>: Debug`. `Fn(A) -> B` has one for its output.
@@ -208,6 +220,8 @@ pub struct Param {
     pub default: Option<Arg>,
     /// Of a constant.
     pub ty: Option<TyId>,
+    /// Written as `impl Trait`, so nobody can say what it is.
+    pub is_impl: bool,
 }
 
 /// A bound of a parameter, wherever it is written, or a clause behind `where`.
@@ -346,9 +360,27 @@ pub struct Written {
     pub items: Vec<Item>,
     /// By the number of the definition.
     places: Vec<Option<Place>>,
+    /// These are the types in a body. Lifetimes are left out there, because they are found out later: each one is `'static`,
+    /// and none is an argument.
+    pub is_body: bool,
 }
 
 impl Written {
+    /// For types in bodies, and no items.
+    pub fn of_bodies() -> Self {
+        Written { is_body: true, ..Written::default() }
+    }
+
+    /// Forgets all types of a body, for the next one.
+    pub fn clear_types(&mut self) {
+        self.types.clear();
+        self.lists.clear();
+        self.args.clear();
+        self.constraints.clear();
+        self.bounds.clear();
+        self.params.clear();
+    }
+
     pub fn add_type(&mut self, ty: Ty) -> TyId {
         self.types.push(ty);
         TyId(u32::try_from(self.types.len() - 1).expect("fewer than four billion types"))

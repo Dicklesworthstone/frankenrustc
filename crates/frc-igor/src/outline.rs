@@ -38,12 +38,22 @@ use crate::resolve;
 use crate::written::{self, Read};
 
 /// Tells Cortex about other crates, and how long that took. rustc's time for the same is not counted either.
-struct Elsewhere<'a, 'tcx, 's> {
+pub struct Elsewhere<'a, 'tcx, 's> {
     items: &'a Items<'tcx, 's>,
-    spent: Cell<u64>,
+    /// In nanoseconds.
+    pub spent: Cell<u64>,
 }
 
-impl Elsewhere<'_, '_, '_> {
+impl<'a, 'tcx, 's> Elsewhere<'a, 'tcx, 's> {
+    /// An outline without any item yet. There is none in a crate without `Sized`.
+    pub fn outline(items: &'a Items<'tcx, 's>) -> Option<Outline<Self>> {
+        let trait_of = |one| known(items.tcx, one).map(|def| items.def(def));
+        let sized = trait_of(Known::Sized)?;
+        let sizes =
+            Sizes { sized, meta_sized: trait_of(Known::MetaSized)?, pointee_sized: trait_of(Known::PointeeSized)? };
+        Some(Outline::new(Elsewhere { items, spent: Cell::new(0) }, sizes))
+    }
+
     fn clocked<T>(&self, act: impl FnOnce() -> T) -> T {
         let start = Instant::now();
         let result = act();
@@ -209,7 +219,7 @@ fn params(items: &Items<'_, '_>, item: DefId) -> Vec<Param> {
             },
             _ => ObjectDefault::Static,
         };
-        Param { def: items.def(param.def_id), kind, has_default, object }
+        Param { def: items.def(param.def_id), kind, has_default, is_impl: param.kind.is_synthetic(), object }
     };
     generics.own_params.iter().map(param).collect()
 }
@@ -586,7 +596,13 @@ fn has_wrong_body(tcx: TyCtxt<'_>, item: LocalDefId) -> bool {
     }
 }
 
-/// Features that change which items are right. rustc decides about crates that use one of them.
+/// The first of [`FEATURES`] that the crate uses, unless the settings say that this does not count.
+pub fn unknown_feature(tcx: TyCtxt<'_>) -> Option<&'static str> {
+    let feature = FEATURES.into_iter().find(|name| tcx.features().enabled(Symbol::intern(name)));
+    feature.filter(|_| std::env::var_os("FRC_IGOR_ALL_FEATURES").is_none())
+}
+
+/// Features that change which items and associated types are right. rustc decides about crates that use one of them.
 const FEATURES: [&str; 47] = [
     "adt_const_params",
     "arbitrary_self_types",
@@ -643,7 +659,7 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Fou
     let mut found = Found::default();
     let terms = Terms::new(None);
     let items = Items::new(tcx, &terms);
-    let (mut read, how) = match resolve::take() {
+    let (mut read, how) = match resolve::kept() {
         Some(kept) => {
             let (read, how) = read::items(&items, &kept);
             (read, Some(how))
@@ -658,15 +674,10 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Fou
         });
     }
     found.how = how;
-    let trait_of = |one| known(tcx, one).map(|def| items.def(def));
-    let [Some(sized), Some(meta_sized), Some(pointee_sized)] =
-        [Known::Sized, Known::MetaSized, Known::PointeeSized].map(trait_of)
-    else {
+    let Some(mut outline) = Elsewhere::outline(&items) else {
         found.signatures.reasons.insert("a crate without `Sized`".to_owned(), vec![String::new()]);
         return found;
     };
-    let elsewhere = Elsewhere { items: &items, spent: Cell::new(0) };
-    let mut outline = Outline::new(elsewhere, Sizes { sized, meta_sized, pointee_sized });
     let ids: Vec<_> = (0..written.items.len() as u32).map(ItemId).collect();
     let mut failed = Vec::with_capacity(ids.len());
     for full in [false, true] {
@@ -695,8 +706,7 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Fou
         };
         found.signatures.add(tcx, item, result);
     }
-    let feature = FEATURES.iter().find(|&&name| tcx.features().enabled(Symbol::intern(name)));
-    let feature = feature.filter(|_| std::env::var_os("FRC_IGOR_ALL_FEATURES").is_none());
+    let feature = unknown_feature(tcx);
     if rejected.is_none() && (feature.is_some() || failed.iter().any(Option::is_some)) {
         // rustc gets such a crate. Checking the others here would ask it about what is missing, and that may end it.
         if let Some(feature) = feature {
@@ -705,7 +715,7 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Fou
         return found;
     }
 
-    let all_known: Vec<_> = Known::ALL.iter().map(|&one| trait_of(one)).collect();
+    let all_known: Vec<_> = Known::ALL.iter().map(|&one| known(tcx, one).map(|def| items.def(def))).collect();
     // As for bodies.
     let depth = 2 * tcx.recursion_limit().0;
     let (world, exact) = (OnceCell::new(), OnceCell::new());

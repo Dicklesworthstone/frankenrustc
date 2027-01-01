@@ -32,7 +32,7 @@ numbers! {
     Target,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Tree {
     pub exprs: Vec<Expr>,
     pub pats: Vec<Pat>,
@@ -67,14 +67,14 @@ pub struct Body {
 }
 
 /// An item that a path names, with the arguments that are written or left out. Those of outer items come first.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Named {
     pub def: Def,
     /// One for each generic parameter. A hole for each that is to be inferred.
     pub args: Vec<Term>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Path {
     Local(Local),
     /// A function, or a constructor used as one.
@@ -94,7 +94,7 @@ pub enum Path {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Literal {
     Bool,
     Char,
@@ -137,13 +137,13 @@ pub enum Unary {
 }
 
 /// The variant of a struct pattern or a struct expression: the written type, and the number of the variant.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Shape {
     pub ty: Term,
     pub variant: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Expr {
     Literal(Literal),
     Path(Path),
@@ -215,7 +215,7 @@ pub enum ClosureKind {
     AsyncFunction,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Closure {
     pub def: Def,
     pub kind: ClosureKind,
@@ -227,14 +227,14 @@ pub struct Closure {
     pub is_capturing: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Arm {
     pub pat: PatId,
     pub guard: Option<ExprId>,
     pub body: ExprId,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Statement {
     Let {
         pat: PatId,
@@ -250,7 +250,7 @@ pub enum Statement {
     Expr(ExprId),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Block {
     pub statements: Vec<Statement>,
     pub value: Option<ExprId>,
@@ -267,14 +267,14 @@ pub enum Binding {
 }
 
 /// One end of a range pattern.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum End {
     /// Whether there is a minus sign before it.
     Literal(Literal, bool),
     Path(Path),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Pat {
     Wild,
     Never,

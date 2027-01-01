@@ -8,6 +8,8 @@
 //! With `FRC_IGOR_REPLAY=6`, Cortex also checks the bodies six times on Spark's compute lane, with each of [`WORKERS`]. See
 //! [`replay`] for what that adds to the file. Its workers take all cores, so use `cargo -j 1` and a quiet machine.
 
+mod own;
+
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hint::black_box;
@@ -40,6 +42,8 @@ use rustc_type_ir::search_graph::Cx as _;
 
 use crate::facts::{Aliases, Items, known};
 use crate::nature;
+use crate::outline;
+use crate::resolve;
 use crate::tree::{Converted, convert};
 
 /// The numbers of workers for the replay. Those that are more than the machine has cores are left out.
@@ -61,7 +65,8 @@ const ACCEPTED: &str = "accepted, and not by rustc";
 const EXPR_COST: u32 = 400;
 
 /// Set for the control that has to be noticed: numbers without a type then become `i64`. The value says in which run:
-/// `backwards`, `replay`, or `1` for all of them. With `nature`, only the answers in [`nature`] become wrong.
+/// `backwards`, `replay`, or `1` for all of them. With `nature`, only the answers in [`nature`] become wrong, and with
+/// `tree`, one borrow in each body that is read off Scalpel's tree.
 fn wrong(run: &str) -> bool {
     std::env::var("FRC_IGOR_WRONG_TYPES").is_ok_and(|value| value == "1" || value == run)
 }
@@ -113,6 +118,16 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         }
     }
 
+    let own = resolve::kept().and_then(|kept| {
+        if let Some(feature) = outline::unknown_feature(tcx) {
+            leave_out(format!("read from rustc: the feature `{feature}`"), "all bodies".into());
+            return None;
+        }
+        let is_spoiled = std::env::var("FRC_IGOR_WRONG_TYPES").is_ok_and(|value| value == "tree");
+        Some(own::replace(&world, &terms, &kept, &mut bodies, is_spoiled, &mut leave_out))
+    });
+    let own = own.map_or_else(String::new, |own| format!("\t{} from Scalpel\t{}", own.count, own.time));
+
     // The first run asks for all facts.
     let mut first = checker(&world, &terms, wrong("first"));
     let mut compared = 0;
@@ -147,7 +162,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
     drop(first);
     if tcx.dcx().has_errors().is_some() {
         // How long something takes is asked for correct programs only.
-        let mut out = format!("{crate_name}\t{} bodies\t{} the same\n", all.len(), right.len());
+        let mut out = format!("{crate_name}\t{} bodies\t{} the same{own}\n", all.len(), right.len());
         write_reasons(&mut out, &left_out);
         return out;
     }
@@ -195,7 +210,7 @@ pub fn text(tcx: TyCtxt<'_>, crate_name: &str) -> String {
         let _ = write!(out, "\t{empty}\t{full}");
     }
     let [first, second] = asked.ours;
-    let _ = write!(out, "\t{} questions\t{first}\t{second}\t{}", asked.questions, asked.theirs);
+    let _ = write!(out, "\t{} questions\t{first}\t{second}\t{}{own}", asked.questions, asked.theirs);
     out.push('\n');
     if let Some(rounds) = rounds() {
         if let [Some(ours), Some(theirs)] = memory(tcx, &defs) {
