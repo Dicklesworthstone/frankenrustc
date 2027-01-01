@@ -370,9 +370,16 @@ pub struct TypeHead {
 }
 
 impl TypeHead {
-    fn number(self) -> u32 {
-        assert!(self.data < 1 << 19, "more than half a million definitions");
-        self.data << 5 | self.kind as u32
+    /// Where its members are: in which table, and the number there. Definitions have a table of their own, because a
+    /// large crate has more than half a million of them, and a page for each would be too much.
+    fn place(self) -> (usize, u32) {
+        match self.kind {
+            Kind::Adt | Kind::Foreign | Kind::FnDef | Kind::Closure | Kind::Coroutine => (0, self.data),
+            kind => {
+                assert!(self.data < 1 << 27, "a tuple or `dyn` type with such a number");
+                (1, self.data << 5 | kind as u32)
+            }
+        }
     }
 }
 
@@ -551,7 +558,8 @@ pub struct World<L> {
     traits: Facts<Trait>,
     implementations: Facts<Impl>,
     impls: Facts<Impls>,
-    inherent: Facts<HashMap<Name, Vec<Member>, Fast>>,
+    /// See [`TypeHead::place`].
+    inherent: [Facts<HashMap<Name, Vec<Member>, Fast>>; 2],
     in_scope: Facts<Vec<Member>>,
     bounds: Facts<Bounds>,
     shapes: Facts<DynShape>,
@@ -579,7 +587,7 @@ impl<L: Loader> World<L> {
             traits: Facts::new(),
             implementations: Facts::new(),
             impls: Facts::new(),
-            inherent: Facts::new(),
+            inherent: [Facts::new(), Facts::new()],
             in_scope: Facts::new(),
             bounds: Facts::new(),
             shapes: Facts::new(),
@@ -689,7 +697,8 @@ impl<L: Loader> World<L> {
     }
 
     pub fn inherent(&self, head: TypeHead) -> &HashMap<Name, Vec<Member>, Fast> {
-        self.inherent.get(head.number(), || self.loader.inherent(head))
+        let (table, number) = head.place();
+        self.inherent[table].get(number, || self.loader.inherent(head))
     }
 
     pub fn in_scope(&self, lookup: Lookup) -> &[Member] {
@@ -727,5 +736,29 @@ impl<L: Loader> World<L> {
             Some(parent) => (&clauses[self.clauses(parent).len()..], &limits[self.limits(parent).len()..]),
             None => (clauses, limits),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{Facts, TypeHead};
+    use crate::types::Kind;
+
+    #[test]
+    fn heads_have_places_of_their_own_in_a_large_crate() {
+        let head = |kind, data| TypeHead { kind, data };
+        let mut all: Vec<_> = [0, 1, 1 << 19, 1 << 25].map(|data| head(Kind::Adt, data)).into();
+        all.extend([(1 << 19) + 1, (1 << 25) + 1].map(|data| head(Kind::Closure, data)));
+        all.extend([0, 1, 2, 12].map(|data| head(Kind::Tuple, data)));
+        all.extend([1, 2].map(|data| head(Kind::Uint, data)));
+        all.extend([0, 1].map(|data| head(Kind::Dyn, data)));
+        let tables = [Facts::new(), Facts::new()];
+        for &one in &all {
+            let (table, number) = one.place();
+            assert_eq!(tables[table].get(number, || one), &one);
+        }
+        assert_eq!(all.iter().map(|one| one.place()).collect::<HashSet<_>>().len(), all.len());
     }
 }

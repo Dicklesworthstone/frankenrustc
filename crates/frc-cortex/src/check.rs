@@ -543,10 +543,16 @@ impl<'w, 's, L: Loader> Checker<'w, 's, L> {
             Expr::Index(on, at) => self.index(body, *on, *at),
             Expr::Struct { shape, fields, base } => {
                 let (ty, types) = self.shape(*shape, |this, ty| {
-                    if let Some(expected) = expected.exact() {
-                        let _ = this.infer.attempt(|infer| infer.unify(expected, ty));
+                    let Some(expected) = expected.exact() else { return Ok(()) };
+                    // Only a hint: if both became equal here, a goal about the type around it could decide too early.
+                    let found = this.infer.probe(|infer| {
+                        infer.unify(expected, ty).ok()?;
+                        Some(infer.resolve(ty))
+                    });
+                    match found.map(|found| this.keep_structure(ty, found)) {
+                        Some(hint) => this.infer.unify(hint, ty),
+                        None => Ok(()),
                     }
-                    Ok(())
                 })?;
                 if self.infer.types.has(ty, Flags::INFER) {
                     // They may say what the parameters of a closure in one of the fields are.

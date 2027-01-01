@@ -181,3 +181,15 @@ where
     let twice = [Copied(1u8).0; 2];
     (of, twice[1])
 }
+
+/// The clause must not decide what the range in the loop is made of.
+pub fn counted<T: Copy>(of: std::ops::Range<T>, count: usize) -> Option<T>
+where
+    std::ops::Range<T>: Iterator<Item = T>,
+{
+    let mut last = None;
+    for n in 0..count {
+        last = of.clone().nth(n);
+    }
+    last
+}

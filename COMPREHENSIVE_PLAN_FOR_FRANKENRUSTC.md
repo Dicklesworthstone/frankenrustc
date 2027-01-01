@@ -1373,10 +1373,10 @@ Paths at the pinned commit. Sizes `[OBSERVED]`.
 | Compared | Crates | Items from Scalpel | From `rustc` | Signatures the same | Left out | Different |
 |---|---|---|---|---|---|---|
 | The seven projects with their libraries | 1,342 | 1,289,049 | 140 | 1,284,824 | 4,365 | 0 |
-| Six of them with `--all-targets`, so with tests | 2,494 | 1,405,648 | 84 | 1,397,706 | 8,026 | 0 |
+| Six of them with `--all-targets`, so with tests | 2,495 | 1,405,648 | 84 | 1,397,706 | 8,026 | 0 |
 | The standard library | 31 | 96,032 | 2 | 95,824 | 210 | 0 |
 
-The items from `rustc` are the lists of functions that it adds to macro crates. The row with tests has all projects but `nushell`, and lacks one crate, `asupersync` itself with its tests. It has more than half a million definitions, and a table in Cortex has no room for that. What the projects leave out are functions that return a hidden type, such as `impl Iterator` or that of an `async fn` (`CTX.14`). The standard library also has the `rust-call` ABI, pattern types, aliases of traits and `const` bounds. In each of these crates both ways lead to the same verdicts about items, for the same reasons. In `tests/ui`, 23,396 crates were compared, and Scalpel's tree could be read in 18,524 of them. The counts differ in 207. In all but one of the differences between reasons, the new reader leaves an item out, and nothing is accepted that was not accepted before. All 207 are tests with errors or with unstable features, such as pinned references. `rustc` still computes the constants in types, such as the length of an array.
+The items from `rustc` are the lists of functions that it adds to macro crates. The row with tests has all projects but `nushell`. What the projects leave out are functions that return a hidden type, such as `impl Iterator` or that of an `async fn` (`CTX.14`). The standard library also has the `rust-call` ABI, pattern types, aliases of traits and `const` bounds. In each of these crates both ways lead to the same verdicts about items, for the same reasons. In `tests/ui`, 23,396 crates were compared, and Scalpel's tree could be read in 18,524 of them. The counts differ in 207. In all but one of the differences between reasons, the new reader leaves an item out, and nothing is accepted that was not accepted before. All 207 are tests with errors or with unstable features, such as pinned references. `rustc` still computes the constants in types, such as the length of an array.
 
 `tests/ui` found five mistakes in the first version that the projects and the standard library had not shown. The worst one: an `impl Debug` that only stands inside the length of an array became a parameter of the function around it.
 
@@ -1385,14 +1385,16 @@ The items from `rustc` are the lists of functions that it adds to macro crates. 
 | Compared | Crates | Bodies | From Scalpel | From `rustc` | The same as in `rustc` | Left out by Cortex | Different |
 |---|---|---|---|---|---|---|---|
 | The seven projects with their libraries | 1,342 | 803,959 | 803,216 | 743 | 803,672 | 287 | 0 |
-| Six of them with `--all-targets`, without one crate | 2,494 | 722,752 | 722,385 | 367 | 722,504 | 247 | 1 |
+| Six of them with `--all-targets`, so with tests | 2,495 | 990,404 | 990,024 | 380 | 990,144 | 260 | 0 |
 | The standard library | 31 | 65,471 | 65,064 | 407 | 65,339 | 113 | 19 |
 
 What the projects leave to `rustc` has inline assembly (278), is in the crate `ahash`, which turns on the unstable `min_specialization` (305), is a list of functions that `rustc` adds to a macro crate (140), or has other reasons (20).
 
 A few functions of the library want some of their arguments to be constants, such as the second one of `_mm_shuffle_epi32(a, 0x4E)`. `rustc` makes `_mm_shuffle_epi32::<0x4E>(a)` of that, and the argument becomes a constant with a body of its own. Cortex does the same. `rustc` makes these definitions, and those of names in `<…>` that turn out to be constants, only after it has looked up all names. So Scalpel keeps a list of them, and Igor finds the definition of each by its place.
 
-The one body that differs in the row with tests is `RangeSubset::new_tree` in `proptest`. Cortex rejects it, although it is right. A crate that uses one of 47 unstable features which Scalpel's rules do not cover goes to `rustc` as a whole. In the standard library, which was read in spite of its features, Cortex gives the same answers from both trees. The 19 that differ there are types with a pattern in them, such as `1..`.
+The row with tests first lacked `asupersync` itself with its tests. That crate alone has 267,652 bodies and more than half a million definitions, and a table in Cortex had no room for them. The row also showed a right body that Cortex rejected, `RangeSubset::new_tree` in `proptest`. In `S { start: a, end: b }`, the type that is expected around it is only a hint for the fields, and Cortex had taken it for a fact. Both are repaired.
+
+A crate that uses one of 47 unstable features which Scalpel's rules do not cover goes to `rustc` as a whole. In the standard library, which was read in spite of its features, Cortex gives the same answers from both trees. The 19 that differ there are types with a pattern in them, such as `1..`.
 
 In `tests/ui`, 23,317 crates have 89,276 bodies, and 63,465 of these come from Scalpel. What counts there is that a wrong program stays wrong: compared with a run that reads HIR, no body went from rejected to accepted. In 16 crates a reason is worded differently or a goal stays open instead. Three crates were in only one of the runs. In two of them, both with procedural macros that the same crate calls, Igor stops with a panic. In the third, `type-alias/lack-of-wfcheck`, the run never ended, because it asked for the value of `{ loop {} }` in an alias that nobody uses. That is repaired.
 

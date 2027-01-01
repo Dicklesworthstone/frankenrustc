@@ -91,7 +91,7 @@ fn a_wrong_tree_is_noticed() {
 fn right_bodies_are_accepted_with_the_types_of_rustc() {
     let (text, messages) = run("right", HIR);
     let columns: Vec<_> = text.lines().next().unwrap().split('\t').collect();
-    assert_eq!(columns[1..3], ["30 bodies", "30 compared"], "{text}");
+    assert_eq!(columns[1..3], ["31 bodies", "31 compared"], "{text}");
     let left_out: Vec<_> = left_out(&text).into_iter().map(|(why, _)| why).collect();
     // The one question about types that Cortex leaves to rustc. It comes up for an `async` block and an `impl Iterator`.
     assert_eq!(left_out, ["is frozen: what an opaque type or a coroutine holds"; 2], "{text}");
