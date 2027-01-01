@@ -5,6 +5,7 @@
 //! Apache-2.0).
 
 use crate::Problem;
+use crate::arguments::{Arguments, Task};
 use crate::config::{self, Cfg, Config, Environment};
 use asupersync::cx::Cx;
 use asupersync::process::{Command, Output};
@@ -17,6 +18,8 @@ pub struct Platform {
     pub triple: String,
     /// The flags that the user wants for it, from `RUSTFLAGS` or the configuration.
     pub flags: Vec<String>,
+    /// The same for rustdoc.
+    pub doc_flags: Vec<String>,
     pub cfg: Vec<Cfg>,
     /// What stands before and after the name of a crate in the name of the file, for each crate type that it can make.
     pub names: Vec<(String, String, String)>,
@@ -25,6 +28,8 @@ pub struct Platform {
     /// The folder with the libraries of Rust's toolchain.
     pub libraries: PathBuf,
     pub linker: Option<String>,
+    /// The program that has to start all programs and tests for it, if the user wants one.
+    pub runner: Option<String>,
 }
 
 /// What is compiled for a platform.
@@ -60,7 +65,7 @@ impl Platform {
     ) -> Result<Platform, Problem> {
         let target = (role == Role::Target).then_some(triple);
         let flags = |cfg: Option<&[Cfg]>| {
-            if role == Role::OnlyWhileBuilding { Vec::new() } else { config.rustflags(triple, cfg) }
+            if role == Role::OnlyWhileBuilding { Vec::new() } else { config.flags("rustflags", triple, cfg) }
         };
         let mut environment = environment.clone();
         environment.extend(config.variables());
@@ -98,6 +103,8 @@ impl Platform {
                 continue;
             }
             platform.linker = config.linker(triple, &platform.cfg).map_err(Problem::Unsupported)?;
+            platform.runner = config.runner(triple, &platform.cfg);
+            platform.doc_flags = config.flags("rustdocflags", triple, Some(&platform.cfg));
             platform.flags = now;
             return Ok(platform);
         }
@@ -126,7 +133,17 @@ impl Platform {
             }
         }
         let cfg = lines.filter(|line| *line != "proc_macro").map(config::cfg).collect();
-        Some(Platform { triple: triple.to_owned(), flags: Vec::new(), cfg, names, splits, libraries, linker: None })
+        Some(Platform {
+            triple: triple.to_owned(),
+            flags: Vec::new(),
+            doc_flags: Vec::new(),
+            cfg,
+            names,
+            splits,
+            libraries,
+            linker: None,
+            runner: None,
+        })
     }
 }
 
@@ -145,15 +162,21 @@ pub async fn version(cx: &Cx, rustc: &Path, environment: &Environment) -> Result
 pub async fn graph(
     cx: &Cx,
     cargo: &Path,
-    arguments: &[String],
+    arguments: &Arguments,
     folder: &Path,
     environment: &Environment,
 ) -> Result<(String, String), Problem> {
-    let mut all: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let mut all: Vec<&str> = arguments.of_units.iter().map(String::as_str).collect();
     all.extend(["--unit-graph", "-Zunstable-options"]);
     let output = run(cx, cargo, &all, Some(folder), environment).await.map_err(Problem::Failed)?;
-    let messages = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
+    let mut messages = String::from_utf8_lossy(&output.stderr).into_owned();
+    // After the graph, `cargo run` looks for the program that it has not built, and panics. If Cargo refuses something, it
+    // does so before, and prints no graph.
+    let is_answer = arguments.task == Task::Run && !output.stdout.is_empty();
+    if is_answer && let Some(end) = messages.find("\nthread 'main'") {
+        messages.truncate(end);
+    }
+    if !output.status.success() && !is_answer {
         // Cargo was ended by a signal if it has no code.
         return Err(Problem::Refused { code: output.status.code().unwrap_or(101), messages });
     }

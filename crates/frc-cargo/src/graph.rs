@@ -76,8 +76,10 @@ pub enum Mode {
     Check,
     /// Run a build script.
     RunScript,
-    /// Anything about documentation.
+    /// Make documentation.
     Doc,
+    /// Compile and run the examples in the documentation of a library. Nobody builds anything for that before.
+    DocTest,
 }
 
 /// How a unit is compiled. What is not set is left to rustc.
@@ -207,6 +209,11 @@ impl Graph {
         &self.units[unit as usize]
     }
 
+    /// What was asked for and has a certain mode, in Cargo's order.
+    pub fn roots_for(&self, mode: Mode) -> impl Iterator<Item = u32> {
+        self.roots.iter().copied().filter(move |root| self.unit(*root).mode == mode)
+    }
+
     /// An order in which no unit comes before what it needs. Units in a circle, or behind one, are left out.
     pub fn order(&self) -> Vec<u32> {
         let mut waits: Vec<usize> = self.units.iter().map(|unit| unit.needs.len()).collect();
@@ -257,7 +264,8 @@ impl Unit {
             "test" => Mode::Test,
             "check" => Mode::Check,
             "run-custom-build" => Mode::RunScript,
-            "doc" | "doctest" | "docscrape" => Mode::Doc,
+            "doc" | "docscrape" => Mode::Doc,
+            "doctest" => Mode::DocTest,
             other => return Err(format!("the mode `{other}` is not known")),
         };
         let needs = unit.at(&["dependencies"]).and_then(Value::list).ok_or("dependencies")?;

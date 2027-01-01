@@ -3,7 +3,7 @@
 //! manifests, lock files and configuration. What follows from the words of build scripts is in [`crate::commands`].
 
 use crate::calls::{self, Call};
-use crate::commands::{both_empty, folders};
+use crate::commands::{both_empty, folders, pairs, starts, texts, to_build};
 use crate::kept::said;
 use crate::place::Place;
 use frc_cargo::Problem;
@@ -17,8 +17,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const BUILDS: [&[&str]; 3] =
-    [&["build", "--workspace", "--all-targets"], &["build", "--release"], &["check", "--workspace"]];
+const BUILDS: [&[&str]; 4] = [
+    &["build", "--workspace", "--all-targets"],
+    &["build", "--release"],
+    &["check", "--workspace"],
+    // This also compares how all tests start, and the examples in the documentation.
+    &["test", "--workspace"],
+];
 
 /// How a comparison ended. The text says how many calls there were, or why it ended like this.
 #[derive(Clone, Copy, PartialEq)]
@@ -92,11 +97,10 @@ fn compare(place: &Place, recorder: &Path, folder: &Path, build: &[&str]) -> Res
     let (records, target) = (own.join("records"), own.join("target"));
     fs::create_dir_all(&records).expect("a folder");
     let arguments = [build, &["--locked", "--offline", "-j", "4"]].concat();
-    let text = |path: &Path| path.to_str().expect("UTF-8").to_owned();
-    let to_target = ["--target-dir", &text(&target)];
-    let more = [("RUSTC_WRAPPER", text(recorder)), ("RECORDS", text(&records)), ("STAND_IN", "1".to_owned())];
-    let more = more.each_ref().map(|(name, value)| (*name, value.as_str()));
-    let cargo = place.cargo(folder, &[&arguments[..], &to_target].concat(), &more);
+    let to_target = ["--target-dir", target.to_str().expect("UTF-8")];
+    let (for_cargo, mut more) = calls::for_cargo(recorder, &records, &[&arguments[..], &to_target].concat());
+    more.push(("STAND_IN", "1".to_owned()));
+    let cargo = place.cargo(folder, &texts(&for_cargo), &pairs(&more));
     let (store, start) = (own.join("store"), Instant::now());
     let found = place.find(folder, &arguments, Some(&store));
     let asked = start.elapsed();
@@ -117,10 +121,15 @@ fn compare(place: &Place, recorder: &Path, folder: &Path, build: &[&str]) -> Res
         .filter(|unit| build.graph.unit(*unit).mode == Mode::RunScript)
         .map(|unit| (unit, Said::read(b"", build.package(unit)).expect("nothing is nothing wrong")))
         .collect();
-    let (mut ours, mut theirs) = both_empty(&build, &folders, &target);
-    for unit in build.graph.order() {
-        let command = commands.command(unit, |script| scripts.get(&script)).map_err(|why| (End::OnlyForCargo, why))?;
+    let (mut ours, mut theirs) = both_empty(&build, &commands, &folders, &target);
+    let only_for_cargo = |why: String| (End::OnlyForCargo, why);
+    for unit in to_build(&build) {
+        let command = commands.command(unit, |script| scripts.get(&script)).map_err(only_for_cargo)?;
         ours.add(&commands.folder(unit), Call::of(&command, &place.environment));
+    }
+    let of_all = place.setting(folder, &arguments).map_err(only_for_cargo)?.arguments;
+    for command in starts(&build, &commands, &scripts, &of_all, folder).map_err(only_for_cargo)? {
+        ours.add_start(Call::of(&command, &place.environment));
     }
     calls::add_cargo(&mut theirs, &records, &target);
     let count = calls::compare(ours, theirs).map_err(|why| (End::Different, why))?;

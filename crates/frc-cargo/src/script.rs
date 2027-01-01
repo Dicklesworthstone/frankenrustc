@@ -47,7 +47,7 @@ impl LinkFor {
     pub fn applies_to(&self, target: &Target, mode: Mode) -> bool {
         match self {
             LinkFor::All => true,
-            LinkFor::CLibraries => mode != Mode::Test && target.has_type("cdylib"),
+            LinkFor::CLibraries => !matches!(mode, Mode::Test | Mode::DocTest) && target.has_type("cdylib"),
             LinkFor::Programs => target.kind == Kind::Program,
             LinkFor::Program(name) => target.kind == Kind::Program && target.name == *name,
             LinkFor::Tests => target.kind == Kind::Test,

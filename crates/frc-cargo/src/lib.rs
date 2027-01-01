@@ -22,7 +22,7 @@ pub mod tools;
 pub mod value;
 mod workspace;
 
-use crate::arguments::Arguments;
+use crate::arguments::{Arguments, Task};
 use crate::config::{Config, Environment};
 use crate::facts::{Fact, Files};
 use crate::graph::{Graph, Mode, Unit};
@@ -63,6 +63,8 @@ fn home(folder: &Path, environment: &Environment) -> Result<PathBuf, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setting {
     pub arguments: Arguments,
+    /// The name of the profile, from the arguments or the configuration.
+    pub profile: String,
     /// Cargo's folder for all results.
     pub target: PathBuf,
     /// How many programs may run at the same time.
@@ -86,15 +88,17 @@ impl Setting {
             },
         };
         let jobs = jobs(arguments.jobs.clone().or_else(|| config.jobs()).as_deref())?;
-        Ok(Setting { arguments, target, jobs })
+        let usual = if arguments.task == Task::Test { "test" } else { "dev" };
+        let profile = arguments.profile.as_deref().or_else(|| config.default_profile()).unwrap_or(usual).to_owned();
+        Ok(Setting { arguments, profile, target, jobs })
     }
 
     /// The name of the folder for results: `debug`.
     pub fn profile_folder(&self) -> &str {
-        match self.arguments.profile.as_deref() {
-            None | Some("dev" | "test") => "debug",
-            Some("bench") => "release",
-            Some(name) => name,
+        match self.profile.as_str() {
+            "dev" | "test" => "debug",
+            "bench" => "release",
+            name => name,
         }
     }
 }
@@ -165,6 +169,8 @@ impl Build {
     /// Finds out what Cargo would do, from what is kept or by asking it.
     pub async fn find(cx: &Cx, request: &Request<'_>) -> Result<Build, Problem> {
         let arguments = Arguments::read(request.arguments).map_err(Problem::Unsupported)?;
+        // What programs and tests get does not change what Cargo says.
+        let request = &Request { arguments: &arguments.of_units, ..request.clone() };
         let store = request.store.map(|folder| Store::new(folder, request));
         if let Some(build) = store.as_ref().and_then(|store| store.load(request.environment)) {
             return Ok(build);
@@ -172,7 +178,7 @@ impl Build {
         let mut before: Option<(Graph, Vec<Fact>)> = None;
         loop {
             let start = SystemTime::now();
-            let asked = tools::graph(cx, request.cargo, request.arguments, request.folder, request.environment);
+            let asked = tools::graph(cx, request.cargo, &arguments, request.folder, request.environment);
             let (text, messages) = asked.await?;
             let graph = json::read(&text).map_err(Problem::Unsupported)?;
             let (mut build, facts, asked) = Build::complete_graph(cx, request, &arguments, &graph, messages).await?;
@@ -250,6 +256,9 @@ impl Build {
         home: &Path,
     ) -> Result<(), String> {
         config.check()?;
+        if self.graph.roots_for(Mode::DocTest).next().is_some() {
+            config.check_for_doc_tests()?;
+        }
         self.root = workspace::find(files, folder, arguments.manifest.as_deref(), home)?;
         files.text(&self.root.join("Cargo.lock"));
         for unit in &self.graph.units {

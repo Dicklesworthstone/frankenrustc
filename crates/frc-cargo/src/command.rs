@@ -1,9 +1,10 @@
-//! The command line, the folder and the variables of each run of rustc and of each build script.
+//! The command line, the folder and the variables of each run of rustc and of each build script, and of the programs and
+//! tests that start after a build.
 //!
 //! Which arguments there are, and in which order, follows Cargo at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d:
 //! `src/compiler/{mod,lto,custom_build,compilation,unit,artifact,crate_type}.rs`,
-//! `src/compiler/build_runner/{mod,compilation_files}.rs` and `src/compiler/job_queue/mod.rs`. Cargo is available under
-//! MIT or Apache-2.0.
+//! `src/compiler/build_runner/{mod,compilation_files}.rs`, `src/compiler/job_queue/mod.rs` and
+//! `src/ops/cargo_{run,test}.rs`. Cargo is available under MIT or Apache-2.0.
 //!
 //! Two things are our own: the folders for the results, and the hashes that keep two versions of a crate apart. Cargo's
 //! arguments for the width and the links of a terminal are left out.
@@ -198,10 +199,19 @@ impl<'b> Commands<'b> {
     pub fn published(&self, n: u32) -> Result<Vec<(PathBuf, PathBuf)>, String> {
         let unit = self.build.graph.unit(n);
         let target = &unit.target;
+        let mut folder = self.folders.results(unit.platform.as_deref());
+        if unit.mode == Mode::Test {
+            // Tests look for other files by the place of their own program.
+            folder.extend(["build", &self.package(n).name, &self.hashes[n as usize], "out"]);
+            let seen = |path: PathBuf| {
+                let place = folder.join(path.file_name().unwrap_or_default());
+                (path, place)
+            };
+            return Ok(self.files(n)?.into_iter().map(|file| seen(file.path)).collect());
+        }
         if unit.mode != Mode::Build || target.kind == Kind::Script {
             return Ok(Vec::new());
         }
-        let mut folder = self.folders.results(unit.platform.as_deref());
         if target.kind == Kind::Example {
             folder.push("examples");
         }
@@ -328,11 +338,31 @@ impl<'b> Commands<'b> {
 
     /// The command for a unit. `said` knows what the build scripts have printed that it needs.
     pub fn command<'s>(&self, unit: u32, said: impl Fn(u32) -> Option<&'s Said>) -> Result<Command, String> {
-        let said = |script: u32| said(script).ok_or_else(|| format!("the build script {script} has not run yet"));
+        let said = known(said);
         match self.build.graph.unit(unit).mode {
             Mode::RunScript => self.script(unit, said),
-            Mode::Doc => Err("documentation is not supported".into()),
+            Mode::Doc | Mode::DocTest => Err("nobody builds documentation".into()),
             _ => self.rustc(unit, said),
+        }
+    }
+
+    /// How rustc and rustdoc name the source of a unit, and the folder in which they start.
+    fn source(&self, n: u32) -> (&Path, &Path) {
+        let (source, package, root) = (&self.build.graph.unit(n).target.source, self.package(n), &self.build.root);
+        match source.strip_prefix(root) {
+            Ok(source) if package.is_local => (source, root),
+            _ => (source, &package.folder),
+        }
+    }
+
+    /// Variables that tell the tests of a package where its programs are.
+    fn programs(&self, n: u32, variables: &mut BTreeMap<String, String>) {
+        let unit = self.build.graph.unit(n);
+        if let Kind::Test | Kind::Bench = unit.target.kind {
+            let programs = self.folders.results(unit.platform.as_deref());
+            for name in self.package(n).names(Kind::Program) {
+                variables.insert(format!("CARGO_BIN_EXE_{name}"), text(&programs.join(name)));
+            }
         }
     }
 
@@ -340,11 +370,7 @@ impl<'b> Commands<'b> {
         let unit = self.build.graph.unit(n);
         let package = self.package(n);
         let target = &unit.target;
-        let root = &self.build.root;
-        let (source, folder) = match target.source.strip_prefix(root) {
-            Ok(source) if package.is_local => (source, root),
-            _ => (target.source.as_path(), &package.folder),
-        };
+        let (source, folder) = self.source(n);
         let mut arguments = Arguments::default();
         self.base(n, source, &mut arguments)?;
         self.needs(n, &mut arguments)?;
@@ -367,10 +393,7 @@ impl<'b> Commands<'b> {
         }
         if let Kind::Test | Kind::Bench = target.kind {
             variables.insert("CARGO_TARGET_TMPDIR".into(), text(&self.folders.units.join("tmp")));
-            let programs = self.folders.results(unit.platform.as_deref());
-            for name in package.names(Kind::Program) {
-                variables.insert(format!("CARGO_BIN_EXE_{name}"), text(&programs.join(name)));
-            }
+            self.programs(n, &mut variables);
         }
         if let Some(script) = unit.needs.iter().find(|need| self.build.graph.unit(need.unit).mode == Mode::RunScript) {
             variables.insert("OUT_DIR".into(), text(&self.folder(script.unit)));
@@ -388,7 +411,175 @@ impl<'b> Commands<'b> {
             variables.extend(said.variables.iter().cloned());
         }
         let program = self.build.rustc.clone();
-        Ok(Command { program, folder: folder.clone(), arguments: arguments.0, variables, without: Vec::new() })
+        Ok(Command { program, folder: folder.to_owned(), arguments: arguments.0, variables, without: Vec::new() })
+    }
+
+    /// How `cargo run` starts a program for a user who is in `folder`. `arguments` are theirs.
+    pub fn run<'s>(
+        &self,
+        n: u32,
+        said: impl Fn(u32) -> Option<&'s Said>,
+        arguments: &[String],
+        folder: &Path,
+    ) -> Result<Command, String> {
+        let mut command = self.start(n, said, arguments, false)?;
+        // The program can see how it was called.
+        if let Ok(program) = command.program.strip_prefix(folder) {
+            let is_here = program.parent() == Some(Path::new(""));
+            command.program = if is_here { Path::new(".").join(program) } else { program.to_owned() };
+        }
+        command.folder = folder.to_owned();
+        Ok(command)
+    }
+
+    /// How `cargo test` starts a test. `arguments` are those of the user.
+    pub fn start<'s>(
+        &self,
+        n: u32,
+        said: impl Fn(u32) -> Option<&'s Said>,
+        arguments: &[String],
+        is_quiet: bool,
+    ) -> Result<Command, String> {
+        let said = known(said);
+        let unit = self.build.graph.unit(n);
+        let platform = self.build.platform(unit);
+        if let Some(runner) = &platform.runner {
+            return Err(format!("the configuration names `{runner}` for starting programs"));
+        }
+        let program = self.published(n)?.into_iter().next().ok_or("there is no program to start")?.1;
+        let mut folders = self.native_folders(unit.platform.as_deref(), &said)?;
+        folders.push(self.folders.results(unit.platform.as_deref()));
+        folders.extend(self.shared_for(unit.platform.as_deref()));
+        folders.push(platform.libraries.clone());
+        let mut variables = self.surroundings(n, folders, &said)?;
+        self.programs(n, &mut variables);
+        let mut arguments = arguments.to_vec();
+        if unit.mode == Mode::Test && is_quiet && self.package(n).has_harness(&unit.target) {
+            arguments.push("--quiet".into());
+        }
+        let folder = self.package(n).folder.clone();
+        Ok(Command { program, folder, arguments, variables, without: Vec::new() })
+    }
+
+    /// How `cargo test` has rustdoc compile and run the examples in the documentation of a library. `arguments` are those of
+    /// the user, for the tests, and `color` is `always`, `never` or `auto`.
+    pub fn doc_test<'s>(
+        &self,
+        n: u32,
+        said: impl Fn(u32) -> Option<&'s Said>,
+        arguments: &[String],
+        is_quiet: bool,
+        color: &str,
+    ) -> Result<Command, String> {
+        let said = known(said);
+        let unit = self.build.graph.unit(n);
+        let platform = self.build.platform(unit);
+        if let Some(runner) = &platform.runner {
+            return Err(format!("the configuration names `{runner}` for starting programs"));
+        }
+        let (package, target) = (self.package(n), &unit.target);
+        let (source, folder) = self.source(n);
+        let of_tests = arguments;
+        let mut arguments = Arguments::default();
+        arguments.one(&format!("--edition={}", target.edition));
+        target.crate_types.iter().for_each(|name| arguments.pair("--crate-type", name));
+        arguments.pair("--color", color);
+        arguments.pair("--crate-name", &target.crate_name());
+        arguments.one("--test");
+        arguments.one(&text(source));
+        arguments.pair("--test-run-directory", &text(&package.folder));
+        if let Some(name) = &unit.platform {
+            arguments.pair("--target", name);
+        }
+        if let Some(linker) = &platform.linker {
+            arguments.codegen(&format!("linker={linker}"));
+        }
+        if unit.profile.panic != "unwind" {
+            arguments.codegen(&format!("panic={}", unit.profile.panic));
+        }
+        self.all_native(&said)?.iter().for_each(|folder| arguments.pair("-L", folder));
+        of_tests.iter().for_each(|argument| arguments.pair("--test-args", argument));
+        if is_quiet {
+            arguments.pair("--test-args", "--quiet");
+        }
+        arguments.0.extend(package.lints.iter().cloned());
+        let has_options = self.externs(n, &mut arguments)?;
+        self.search_indirect(n, &mut arguments);
+        self.add_lto(n, &mut arguments);
+        self.add_features(n, &mut arguments);
+        for script in self.own_scripts(n) {
+            let said = said(script)?;
+            said.cfgs.iter().for_each(|cfg| arguments.pair("--cfg", cfg));
+            said.check_cfgs.iter().for_each(|cfg| arguments.pair("--check-cfg", cfg));
+            let wanted = said.link_args.iter().filter(|(end, _)| end.applies_to(target, unit.mode));
+            wanted.for_each(|(_, argument)| arguments.codegen(&format!("link-arg={argument}")));
+        }
+        arguments.0.extend(platform.doc_flags.iter().cloned());
+        arguments.pair("--error-format", "human");
+        if has_options {
+            arguments.one("-Zunstable-options");
+        }
+
+        // It also starts what it has compiled, so it gets the folders that tests get. Cargo takes them from our own platform.
+        let mut folders = self.native_folders(None, &said)?;
+        folders.extend(self.shared.iter().cloned());
+        let mut variables = self.surroundings(n, folders, &said)?;
+        variables.insert("CARGO_CRATE_NAME".into(), target.crate_name());
+        if let Some(script) = self.own_scripts(n).next() {
+            variables.insert("OUT_DIR".into(), text(&self.folder(script)));
+        }
+        let program = self.build.rustc.with_file_name("rustdoc");
+        Ok(Command { program, folder: folder.to_owned(), arguments: arguments.0, variables, without: Vec::new() })
+    }
+
+    /// The variables of a program that starts after the build. `folders` are those in which it finds shared libraries.
+    fn surroundings<'s>(
+        &self,
+        n: u32,
+        folders: Vec<PathBuf>,
+        said: &impl Fn(u32) -> Result<&'s Said, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut variables: BTreeMap<String, String> = self.build.variables.iter().cloned().collect();
+        variables.insert(LIBRARY_PATH.into(), self.library_path(folders, &Scripts::default(), said)?);
+        for script in self.own_scripts(n) {
+            // Only what is compiled with this folder gets to know it.
+            let theirs = said(script)?.variables.iter().filter(|(name, _)| name != "OUT_DIR");
+            variables.extend(theirs.cloned());
+        }
+        variables.extend(self.about(self.package(n)));
+        Ok(variables)
+    }
+
+    /// All folders with libraries that any build script has named, as it wrote them.
+    fn all_native<'s>(&self, said: &impl Fn(u32) -> Result<&'s Said, String>) -> Result<Vec<String>, String> {
+        let units = (0..).zip(&self.build.graph.units);
+        let scripts = units.filter(|(_, unit)| unit.mode == Mode::RunScript).map(|(n, _)| n);
+        let mut folders = BTreeSet::new();
+        for script in scripts {
+            folders.extend(said(script)?.library_folders.iter().map(PathBuf::from));
+        }
+        Ok(folders.iter().map(|folder| text(folder)).collect())
+    }
+
+    /// Those of them that are inside our own folders. In any other Cargo does not look for shared libraries.
+    fn native_folders<'s>(
+        &self,
+        platform: Option<&str>,
+        said: &impl Fn(u32) -> Result<&'s Said, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let units = (0..).zip(&self.build.graph.units);
+        let scripts = units.filter(|(_, unit)| unit.mode == Mode::RunScript && unit.platform.as_deref() == platform);
+        let ours: Vec<PathBuf> = scripts.map(|(n, _)| self.folder(n)).chain([self.folders.results(platform)]).collect();
+        let folders = self.all_native(said)?;
+        let folders = folders.iter().map(|folder| folder_of(folder));
+        Ok(folders.filter(|folder| ours.iter().any(|own| folder.starts_with(own))).map(Path::to_owned).collect())
+    }
+
+    /// The folders with shared libraries of Rust for a platform.
+    fn shared_for(&self, platform: Option<&str>) -> BTreeSet<PathBuf> {
+        let units = (0..).zip(&self.build.graph.units);
+        let shared = units.filter(|(_, unit)| unit.platform.as_deref() == platform && unit.target.has_type("dylib"));
+        shared.map(|(n, _)| self.folder(n)).collect()
     }
 
     /// The arguments that depend on nothing but the unit and its package.
@@ -431,14 +622,7 @@ impl<'b> Commands<'b> {
         if profile.panic == "immediate-abort" {
             arguments.pair("-Z", "unstable-options");
         }
-        match &self.bitcode[n as usize] {
-            Bitcode::Run(None) => arguments.codegen("lto"),
-            Bitcode::Run(Some(name)) => arguments.codegen(&format!("lto={name}")),
-            Bitcode::Off => ["lto=off", "embed-bitcode=no"].iter().for_each(|option| arguments.codegen(option)),
-            Bitcode::Both => {}
-            Bitcode::NoObject => arguments.codegen("linker-plugin-lto"),
-            Bitcode::OnlyObject => arguments.codegen("embed-bitcode=no"),
-        }
+        self.add_lto(n, arguments);
         if let Some(name) = &profile.codegen_backend {
             arguments.pair("-Z", &format!("codegen-backend={name}"));
         }
@@ -471,11 +655,7 @@ impl<'b> Commands<'b> {
         } else if is_test {
             arguments.pair("--cfg", "test");
         }
-        let quoted = |name: &String| format!("\"{name}\"");
-        unit.features.iter().for_each(|name| arguments.pair("--cfg", &format!("feature={}", quoted(name))));
-        arguments.pair("--check-cfg", "cfg(docsrs,test)");
-        let features: Vec<String> = package.features.iter().map(quoted).collect();
-        arguments.pair("--check-cfg", &format!("cfg(feature, values({}))", features.join(", ")));
+        self.add_features(n, arguments);
         arguments.codegen(&format!("metadata={}", self.identities[n as usize]));
         if has_hash(unit) {
             arguments.codegen(&format!("extra-filename=-{}", self.hashes[n as usize]));
@@ -502,12 +682,47 @@ impl<'b> Commands<'b> {
         Ok(())
     }
 
+    /// What a unit has to do for link-time optimization.
+    fn add_lto(&self, n: u32, arguments: &mut Arguments) {
+        match &self.bitcode[n as usize] {
+            Bitcode::Run(None) => arguments.codegen("lto"),
+            Bitcode::Run(Some(name)) => arguments.codegen(&format!("lto={name}")),
+            Bitcode::Off => ["lto=off", "embed-bitcode=no"].iter().for_each(|option| arguments.codegen(option)),
+            Bitcode::Both => {}
+            Bitcode::NoObject => arguments.codegen("linker-plugin-lto"),
+            Bitcode::OnlyObject => arguments.codegen("embed-bitcode=no"),
+        }
+    }
+
+    /// The features that a unit has, and those that its package knows.
+    fn add_features(&self, n: u32, arguments: &mut Arguments) {
+        let quoted = |name: &String| format!("\"{name}\"");
+        let features = &self.build.graph.unit(n).features;
+        features.iter().for_each(|name| arguments.pair("--cfg", &format!("feature={}", quoted(name))));
+        arguments.pair("--check-cfg", "cfg(docsrs,test)");
+        let features: Vec<String> = self.package(n).features.iter().map(quoted).collect();
+        arguments.pair("--check-cfg", &format!("cfg(feature, values({}))", features.join(", ")));
+    }
+
     /// Where rustc finds the crates that a unit needs.
     fn needs(&self, n: u32, arguments: &mut Arguments) -> Result<(), String> {
-        let unit = self.build.graph.unit(n);
+        self.search_indirect(n, arguments);
+        if self.externs(n, arguments)? {
+            arguments.pair("-Z", "unstable-options");
+        }
+        Ok(())
+    }
+
+    /// The folders in which rustc looks for crates that nothing names.
+    fn search_indirect(&self, n: u32, arguments: &mut Arguments) {
         for folder in self.indirect(n) {
             arguments.pair("-L", &format!("dependency={}", text(&folder)));
         }
+    }
+
+    /// The files of the crates that the source of a unit names. True if it takes an unstable option to say so.
+    fn externs(&self, n: u32, arguments: &mut Arguments) -> Result<bool, String> {
+        let unit = self.build.graph.unit(n);
         let mut has_options = false;
         for need in &unit.needs {
             let other = self.build.graph.unit(need.unit);
@@ -534,10 +749,7 @@ impl<'b> Commands<'b> {
         if unit.target.has_type("proc-macro") {
             arguments.pair("--extern", "proc_macro");
         }
-        if has_options {
-            arguments.pair("-Z", "unstable-options");
-        }
-        Ok(())
+        Ok(has_options)
     }
 
     /// The folders of crates that are only needed by what a unit needs, sorted. What a procedural macro needs is inside it.
@@ -622,11 +834,17 @@ impl<'b> Commands<'b> {
         Ok(folders.iter().map(|folder| text(folder)).collect::<Vec<_>>().join(":"))
     }
 
-    /// The variables that rustc and build scripts get about a package.
+    /// The variables that rustc and build scripts get for a package.
     fn variables(&self, package: &Package) -> BTreeMap<String, String> {
         // Variables of the user never replace one of ours, so these come first.
         let mut variables: BTreeMap<String, String> = self.build.variables.iter().cloned().collect();
-        variables.extend(package.variables.iter().cloned());
+        variables.extend(self.about(package));
+        variables
+    }
+
+    /// What variables say about a package.
+    fn about(&self, package: &Package) -> BTreeMap<String, String> {
+        let mut variables: BTreeMap<String, String> = package.variables.iter().cloned().collect();
         let version = &package.version;
         let numbers = version.split('+').next().unwrap_or(version);
         let (numbers, pre) = numbers.split_once('-').unwrap_or((numbers, ""));
@@ -726,6 +944,11 @@ impl Arguments {
     }
 }
 
+/// What a build script has said. It is an error if it has not run.
+fn known<'s>(said: impl Fn(u32) -> Option<&'s Said>) -> impl Fn(u32) -> Result<&'s Said, String> {
+    move |script| said(script).ok_or_else(|| format!("the build script {script} has not run yet"))
+}
+
 /// Paths come from UTF-8, so nothing is lost.
 fn text(path: &Path) -> String {
     path.display().to_string()
@@ -742,7 +965,8 @@ fn is_linkable(crate_type: &str) -> bool {
 
 /// Whether the machine code of what it needs has to be there, and not only what is in `.rmeta`.
 fn needs_objects(unit: &Unit) -> bool {
-    unit.mode == Mode::Test || !unit.target.crate_types.iter().all(|name| name == "lib" || name == "rlib")
+    matches!(unit.mode, Mode::Test | Mode::DocTest)
+        || !unit.target.crate_types.iter().all(|name| name == "lib" || name == "rlib")
 }
 
 /// Whether a unit can be compiled before the machine code of one that it needs is there.
@@ -785,7 +1009,8 @@ fn lto(build: &Build) -> Vec<Bitcode> {
 fn lto_below(build: &Build, n: u32, parent: &Bitcode, found: &mut [Option<Bitcode>]) {
     let unit = build.graph.unit(n);
     let program = ["bin".to_owned()];
-    let types = if unit.mode == Mode::Test { &program[..] } else { &unit.target.crate_types };
+    let is_test = matches!(unit.mode, Mode::Test | Mode::DocTest);
+    let types = if is_test { &program[..] } else { &unit.target.crate_types };
     let makes_object = types.iter().any(|name| makes_object(name));
     let mut bitcode = if unit.target.is_for_host() {
         Bitcode::OnlyObject

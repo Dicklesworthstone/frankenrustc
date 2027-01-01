@@ -101,11 +101,7 @@ impl<'a> Config<'a> {
             ("RUSTC_WRAPPER", "rustc-wrapper"),
             ("RUSTC_WORKSPACE_WRAPPER", "rustc-workspace-wrapper"),
         ] {
-            let value =
-                self.environment.get(name).map(String::as_str).or_else(|| Some(self.text(&["build", setting])?.0));
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
-                return Err(format!("`{value}` is configured as `{setting}`"));
-            }
+            self.has_no_other(name, setting)?;
         }
         // With `deny` a build fails because of a warning, after everything else went well.
         if let Some((warnings, _)) = self.text(&["build", "warnings"]).filter(|(warnings, _)| *warnings != "warn") {
@@ -119,6 +115,20 @@ impl<'a> Config<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The same as [`Config::check`], for what only matters if there are doc tests.
+    pub fn check_for_doc_tests(&self) -> Result<(), String> {
+        self.has_no_other("RUSTDOC", "rustdoc")
+    }
+
+    /// An error if the user wants another program in the place of one of the toolchain.
+    fn has_no_other(&self, variable: &str, setting: &str) -> Result<(), String> {
+        let of_file = || Some(self.text(&["build", setting])?.0);
+        match self.environment.get(variable).map(String::as_str).or_else(of_file) {
+            Some(value) if !value.is_empty() => Err(format!("`{value}` is configured as `{setting}`")),
+            _ => Ok(()),
+        }
     }
 
     /// Whether the configuration names a target platform, as `--target` does.
@@ -173,21 +183,33 @@ impl<'a> Config<'a> {
         variables
     }
 
-    /// The flags for rustc that apply to a platform. `cfg` is what rustc says about the platform. As long as we do not know
-    /// that, no `target.'cfg(…)'` applies, not even `cfg(not(windows))`.
-    pub fn rustflags(&self, platform: &str, cfg: Option<&[Cfg]>) -> Vec<String> {
+    /// The flags that apply to a platform: `rustflags` for rustc, or `rustdocflags`. `cfg` is what rustc says about the
+    /// platform. As long as we do not know that, no `target.'cfg(…)'` applies, not even `cfg(not(windows))`.
+    pub fn flags(&self, setting: &str, platform: &str, cfg: Option<&[Cfg]>) -> Vec<String> {
         // The first of these that is there wins. They do not add up.
-        if let Some(text) = self.environment.get("CARGO_ENCODED_RUSTFLAGS") {
+        let variable = setting.to_uppercase();
+        if let Some(text) = self.environment.get(&format!("CARGO_ENCODED_{variable}")) {
             return if text.is_empty() { Vec::new() } else { text.split('\x1F').map(str::to_owned).collect() };
         }
-        if let Some(text) = self.environment.get("RUSTFLAGS") {
+        if let Some(text) = self.environment.get(&variable) {
             return text.split(' ').map(str::trim).filter(|word| !word.is_empty()).map(str::to_owned).collect();
         }
-        let mut flags = self.words(&["target", platform, "rustflags"]).unwrap_or_default();
+        let mut flags = self.words(&["target", platform, setting]).unwrap_or_default();
         for condition in cfg.into_iter().flat_map(|cfg| self.conditions(cfg)) {
-            flags.extend(self.words(&["target", condition, "rustflags"]).unwrap_or_default());
+            flags.extend(self.words(&["target", condition, setting]).unwrap_or_default());
         }
-        if flags.is_empty() { self.words(&["build", "rustflags"]).unwrap_or_default() } else { flags }
+        if flags.is_empty() { self.words(&["build", setting]).unwrap_or_default() } else { flags }
+    }
+
+    /// The program that the user wants for starting programs and tests on a platform, without its arguments.
+    pub fn runner(&self, platform: &str, cfg: &[Cfg]) -> Option<String> {
+        let mut names = std::iter::once(platform).chain(self.conditions(cfg));
+        names.find_map(|name| Some(self.words(&["target", name, "runner"])?.first().cloned().unwrap_or_default()))
+    }
+
+    /// The profile for a build if the command names none.
+    pub fn default_profile(&self) -> Option<&str> {
+        Some(self.text(&["build", "profile"])?.0)
     }
 
     /// The linker for a platform, if somebody chose one.

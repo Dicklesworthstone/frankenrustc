@@ -302,6 +302,9 @@ const FILES: &[(&str, &str)] = &[
     (
         "app/src/lib.rs",
         r#"
+        /// ```
+        /// assert!(my_app::all().contains(one::one().to_string().as_str()) && for_tests::check("it"));
+        /// ```
         pub fn all() -> String {
             let mut all = format!("{} {} {} {}", lib_a::a(), one::one(), two::two(), for_unix::name());
             #[cfg(feature = "color")]
@@ -387,7 +390,7 @@ const FILES: &[(&str, &str)] = &[
     ),
     (
         "crates/macros/src/lib.rs",
-        "#[proc_macro] pub fn text(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"\\\" {}\\\"\", helper::help()).parse().unwrap() }",
+        "/// ```\n/// assert_eq!(macros::text!(), \" 2\");\n/// ```\n#[proc_macro] pub fn text(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"\\\" {}\\\"\", helper::help()).parse().unwrap() }",
     ),
     (
         "crates/for-unix/Cargo.toml",

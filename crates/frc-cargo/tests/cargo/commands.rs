@@ -2,9 +2,10 @@
 //! through a program that writes down the folder, the arguments and the variables. The build scripts write down theirs
 //! themselves. In the end each run of Cargo has to be one of ours, with nothing different but the names of folders.
 
-use crate::calls::{self, Call, Calls};
+use crate::calls::{self, Call, Calls, Role};
 use crate::place::{Place, SHARED};
 use frc_cargo::Build;
+use frc_cargo::arguments::{Arguments, Task};
 use frc_cargo::command::{Command, Commands, FileKind, Folders, Part};
 use frc_cargo::graph::{Kind, Mode, Unit};
 use frc_cargo::json;
@@ -22,21 +23,23 @@ struct Both {
     build: Build,
     /// Where our results are.
     folders: Folders,
+    /// How many programs have started after the build.
+    starts: usize,
 }
 
 /// Builds with Cargo and with our commands, and compares them.
 fn compare(place: Place, folder: &str, arguments: &[&str]) -> Both {
     let folder = place.folder.join(folder);
     let recorder = calls::recorder(&place);
-    let arguments: Vec<&str> = arguments.iter().copied().chain(["-j", "4"]).collect();
+    // What stands at the end may be for the tests.
+    let arguments = [&arguments[..1], &["-j", "4"], &arguments[1..]].concat();
 
     let (cargo_records, target) = (place.folder.join("theirs"), place.folder.join("target"));
     fs::create_dir_all(&cargo_records).expect("a folder");
-    let text = |path: &Path| path.to_str().expect("UTF-8").to_owned();
-    let more = [("RUSTC_WRAPPER", text(&recorder)), ("RECORDS", text(&cargo_records))];
-    let more = more.each_ref().map(|(name, value)| (*name, value.as_str()));
     let to_target = ["--target-dir", target.to_str().expect("UTF-8")];
-    let said = place.cargo(&folder, &[&arguments[..], &to_target].concat(), &more);
+    let for_cargo = [&arguments[..1], &to_target, &arguments[1..]].concat();
+    let (for_cargo, more) = calls::for_cargo(&recorder, &cargo_records, &for_cargo);
+    let said = place.cargo(&folder, &texts(&for_cargo), &pairs(&more));
     assert!(said.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&said.stderr));
 
     let build = place.find(&folder, &arguments, None);
@@ -45,10 +48,10 @@ fn compare(place: Place, folder: &str, arguments: &[&str]) -> Both {
     fs::create_dir_all(&records).expect("a folder");
     let folders = folders(&build, &output);
     let commands = Commands::new(&build, &place.environment, &folders, 4);
-    let (mut ours, mut theirs) = both_empty(&build, &folders, &target);
+    let (mut ours, mut theirs) = both_empty(&build, &commands, &folders, &target);
     let mut said: BTreeMap<u32, Said> = BTreeMap::new();
     // The last one that may start is always the next one. So nothing works only because something else happened to be there.
-    let mut open = build.graph.order();
+    let mut open = to_build(&build);
     while !open.is_empty() {
         let is_ready = |unit: &u32| commands.waits_for(*unit).iter().all(|(need, _)| !open.contains(need));
         let next = open.iter().rposition(is_ready).expect("one that waits for nothing");
@@ -66,10 +69,65 @@ fn compare(place: Place, folder: &str, arguments: &[&str]) -> Both {
             }
         }
     }
+    for (from, to) in to_build(&build).into_iter().flat_map(|unit| commands.published(unit).expect("files")) {
+        fs::create_dir_all(to.parent().expect("a folder")).expect("a folder");
+        fs::hard_link(&from, &to).unwrap_or_else(|error| panic!("{}: {error}", to.display())); // ubs:ignore - the same
+    }
+    let of_all = place.setting(&folder, &arguments).expect("a setting").arguments;
+    let starts = starts(&build, &commands, &said, &of_all, &folder).expect("commands");
+    for command in &starts {
+        let (call, _) = carry_out(command, &place, &output, &recorder, &records);
+        assert_eq!(call, Call::of(command, &place.environment));
+        ours.add_start(call);
+    }
     calls::add_cargo(&mut theirs, &cargo_records, &target);
     calls::compare(ours, theirs).unwrap_or_else(|why| panic!("{arguments:?}: {why}")); // ubs:ignore - the test fails
     compare_published(&build, &commands, &folders, &target);
-    Both { place, build, folders }
+    Both { place, build, folders, starts: starts.len() }
+}
+
+pub fn texts(texts: &[String]) -> Vec<&str> {
+    texts.iter().map(String::as_str).collect()
+}
+
+pub fn pairs<'a>(pairs: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+    pairs.iter().map(|(name, value)| (*name, value.as_str())).collect()
+}
+
+/// Everything that has to be built, in an order in which nothing comes before what it needs.
+pub fn to_build(build: &Build) -> Vec<u32> {
+    let mut units = build.graph.order();
+    units.retain(|unit| build.graph.unit(*unit).mode != Mode::DocTest);
+    units
+}
+
+/// What has to start after a build for somebody who is in `folder`.
+pub fn starts(
+    build: &Build,
+    commands: &Commands,
+    said: &BTreeMap<u32, Said>,
+    arguments: &Arguments,
+    folder: &Path,
+) -> Result<Vec<Command>, String> {
+    let (said, theirs) = (|script: u32| said.get(&script), &arguments.of_programs);
+    match arguments.task {
+        Task::Build | Task::Check => Ok(Vec::new()),
+        Task::Run => {
+            let mut programs =
+                build.graph.roots.iter().filter(|root| build.graph.unit(**root).target.is_program()).copied();
+            let (Some(program), None) = (programs.next(), programs.next()) else {
+                return Err("there is not one program".into());
+            };
+            Ok(vec![commands.run(program, said, theirs, folder)?])
+        }
+        Task::Test => {
+            let tests = build.graph.roots_for(Mode::Test);
+            let tests = tests.map(|test| commands.start(test, said, theirs, arguments.is_quiet));
+            let examples = build.graph.roots_for(Mode::DocTest);
+            let examples = examples.map(|library| commands.doc_test(library, said, theirs, arguments.is_quiet, "auto"));
+            tests.chain(examples).collect()
+        }
+    }
 }
 
 /// The folders for our results in `output`.
@@ -89,9 +147,15 @@ fn platforms(build: &Build) -> impl Iterator<Item = Option<&str>> {
 
 /// Our calls and Cargo's before there are any, with names for what both make besides the results of each call. Ours is in
 /// `folders`, and Cargo's in `target`.
-pub fn both_empty(build: &Build, folders: &Folders, target: &Path) -> (Calls, Calls) {
+pub fn both_empty(build: &Build, commands: &Commands, folders: &Folders, target: &Path) -> (Calls, Calls) {
     let (mut ours, mut theirs) = (Calls::new(&folders.target), Calls::new(target));
     let of_cargo = Folders { target: target.to_owned(), ..folders.clone() };
+    // Cargo has its tests where it has built them.
+    for test in build.graph.roots_for(Mode::Test) {
+        for (from, to) in commands.published(test).expect("files") {
+            ours.second(to.parent().expect("a folder"), from.parent().expect("a folder"));
+        }
+    }
     for platform in platforms(build) {
         ours.name(&folders.results(platform), "<out>");
         theirs.name(&of_cargo.results(platform), "<out>");
@@ -105,10 +169,15 @@ pub fn both_empty(build: &Build, folders: &Folders, target: &Path) -> (Calls, Ca
 /// What Cargo has put where people look for it has to be what we would put there.
 fn compare_published(build: &Build, commands: &Commands, folders: &Folders, target: &Path) {
     let mut ours: Vec<PathBuf> = Vec::new();
-    for unit in build.graph.order() {
+    for unit in to_build(build) {
         for (from, to) in commands.published(unit).expect("files") {
             assert!(from.exists(), "{}", from.display());
-            ours.push(to.strip_prefix(&folders.target).expect("a result").to_owned());
+            let to = to.strip_prefix(&folders.target).expect("a result");
+            if build.graph.unit(unit).mode == Mode::Test {
+                assert!(has_test(target, to), "Cargo has no test like {}", to.display());
+            } else {
+                ours.push(to.to_owned());
+            }
         }
     }
     let of_cargo = Folders { target: target.to_owned(), ..folders.clone() };
@@ -128,10 +197,26 @@ fn compare_published(build: &Build, commands: &Commands, folders: &Folders, targ
     assert_eq!(ours, theirs);
 }
 
+/// Whether Cargo has a program where we have the test `own`, which is `debug/build/app/HASH/out/it-HASH` in the folder for
+/// results, if the hashes do not count.
+fn has_test(target: &Path, own: &Path) -> bool {
+    let is_hash = |text: &str| text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let hash = own.ancestors().nth(2).and_then(Path::file_name).and_then(|name| name.to_str()).expect("a hash");
+    let name =
+        own.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(hash)).expect("its name");
+    let all = target.join(own.ancestors().nth(3).expect("the folder of the package"));
+    assert!(is_hash(hash), "{}", own.display());
+    fs::read_dir(all).expect("a folder").flatten().any(|folder| {
+        let hash = folder.file_name().into_string().expect("UTF-8");
+        let program = folder.path().join("out").join(format!("{name}{hash}"));
+        is_hash(&hash) && program.metadata().is_ok_and(|data| data.permissions().mode() & 0o111 != 0)
+    })
+}
+
 /// Starts one of our commands. Gives what it was started with, and what it printed.
 fn carry_out(command: &Command, place: &Place, out: &Path, recorder: &Path, records: &Path) -> (Call, Vec<u8>) {
     fs::create_dir_all(out).expect("a folder");
-    let is_script = !command.program.ends_with("rustc");
+    let is_script = Role::of(&command.program) == Role::Script;
     let program = if is_script { &command.program } else { recorder };
     let mut process = process::Command::new(program); // ubs:ignore - what we have just built
     process.env_clear().envs(&place.environment).env("RECORDS", records).current_dir(&command.folder);
@@ -221,11 +306,44 @@ fn a_check_is_the_same() {
 }
 
 #[test]
+fn tests_start_the_same() {
+    let arguments = ["test", "--workspace", "--", "--test-threads", "2", "--color=never"];
+    let both = compare(Place::with_workspace("tests"), "work", &arguments);
+    let count = |mode: Mode| both.build.graph.roots_for(mode).count();
+    assert!(count(Mode::Test) >= 15 && count(Mode::DocTest) >= 5, "{} {}", count(Mode::Test), count(Mode::DocTest));
+    assert_eq!(both.starts, count(Mode::Test) + count(Mode::DocTest));
+}
+
+#[test]
+fn some_tests_start_the_same() {
+    let arguments = ["test", "-p", "my-app", "--features", "extra", "-q", "it", "--", "--nocapture", "-"];
+    let both = compare(Place::with_workspace("some-tests"), "work", &arguments);
+    assert_eq!(both.starts, both.build.graph.roots_for(Mode::Test).count(), "with a name there are no examples");
+    let arguments = ["test", "--release", "--doc", "-p", "my-app", "-p", "lib-b", "-p", "macros", "my name"];
+    let both = compare(Place::with_workspace("doc-tests"), "work/app", &arguments);
+    assert_eq!(both.starts, 3);
+    // Cargo itself cannot build the tests of the shared library.
+    compare(Place::with("shared-tests", SHARED), "work", &["test"]);
+}
+
+#[test]
+fn a_program_starts_the_same() {
+    let arguments = ["run", "--bin", "my-app", "--release", "a b", "--release", "--", "-q", "", "é'"];
+    let both = compare(Place::with_workspace("run"), "work/app", &arguments);
+    assert_eq!(both.starts, 1);
+    let arguments = ["run", "-p", "my-app", "--example=show", "--profile", "plain", "--", "--", "-"];
+    compare(Place::with_workspace("run-example"), "work/crates", &arguments);
+    compare(Place::with("run-shared", SHARED), "work", &["run"]);
+}
+
+#[test]
 fn another_platform_is_the_same() {
     let place = Place::with_workspace("platform");
     let host = place.find(&place.work(), &["build"], None).expect("a build").platforms[0].triple.clone();
     let both = compare(place, "work/app", &["build", "--target", &host, "--features", "extra"]);
     assert_eq!(both.run("second-tool"), "second-tool 17 1 22 unix three b fast 2 2 with \"quotes\" and é\n");
+    let arguments = ["test", "--target", &host, "--features", "extra"];
+    compare(Place::with_workspace("platform-tests"), "work/app", &arguments);
 }
 
 #[test]
@@ -246,7 +364,8 @@ fn configured_flags_and_variables_are_the_same() {
     place.write("tools/own-cc", "#!/bin/sh\nexec cc \"$@\"\n");
     fs::set_permissions(place.folder.join("tools/own-cc"), fs::Permissions::from_mode(0o755)).expect("a program");
     place.environment.insert("FORCED".into(), "y".into());
-    let both = compare(place, "work", &["build"]);
+    place.environment.insert("RUSTDOCFLAGS".into(), "--cfg  of_docs".into());
+    let both = compare(place, "work", &["test"]);
     assert_eq!(both.build.platforms[0].flags, ["--cfg", "of_place", "--cfg", "of_home"]);
 
     let mut place = Place::with_workspace("flags");
@@ -348,6 +467,24 @@ fn each_profile_has_the_folder_that_cargo_gives_it() {
         let folders = fs::read_dir(&setting.target).expect("the folder for results").flatten();
         let folders: Vec<_> = folders.filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name()).collect();
         assert_eq!(folders, [setting.profile_folder()], "{profile}");
+    }
+    // The configuration can name one for all commands that do not.
+    let mut place = place;
+    let of = |place: &Place, arguments: &[&str]| place.setting(&place.work(), arguments).expect("a setting").profile;
+    assert_eq!([of(&place, &["run"]), of(&place, &["test"])], ["dev", "test"]);
+    place.write("work/.cargo/config.toml", "[build]\nprofile = \"own\"\n");
+    assert_eq!([of(&place, &["run"]), of(&place, &["test"]), of(&place, &["build", "-r"])], ["own", "own", "release"]);
+    place.environment.insert("CARGO_BUILD_PROFILE".into(), "bench".into());
+    for (arguments, folder) in
+        [(&["build", "--offline"][..], "release"), (&["test", "--offline", "--no-run"], "release")]
+    {
+        let target = format!("of-{}", arguments[0]);
+        let arguments = [arguments, &["--target-dir", &target]].concat();
+        let output = place.cargo(&place.work(), &arguments, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let setting = place.setting(&place.work(), &arguments).expect("a setting");
+        assert_eq!((setting.profile.as_str(), setting.profile_folder()), ("bench", folder));
+        assert!(setting.target.join(folder).is_dir(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 }
 

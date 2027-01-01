@@ -11,8 +11,11 @@ use std::process;
 /// Stands in front of rustc and writes down each call, before rustc does it. A shell would lose variables whose names it does
 /// not like, such as `CARGO_BIN_EXE_my-app`.
 ///
-/// With the variable `STAND_IN` it compiles nothing. It makes the files that Cargo expects, and every program is this one
-/// again. As a build script it writes down what it was started with, and has nothing to say.
+/// It does the same for tests and programs that it is told to start, and for rustdoc if that is its own name. `RUSTDOC_ITSELF`
+/// says where the real one is then.
+///
+/// With the variable `STAND_IN` it compiles and starts nothing. It makes the files that Cargo expects, and every program is
+/// this one again. As a build script it writes down what it was started with, and has nothing to say.
 const RECORDER: &str = r#"
     use std::env::{args, current_dir, current_exe, var, vars};
     use std::fs::{copy, hard_link, write};
@@ -23,8 +26,11 @@ const RECORDER: &str = r#"
     fn main() {
         let own = PathBuf::from(args().next().unwrap());
         let own = own.file_name().unwrap().to_str().unwrap();
-        let arguments: Vec<String> = args().skip(1).collect();
+        let mut arguments: Vec<String> = args().skip(1).collect();
         let is_script = own.starts_with("build_script_") || own.starts_with("build-script-");
+        if own == "rustdoc" {
+            arguments.insert(0, var("RUSTDOC_ITSELF").unwrap());
+        }
         let mut parts = vec![current_dir().unwrap().display().to_string()];
         if !is_script {
             parts.push(arguments.len().to_string());
@@ -36,9 +42,12 @@ const RECORDER: &str = r#"
         if is_script {
             return;
         }
+        let is_rustc = arguments[0].ends_with("rustc");
         let is_question = arguments.iter().any(|argument| argument == "-vV" || argument.starts_with("--print"));
-        if var("STAND_IN").is_ok() && !is_question {
-            stand_in(&arguments);
+        if var("STAND_IN").is_ok() && !(is_rustc && is_question) {
+            if is_rustc {
+                stand_in(&arguments);
+            }
         } else {
             panic!("{}", Command::new(&arguments[0]).args(&arguments[1..]).exec());
         }
@@ -79,25 +88,65 @@ const RECORDER: &str = r#"
     }
 "#;
 
-/// Makes the recorder.
+/// Makes the recorder, in a folder where it has the name `recorder` and the name `rustdoc`.
 pub fn recorder(place: &Place) -> PathBuf {
-    place.write("recorder.rs", RECORDER);
-    let recorder = place.folder.join("recorder");
+    place.write("recorder/recorder.rs", RECORDER);
+    let recorder = place.folder.join("recorder/recorder");
     let mut rustc = process::Command::new(tools().1);
-    rustc.args(["--edition=2024", "-Cstrip=debuginfo", "-o"]).arg(&recorder).arg(place.folder.join("recorder.rs"));
+    rustc.args(["--edition=2024", "-Cstrip=debuginfo", "-o"]).arg(&recorder).arg(recorder.with_extension("rs"));
     assert!(rustc.status().expect("rustc starts").success(), "the recorder");
+    fs::copy(&recorder, recorder.with_file_name("rustdoc")).expect("a second name");
     recorder
+}
+
+/// How Cargo has to be called so that all it starts goes through the recorder. `arguments` are those of the user.
+pub fn for_cargo(recorder: &Path, records: &Path, arguments: &[&str]) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let text = |path: &Path| path.to_str().expect("UTF-8").to_owned();
+    // As arguments, because the programs would see variables. Ours do not go through a runner and have no such setting.
+    let settings = [
+        format!("target.'cfg(all())'.runner = [\"{}\"]", text(recorder)),
+        format!("build.rustdoc = \"{}\"", text(&recorder.with_file_name("rustdoc"))),
+    ];
+    let settings = settings.into_iter().flat_map(|setting| ["--config".to_owned(), setting]);
+    // What stands at the end may be for the tests.
+    let arguments =
+        [arguments[0].to_owned()].into_iter().chain(settings).chain(arguments[1..].iter().copied().map(str::to_owned));
+    let rustdoc = text(&tools().1.with_file_name("rustdoc"));
+    let variables = [("RUSTC_WRAPPER", text(recorder)), ("RECORDS", text(records)), ("RUSTDOC_ITSELF", rustdoc)];
+    (arguments.collect(), variables.into())
 }
 
 /// Variables that only the recorder needs, those of Cargo's job server, which we do not have, and those with which Cargo
 /// tells its own OpenSSL where the certificates of the system are.
-const NOT_COMPARED: [&str; 6] =
-    ["RECORDS", "STAND_IN", "RUSTC_WRAPPER", "CARGO_MAKEFLAGS", "SSL_CERT_DIR", "SSL_CERT_FILE"];
+const NOT_COMPARED: [&str; 7] =
+    ["RECORDS", "STAND_IN", "RUSTC_WRAPPER", "RUSTDOC_ITSELF", "CARGO_MAKEFLAGS", "SSL_CERT_DIR", "SSL_CERT_FILE"];
+
+/// What a program is to us.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role {
+    /// rustc or rustdoc.
+    Tool,
+    /// A build script.
+    Script,
+    /// A test, or a program that somebody wants to run.
+    Result,
+}
+
+impl Role {
+    pub fn of(program: &Path) -> Role {
+        match program.file_name().and_then(|name| name.to_str()).expect("a name") {
+            "rustc" | "rustdoc" => Role::Tool,
+            name if name.starts_with("build-script-") || name.starts_with("build_script_") => Role::Script,
+            _ => Role::Result,
+        }
+    }
+}
 
 /// One program that was started.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Call {
     folder: String,
+    /// The first one is the program if that is a result of the build.
     arguments: Vec<String>,
     variables: BTreeMap<String, String>,
 }
@@ -109,8 +158,14 @@ impl Call {
         let mut parts = text.split_terminator('\0').map(str::to_owned);
         let folder = parts.next().expect("a folder");
         let count = if is_script { 0 } else { parts.next().and_then(|count| count.parse().ok()).expect("a number") };
-        // The first one is the program.
-        let arguments = parts.by_ref().take(count).skip(1).collect();
+        let mut arguments: Vec<String> = parts.by_ref().take(count).collect();
+        if arguments.first().is_some_and(|program| Role::of(Path::new(program)) == Role::Tool) {
+            arguments.remove(0);
+        }
+        // rustdoc is told to start what it compiles with the recorder as well.
+        if let Some(at) = arguments.iter().position(|argument| argument == "--test-runtool") {
+            arguments.drain(at..at + 2);
+        }
         let pair = |line: String| line.split_once('=').map(|(name, value)| (name.to_owned(), value.to_owned()));
         Call::new(folder, arguments, parts.map(|line| pair(line).expect("a variable")))
     }
@@ -119,7 +174,10 @@ impl Call {
     pub fn of(command: &Command, environment: &Environment) -> Call {
         let own = environment.iter().filter(|(name, _)| !command.without.contains(&name.as_str()));
         let variables = own.chain(&command.variables).map(|(name, value)| (name.clone(), value.clone()));
-        Call::new(command.folder.display().to_string(), command.arguments.clone(), variables)
+        let is_result = Role::of(&command.program) == Role::Result;
+        let program = is_result.then(|| command.program.display().to_string());
+        let arguments = program.into_iter().chain(command.arguments.iter().cloned()).collect();
+        Call::new(command.folder.display().to_string(), arguments, variables)
     }
 
     fn new(folder: String, arguments: Vec<String>, variables: impl Iterator<Item = (String, String)>) -> Call {
@@ -140,11 +198,12 @@ impl Call {
         self.arguments.get(at + 1).map(String::as_str)
     }
 
-    /// What two calls have in common if they can be the same: the crate, or the package of a build script.
+    /// What two calls have in common if they can be the same: the crate, or the package of a build script or of a result.
     fn key(&self) -> String {
+        let own = if self.arguments.is_empty() { "the build script" } else { "a program or test" };
         match self.value("--crate-name") {
             Some(name) => name.to_owned(),
-            None => format!("the build script of {}", self.variables["CARGO_PKG_NAME"]),
+            None => format!("{own} of {}", self.variables["CARGO_PKG_NAME"]),
         }
     }
 
@@ -200,6 +259,8 @@ pub struct Calls {
     calls: Vec<(String, Call)>,
     /// What stands for a folder: a name, or the number of a call as soon as it has one.
     names: HashMap<String, String>,
+    /// Folders that stand for the one of a call.
+    second: HashMap<String, String>,
     /// The calls without a number, by their folders.
     open: HashMap<String, usize>,
 }
@@ -207,12 +268,23 @@ pub struct Calls {
 impl Calls {
     pub fn new(root: &Path) -> Calls {
         let root = root.display().to_string();
-        Calls { root, calls: Vec::new(), names: HashMap::new(), open: HashMap::new() }
+        Calls { root, calls: Vec::new(), names: HashMap::new(), second: HashMap::new(), open: HashMap::new() }
     }
 
     /// A name for a folder that is not the one of a call.
     pub fn name(&mut self, folder: &Path, name: &str) {
         self.names.insert(folder.display().to_string(), name.to_owned());
+    }
+
+    /// A second folder with the results of a call.
+    pub fn second(&mut self, second: &Path, folder: &Path) {
+        self.second.insert(second.display().to_string(), folder.display().to_string());
+    }
+
+    /// Adds a call that has no folder for results.
+    pub fn add_start(&mut self, call: Call) {
+        let name = format!("start {}", self.calls.len());
+        self.add(Path::new(&name), call);
     }
 
     pub fn add(&mut self, folder: &Path, call: Call) {
@@ -239,11 +311,12 @@ impl Calls {
         let root = self.root.clone();
         let call = call.renamed(&mut |text| {
             rename(text, &root, &mut |path| {
+                let path = self.second.get(path).map_or(path, String::as_str).to_owned();
                 // What it needs comes first.
-                if let Some(other) = self.open.get(path).copied() {
+                if let Some(other) = self.open.get(&path).copied() {
                     self.number(other, numbers, numbered);
                 }
-                self.names.get(path).cloned()
+                self.names.get(&path).cloned()
             })
         });
         let next = numbers.len();
@@ -312,10 +385,12 @@ pub fn compare(ours: Calls, theirs: Calls) -> Result<usize, String> {
 pub fn add_cargo(calls: &mut Calls, records: &Path, target: &Path) {
     for entry in fs::read_dir(records).expect("records") {
         let call = Call::read(&entry.expect("a record").path(), false);
-        // Cargo also asks rustc what it is.
-        if call.value("--crate-name").is_some_and(|name| name != "___") {
-            let folder = PathBuf::from(call.value("--out-dir").expect("a folder"));
+        // Cargo also asks rustc what it is, and rustdoc starts what it makes from the documentation.
+        let is_result = call.arguments.first().is_some_and(|program| Path::new(program).starts_with(target));
+        if let Some(folder) = call.value("--out-dir").map(PathBuf::from) {
             calls.add(&folder, call);
+        } else if is_result || call.arguments.iter().any(|argument| argument == "--test-run-directory") {
+            calls.add_start(call);
         }
     }
     find_all(target, "seen", &mut |path| calls.add(path.parent().expect("a folder"), Call::read(path, true)));

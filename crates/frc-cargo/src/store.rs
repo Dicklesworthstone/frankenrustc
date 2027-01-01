@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The version of the format. Another one is not read.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// The file for one request.
 pub struct Store {
@@ -125,11 +125,13 @@ fn write_platform(platform: &Platform) -> Value<'static> {
     Value::Table(table([
         ("triple", text(&platform.triple)),
         ("flags", texts(&platform.flags)),
+        ("doc_flags", texts(&platform.doc_flags)),
         ("cfg", Value::List(cfg.collect())),
         ("names", Value::List(names.collect())),
         ("splits", texts(&platform.splits)),
         ("libraries", path(&platform.libraries)),
         ("linker", perhaps(&platform.linker)),
+        ("runner", perhaps(&platform.runner)),
     ]))
 }
 
@@ -145,11 +147,13 @@ fn read_platform(platform: &Value) -> Option<Platform> {
     Some(Platform {
         triple: platform.at(&["triple"])?.text()?.to_owned(),
         flags: platform.at(&["flags"])?.texts()?,
+        doc_flags: platform.at(&["doc_flags"])?.texts()?,
         cfg: cfg.collect::<Option<Vec<Cfg>>>()?,
         names: names.collect::<Option<_>>()?,
         splits: platform.at(&["splits"])?.texts()?,
         libraries: platform.at(&["libraries"])?.text()?.into(),
         linker: platform.at(&["linker"])?.text().map(str::to_owned),
+        runner: platform.at(&["runner"])?.text().map(str::to_owned),
     })
 }
 
