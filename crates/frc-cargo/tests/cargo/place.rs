@@ -3,7 +3,7 @@
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
 use frc_cargo::config::Environment;
-use frc_cargo::{Build, Problem, Request};
+use frc_cargo::{Build, Problem, Request, Setting};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -73,6 +73,12 @@ impl Place {
         let mut cargo = Command::new(tools().0);
         cargo.args(arguments).current_dir(folder).env_clear().envs(&self.environment).envs(more.iter().copied());
         cargo.output().expect("cargo starts")
+    }
+
+    /// What we make of arguments and the configuration without asking Cargo.
+    pub fn setting(&self, folder: &Path, arguments: &[&str]) -> Result<Setting, String> {
+        let arguments: Vec<String> = arguments.iter().map(|argument| (*argument).to_owned()).collect();
+        Setting::read(folder, &arguments, &self.environment)
     }
 
     /// Asks us. `store` is a folder for answers.
@@ -405,9 +411,10 @@ const FILES: &[(&str, &str)] = &[
     ("crates/outside/src/lib.rs", ""),
     ("patched/two/Cargo.toml", "[package]\nname = \"two\"\nversion = \"1.5.0\"\nedition = \"2021\"\n"),
     ("patched/two/src/lib.rs", "pub fn two() -> u32 { 22 }"),
+    // What it denies to itself is nobody else's business, neither for rustc nor for Cargo.
     (
         "vendor/one/Cargo.toml",
-        "[package]\nname = \"one\"\nversion = \"1.0.1\"\nedition = \"2018\"\nauthors = [\"Somebody\"]\nlicense = \"MIT\"\n[features]\ndefault = [\"std\"]\nstd = []\n[lints.rust]\nunused = \"deny\"\n",
+        "[package]\nname = \"one\"\nversion = \"1.0.1\"\nedition = \"2018\"\nauthors = [\"Somebody\"]\nlicense = \"MIT\"\n[features]\ndefault = [\"std\"]\nstd = []\n[lints.rust]\nunused = \"deny\"\n[lints.cargo]\nunused_dependencies = \"deny\"\n",
     ),
     ("vendor/one/build.rs", script!("println!(\"cargo:rustc-cfg=vendored\\ncargo::rustc-link-search=/opt/of-one\");")),
     ("vendor/one/src/lib.rs", "pub fn one() -> u32 { let unused = 1; if cfg!(vendored) { 1 } else { 0 } }"),

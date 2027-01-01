@@ -269,11 +269,27 @@ fn what_we_cannot_do_is_named() {
         ("RUSTC_WRAPPER", wrapper.display().to_string(), "`rustc-wrapper`"),
         ("RUSTC", rustc, "`rustc`"),
         ("CARGO_UNSTABLE_GC", "true".to_owned(), "`CARGO_UNSTABLE_GC`"),
+        ("CARGO_BUILD_WARNINGS", "allow".to_owned(), "`allow` is configured as `warnings`"),
     ] {
         place.environment.insert(name.into(), value);
         named(&place, &["build"], named_as);
         place.environment.remove(name);
     }
+    place.write("home/cargo/config.toml", "[build]\nwarnings = \"allow\"\n");
+    named(&place, &["build"], "`allow` is configured as `warnings`");
+    place.write("home/cargo/config.toml", "[build]\nwarnings = \"warn\"\n");
+    assert!(place.find(&place.work(), &["build"], None).is_ok(), "this is what happens anyway");
+    for level in ["\"deny\"", "{ level = \"forbid\", priority = 1 }"] {
+        let lint = format!("[workspace.lints.cargo]\nunused_dependencies = {level}\n[workspace.lints.rust]");
+        place.change("work/Cargo.toml", "[workspace.lints.rust]", &lint);
+        named(&place, &["build"], "`unused_dependencies` is denied");
+        place.change("work/Cargo.toml", &lint, "[workspace.lints.rust]");
+    }
     place.change("work/Cargo.toml", "\"crates/*\"]", "\"crates/[a-z]*\"]");
     named(&place, &["build"], "crates/[a-z]*");
+    // Cargo only builds something with this if it has no warning about a manifest.
+    let manifest = "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n";
+    let mut place = Place::with("denied", &[("Cargo.toml", manifest), ("src/lib.rs", "")]);
+    place.environment.insert("CARGO_BUILD_WARNINGS".into(), "deny".into());
+    named(&place, &["build"], "`deny` is configured as `warnings`");
 }

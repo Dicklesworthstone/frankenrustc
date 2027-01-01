@@ -5,10 +5,12 @@
 use crate::calls::{self, Call, Calls};
 use crate::place::{Place, SHARED};
 use frc_cargo::Build;
-use frc_cargo::command::{Command, Commands, FileKind};
-use frc_cargo::graph::Mode;
+use frc_cargo::command::{Command, Commands, FileKind, Folders, Part};
+use frc_cargo::graph::{Kind, Mode, Unit};
+use frc_cargo::json;
 use frc_cargo::script::Said;
-use std::collections::BTreeMap;
+use frc_cargo::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ struct Both {
     place: Place,
     build: Build,
     /// Where our results are.
-    output: PathBuf,
+    folders: Folders,
 }
 
 /// Builds with Cargo and with our commands, and compares them.
@@ -41,10 +43,16 @@ fn compare(place: Place, folder: &str, arguments: &[&str]) -> Both {
     let build = build.unwrap_or_else(|problem| panic!("{arguments:?}: {problem}")); // ubs:ignore - the test fails
     let (records, output) = (place.folder.join("ours"), place.folder.join("output"));
     fs::create_dir_all(&records).expect("a folder");
-    let commands = Commands::new(&build, &place.environment, &output, 4);
-    let (mut ours, mut theirs) = both_empty(&build, &output, &target);
+    let folders = folders(&build, &output);
+    let commands = Commands::new(&build, &place.environment, &folders, 4);
+    let (mut ours, mut theirs) = both_empty(&build, &folders, &target);
     let mut said: BTreeMap<u32, Said> = BTreeMap::new();
-    for unit in build.graph.order() {
+    // The last one that may start is always the next one. So nothing works only because something else happened to be there.
+    let mut open = build.graph.order();
+    while !open.is_empty() {
+        let is_ready = |unit: &u32| commands.waits_for(*unit).iter().all(|(need, _)| !open.contains(need));
+        let next = open.iter().rposition(is_ready).expect("one that waits for nothing");
+        let unit = open.remove(next);
         let command = commands.command(unit, |script| said.get(&script)).expect("a command");
         let (call, text) = carry_out(&command, &place, &commands.folder(unit), &recorder, &records);
         // What the real run uses is also what the real workspaces are compared with.
@@ -60,24 +68,64 @@ fn compare(place: Place, folder: &str, arguments: &[&str]) -> Both {
     }
     calls::add_cargo(&mut theirs, &cargo_records, &target);
     calls::compare(ours, theirs).unwrap_or_else(|why| panic!("{arguments:?}: {why}")); // ubs:ignore - the test fails
-    Both { place, build, output }
+    compare_published(&build, &commands, &folders, &target);
+    Both { place, build, folders }
 }
 
-/// Our calls and Cargo's before there are any, with names for what both make besides the results of each call. Ours is in
-/// `output`, and Cargo's in `target`.
-pub fn both_empty(build: &Build, output: &Path, target: &Path) -> (Calls, Calls) {
-    let (mut ours, mut theirs) = (Calls::new(output), Calls::new(target));
-    ours.name(output, "<out>");
+/// The folders for our results in `output`.
+pub fn folders(build: &Build, output: &Path) -> Folders {
     let profile = match build.graph.unit(build.graph.roots[0]).profile.name.as_str() {
         "dev" | "test" => "debug",
         "bench" => "release",
         other => other,
     };
-    for triple in build.platforms.iter().skip(1).map(|platform| platform.triple.as_str()).chain([""]) {
-        theirs.name(&target.join(triple).join(profile), "<out>");
-        theirs.name(&target.join(triple).join("tmp"), "<out>/tmp");
+    Folders { units: output.join("frc"), target: output.to_owned(), profile: profile.to_owned() }
+}
+
+/// The platforms for which there are results. Our own has no name.
+fn platforms(build: &Build) -> impl Iterator<Item = Option<&str>> {
+    build.platforms.iter().skip(1).map(|platform| Some(platform.triple.as_str())).chain([None])
+}
+
+/// Our calls and Cargo's before there are any, with names for what both make besides the results of each call. Ours is in
+/// `folders`, and Cargo's in `target`.
+pub fn both_empty(build: &Build, folders: &Folders, target: &Path) -> (Calls, Calls) {
+    let (mut ours, mut theirs) = (Calls::new(&folders.target), Calls::new(target));
+    let of_cargo = Folders { target: target.to_owned(), ..folders.clone() };
+    for platform in platforms(build) {
+        ours.name(&folders.results(platform), "<out>");
+        theirs.name(&of_cargo.results(platform), "<out>");
+        theirs.name(&target.join(platform.unwrap_or_default()).join("tmp"), "<out>/tmp");
     }
+    ours.name(&folders.units.join("tmp"), "<out>/tmp");
+    ours.name(&folders.units.join("incremental"), "<out>/incremental");
     (ours, theirs)
+}
+
+/// What Cargo has put where people look for it has to be what we would put there.
+fn compare_published(build: &Build, commands: &Commands, folders: &Folders, target: &Path) {
+    let mut ours: Vec<PathBuf> = Vec::new();
+    for unit in build.graph.order() {
+        for (from, to) in commands.published(unit).expect("files") {
+            assert!(from.exists(), "{}", from.display());
+            ours.push(to.strip_prefix(&folders.target).expect("a result").to_owned());
+        }
+    }
+    let of_cargo = Folders { target: target.to_owned(), ..folders.clone() };
+    let mut theirs = Vec::new();
+    for folder in platforms(build).map(|platform| of_cargo.results(platform)) {
+        let files = [folder.join("examples"), folder].into_iter().filter_map(|folder| fs::read_dir(folder).ok());
+        for file in files.flatten().map(|file| file.expect("a file").path()) {
+            // Cargo also says there what each of them was made from.
+            let is_hidden = file.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            if file.is_file() && !is_hidden && file.extension().is_none_or(|end| end != "d") {
+                theirs.push(file.strip_prefix(target).expect("a result").to_owned());
+            }
+        }
+    }
+    ours.sort();
+    theirs.sort();
+    assert_eq!(ours, theirs);
 }
 
 /// Starts one of our commands. Gives what it was started with, and what it printed.
@@ -110,7 +158,7 @@ impl Both {
 
     /// What one of our programs prints.
     fn run(&self, name: &str) -> String {
-        let commands = Commands::new(&self.build, &self.place.environment, &self.output, 4);
+        let commands = Commands::new(&self.build, &self.place.environment, &self.folders, 4);
         let units = 0..self.build.graph.units.len() as u32;
         let is_it = |unit: &u32| {
             let unit = self.build.graph.unit(*unit);
@@ -146,6 +194,10 @@ fn everything_in_the_workspace_is_the_same() {
     let both = compare(Place::with_workspace("all"), "work", &["build", "--workspace", "--all-targets"]);
     assert!(both.count(Mode::Test) >= 15, "{} tests", both.count(Mode::Test));
     assert_eq!(both.run("show"), COLOR);
+    let packages = (0..both.build.graph.units.len()).map(|unit| both.build.package(unit as u32));
+    let for_c: BTreeSet<&str> =
+        packages.filter(|package| package.has_c_library).map(|package| &*package.name).collect();
+    assert_eq!(for_c, BTreeSet::from(["shared-one"]), "neither a library for archives nor a macro is one for C");
 }
 
 #[test]
@@ -201,6 +253,102 @@ fn configured_flags_and_variables_are_the_same() {
     place.environment.insert("RUSTFLAGS".into(), " -C  target-cpu=native --cfg=mine".into());
     let both = compare(place, "work", &["build", "--workspace"]);
     assert_eq!(both.build.platforms[0].flags, ["-C", "target-cpu=native", "--cfg=mine"]);
+}
+
+#[test]
+fn only_programs_wait_for_machine_code() {
+    let place = Place::with("waits", SHARED);
+    place.write("work/twice/src/lib.rs", "pub const MORE: bool = third::IT;");
+    place.write(
+        "work/twice/Cargo.toml",
+        "[package]\nname = \"twice\"\n[features]\nmore = []\n[dependencies]\nthird = { path = \"../third\" }\n",
+    );
+    place.write("work/third/src/lib.rs", "pub const IT: bool = true;");
+    place.write("work/third/Cargo.toml", "[package]\nname = \"third\"\n");
+    place.write("work/tests/all.rs", "");
+    let build = place.find(&place.work(), &["build", "--all-targets"], None).expect("a build");
+    let folders = folders(&build, &place.folder.join("output"));
+    let commands = Commands::new(&build, &place.environment, &folders, 4);
+    // Names and not numbers, without what is there twice.
+    let waits = |name: &str, kind: Kind| {
+        let is_it = |unit: &u32| {
+            let Unit { target, mode, .. } = build.graph.unit(*unit);
+            target.name == name && target.kind == kind && *mode != Mode::RunScript
+        };
+        let unit = build.graph.order().into_iter().find(is_it).expect("a unit");
+        let waits = commands.waits_for(unit).into_iter();
+        let name = |need: u32| {
+            let Unit { target, mode, .. } = build.graph.unit(need);
+            let end = if *mode == Mode::RunScript { " runs" } else { "" };
+            format!("{}{end}", target.name)
+        };
+        waits.map(|(need, part)| (name(need), part)).collect::<BTreeSet<_>>()
+    };
+    let (some, all) = (Part::Metadata, Part::Everything);
+    let named = |list: &[(&str, Part)]| list.iter().map(|(name, part)| ((*name).to_owned(), *part)).collect();
+    assert_eq!(waits("twice", Kind::Library), named(&[("third", some)]));
+    // A shared library is linked, and so is a program, also with what its libraries need.
+    let of_program = [
+        ("build-script-build", all),
+        ("build-script-build runs", all),
+        ("shared", all),
+        ("third", all),
+        ("twice", all),
+    ];
+    assert_eq!(waits("uses", Kind::Program), named(&of_program));
+    assert_eq!(waits("build-script-build", Kind::Script), named(&of_program[2..]));
+    // It starts the program `uses`, but not while it is compiled.
+    assert_eq!(waits("all", Kind::Test), named(&of_program));
+}
+
+#[test]
+fn results_go_where_cargo_puts_them() {
+    let mut place = Place::with_workspace("results");
+    let compare = |place: &Place, end: &str| {
+        for folder in ["work", "work/app"] {
+            let folder = place.folder.join(folder);
+            let said = place.cargo(&folder, &["metadata", "--no-deps", "--offline", "--format-version", "1"], &[]);
+            let said = String::from_utf8(said.stdout).expect("UTF-8");
+            let said = json::read(&said).expect("JSON");
+            let setting = place.setting(&folder, &["build"]).expect("a setting");
+            assert_eq!(said.at(&["target_directory"]).and_then(Value::text), setting.target.to_str());
+            assert!(setting.target.ends_with(end), "{setting:?}");
+        }
+    };
+    compare(&place, "work/target");
+    place.write("home/cargo/config.toml", "[build]\ntarget-dir = \"far\"\njobs = 3\n");
+    compare(&place, "home/far");
+    place.write(".cargo/config.toml", "[build]\ntarget-dir = \"near/results\"\n");
+    compare(&place, "near/results");
+    place.environment.insert("CARGO_BUILD_TARGET_DIR".into(), "of-build".into());
+    compare(&place, "of-build");
+    place.environment.insert("CARGO_TARGET_DIR".into(), "../of-all".into());
+    compare(&place, "../of-all");
+
+    let setting = |arguments: &[&str]| place.setting(&place.work(), &[&["build"], arguments].concat());
+    assert!(setting(&["--target-dir", "named"]).is_ok_and(|setting| setting.target == place.work().join("named")));
+    let jobs = |arguments: &[&str]| setting(arguments).map(|setting| setting.jobs);
+    let all = jobs(&["-j", "default"]).expect("a number");
+    assert!(all > 0);
+    assert_eq!((jobs(&[]), jobs(&["-j2"]), jobs(&["--jobs=-1000000"])), (Ok(3), Ok(2), Ok(1)));
+    assert!(jobs(&["-j0"]).is_err() && jobs(&["-j", "many"]).is_err());
+    place.environment.insert("CARGO_TARGET_DIR".into(), String::new());
+    assert!(place.setting(&place.work(), &["build"]).is_err(), "Cargo refuses an empty name");
+}
+
+#[test]
+fn each_profile_has_the_folder_that_cargo_gives_it() {
+    let files = [("Cargo.toml", "[package]\nname = \"one\"\n[profile.own]\ninherits = \"dev\"\n"), ("src/lib.rs", "")];
+    let place = Place::with("profiles", &files);
+    for profile in ["dev", "test", "release", "bench", "own"] {
+        let arguments = ["build", "--offline", "--profile", profile, "--target-dir", profile];
+        let output = place.cargo(&place.work(), &arguments, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let setting = place.setting(&place.work(), &arguments).expect("a setting");
+        let folders = fs::read_dir(&setting.target).expect("the folder for results").flatten();
+        let folders: Vec<_> = folders.filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name()).collect();
+        assert_eq!(folders, [setting.profile_folder()], "{profile}");
+    }
 }
 
 #[test]

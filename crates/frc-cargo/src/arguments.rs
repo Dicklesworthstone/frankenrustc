@@ -4,18 +4,34 @@
 /// What we have to know about `cargo build …` or `cargo check …`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Arguments {
+    /// Whether it is `check`, for which nobody makes machine code of what was asked for.
+    pub is_check: bool,
     /// The value of `--manifest-path`.
     pub manifest: Option<String>,
     /// Whether there is a `--target`.
     pub has_platform: bool,
+    /// The value of `--target-dir`.
+    pub target: Option<String>,
+    /// The value of `--jobs`: a number, perhaps a negative one, or `default`.
+    pub jobs: Option<String>,
+    /// The value of `--profile`. For `--release` it is `release`.
+    pub profile: Option<String>,
+    /// The value of `--message-format`.
+    pub format: Option<String>,
+    /// The value of `--color`.
+    pub color: Option<String>,
+    pub is_quiet: bool,
+    pub is_verbose: bool,
+    /// Whether to go on with other crates after one that cannot be built.
+    pub keeps_going: bool,
 }
 
 /// Options without a value.
 #[rustfmt::skip]
-const FLAGS: [&str; 21] = [
+const FLAGS: [&str; 18] = [
     "--all", "--all-features", "--all-targets", "--benches", "--bins", "--examples", "--frozen", "--ignore-rust-version",
     "--keep-going", "--lib", "--locked", "--no-default-features", "--offline", "--quiet", "--release", "--tests", "--verbose",
-    "--workspace", "-q", "-r", "-v",
+    "--workspace",
 ];
 
 /// Options with a value.
@@ -34,6 +50,7 @@ impl Arguments {
         let mut found = Arguments::default();
         let mut command = None;
         let mut of_tests = None;
+        let mut verbose = 0;
         let mut rest = arguments.iter().map(String::as_str).peekable();
         while let Some(argument) = rest.next() {
             if !argument.starts_with('-') {
@@ -43,32 +60,65 @@ impl Arguments {
                 command = Some(argument);
                 continue;
             }
+            if let Some(letters) = letters(argument) {
+                verbose += letters.matches('v').count();
+                found.is_quiet |= letters.contains('q');
+                if letters.contains('r') {
+                    found.profile = Some("release".into());
+                }
+                continue;
+            }
             let (name, value) = split(argument);
             let is_flag = FLAGS.contains(&name) && value.is_none();
             if !is_flag && !SETTINGS.contains(&name) {
                 return Err(format!("the option `{argument}` is not supported"));
             }
             // Some can stand without a value. Then Cargo lists what there is.
-            let next = if is_flag || value.is_some() { None } else { rest.next_if(|next| !next.starts_with('-')) };
+            let is_value = |next: &&str| !next.starts_with('-') || matches!(name, "-j" | "--jobs") && is_number(next);
+            let next = if is_flag || value.is_some() { None } else { rest.next_if(is_value) };
             let value = value.or(next).unwrap_or_default();
             if TESTS.contains(&name) || name == "--profile" && value == "test" {
                 of_tests = Some(name);
             }
+            let text = || Some(value.to_owned());
             match name {
-                "--manifest-path" => found.manifest = Some(value.to_owned()),
+                "--manifest-path" => found.manifest = text(),
                 "--target" => found.has_platform = true,
+                "--target-dir" => found.target = text(),
+                "--jobs" | "-j" => found.jobs = text(),
+                "--profile" => found.profile = text(),
+                "--release" => found.profile = Some("release".into()),
+                "--message-format" => found.format = text(),
+                "--color" => found.color = text(),
+                "--quiet" => found.is_quiet = true,
+                "--verbose" => verbose += 1,
+                "--keep-going" => found.keeps_going = true,
                 _ => {}
             }
         }
+        found.is_verbose = verbose > 0;
+        found.is_check = command == Some("check");
         match (command, of_tests) {
             (None, _) => Err("there is no command".into()),
             (Some("check"), Some(name)) => Err(format!("`check` with `{name}` is not supported")),
+            // Then the warnings about crates of others count too.
+            _ if verbose > 1 => Err("`-vv` is not supported".into()),
             _ => Ok(found),
         }
     }
 }
 
-/// An option and the value that is written together with it: `--bin=name`, `-pname`, `-p=name`. `-vvq` is `-v`.
+/// The letters of `-v`, `-q`, `-r` and of several together, as in `-vq`.
+fn letters(argument: &str) -> Option<&str> {
+    let letters = argument.strip_prefix('-')?;
+    (!letters.is_empty() && letters.bytes().all(|letter| b"qrv".contains(&letter))).then_some(letters)
+}
+
+fn is_number(text: &str) -> bool {
+    text.parse::<i32>().is_ok()
+}
+
+/// An option and the value that is written together with it: `--bin=name`, `-pname`, `-p=name`.
 fn split(argument: &str) -> (&str, Option<&str>) {
     if argument.starts_with("--") {
         return argument.split_once('=').map_or((argument, None), |(name, value)| (name, Some(value)));
@@ -77,7 +127,6 @@ fn split(argument: &str) -> (&str, Option<&str>) {
         Some((name, value)) if !value.is_empty() && SETTINGS.contains(&name) => {
             (name, Some(value.strip_prefix('=').unwrap_or(value)))
         }
-        Some((name, more)) if more.bytes().all(|letter| b"qrv".contains(&letter)) => (name, None),
         _ => (argument, None),
     }
 }
@@ -92,21 +141,36 @@ mod tests {
 
     #[test]
     fn what_matters_is_found() {
-        let none = Arguments::default();
-        let with =
-            |manifest: Option<&str>, has_platform| Arguments { manifest: manifest.map(str::to_owned), has_platform };
-        for (text, found) in [
-            ("build", none.clone()),
-            ("check --workspace --exclude a -p b -pc -p=d -vvq -j4", none.clone()),
-            ("build --all-targets --profile test", none.clone()),
-            ("--locked build --release", none.clone()),
-            ("build --bin --release", none),
-            ("build --target x86_64-unknown-linux-musl", with(None, true)),
-            ("build --target=x86_64-unknown-linux-musl", with(None, true)),
-            ("build --manifest-path a/Cargo.toml", with(Some("a/Cargo.toml"), false)),
-            ("check --manifest-path=a/Cargo.toml --target wasm32-wasip1", with(Some("a/Cargo.toml"), true)),
+        let none = Arguments::default;
+        let text = |text: &str| Some(text.to_owned());
+        for (line, found) in [
+            ("build", none()),
+            ("build --workspace --exclude a -p b -pc -p=d", none()),
+            ("check -p a", Arguments { is_check: true, ..none() }),
+            ("-q check", Arguments { is_check: true, is_quiet: true, ..none() }),
+            ("build --verbose", Arguments { is_verbose: true, ..none() }),
+            ("build -rv", Arguments { is_verbose: true, profile: text("release"), ..none() }),
+            ("build --all-targets --bin --locked", none()),
+            ("build --target x86_64-unknown-linux-musl", Arguments { has_platform: true, ..none() }),
+            ("build --target=x86_64-unknown-linux-musl", Arguments { has_platform: true, ..none() }),
+            ("build --manifest-path a/Cargo.toml", Arguments { manifest: text("a/Cargo.toml"), ..none() }),
+            (
+                "check --manifest-path=a/Cargo.toml --target wasm32-wasip1",
+                Arguments { is_check: true, manifest: text("a/Cargo.toml"), has_platform: true, ..none() },
+            ),
+            ("build --target-dir a --color never", Arguments { target: text("a"), color: text("never"), ..none() }),
+            ("build --target-dir=a --keep-going", Arguments { target: text("a"), keeps_going: true, ..none() }),
+            ("build --profile test", Arguments { profile: text("test"), ..none() }),
+            ("--locked build --release", Arguments { profile: text("release"), ..none() }),
+            ("build -r", Arguments { profile: text("release"), ..none() }),
+            ("build -qr", Arguments { profile: text("release"), is_quiet: true, ..none() }),
+            ("build --bin --release", Arguments { profile: text("release"), ..none() }),
+            ("build -j4 --quiet", Arguments { jobs: text("4"), is_quiet: true, ..none() }),
+            ("build -j -2 -q", Arguments { jobs: text("-2"), is_quiet: true, ..none() }),
+            ("build --jobs default", Arguments { jobs: text("default"), ..none() }),
+            ("build --message-format short", Arguments { format: text("short"), ..none() }),
         ] {
-            assert_eq!(read(text), Ok(found), "{text}");
+            assert_eq!(read(line), Ok(found), "{line}");
         }
     }
 
@@ -125,6 +189,7 @@ mod tests {
             ("build -C x", "-C"),
             ("build -vx", "-vx"),
             ("build -é", "-é"),
+            ("build -", "`-`"),
             ("build -- x", "`--`"),
             ("build x", "`x`"),
             ("-v", "no command"),
@@ -132,6 +197,9 @@ mod tests {
             ("check --test=x", "--test"),
             ("check --profile test", "--profile"),
             ("check --profile=test", "--profile"),
+            ("build -vv", "-vv"),
+            ("build -v --verbose", "-vv"),
+            ("build -vqv", "-vv"),
         ] {
             let why = read(text).expect_err(text);
             assert!(why.contains(named), "{text}: {why}");

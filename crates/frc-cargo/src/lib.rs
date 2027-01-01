@@ -50,6 +50,64 @@ pub struct Request<'a> {
     pub store: Option<&'a Path>,
 }
 
+/// Cargo's own folder.
+fn home(folder: &Path, environment: &Environment) -> Result<PathBuf, String> {
+    let home = environment.get("CARGO_HOME").map(|home| folder.join(home));
+    let home = home.or_else(|| Some(Path::new(environment.get("HOME")?).join(".cargo")));
+    home.ok_or_else(|| "there is no folder for Cargo's own files".into())
+}
+
+/// What a command says besides which crates to build.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setting {
+    pub arguments: Arguments,
+    /// Cargo's folder for all results.
+    pub target: PathBuf,
+    /// How many programs may run at the same time.
+    pub jobs: usize,
+}
+
+impl Setting {
+    /// Reads the arguments and the configuration, and does not ask Cargo. An error says what we do not know how to do.
+    /// `folder` is where the command was given, as in [`Request`].
+    pub fn read(folder: &Path, arguments: &[String], environment: &Environment) -> Result<Setting, String> {
+        let arguments = Arguments::read(arguments)?;
+        let home = home(folder, environment)?;
+        let mut files = Files::new(&home);
+        let config = Config::read(&mut files, folder, &home, environment)?;
+        let target = match &arguments.target {
+            Some(name) if name.is_empty() => return Err("`--target-dir` is empty".into()),
+            Some(name) => folder.join(name),
+            None => match config.target()? {
+                Some(target) => target,
+                None => workspace::find(&mut files, folder, arguments.manifest.as_deref(), &home)?.join("target"),
+            },
+        };
+        let jobs = jobs(arguments.jobs.clone().or_else(|| config.jobs()).as_deref())?;
+        Ok(Setting { arguments, target, jobs })
+    }
+
+    /// The name of the folder for results: `debug`.
+    pub fn profile_folder(&self) -> &str {
+        match self.arguments.profile.as_deref() {
+            None | Some("dev" | "test") => "debug",
+            Some("bench") => "release",
+            Some(name) => name,
+        }
+    }
+}
+
+/// A negative number is how many processors stay free.
+fn jobs(wanted: Option<&str>) -> Result<usize, String> {
+    let all = std::thread::available_parallelism().map_or(1, usize::from);
+    match wanted.map(|text| (text, text.parse::<i32>())) {
+        None | Some(("default", _)) => Ok(all),
+        Some((text, Ok(0) | Err(_))) => Err(format!("`{text}` is no number of jobs")),
+        Some((_, Ok(count))) if count < 0 => Ok(all.saturating_sub(count.unsigned_abs() as usize).max(1)),
+        Some((_, Ok(count))) => Ok(count.unsigned_abs() as usize),
+    }
+}
+
 /// Why there is no [`Build`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
@@ -145,9 +203,7 @@ impl Build {
     ) -> Result<(Build, Vec<Fact>, Vec<(String, bool)>), Problem> {
         let Request { cargo, rustc, folder, environment, .. } = *request;
         let (version, host) = tools::version(cx, rustc, environment).await?;
-        let home = environment.get("CARGO_HOME").map(|home| folder.join(home));
-        let home = home.or_else(|| Some(Path::new(environment.get("HOME")?).join(".cargo")));
-        let home = home.ok_or_else(|| Problem::Unsupported("there is no folder for Cargo's own files".into()))?;
+        let home = home(folder, environment).map_err(Problem::Unsupported)?;
         let mut files = Files::new(&home);
         files.stamp(cargo);
         files.stamp(rustc);

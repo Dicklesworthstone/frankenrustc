@@ -107,6 +107,10 @@ impl<'a> Config<'a> {
                 return Err(format!("`{value}` is configured as `{setting}`"));
             }
         }
+        // With `deny` a build fails because of a warning, after everything else went well.
+        if let Some((warnings, _)) = self.text(&["build", "warnings"]).filter(|(warnings, _)| *warnings != "warn") {
+            return Err(format!("`{warnings}` is configured as `warnings`"));
+        }
         for platform in self.names(&["target"]).into_iter().filter(|name| !name.starts_with("cfg(")) {
             let is_table =
                 |name: &&str| self.values(&["target", platform, name]).any(|(_, value)| value.table().is_some());
@@ -120,6 +124,26 @@ impl<'a> Config<'a> {
     /// Whether the configuration names a target platform, as `--target` does.
     pub fn has_platform(&self) -> bool {
         self.variable(&["build", "target"]).is_some() || self.values(&["build", "target"]).next().is_some()
+    }
+
+    /// The folder for all results, if a variable or a file names one.
+    pub fn target(&self) -> Result<Option<PathBuf>, String> {
+        let variable = self.environment.get("CARGO_TARGET_DIR").map(|text| (text.as_str(), self.folder));
+        match variable.or_else(|| self.text(&["build", "target-dir"])) {
+            Some(("", _)) => Err("the folder for the results is set to an empty text".into()),
+            Some((text, folder)) => Ok(Some(folder.join(text))),
+            None => Ok(None),
+        }
+    }
+
+    /// How many jobs there may be at a time: a number or `default`.
+    pub fn jobs(&self) -> Option<String> {
+        let path = ["build", "jobs"];
+        let text = |(_, value): (_, &Value<'static>)| match value {
+            Value::Word(text) | Value::Text(text) => Some(text.to_string()),
+            _ => None,
+        };
+        self.variable(&path).cloned().or_else(|| self.values(&path).filter_map(text).next_back())
     }
 
     /// The names in the `[env]` table. What is in there can depend on whether we have a variable of this name.

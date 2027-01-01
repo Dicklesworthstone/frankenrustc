@@ -39,6 +39,8 @@ pub struct Package {
     /// The native library that the package says it links.
     pub links: Option<String>,
     pub has_library: bool,
+    /// Whether its library is also made as a shared one for C.
+    pub has_c_library: bool,
     /// The names of its programs, examples, tests and benchmarks.
     pub targets: Vec<(Kind, String)>,
     /// Targets that bring a `main` of their own for tests.
@@ -94,6 +96,12 @@ impl Package {
         !self.without_harness.iter().any(|(kind, name)| *kind == target.kind && *name == target.name)
     }
 
+    /// The package as Cargo writes it: `app v0.1.0 (/folder)`.
+    pub fn described(&self) -> String {
+        let place = if self.is_local { format!(" ({})", self.folder.display()) } else { String::new() };
+        format!("{} v{}{place}", self.name, self.version)
+    }
+
     /// The names of the targets of a kind.
     pub fn names(&self, kind: Kind) -> impl Iterator<Item = &str> {
         self.targets.iter().filter(move |(own, _)| *own == kind).map(|(_, name)| name.as_str())
@@ -131,16 +139,19 @@ impl Own<'_, '_> {
         let is_found = self.package.at(&["autolib"]).and_then(Value::bool) != Some(false);
         let library = self.manifest.at(&["lib"]);
         let has_library = self.is_there("src/lib.rs") && is_found || library.is_some();
+        let types = library.and_then(|library| library.at(&["crate-type"]).or_else(|| library.at(&["crate_type"])));
+        let has_c_library = types.and_then(Value::texts).is_some_and(|types| types.iter().any(|kind| kind == "cdylib"));
         Ok(Package {
             name: name.to_owned(),
             version: version.to_owned(),
             folder: self.folder.to_owned(),
             is_local,
             variables: variables.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
-            lints: self.lints(),
+            lints: self.lints(is_local)?,
             features: self.features(),
             links: self.package.at(&["links"]).and_then(Value::text).map(str::to_owned),
             has_library,
+            has_c_library,
             targets,
             without_harness: self.without_harness(name),
         })
@@ -181,18 +192,23 @@ impl Own<'_, '_> {
     }
 
     /// The arguments that `[lints]` stands for.
-    fn lints(&self) -> Vec<String> {
+    fn lints(&self, is_local: bool) -> Result<Vec<String>, String> {
         let lints = match self.manifest.at(&["lints"]) {
             Some(lints) if is_inherited(lints) => self.root.at(&["workspace", "lints"]),
             lints => lints,
         };
         let mut found = Vec::new();
         for (tool, lints) in lints.and_then(Value::table).into_iter().flatten() {
-            if tool == "cargo" {
-                continue;
-            }
             for (name, config) in lints.table().into_iter().flatten() {
                 let level = config.text().or_else(|| config.at(&["level"])?.text()).unwrap_or_default();
+                if tool == "cargo" {
+                    // rustc knows nothing about these. Cargo has them for its own errors, and we do not look for those.
+                    if is_local && matches!(level, "deny" | "forbid") {
+                        let folder = self.folder.display();
+                        return Err(format!("{folder}: `{name}` is denied, and only Cargo looks for that"));
+                    }
+                    continue;
+                }
                 let priority = config.at(&["priority"]).and_then(Value::number).unwrap_or(0);
                 let tool = if tool == "rust" { String::new() } else { format!("{tool}::") };
                 found.push((priority, Reverse(name), format!("--{level}={tool}{name}")));
@@ -204,7 +220,7 @@ impl Own<'_, '_> {
         for cfg in known.unwrap_or_default() {
             arguments.extend(["--check-cfg".to_owned(), cfg]);
         }
-        arguments
+        Ok(arguments)
     }
 
     /// The features in `[features]`, and one for each optional dependency that no feature names with `dep:`.

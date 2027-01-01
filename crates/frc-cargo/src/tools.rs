@@ -79,7 +79,7 @@ impl Platform {
                 "--print=cfg",
                 "-Wwarnings",
             ]);
-            let output = run(cx, rustc, &arguments, None, &environment).await?;
+            let output = run(cx, rustc, &arguments, None, &environment).await.map_err(Problem::Failed)?;
             let (text, errors) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             if !output.status.success() {
                 return Err(Problem::Unsupported(format!(
@@ -132,7 +132,7 @@ impl Platform {
 
 /// What `rustc -vV` says, and the name of our own platform in it.
 pub async fn version(cx: &Cx, rustc: &Path, environment: &Environment) -> Result<(String, String), Problem> {
-    let output = run(cx, rustc, &["-vV"], None, environment).await?;
+    let output = run(cx, rustc, &["-vV"], None, environment).await.map_err(Problem::Failed)?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let host = text.lines().find_map(|line| line.strip_prefix("host: ")).map(str::to_owned);
     match host {
@@ -151,7 +151,7 @@ pub async fn graph(
 ) -> Result<(String, String), Problem> {
     let mut all: Vec<&str> = arguments.iter().map(String::as_str).collect();
     all.extend(["--unit-graph", "-Zunstable-options"]);
-    let output = run(cx, cargo, &all, Some(folder), environment).await?;
+    let output = run(cx, cargo, &all, Some(folder), environment).await.map_err(Problem::Failed)?;
     let messages = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         // Cargo was ended by a signal if it has no code.
@@ -162,20 +162,28 @@ pub async fn graph(
     Ok((text, messages))
 }
 
-async fn run(
+/// Asks a program something, and waits until it is gone. It ends at once if this is dropped, and on Linux also if we end in
+/// any way: a Cargo that goes on alone keeps others from its folders.
+pub async fn run(
     cx: &Cx,
     program: &Path,
     arguments: &[&str],
     folder: Option<&Path>,
     environment: &Environment,
-) -> Result<Output, Problem> {
-    let mut command = Command::new(program); // ubs:ignore - Cargo or rustc, as the request names them
-    command.args(arguments).env_clear().envs(environment);
+) -> Result<Output, String> {
+    let mut command = Command::new(program); // ubs:ignore - Cargo, rustc or Igor, as the caller names them
+    command.args(arguments).env_clear().envs(environment).kill_on_drop(true);
     if let Some(folder) = folder {
         command.current_dir(folder);
     }
-    command.output_async(cx).await.map_err(|error| Problem::Failed(format!("{}: {error}", program.display())))
+    if cfg!(target_os = "linux") {
+        command.parent_death_signal(Some(TERMINATE));
+    }
+    command.output_async(cx).await.map_err(|error| format!("{}: {error}", program.display()))
 }
+
+/// SIGTERM, which has this number everywhere.
+pub const TERMINATE: i32 = 15;
 
 #[cfg(test)]
 mod tests {

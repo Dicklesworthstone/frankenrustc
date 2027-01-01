@@ -53,6 +53,9 @@ pub enum Seal<'a> {
     Identifier(u64),
 }
 
+/// Everybody may do everything, except for what the user's file mode mask forbids. This is what other linkers do.
+const MODE: u32 = 0o777;
+
 /// Writes an executable and gives it its name when it is complete. A file that had the name before is replaced then, and
 /// stays as it is if anything fails.
 pub fn write(w: &Worker, path: &Path, image: &impl Contents, seal: Seal<'_>, way: Way) -> Result<Costs, Error> {
@@ -64,12 +67,12 @@ pub fn write(w: &Worker, path: &Path, image: &impl Contents, seal: Seal<'_>, way
     let mut target = match way {
         Way::Write => {
             let mut options = OpenOptions::new();
-            let file = options.write(true).create_new(true).mode(0o755).open(&unfinished.path);
+            let file = options.write(true).create_new(true).mode(MODE).open(&unfinished.path);
             let file = file.trying_to("create a file")?;
             file.set_len(len).trying_to("set the length of a file")?;
             Target::File(file)
         }
-        Way::Map => Target::Map(NewFile::create(&unfinished.path, len, 0o755).trying_to("create and map a file")?),
+        Way::Map => Target::Map(NewFile::create(&unfinished.path, len, MODE).trying_to("create and map a file")?),
     };
     let created = Instant::now();
 

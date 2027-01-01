@@ -1,8 +1,9 @@
 //! The command line, the folder and the variables of each run of rustc and of each build script.
 //!
 //! Which arguments there are, and in which order, follows Cargo at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d:
-//! `src/compiler/{mod,lto,custom_build,compilation,unit,artifact,crate_type}.rs` and
-//! `src/compiler/build_runner/{mod,compilation_files}.rs`. Cargo is available under MIT or Apache-2.0.
+//! `src/compiler/{mod,lto,custom_build,compilation,unit,artifact,crate_type}.rs`,
+//! `src/compiler/build_runner/{mod,compilation_files}.rs` and `src/compiler/job_queue/mod.rs`. Cargo is available under
+//! MIT or Apache-2.0.
 //!
 //! Two things are our own: the folders for the results, and the hashes that keep two versions of a crate apart. Cargo's
 //! arguments for the width and the links of a terminal are left out.
@@ -49,6 +50,33 @@ pub enum FileKind {
     Other,
 }
 
+/// How much of a unit has to be there before another one can start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// What others have to know about it. rustc writes this before it makes machine code, and says so.
+    Metadata,
+    Everything,
+}
+
+/// Where the results of a build go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folders {
+    /// For everything that only builds need. Nobody else may use it.
+    pub units: PathBuf,
+    /// Cargo's folder for all results: `target`. What people want to have goes to the same places as with Cargo.
+    pub target: PathBuf,
+    /// The name of the folder for the profile: `debug`.
+    pub profile: String,
+}
+
+impl Folders {
+    /// The folder with the programs for a platform. Our own has no name if the user did not name one.
+    pub fn results(&self, platform: Option<&str>) -> PathBuf {
+        let folder = platform.map_or_else(|| self.target.clone(), |platform| self.target.join(platform));
+        folder.join(&self.profile)
+    }
+}
+
 /// What rustc has to make for link-time optimization.
 #[derive(Clone, Debug, PartialEq)]
 enum Bitcode {
@@ -75,8 +103,7 @@ struct Scripts {
 pub struct Commands<'b> {
     build: &'b Build,
     environment: &'b Environment,
-    /// Where all results go.
-    output: PathBuf,
+    folders: &'b Folders,
     jobs: usize,
     /// For `-C metadata`: which crate this is, without the flags of the user.
     identities: Vec<String>,
@@ -93,12 +120,12 @@ pub struct Commands<'b> {
 }
 
 impl<'b> Commands<'b> {
-    pub fn new(build: &'b Build, environment: &'b Environment, output: &Path, jobs: usize) -> Commands<'b> {
+    pub fn new(build: &'b Build, environment: &'b Environment, folders: &'b Folders, jobs: usize) -> Commands<'b> {
         let units = &build.graph.units;
         let mut commands = Commands {
             build,
             environment,
-            output: output.to_owned(),
+            folders,
             jobs,
             identities: vec![String::new(); units.len()],
             hashes: vec![String::new(); units.len()],
@@ -157,22 +184,62 @@ impl<'b> Commands<'b> {
         self.hashes[n as usize] = short(&whole);
     }
 
-    /// The folder for the results of a unit. For a build script that runs it is `OUT_DIR`.
-    pub fn folder(&self, unit: u32) -> PathBuf {
-        self.output.join(format!("units/{}-{}", self.package(unit).name, self.hashes[unit as usize]))
+    /// A name for a unit that no other one has: `regex-0123456789abcdef`.
+    pub fn unique_name(&self, unit: u32) -> String {
+        format!("{}-{}", self.package(unit).name, self.hashes[unit as usize])
     }
 
-    /// Where a program is put for people. Tests find it there too.
-    pub fn program(&self, name: &str) -> PathBuf {
-        self.output.join(name)
+    /// The folder for the results of a unit. For a build script that runs it is `OUT_DIR`.
+    pub fn folder(&self, unit: u32) -> PathBuf {
+        self.folders.units.join("units").join(self.unique_name(unit))
+    }
+
+    /// The results of a unit that people want to have, and where each has to be for them.
+    pub fn published(&self, n: u32) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        let unit = self.build.graph.unit(n);
+        let target = &unit.target;
+        if unit.mode != Mode::Build || target.kind == Kind::Script {
+            return Ok(Vec::new());
+        }
+        let mut folder = self.folders.results(unit.platform.as_deref());
+        if target.kind == Kind::Example {
+            folder.push("examples");
+        }
+        let is_root = self.build.graph.roots.contains(&n);
+        let mut found = Vec::new();
+        for (crate_type, file) in target.crate_types.iter().zip(self.files(n)?) {
+            // Programs and shared libraries of Rust are always wanted. Libraries for rustc are of no use without the others.
+            let is_wanted = match crate_type.as_str() {
+                "lib" | "rlib" => false,
+                "dylib" => true,
+                _ => is_root || target.kind == Kind::Program,
+            };
+            if is_wanted {
+                let (before, after) = self.build.platform(unit).name_of(crate_type)?;
+                let name = if crate_type == "bin" { target.name.clone() } else { target.crate_name() };
+                found.push((file.path, folder.join(format!("{before}{name}{after}"))));
+            }
+        }
+        Ok(found)
+    }
+
+    /// What the names of the files of a unit have in common: `regex-0123456789abcdef`.
+    fn stem(&self, n: u32) -> String {
+        let unit = self.build.graph.unit(n);
+        let hash = if has_hash(unit) { format!("-{}", self.hashes[n as usize]) } else { String::new() };
+        unit.target.crate_name() + &hash
+    }
+
+    /// The file in which rustc says what it has read for a unit.
+    pub fn sources(&self, n: u32) -> PathBuf {
+        self.folder(n).join(self.stem(n) + ".d")
     }
 
     /// The files that rustc makes for a unit.
     pub fn files(&self, n: u32) -> Result<Vec<File>, String> {
         let unit = self.build.graph.unit(n);
         let folder = self.folder(n);
-        let hash = if has_hash(unit) { format!("-{}", self.hashes[n as usize]) } else { String::new() };
-        let name = unit.target.crate_name() + &hash;
+        let name = self.stem(n);
         let metadata = File { path: folder.join(format!("lib{name}.rmeta")), kind: FileKind::Metadata };
         if unit.mode == Mode::Check {
             return Ok(vec![metadata]);
@@ -193,6 +260,30 @@ impl<'b> Commands<'b> {
             files.push(metadata);
         }
         Ok(files)
+    }
+
+    /// What has to be there before a unit can start, by number. The rules are those of `src/compiler/job_queue/mod.rs`.
+    pub fn waits_for(&self, n: u32) -> Vec<(u32, Part)> {
+        let graph = &self.build.graph;
+        let unit = graph.unit(n);
+        // Tests start the programs of their package. To compile them, nobody has to have the programs.
+        let is_used = |need: &u32| !matches!(graph.unit(*need).target.kind, Kind::Program | Kind::Test);
+        let mut found: BTreeMap<u32, Part> = BTreeMap::new();
+        let mut open = Vec::new();
+        for need in unit.needs.iter().map(|need| need.unit).filter(is_used) {
+            let part = if only_metadata(unit, graph.unit(need)) { Part::Metadata } else { Part::Everything };
+            found.insert(need, part);
+            open.push(need);
+        }
+        // What it needs may have started with less. The linker takes all of it.
+        while let Some(next) = open.pop().filter(|_| needs_objects(unit)) {
+            for need in graph.unit(next).needs.iter().map(|need| need.unit) {
+                if found.insert(need, Part::Everything).is_none() {
+                    open.push(need);
+                }
+            }
+        }
+        found.into_iter().collect()
     }
 
     /// The scripts whose words count for a unit. Those of what it needs must be there already.
@@ -275,9 +366,10 @@ impl<'b> Commands<'b> {
             variables.insert("CARGO_PRIMARY_PACKAGE".into(), "1".into());
         }
         if let Kind::Test | Kind::Bench = target.kind {
-            variables.insert("CARGO_TARGET_TMPDIR".into(), text(&self.output.join("tmp")));
+            variables.insert("CARGO_TARGET_TMPDIR".into(), text(&self.folders.units.join("tmp")));
+            let programs = self.folders.results(unit.platform.as_deref());
             for name in package.names(Kind::Program) {
-                variables.insert(format!("CARGO_BIN_EXE_{name}"), text(&self.program(name)));
+                variables.insert(format!("CARGO_BIN_EXE_{name}"), text(&programs.join(name)));
             }
         }
         if let Some(script) = unit.needs.iter().find(|need| self.build.graph.unit(need.unit).mode == Mode::RunScript) {
@@ -399,7 +491,7 @@ impl<'b> Commands<'b> {
             arguments.codegen(&format!("linker={linker}"));
         }
         if profile.incremental {
-            arguments.codegen(&format!("incremental={}", text(&self.output.join("incremental"))));
+            arguments.codegen(&format!("incremental={}", text(&self.folders.units.join("incremental"))));
         }
         if let Some(strip) = &profile.strip {
             arguments.codegen(&format!("strip={strip}"));
@@ -427,11 +519,7 @@ impl<'b> Commands<'b> {
             options.extend(need.no_unused.then_some("nounused"));
             has_options |= !options.is_empty();
             let options = if options.is_empty() { String::new() } else { options.join(",") + ":" };
-            let is_metadata_enough = other.mode == Mode::Check
-                || unit.mode == Mode::Build
-                    && other.mode == Mode::Build
-                    && !needs_objects(unit)
-                    && !needs_objects(other);
+            let is_metadata_enough = other.mode == Mode::Check || only_metadata(unit, other);
             for file in self.files(need.unit)? {
                 let is_wanted = match file.kind {
                     FileKind::Metadata => is_metadata_enough || self.build.is_nightly,
@@ -526,7 +614,10 @@ impl<'b> Commands<'b> {
         }
         for script in scripts.plugins.iter().filter(|_| !self.is_check) {
             let theirs = said(*script)?.library_folders.iter().map(|folder| folder_of(folder));
-            folders.extend(theirs.filter(|folder| folder.starts_with(&self.output)).map(Path::to_owned));
+            // Cargo looks only at what was built in its own folder for results, and so do we.
+            let ours =
+                |folder: &&Path| folder.starts_with(&self.folders.units) || folder.starts_with(&self.folders.target);
+            folders.extend(theirs.filter(ours).map(Path::to_owned));
         }
         Ok(folders.iter().map(|folder| text(folder)).collect::<Vec<_>>().join(":"))
     }
@@ -604,8 +695,9 @@ impl<'b> Commands<'b> {
             }
         }
         let libraries = self.build.platforms[0].libraries.clone();
-        let output = (!self.is_check).then_some(&self.output);
-        let folders = output.into_iter().chain(&self.shared).chain([&libraries]).cloned().collect();
+        let results = self.folders.results(None);
+        let results = (!self.is_check).then_some(&results);
+        let folders = results.into_iter().chain(&self.shared).chain([&libraries]).cloned().collect();
         set(LIBRARY_PATH, self.library_path(folders, &self.scripts[n as usize], &said)?);
         Ok(Command {
             program: program.first().ok_or("a build script is not a program")?.path.clone(),
@@ -651,6 +743,11 @@ fn is_linkable(crate_type: &str) -> bool {
 /// Whether the machine code of what it needs has to be there, and not only what is in `.rmeta`.
 fn needs_objects(unit: &Unit) -> bool {
     unit.mode == Mode::Test || !unit.target.crate_types.iter().all(|name| name == "lib" || name == "rlib")
+}
+
+/// Whether a unit can be compiled before the machine code of one that it needs is there.
+fn only_metadata(unit: &Unit, need: &Unit) -> bool {
+    unit.mode == Mode::Build && need.mode == Mode::Build && !needs_objects(unit) && !needs_objects(need)
 }
 
 /// Whether what others have to know about a crate can be kept out of the library.

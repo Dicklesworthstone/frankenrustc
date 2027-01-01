@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -467,6 +468,8 @@ fn another_linker_does_what_ours_cannot() {
         let (is_linked, who, why) = link("hello", output, &[format!("-Clink-arg=-Wl,{option}")]);
         assert!(is_linked && Path::new(&who).ends_with("ld") && why.contains(part), "{who}: {why}");
         assert_eq!(exit_code(output), Some(42), "{output}");
+        let mode = |program: &str| fs::metadata(folder.join(program)).unwrap().permissions().mode();
+        assert_eq!(mode("plain"), mode(output), "others may do the same with the programs of both linkers");
     }
     let sections = run(&tool("llvm-readobj"), &["--sections".as_ref(), folder.join("script").as_ref()]);
     assert!(sections.contains("Name: .more "), "the script had no effect: {sections}");

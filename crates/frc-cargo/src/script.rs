@@ -91,14 +91,24 @@ impl Said {
                 let (key, value) = text.split_once('=').ok_or_else(|| wrong("there is no `=`"))?;
                 Ok((key.to_owned(), value.trim_end().to_owned()))
             };
-            let (key, value) = if let Some(rest) = line.strip_prefix("cargo::") {
+            let (new, old) = ("cargo::", "cargo:");
+            let (key, value) = if let Some(rest) = line.strip_prefix(new) {
                 split(rest)?
-            } else if let Some(rest) = line.strip_prefix("cargo:") {
+            } else if let Some(rest) = line.strip_prefix(old) {
                 let is_known = rest.split_once('=').is_some_and(|(key, _)| OLD_KEYS.contains(&key));
                 if is_known { split(rest)? } else { ("metadata".to_owned(), rest.to_owned()) }
             } else {
                 continue;
             };
+            if matches!(key.as_str(), "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg") && !package.has_c_library {
+                let prefix = if line.starts_with(new) { new } else { old };
+                said.warnings.push(format!(
+                    "{prefix}{key} was specified in the build script of {}, but that package does not contain a cdylib \
+                     target\n\nAllowing this was an unintended change in the 1.50 release, and may become an error in the \
+                     future. For more information, see <https://github.com/rust-lang/cargo/issues/9562>.",
+                    package.described()
+                ));
+            }
             said.add(&key, value, package, split)
                 .map_err(|what| if what.contains(line) { what } else { wrong(&what) })?;
         }
@@ -141,7 +151,13 @@ impl Said {
             "rustc-env" => {
                 let (name, value) = value.split_once('=').ok_or("the variable has no value")?;
                 if name == "RUSTC_BOOTSTRAP" {
-                    self.warnings.push("a build script cannot set `RUSTC_BOOTSTRAP`".to_owned());
+                    // With a stable rustc this is an error. We only know nightly ones.
+                    self.warnings.push(format!(
+                        "cannot set `RUSTC_BOOTSTRAP={value}` from build script of `{}`.\nnote: crates cannot set \
+                         `RUSTC_BOOTSTRAP` themselves, as doing so would subvert the stability guarantees of Rust for your \
+                         project.",
+                        package.described()
+                    ));
                 } else {
                     self.variables.push((name.to_owned(), value.to_owned()));
                 }
@@ -197,6 +213,7 @@ mod tests {
             features: Vec::new(),
             links: Some("native".into()),
             has_library: true,
+            has_c_library: true,
             targets: vec![(Kind::Program, "tool".into())],
             without_harness: Vec::new(),
         }
@@ -227,6 +244,19 @@ mod tests {
         assert_eq!(said.rerun_if_changed, [Path::new("build.rs")]);
         assert_eq!(said.rerun_if_variable_changed, ["CC"]);
         assert_eq!((said.warnings.len(), said.errors.as_slice()), (2, &["no".to_owned()][..]));
+    }
+
+    #[test]
+    fn arguments_for_a_library_that_is_not_there_are_a_warning() {
+        let lines = b"cargo:rustc-cdylib-link-arg=-z\ncargo::rustc-link-arg-cdylib=-y\ncargo:rustc-link-arg=-s";
+        assert_eq!(Said::read(lines, &package()).expect("valid").warnings, [""; 0]);
+        let package = Package { has_c_library: false, ..package() };
+        let said = Said::read(lines, &package).expect("valid");
+        let [old, new] = &said.warnings[..] else { panic!("{:?}", said.warnings) };
+        let place = "was specified in the build script of native-sys v1.0.0 (/p), but";
+        assert!(old.starts_with(&format!("cargo:rustc-cdylib-link-arg {place}")), "{old}");
+        assert!(new.starts_with(&format!("cargo::rustc-link-arg-cdylib {place}")), "{new}");
+        assert_eq!(said.link_args.len(), 3, "the linker gets them all the same");
     }
 
     #[test]

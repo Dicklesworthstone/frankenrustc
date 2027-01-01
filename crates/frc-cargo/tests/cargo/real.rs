@@ -3,7 +3,7 @@
 //! manifests, lock files and configuration. What follows from the words of build scripts is in [`crate::commands`].
 
 use crate::calls::{self, Call};
-use crate::commands::both_empty;
+use crate::commands::{both_empty, folders};
 use crate::kept::said;
 use crate::place::Place;
 use frc_cargo::Problem;
@@ -39,7 +39,7 @@ const ENDS: [(End, &str); 4] = [
 ];
 
 /// `FRC_WORKSPACES` names a file with the folder of a workspace in each line. Nothing in these folders is changed. Packages
-/// have to be there already.
+/// have to be there already, in Cargo's usual folder or in the one that `FRC_CARGO_HOME` names.
 #[test]
 #[ignore = "needs a list of workspaces in FRC_WORKSPACES"]
 fn real_workspaces_are_the_same() {
@@ -47,9 +47,13 @@ fn real_workspaces_are_the_same() {
     let list = fs::read_to_string(list).expect("a list");
     let list: Vec<&str> = list.lines().filter(|line| !line.trim().is_empty()).collect();
     let mut place = Place::new("real");
-    for name in ["HOME", "CARGO_HOME"] {
-        place.environment.remove(name);
-        place.environment.extend(std::env::var(name).ok().map(|value| (name.to_owned(), value)));
+    // The packages can be in another folder than those of the Cargo that runs this test.
+    for (name, from) in [("HOME", "HOME"), ("CARGO_HOME", "CARGO_HOME"), ("CARGO_HOME", "FRC_CARGO_HOME")] {
+        if let Ok(value) = std::env::var(from) {
+            place.environment.insert(name.to_owned(), value);
+        } else if name == from {
+            place.environment.remove(name);
+        }
     }
     let recorder = calls::recorder(&place);
     let (next, ends) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
@@ -107,13 +111,13 @@ fn compare(place: &Place, recorder: &Path, folder: &Path, build: &[&str]) -> Res
         Problem::Unsupported(why) => (End::OnlyForCargo, why),
         problem => (End::Different, format!("Cargo builds it, and we say: {problem}")),
     })?;
-    let output = own.join("output");
-    let commands = Commands::new(&build, &place.environment, &output, 4);
+    let folders = folders(&build, &own.join("output"));
+    let commands = Commands::new(&build, &place.environment, &folders, 4);
     let scripts: BTreeMap<u32, Said> = (0..build.graph.units.len() as u32)
         .filter(|unit| build.graph.unit(*unit).mode == Mode::RunScript)
         .map(|unit| (unit, Said::read(b"", build.package(unit)).expect("nothing is nothing wrong")))
         .collect();
-    let (mut ours, mut theirs) = both_empty(&build, &output, &target);
+    let (mut ours, mut theirs) = both_empty(&build, &folders, &target);
     for unit in build.graph.order() {
         let command = commands.command(unit, |script| scripts.get(&script)).map_err(|why| (End::OnlyForCargo, why))?;
         ours.add(&commands.folder(unit), Call::of(&command, &place.environment));
