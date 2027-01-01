@@ -3,7 +3,7 @@
 //! themselves. In the end each run of Cargo has to be one of ours, with nothing different but the names of folders.
 
 use crate::calls::{self, Call, Calls, Role};
-use crate::place::{Place, SHARED};
+use crate::place::{OWN_FOLDER, Place, SHARED};
 use frc_cargo::Build;
 use frc_cargo::arguments::{Arguments, Task};
 use frc_cargo::command::{Command, Commands, FileKind, Folders, Part};
@@ -319,9 +319,11 @@ fn some_tests_start_the_same() {
     let arguments = ["test", "-p", "my-app", "--features", "extra", "-q", "it", "--", "--nocapture", "-"];
     let both = compare(Place::with_workspace("some-tests"), "work", &arguments);
     assert_eq!(both.starts, both.build.graph.roots_for(Mode::Test).count(), "with a name there are no examples");
-    let arguments = ["test", "--release", "--doc", "-p", "my-app", "-p", "lib-b", "-p", "macros", "my name"];
+    let arguments = ["test", "--release", "--doc", "-q", "-p", "my-app", "-p", "lib-b", "-p", "macros", "my name"];
     let both = compare(Place::with_workspace("doc-tests"), "work/app", &arguments);
     assert_eq!(both.starts, 3);
+    // Only rustc and rustdoc get to know the folder that the script names, and not the tests.
+    assert_eq!(compare(Place::with("own-folder", OWN_FOLDER), "work", &["test"]).starts, 2);
     // Cargo itself cannot build the tests of the shared library.
     compare(Place::with("shared-tests", SHARED), "work", &["test"]);
 }
@@ -361,8 +363,7 @@ fn configured_flags_and_variables_are_the_same() {
          [target.'cfg(not(windows))']\nrustflags = \"--cfg of_place\"\n[target.'cfg(windows)']\nrustflags = [\"--wrong\"]\n",
     );
     place.write(".cargo/more.toml", "[env]\nOF_HOME = \"2\"\nOWN = \"2\"\n");
-    place.write("tools/own-cc", "#!/bin/sh\nexec cc \"$@\"\n");
-    fs::set_permissions(place.folder.join("tools/own-cc"), fs::Permissions::from_mode(0o755)).expect("a program");
+    place.program("tools/own-cc", b"#!/bin/sh\nexec cc \"$@\"\n");
     place.environment.insert("FORCED".into(), "y".into());
     place.environment.insert("RUSTDOCFLAGS".into(), "--cfg  of_docs".into());
     let both = compare(place, "work", &["test"]);

@@ -149,26 +149,19 @@ fn what_our_own_programs_made_is_made_again_by_new_ones() {
     let mut place = with_igor(Place::with("renewed", LAYERS));
     let (igor, real) = (place.folder.join("igor"), place.environment["FRC_IGOR"].clone());
     place.environment.insert("FRC_IGOR".into(), igor.display().to_string());
-    let own = place.folder.join("frc");
-    fs::copy(env!("CARGO_BIN_EXE_frc"), &own).expect("a copy");
+    let program = fs::read(env!("CARGO_BIN_EXE_frc")).expect("the program of this package");
+    let own = place.program("frc", &program);
     let build = || good(run(&place, &own, &place.work(), &["build"], &[]));
     for (version, count) in [("one", ": 7 compiled, 2 build scripts run, 0 up to date"), ("two", ": 7 compiled, ")] {
         let text = format!(
             "#!/bin/sh\n[ \"$1\" = -vV ] && {{ '{real}' -vV | sed 's/^igor: .*/igor: {version}/'; exit; }}\n\
              exec '{real}' \"$@\"\n"
         );
-        fs::write(&igor, text).expect("a file");
-        fs::set_permissions(&igor, fs::Permissions::from_mode(0o755)).expect("a file");
+        place.program("igor", text.as_bytes());
         build().assert_says(&[count]);
         build().assert_says(NOTHING);
     }
-    // A new file, because the system may still use the old one for a moment.
-    let longer = [&fs::read(&own).expect("the copy")[..], b"new"].concat();
-    fs::remove_file(&own).expect("the copy");
-    fs::write(&own, longer).expect("a longer one");
-    fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).expect("a file");
-    // A program that another test has just started may have the open file until it really runs. Nobody can start it then.
-    thread::sleep(Duration::from_millis(100));
+    place.program("frc", &[&program[..], b"new"].concat());
     // Two programs of scripts, the macro, and the program itself. The scripts say and make the same as before.
     build().assert_says(&[": 4 compiled, 2 build scripts run, 3 up to date"]);
     build().assert_says(NOTHING);
@@ -333,9 +326,7 @@ fn if_our_part_fails_cargo_builds_everything() {
         .assert_says(&["rung R0, Cargo builds everything: ", "`small`"]);
 
     let stand_in = |place: &mut Place, text: &str| {
-        place.write("igor", &format!("#!/bin/sh\n{}\n", text.replace("IGOR", &real)));
-        let path = place.folder.join("igor");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("a file");
+        let path = place.program("igor", format!("#!/bin/sh\n{}\n", text.replace("IGOR", &real)).as_bytes());
         place.environment.insert("FRC_IGOR".into(), path.display().to_string());
     };
     for (igor, why) in [

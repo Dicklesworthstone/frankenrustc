@@ -199,9 +199,13 @@ async fn build(cx: &Cx, call: &Call, steps: &mut Steps, screen: &mut Screen) -> 
     let arguments = &setting.arguments;
     let starts =
         Starts { shared: &shared, commands: &commands, said: &said, arguments, folder: &folder, screen: &*screen };
-    // If one of these is not possible, Cargo does all of it.
-    let program = if arguments.task == Task::Run { Some(starts.program()?) } else { None };
-    let tests = if arguments.task == Task::Test { starts.tests()? } else { Vec::new() };
+    let found = match arguments.task {
+        Task::Run => starts.program().map(|program| (Some(program), Vec::new())),
+        Task::Test => starts.tests().map(|tests| (None, tests)),
+        _ => Ok((None, Vec::new())),
+    };
+    // If something cannot start, Cargo does all of it.
+    let (program, tests) = found.inspect_err(|_| steps.end("try"))?;
     steps.end("build");
     let profile = &setting.profile;
     let kind = root.as_ref().map(kind).unwrap_or_default();

@@ -5,8 +5,9 @@ use asupersync::types::Budget;
 use frc_cargo::config::Environment;
 use frc_cargo::{Build, Problem, Request, Setting};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// The folder of one test. It starts empty, so nothing is there that an earlier run has made.
 pub struct Place {
@@ -55,6 +56,19 @@ impl Place {
         let path = self.folder.join(path);
         fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
         fs::write(&path, text).unwrap_or_else(|error| panic!("{}: {error}", path.display())); // ubs:ignore - the test fails
+    }
+
+    /// Writes a program that can run at once. What a test itself has open for writing is open in each program that another
+    /// test starts at the same time, for a moment, and until then the system runs no such file. So a shell writes it.
+    pub fn program(&self, path: &str, text: &[u8]) -> PathBuf {
+        let path = self.folder.join(path);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+        let write = "rm -f \"$1\" && cat > \"$1\" && chmod 755 \"$1\"";
+        let mut shell = Command::new("/bin/sh");
+        let mut shell = shell.args(["-c", write, "sh"]).arg(&path).stdin(Stdio::piped()).spawn().expect("a shell");
+        shell.stdin.take().expect("a pipe").write_all(text).expect("the shell reads it");
+        assert!(shell.wait().expect("it ends").success(), "{}", path.display());
+        path
     }
 
     /// Changes one part of a file that is there.
@@ -121,6 +135,13 @@ macro_rules! script {
         )
     };
 }
+
+/// A library with a build script that names another folder than the one it got.
+pub const OWN_FOLDER: &[(&str, &str)] = &[
+    ("Cargo.toml", "[package]\nname = \"one\"\nedition = \"2024\"\n"),
+    ("build.rs", script!("println!(\"cargo::rustc-env=OUT_DIR=own\");")),
+    ("src/lib.rs", "//! ```\n//! assert_eq!(env!(\"OUT_DIR\"), \"own\");\n//! ```\n"),
+];
 
 /// A program and its build script that both need a shared library of Rust, and another library once with a feature and once
 /// without. Nothing else is different between these two.

@@ -3,7 +3,6 @@
 use crate::place::{Place, SHARED, tools};
 use frc_cargo::{Build, Problem};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 struct Kept {
@@ -127,8 +126,7 @@ fn a_change_at_the_wrong_moment_is_seen() {
             place.work().join("Cargo.toml").display(),
             place.folder.join("changed").display(),
         );
-        place.write("cargo", &text);
-        fs::set_permissions(place.folder.join("cargo"), fs::Permissions::from_mode(0o755)).expect("a program");
+        place.program("cargo", text.as_bytes());
     };
     let find = || place.find_with(&place.folder.join("cargo"), &place.work(), &["build"], Some(&kept.store));
     change(&format!("[ ! -e \"{}\" ]", place.folder.join("changed").display()));
@@ -262,9 +260,7 @@ fn what_we_cannot_do_is_named() {
     named(&place, &["check", "--tests"], "--tests");
     // Cargo itself can work with each of these.
     let rustc = tools().1.display().to_string();
-    place.write("wrapper", "#!/bin/sh\nexec \"$@\"\n");
-    let wrapper = place.folder.join("wrapper");
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("a program");
+    let wrapper = place.program("wrapper", b"#!/bin/sh\nexec \"$@\"\n");
     for (name, value, named_as) in [
         ("RUSTC_WRAPPER", wrapper.display().to_string(), "`rustc-wrapper`"),
         ("RUSTC", rustc, "`rustc`"),

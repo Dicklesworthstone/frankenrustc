@@ -95,7 +95,7 @@ pub fn recorder(place: &Place) -> PathBuf {
     let mut rustc = process::Command::new(tools().1);
     rustc.args(["--edition=2024", "-Cstrip=debuginfo", "-o"]).arg(&recorder).arg(recorder.with_extension("rs"));
     assert!(rustc.status().expect("rustc starts").success(), "the recorder");
-    fs::copy(&recorder, recorder.with_file_name("rustdoc")).expect("a second name");
+    fs::hard_link(&recorder, recorder.with_file_name("rustdoc")).expect("a second name");
     recorder
 }
 

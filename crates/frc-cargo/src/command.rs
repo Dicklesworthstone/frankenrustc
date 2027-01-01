@@ -526,7 +526,10 @@ impl<'b> Commands<'b> {
         let mut variables = self.surroundings(n, folders, &said)?;
         variables.insert("CARGO_CRATE_NAME".into(), target.crate_name());
         if let Some(script) = self.own_scripts(n).next() {
-            variables.insert("OUT_DIR".into(), text(&self.folder(script)));
+            // A script can also name another folder for what it builds.
+            let other = said(script)?.variables.iter().rfind(|(name, _)| name == "OUT_DIR");
+            let folder = other.map_or_else(|| text(&self.folder(script)), |(_, folder)| folder.clone());
+            variables.insert("OUT_DIR".into(), folder);
         }
         let program = self.build.rustc.with_file_name("rustdoc");
         Ok(Command { program, folder: folder.to_owned(), arguments: arguments.0, variables, without: Vec::new() })

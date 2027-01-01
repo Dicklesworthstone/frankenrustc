@@ -277,6 +277,8 @@ fn a_program_starts_and_ends_the_same() {
         ("one", &["run", "-q", "--bin", "one"], "main=panic"),
         ("", &["run", "--example", "show", "-p", "one"], ""),
         ("", &["run"], "main=abort"),
+        ("target/debug", &["run", "--bin", "one"], ""),
+        ("target", &["run", "--bin", "one"], ""),
     ] {
         let ran = pair.same(folder, arguments, &[("ENDS", ends)]);
         if !arguments.contains(&"-q") {
@@ -302,6 +304,7 @@ fn a_program_starts_and_ends_the_same() {
     assert_eq!(comparable(ours.0, &ran.output), comparable(theirs.0, &by_cargo.output));
     assert!(ran.code == Some(0) && ran.output.contains("\nRUNS=1\n"), "{}", ran.all());
     ran.assert_says(&["rung R0, Cargo builds everything", "the configuration names `env` for starting programs"]);
+    assert!(!ran.summary.iter().any(|line| line.contains(" + try ")), "frc knows this before it builds: {}", ran.all());
 }
 
 /// Whoever ends frc wants that the tests end. Until then nobody has to wait for them: the build before them is over.

@@ -66,7 +66,7 @@ fn without_cargo_nothing_can_be_built() {
 #[test]
 #[cfg(target_os = "linux")]
 fn what_it_has_started_ends_with_it() {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
@@ -88,11 +88,9 @@ fn what_it_has_started_ends_with_it() {
         let mut place = Place::with(name, PROGRAM);
         let (folder, real) = (place.folder.display().to_string(), rustc.display().to_string());
         // A toolchain of its own: everything in it is the real one, except for the program that never comes to an end.
-        place.write(
-            "bin/rustc",
-            &format!("#!/bin/sh\n[ \"$1\" = --print ] && exec echo {folder}/toolchain\nexec {real} \"$@\"\n"),
-        );
-        place.write("toolchain/bin/rustc", &format!("#!/bin/sh\nexec {real} \"$@\"\n"));
+        let text = format!("#!/bin/sh\n[ \"$1\" = --print ] && exec echo {folder}/toolchain\nexec {real} \"$@\"\n");
+        place.program("bin/rustc", text.as_bytes());
+        place.program("toolchain/bin/rustc", format!("#!/bin/sh\nexec {real} \"$@\"\n").as_bytes());
         let cargo = crate::place::tools().0;
         symlink(&cargo, place.folder.join("toolchain/bin/cargo")).expect("a link");
         let sleeps = format!("echo $$ > {folder}/number.new; mv {folder}/number.new {folder}/number; exec sleep 60\n");
@@ -103,14 +101,7 @@ fn what_it_has_started_ends_with_it() {
             }
             _ => format!("#!/bin/sh\n{sleeps}"),
         };
-        let path = place.folder.join(program);
-        if path.is_symlink() {
-            fs::remove_file(&path).expect("the link");
-        }
-        place.write(program, &text);
-        for script in ["bin/rustc", "toolchain/bin/rustc", program] {
-            fs::set_permissions(place.folder.join(script), fs::Permissions::from_mode(0o755)).expect("a file");
-        }
+        place.program(program, text.as_bytes());
         let paths = format!("{folder}/bin:{}", place.environment["PATH"]);
         place.environment.insert("PATH".into(), paths);
 
