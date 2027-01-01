@@ -12,7 +12,7 @@ substitute = "The module `locked`, a deque behind a mutex. frc-spark uses it wit
 [[crate]]
 name = "frc-unsafe-sys"
 why = "System calls that the standard library does not offer, such as pinning a thread to a CPU."
-substitute = "None. The calls only make a build faster, so a caller can go on without them. The Linux half goes when asupersync publishes its own."
+substitute = "None. The calls only make a build faster, so a caller can go on without them. Pinning on Linux goes when asupersync publishes its own."
 
 [[crate]]
 name = "frc-unsafe-arena"

@@ -64,6 +64,8 @@ pub enum Part {
 pub struct Folders {
     /// For everything that only builds need. Nobody else may use it.
     pub units: PathBuf,
+    /// For units that all projects can have in common, if there is such a folder. See [`Commands::is_common`].
+    pub common: Option<PathBuf>,
     /// Cargo's folder for all results: `target`. What people want to have goes to the same places as with Cargo.
     pub target: PathBuf,
     /// The name of the folder for the profile: `debug`.
@@ -118,6 +120,8 @@ pub struct Commands<'b> {
     shared: BTreeSet<PathBuf>,
     /// For `check` Cargo has no folder for results, so nothing from there is in the library path.
     is_check: bool,
+    /// Which units go to [`Folders::common`].
+    common: Vec<bool>,
 }
 
 impl<'b> Commands<'b> {
@@ -135,9 +139,11 @@ impl<'b> Commands<'b> {
             primary: build.graph.roots.iter().map(|root| build.graph.unit(*root).package.as_str()).collect(),
             shared: BTreeSet::new(),
             is_check: build.graph.roots.iter().any(|root| build.graph.unit(*root).mode == Mode::Check),
+            common: vec![false; units.len()],
         };
         for unit in build.graph.order() {
             commands.name(unit);
+            commands.common[unit as usize] = folders.common.is_some() && commands.can_be_common(unit);
             commands.scripts[unit as usize] = commands.scripts_of(unit);
         }
         let shared = (0..).zip(units).filter(|(_, unit)| unit.platform.is_none() && unit.target.has_type("dylib"));
@@ -198,7 +204,41 @@ impl<'b> Commands<'b> {
 
     /// The folder for the results of a unit. For a build script that runs it is `OUT_DIR`.
     pub fn folder(&self, unit: u32) -> PathBuf {
-        self.folders.units.join("units").join(self.unique_name(unit))
+        self.home(unit).join("units").join(self.unique_name(unit))
+    }
+
+    /// The folder in which everything about a unit is: that of the project, or the one for all projects.
+    pub fn home(&self, unit: u32) -> &'b Path {
+        let common = self.folders.common.as_ref().filter(|_| self.is_common(unit));
+        common.unwrap_or(&self.folders.units)
+    }
+
+    /// Whether the results of a unit are those of all projects. They are if Cargo has downloaded its package, the command does
+    /// not name it, and the same is true for everything that it needs: what is there contains the names of folders.
+    pub fn is_common(&self, unit: u32) -> bool {
+        self.common[unit as usize]
+    }
+
+    /// Those of what the unit needs must be known already.
+    fn can_be_common(&self, n: u32) -> bool {
+        let unit = self.build.graph.unit(n);
+        // Folders with shared libraries of Rust are in the commands of everybody.
+        let is_usual =
+            matches!(unit.mode, Mode::Build | Mode::Check | Mode::RunScript) && !unit.target.has_type("dylib");
+        let is_named = self.primary.contains(unit.package.as_str());
+        let is_downloaded = self.package(n).is_downloaded && !unit.is_std;
+        is_usual && is_downloaded && !is_named && unit.needs.iter().all(|need| self.is_common(need.unit))
+    }
+
+    /// Gives a unit to the project, because something else has its place in the folder for all.
+    pub fn keep_apart(&mut self, unit: u32) {
+        self.common[unit as usize] = false;
+    }
+
+    /// Gives a unit to the project if one that it needs belongs there. It must be known where those are.
+    pub fn follow(&mut self, unit: u32) {
+        let is_common = self.build.graph.unit(unit).needs.iter().all(|need| self.is_common(need.unit));
+        self.common[unit as usize] &= is_common;
     }
 
     /// The results of a unit that people want to have, and where each has to be for them.
@@ -833,12 +873,17 @@ impl<'b> Commands<'b> {
             folders.extend(self.environment.get("HOME").map(|home| Path::new(home).join("lib")));
             folders.extend(["/usr/local/lib".into(), "/usr/lib".into()]);
         }
+        let is_empty = folders.is_empty();
         for script in scripts.plugins.iter().filter(|_| !self.is_check) {
             let theirs = said(*script)?.library_folders.iter().map(|folder| folder_of(folder));
             // Cargo looks only at what was built in its own folder for results, and so do we.
-            let ours =
-                |folder: &&Path| folder.starts_with(&self.folders.units) || folder.starts_with(&self.folders.target);
+            let Folders { units, common, target, .. } = self.folders;
+            let ours = |folder: &&Path| [units, target].into_iter().chain(common).any(|own| folder.starts_with(own));
             folders.extend(theirs.filter(ours).map(Path::to_owned));
+        }
+        if is_empty && !folders.is_empty() {
+            // Cargo adds them to a list with one empty name, which stands for the folder in which the program runs.
+            folders.insert(0, PathBuf::new());
         }
         Ok(folders.iter().map(|folder| text(folder)).collect::<Vec<_>>().join(":"))
     }

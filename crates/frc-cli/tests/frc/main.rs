@@ -5,6 +5,7 @@
 mod both;
 mod builds;
 mod checks;
+mod common;
 mod falls;
 mod parts;
 // A workspace with everything that changes command lines, in a folder of its own.

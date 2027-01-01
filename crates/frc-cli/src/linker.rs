@@ -52,12 +52,12 @@ pub fn prepare(folder: &Path) -> io::Result<PathBuf> {
 }
 
 /// Makes this program known to the C compiler as its linker.
-fn be_the_linker(link: &Path) -> io::Result<()> {
+pub fn be_the_linker(link: &Path) -> io::Result<()> {
     let own = env::current_exe()?;
     if fs::read_link(link).is_ok_and(|now| now == own) {
         return Ok(());
     }
-    let beside = link.with_extension("new");
+    let beside = link.with_extension(format!("{}.new", process::id()));
     remove(&beside)?;
     symlink(own, &beside)?;
     fs::rename(&beside, link)

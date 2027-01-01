@@ -103,8 +103,11 @@ pub fn recorder(place: &Place) -> PathBuf {
 pub fn for_cargo(recorder: &Path, records: &Path, arguments: &[&str]) -> (Vec<String>, Vec<(&'static str, String)>) {
     let text = |path: &Path| path.to_str().expect("UTF-8").to_owned();
     // As arguments, because the programs would see variables. Ours do not go through a runner and have no such setting.
+    // A project can have a runner for `cfg(unix)`. One for the platform comes before it, and a second condition is an error.
+    let host = process::Command::new(tools().1).args(["--print", "host-tuple"]).output().expect("rustc starts");
+    let host = String::from_utf8(host.stdout).expect("UTF-8");
     let settings = [
-        format!("target.'cfg(all())'.runner = [\"{}\"]", text(recorder)),
+        format!("target.{}.runner = [\"{}\"]", host.trim(), text(recorder)),
         format!("build.rustdoc = \"{}\"", text(&recorder.with_file_name("rustdoc"))),
     ];
     let settings = settings.into_iter().flat_map(|setting| ["--config".to_owned(), setting]);

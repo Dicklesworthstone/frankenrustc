@@ -166,6 +166,11 @@ impl Files {
         if self.is_inside(path) { ask(path, question) } else { self.ask(path, question).to_vec() }
     }
 
+    /// Whether a package is one that Cargo has downloaded.
+    pub fn is_downloaded(&self, folder: &Path) -> bool {
+        self.constant.iter().any(|constant| folder.starts_with(constant))
+    }
+
     /// Whether a path is inside of something that Cargo has downloaded. The folder of a package itself is not: somebody can
     /// remove it, and then Cargo has to download it again. It is the second one below `registry/src`.
     fn is_inside(&self, path: &Path) -> bool {

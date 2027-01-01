@@ -30,6 +30,9 @@ pub struct Package {
     pub folder: PathBuf,
     /// Whether it lies in a folder of the user, and not in one with things that Cargo downloaded.
     pub is_local: bool,
+    /// Whether Cargo has downloaded it into its own folder, where nothing ever changes. A copy in the project is neither this
+    /// nor local.
+    pub is_downloaded: bool,
     /// `CARGO_PKG_DESCRIPTION` and the like, whose values only the manifest knows.
     pub variables: Vec<(String, String)>,
     /// Arguments for `[lints]`.
@@ -148,6 +151,7 @@ impl Own<'_, '_> {
             version: version.to_owned(),
             folder: self.folder.to_owned(),
             is_local,
+            is_downloaded: !is_local && self.files.is_downloaded(self.folder),
             variables: variables.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
             lints: self.lints(is_local)?,
             features: self.features(),

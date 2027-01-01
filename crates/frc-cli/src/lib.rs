@@ -12,6 +12,7 @@
 #![cfg(unix)]
 
 pub mod child;
+pub mod common;
 pub mod job;
 pub mod linker;
 pub mod publish;
@@ -27,6 +28,7 @@ use asupersync::cx::Cx;
 use asupersync::process::{Command, Stdio};
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::types::Budget;
+use common::Common;
 use frc_cargo::arguments::Task;
 use frc_cargo::command::{Commands, Folders};
 use frc_cargo::config::Environment;
@@ -57,6 +59,13 @@ Usage: frc build [OPTIONS]                       builds the current package
 
 The options are those of Cargo. The results are where Cargo puts them. Lines that start with `frc` say who did what, and why
 Cargo or LLVM did what frc could not.
+
+On Linux frc compiles a package that Cargo has downloaded once for all projects, and keeps the result in `~/.cache/frc`, or
+below `XDG_CACHE_HOME`. These variables change that:
+
+       FRC_STORE=FOLDER       another place
+       FRC_STORE=off          each project compiles everything for itself
+       FRC_STORE_LIMIT=20     how many gigabytes there may be before frc removes what nobody has used for the longest time
 
 Exit codes: 0 good, 1 the program is wrong or a test failed, 2 the command or the configuration is wrong, 3 a tool is
 missing, 4 a defect of frc. If Cargo builds, the exit code is Cargo's. `frc run` ends as the program does.
@@ -165,8 +174,13 @@ async fn build(cx: &Cx, call: &Call, steps: &mut Steps, screen: &mut Screen) -> 
     rung::of_start(&build, setting.arguments.task)?;
 
     let root = build.graph.roots.first().map(|root| build.graph.unit(*root).profile.clone());
+    let common = Common::open(&build, &tools, &environment).unwrap_or_else(|why| {
+        screen.status("frc", &format!("without the store for all projects: {why}"));
+        None
+    });
     let folders = Folders {
         units: own.join(setting.profile_folder()),
+        common: common.as_ref().map(|common| common.folder.clone()),
         target: setting.target.clone(),
         profile: setting.profile_folder().to_owned(),
     };
@@ -175,12 +189,15 @@ async fn build(cx: &Cx, call: &Call, steps: &mut Steps, screen: &mut Screen) -> 
     let program = format!("{:?}", record::stamp(&program));
     let linkers = folders.units.join("linker");
     let goes_on = linker::prepare(&linkers).map_err(|error| format!("{}: {error}", linkers.display()))?;
-    let shared = Arc::new(Shared { build, tools, environment, folders, own: program, goes_on });
-    let commands = Commands::new(&shared.build, &shared.environment, &shared.folders, setting.jobs);
+    let shared = Arc::new(Shared { build, tools, environment, folders, common, own: program, goes_on });
+    let mut commands = Commands::new(&shared.build, &shared.environment, &shared.folders, setting.jobs);
     steps.end("plan");
     let keeps_going = setting.arguments.keeps_going;
-    let result = schedule::build(cx, Arc::clone(&shared), &commands, setting.jobs, keeps_going, screen).await;
+    let result = schedule::build(cx, Arc::clone(&shared), &mut commands, setting.jobs, keeps_going, screen).await;
     drop(lock);
+    if let Some(Err(error)) = shared.common.as_ref().map(|common| common.clean(cx)) {
+        screen.status("frc", &format!("the store cannot be cleaned: {error}"));
+    }
     let Built { verdict, summary, said } = match result {
         Ok(built) => built,
         Err(why) => {

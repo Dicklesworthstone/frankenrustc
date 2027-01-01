@@ -34,7 +34,8 @@ pub fn says() -> String {
     io::stdin().read_to_string(&mut input).unwrap();
     let mut lines = vec![format!("in {:?}", env::current_dir().unwrap()), format!("reads {input:?}")];
     lines.push(format!("{:?}", env::args().skip(1).collect::<Vec<_>>()));
-    let status = fs::read_to_string("/proc/self/status").unwrap();
+    // Not that of the whole program: its first thread blocks all signals for a moment whenever it starts another one.
+    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
     // The signals that are blocked and ignored. As plain numbers, because what looks like a hash is not compared.
     for line in status.lines().filter(|line| line.starts_with("SigBlk") || line.starts_with("SigIgn")) {
         let (name, signals) = line.split_once(":\t").unwrap();

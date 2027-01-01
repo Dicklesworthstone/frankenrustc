@@ -1,5 +1,5 @@
-//! System calls that the standard library does not offer. So far: where a thread runs, how often memory was missing, and
-//! two files that change their names.
+//! System calls that the standard library does not offer. So far: where a thread runs, how often memory was missing, two
+//! files that change their names, and a file that stays open in other programs.
 //!
 //! asupersync has thread pinning in its source, but not in a published version (0.7.0). When it is published, ours for Linux
 //! goes.
@@ -115,6 +115,25 @@ pub fn exchange(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Leaves a file open in all programs that this process starts from now on, and in those that they start.
+///
+/// So a lock on the file lasts until the last of them is gone, or until somebody who has it gives it back with
+/// `File::unlock`, which counts for all.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn leave_open(file: &std::fs::File) -> io::Result<()> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(file: c_int, command: c_int, ...) -> c_int;
+    }
+    // `F_SETFD`, the same on both systems. The only flag that exists, `FD_CLOEXEC`, is not among the new ones.
+    const SET_FLAGS: c_int = 2;
+    const NONE: c_int = 0;
+    // SAFETY: the number is that of an open file, because `file` lives until the call returns. The command takes one `int`
+    // and touches no memory of ours.
+    if unsafe { fcntl(file.as_raw_fd(), SET_FLAGS, NONE) } == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// How many page faults this process has had, with and without a read from disk.
 #[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
 pub fn page_faults() -> io::Result<u64> {
@@ -175,6 +194,36 @@ mod tests {
         assert_eq!(contents(), ["2", "1"]);
         assert!(!missing.exists());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_lock_lasts_as_long_as_a_program_that_was_started() {
+        use std::fs::File;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let path = std::env::temp_dir().join(format!("frc-lock-{}", std::process::id()));
+        let other = File::create(&path).unwrap();
+        for is_left_open in [false, true] {
+            let file = File::open(&path).unwrap();
+            file.lock().unwrap();
+            if is_left_open {
+                leave_open(&file).unwrap();
+            }
+            // It says something when it runs, and ends when it has read something.
+            let program = "echo; read line";
+            let mut child = Command::new("/bin/sh");
+            let child = child.args(["-c", program]).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = child.spawn().unwrap();
+            io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+            drop(file);
+            assert_eq!(other.try_lock().is_err(), is_left_open);
+            child.stdin.take().unwrap().write_all(b"\n").unwrap();
+            child.wait().unwrap();
+            other.lock().unwrap();
+            other.unlock().unwrap();
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(target_os = "macos")]

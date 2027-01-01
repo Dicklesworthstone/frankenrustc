@@ -41,7 +41,8 @@ pub struct Record {
     pub variables: Vec<(String, Option<String>)>,
     /// For a build script: what it wants to be looked at, and how that looked, by [`look`].
     pub watched: Vec<(PathBuf, String)>,
-    /// For a build script that does not say what it reads: how all files of its package looked, by [`look`].
+    /// For a build script that does not say what it reads: how all files of its package looked, by [`look`]. For results of
+    /// rustc in the store the same, by [`look_at`](crate::common::look_at).
     pub package: Option<String>,
     pub results: Vec<(PathBuf, Stamp)>,
     /// What a build script printed for Cargo.
@@ -76,9 +77,14 @@ impl Record {
         let is_same = |(path, before): &(PathBuf, String)| !before.is_empty() && look(&all_in(path), None) == *before;
         self.inputs == inputs
             && self.variables.iter().all(|(name, value)| variable(name) == value.as_ref())
-            && self.results.iter().all(|(path, before)| stamp(path) == Some(*before))
+            && self.is_complete()
             && self.sources.iter().all(Source::holds)
             && self.watched.iter().all(is_same)
+    }
+
+    /// Whether all results are there, and nobody has changed them.
+    pub fn is_complete(&self) -> bool {
+        self.results.iter().all(|(path, before)| stamp(path) == Some(*before))
     }
 
     /// Reads a record. None if there is no complete one.
@@ -171,9 +177,15 @@ impl Record {
         replace(file, &text)
     }
 
-    /// Takes over what rustc wrote down about its input: the variables, and the files if they can change. `start` is when it
+    /// Takes over what rustc wrote down about its input: the variables, and those files that can change. `start` is when it
     /// was started, and `folder` where.
-    pub fn add_sources(&mut self, text: &str, folder: &Path, start: SystemTime, can_change: bool) -> io::Result<()> {
+    pub fn add_sources(
+        &mut self,
+        text: &str,
+        folder: &Path,
+        start: SystemTime,
+        can_change: impl Fn(&Path) -> bool,
+    ) -> io::Result<()> {
         let mut digests: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
         for line in text.lines() {
             if let Some(variable) = line.strip_prefix("# env-dep:") {
@@ -191,7 +203,7 @@ impl Record {
                 digests.entry(folder.join(path.replace("\\ ", " "))).or_default();
             }
         }
-        for (path, known) in digests.into_iter().filter(|_| can_change) {
+        for (path, known) in digests.into_iter().filter(|(path, _)| can_change(path)) {
             let stamp = stamp(&path).filter(|stamp| is_before(stamp, start));
             // If rustc does not know the digest, the file is read again. Then it must not have changed.
             let digest = match known {
@@ -288,9 +300,31 @@ fn whole(text: &str) -> String {
 /// How many files and folders [`contents`] looks at.
 const MANY: usize = 10_000;
 
+/// The files in a folder with their stamps. If there are more files and folders than `most`, only the first ones.
+pub fn stamps(folder: &Path, most: usize) -> Vec<(PathBuf, Stamp)> {
+    let mut found = Vec::new();
+    walk(folder, 0, most, &mut found);
+    let files = found.into_iter().filter(|path| path.is_file());
+    files.filter_map(|path| Some((path.clone(), stamp(&path)?))).collect()
+}
+
+/// What a file would say if a folder had another name, which has to be as long as its own.
+fn renamed(mut bytes: Vec<u8>, from: &Path, to: &Path) -> Vec<u8> {
+    let (from, to) = (from.as_os_str().as_encoded_bytes(), to.as_os_str().as_encoded_bytes());
+    if from != to && from.len() == to.len() && !from.is_empty() {
+        let mut next = 0;
+        while let Some(found) = bytes[next..].windows(from.len()).position(|part| part == from) {
+            next += found;
+            bytes[next..next + to.len()].copy_from_slice(to);
+            next += to.len();
+        }
+    }
+    bytes
+}
+
 /// A digest of all that is in a folder, if it is not much: of the names and of what the files say. None if it is more than
-/// `most` bytes, or if something cannot be read.
-pub fn contents(folder: &Path, most: u64) -> Option<String> {
+/// `most` bytes, or if something cannot be read. Where the files name the folder, they count as if they said `name`.
+pub fn contents(folder: &Path, name: &Path, most: u64) -> Option<String> {
     let mut found = Vec::new();
     // A link may lead to any folder of the machine.
     walk(folder, 0, MANY, &mut found);
@@ -304,7 +338,7 @@ pub fn contents(folder: &Path, most: u64) -> Option<String> {
         if !data.is_dir() {
             // Reading anything else than a file may wait for ever.
             left = left.checked_sub(data.len()).filter(|_| data.is_file())?;
-            all.extend_from_slice(digest(&fs::read(path).ok()?).as_bytes());
+            all.extend_from_slice(digest(&renamed(fs::read(path).ok()?, folder, name)).as_bytes());
         }
     }
     (found.len() < MANY).then(|| digest(&all))

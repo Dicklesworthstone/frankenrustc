@@ -208,6 +208,7 @@ mod tests {
             version: "1.0.0".into(),
             folder: "/p".into(),
             is_local: true,
+            is_downloaded: false,
             variables: Vec::new(),
             lints: Vec::new(),
             features: Vec::new(),

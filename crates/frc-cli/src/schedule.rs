@@ -14,7 +14,7 @@ use frc_cargo::script::Said;
 use frc_cargo::value::{Table, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io, mem};
 
@@ -38,9 +38,9 @@ pub struct Built {
     pub said: Vec<Option<Said>>,
 }
 
-struct Schedule<'a> {
+struct Schedule<'a, 'b> {
     shared: Arc<Shared>,
-    commands: &'a Commands<'a>,
+    commands: &'a mut Commands<'b>,
     screen: &'a mut Screen,
     summary: Summary,
     /// Who waits for a unit, and for how much of it.
@@ -60,6 +60,9 @@ struct Schedule<'a> {
     sender: UnboundedSender<Event>,
     /// Packages that the user has seen a line for.
     named: BTreeSet<String>,
+    /// Whether the user knows that we wait for somebody else.
+    is_waiting: bool,
+    uses: Uses,
     /// Or why Igor cannot make any machine code here. Then rustc does it, and LLVM.
     igor: Result<(), String>,
 }
@@ -68,7 +71,7 @@ struct Schedule<'a> {
 pub async fn build(
     cx: &Cx,
     shared: Arc<Shared>,
-    commands: &Commands<'_>,
+    commands: &mut Commands<'_>,
     jobs: usize,
     keeps_going: bool,
     screen: &mut Screen,
@@ -81,10 +84,13 @@ pub async fn build(
 
     let times_file = units.join("times.json");
     let mut times = read_times(&times_file);
+    let uses = Uses::read(units.join("uses"), shared.folders.common.as_deref());
     let (sender, receiver) = mpsc::unbounded();
-    let mut schedule = Schedule::new(shared, commands, screen, sender, &times);
+    let mut schedule = Schedule::new(shared, commands, screen, sender, &times, uses);
     let verdict = schedule.run(cx, receiver, jobs, keeps_going).await;
     schedule.stop(cx).await;
+    // Without the file the next build only finds out again.
+    drop(schedule.uses.write());
     if !matches!(verdict, Ok(Verdict::Again(_)) | Err(_)) {
         // Otherwise Cargo says the same again.
         schedule.show_warnings();
@@ -99,15 +105,58 @@ pub async fn build(
     Ok(Built { verdict: verdict?, summary: schedule.summary, said: schedule.said })
 }
 
-impl<'a> Schedule<'a> {
+/// What a project knows about the units that can be in the store.
+struct Uses {
+    file: PathBuf,
+    /// The store. Nothing is known about another one.
+    common: String,
+    /// The `Record::id` of what the project has used from there. Empty if it needs results of its own.
+    units: BTreeMap<String, String>,
+    is_new: bool,
+}
+
+impl Uses {
+    fn read(file: PathBuf, common: Option<&Path>) -> Uses {
+        let common = common.map(|common| common.display().to_string()).unwrap_or_default();
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let mut lines = text.lines();
+        let is_same = lines.next() == Some(common.as_str());
+        let units = lines.filter(|_| is_same).filter_map(|line| line.split_once(' '));
+        let units = units.map(|(name, id)| (name.to_owned(), id.to_owned())).collect();
+        Uses { file, common, units, is_new: false }
+    }
+
+    fn write(&self) -> io::Result<()> {
+        if !self.is_new {
+            return Ok(());
+        }
+        let units: String = self.units.iter().flat_map(|(name, id)| [name, " ", id, "\n"]).collect();
+        replace(&self.file, &format!("{}\n{units}", self.common))
+    }
+
+    fn add(&mut self, name: String, id: &str) {
+        if self.units.get(&name).is_none_or(|before| before != id) {
+            self.units.insert(name, id.to_owned());
+            self.is_new = true;
+        }
+    }
+}
+
+impl<'a, 'b> Schedule<'a, 'b> {
     fn new(
         shared: Arc<Shared>,
-        commands: &'a Commands<'a>,
+        commands: &'a mut Commands<'b>,
         screen: &'a mut Screen,
         sender: UnboundedSender<Event>,
         times: &BTreeMap<String, u64>,
-    ) -> Schedule<'a> {
+        uses: Uses,
+    ) -> Schedule<'a, 'b> {
         let count = shared.build.graph.units.len();
+        for n in shared.build.graph.order() {
+            if uses.units.get(&commands.unique_name(n)).is_some_and(String::is_empty) {
+                commands.keep_apart(n);
+            }
+        }
         let mut schedule = Schedule {
             igor: rung::of_tools(&shared.tools),
             commands,
@@ -124,6 +173,8 @@ impl<'a> Schedule<'a> {
             running: BTreeMap::new(),
             sender,
             named: BTreeSet::new(),
+            is_waiting: false,
+            uses,
             shared,
         };
         let mut order = schedule.shared.build.graph.order();
@@ -180,6 +231,13 @@ impl<'a> Schedule<'a> {
             }
             let event = receiver.recv(cx).await.map_err(|error| format!("the build was interrupted: {error}"))?;
             let (n, outcome) = match event {
+                Event::Waiting(n) => {
+                    if !mem::replace(&mut self.is_waiting, true) {
+                        let name = &self.shared.build.package(n).name;
+                        self.screen.status("Blocking", &format!("waiting for another build of `{name}` in the store"));
+                    }
+                    continue;
+                }
                 Event::Started(n, command) => {
                     self.name(n);
                     if self.screen.is_verbose {
@@ -194,11 +252,18 @@ impl<'a> Schedule<'a> {
                 Event::Done(n, outcome) => (n, outcome),
             };
             self.running.remove(&n);
+            if !matches!(outcome.end, End::Good) && self.commands.is_common(n) && self.ids[n as usize].is_none() {
+                self.build_here(n, &outcome);
+                continue;
+            }
             if !matches!(outcome.end, End::Doubtful(_)) {
                 outcome.report.others.iter().for_each(|line| self.screen.text(line));
             }
             match &outcome.end {
                 End::Good => {
+                    if self.commands.is_common(n) {
+                        self.uses.add(self.commands.unique_name(n), &outcome.id);
+                    }
                     self.said[n as usize].clone_from(&outcome.said);
                     self.give(n, outcome.id.clone(), Part::Metadata);
                     self.give(n, outcome.id.clone(), Part::Everything);
@@ -223,6 +288,18 @@ impl<'a> Schedule<'a> {
             Some(n) => Err(format!("the unit {n} waits for something that nobody builds")),
             None => Ok(Verdict::Good),
         }
+    }
+
+    /// Builds a unit in the folder of the project, because the store cannot have it. If something is wrong with it, the user
+    /// hears that now.
+    fn build_here(&mut self, n: u32, outcome: &Outcome) {
+        if self.screen.is_verbose {
+            let why = if let End::Doubtful(why) = &outcome.end { why } else { "rustc refuses it" };
+            self.screen.status("frc", &format!("only for this project: `{}`: {why}", self.commands.unique_name(n)));
+        }
+        self.uses.add(self.commands.unique_name(n), "");
+        self.commands.keep_apart(n);
+        self.start_if_ready(n);
     }
 
     /// Ends all programs that still run, and waits until they are gone.
@@ -262,7 +339,7 @@ impl<'a> Schedule<'a> {
         let build = &self.shared.build;
         let (unit, name) = (build.graph.unit(n), &build.package(n).name);
         match unit.mode {
-            _ if outcome.is_fresh => self.summary.add_fresh(),
+            _ if outcome.is_fresh => self.summary.add_fresh(self.commands.is_common(n)),
             Mode::RunScript => self.summary.add_script(),
             Mode::Check => self.summary.add(name, &outcome.report, None),
             _ => {
@@ -295,7 +372,9 @@ impl<'a> Schedule<'a> {
         }
     }
 
-    fn job(&self, n: u32) -> Result<Job, String> {
+    fn job(&mut self, n: u32) -> Result<Job, String> {
+        // Now it is clear where everything is that it needs.
+        self.commands.follow(n);
         let build = &self.shared.build;
         let unit = build.graph.unit(n);
         let who = match unit.mode {
@@ -306,12 +385,16 @@ impl<'a> Schedule<'a> {
         let command = self.commands.command(n, |script| self.said[script as usize].as_ref())?;
         let files = if who == Who::Script { Vec::new() } else { self.commands.files(n)? };
         let need = |need: &u32| self.ids[*need as usize].clone().ok_or("something starts before what it needs");
+        let name = self.commands.unique_name(n);
         Ok(Job {
             n,
-            name: self.commands.unique_name(n),
+            known: self.uses.units.get(&name).cloned(),
+            name,
             who,
             command,
             needs: self.needs[n as usize].iter().map(need).collect::<Result<_, _>>()?,
+            is_common: self.commands.is_common(n),
+            home: self.commands.home(n).to_owned(),
             folder: self.commands.folder(n),
             results: files.into_iter().map(|file| file.path).collect(),
             sources: self.commands.sources(n),

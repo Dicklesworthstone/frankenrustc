@@ -94,7 +94,7 @@ impl Tools {
 }
 
 /// The first program with a name in `PATH`.
-fn in_path(name: &str, environment: &Environment) -> Option<PathBuf> {
+pub fn in_path(name: &str, environment: &Environment) -> Option<PathBuf> {
     env::split_paths(environment.get("PATH")?).map(|folder| folder.join(name)).find(|path| path.is_file())
 }
 

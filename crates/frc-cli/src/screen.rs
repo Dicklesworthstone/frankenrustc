@@ -158,6 +158,8 @@ pub struct Summary {
     compiled: u64,
     scripts: u64,
     fresh: u64,
+    /// How many of the last ones are in the store.
+    common: u64,
     /// Functions with our machine code.
     ours: u64,
     /// Why functions come from LLVM: how many, and in which crates.
@@ -170,8 +172,10 @@ pub struct Summary {
 }
 
 impl Summary {
-    pub fn add_fresh(&mut self) {
+    /// Something that was there already, perhaps in the store.
+    pub fn add_fresh(&mut self, is_common: bool) {
         self.fresh += 1;
+        self.common += u64::from(is_common);
     }
 
     pub fn add_script(&mut self) {
@@ -217,8 +221,9 @@ impl Summary {
             let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
             first.join(", ") + &more
         };
+        let common = if self.common > 0 { format!(", {} of them in the store", self.common) } else { String::new() };
         let mut lines = vec![format!(
-            "rung R1, rustc checks everything: {} compiled, {} build scripts run, {} up to date",
+            "rung R1, rustc checks everything: {} compiled, {} build scripts run, {} up to date{common}",
             self.compiled, self.scripts, self.fresh
         )];
         let left: u64 = self.left.values().map(|(count, _)| count).sum();
@@ -292,7 +297,7 @@ mod tests {
         summary.add("old", &Report::default(), Some("there is no Igor"));
         summary.add("checked", &Report::default(), None);
         summary.add_script();
-        summary.add_fresh();
+        summary.add_fresh(false);
         summary.add_link("app", "frc-ld", "");
         summary.add_link("tool", "/usr/bin/ld", "`-T` is not supported");
         let expected = [

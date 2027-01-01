@@ -137,7 +137,9 @@ pub fn folders(build: &Build, output: &Path) -> Folders {
         "bench" => "release",
         other => other,
     };
-    Folders { units: output.join("frc"), target: output.to_owned(), profile: profile.to_owned() }
+    // In reality the last of them has nothing to do with the project.
+    let [target, units, common] = ["target", "target/frc", "common"].map(|name| output.join(name));
+    Folders { units, common: Some(common), target, profile: profile.to_owned() }
 }
 
 /// The platforms for which there are results. Our own has no name.
@@ -148,7 +150,8 @@ fn platforms(build: &Build) -> impl Iterator<Item = Option<&str>> {
 /// Our calls and Cargo's before there are any, with names for what both make besides the results of each call. Ours is in
 /// `folders`, and Cargo's in `target`.
 pub fn both_empty(build: &Build, commands: &Commands, folders: &Folders, target: &Path) -> (Calls, Calls) {
-    let (mut ours, mut theirs) = (Calls::new(&folders.target), Calls::new(target));
+    let output = folders.target.parent().expect("a folder");
+    let (mut ours, mut theirs) = (Calls::new(output), Calls::new(target));
     let of_cargo = Folders { target: target.to_owned(), ..folders.clone() };
     // Cargo has its tests where it has built them.
     for test in build.graph.roots_for(Mode::Test) {
@@ -283,6 +286,56 @@ fn everything_in_the_workspace_is_the_same() {
     let for_c: BTreeSet<&str> =
         packages.filter(|package| package.has_c_library).map(|package| &*package.name).collect();
     assert_eq!(for_c, BTreeSet::from(["shared-one"]), "neither a library for archives nor a macro is one for C");
+    let commands = Commands::new(&both.build, &both.place.environment, &both.folders, 4);
+    let common = both.build.graph.order().into_iter().find(|unit| commands.is_common(*unit));
+    assert_eq!(common, None, "what lies in `vendor` belongs to the project, and somebody can change it");
+}
+
+/// Packages that Cargo has downloaded have another folder than the rest, and everything else is still the same.
+#[test]
+fn what_all_projects_can_use_is_the_same() {
+    let place = Place::with_workspace("downloaded");
+    let registry = "home/cargo/registry/src/here";
+    fs::create_dir_all(place.folder.join("home/cargo/registry/src")).expect("a folder");
+    fs::rename(place.work().join("vendor"), place.folder.join(registry)).expect("a folder");
+    place.change("work/.cargo/config.toml", "\"vendor\"", &format!("{:?}", place.folder.join(registry)));
+    // What this finds is for programs at run time too.
+    let search = "cargo::rustc-link-search=/opt/of-one\\ncargo::rustc-link-search={out}";
+    place.change(&format!("{registry}/one/build.rs"), "cargo::rustc-link-search=/opt/of-one", search);
+    let both = compare(place, "work", &["build", "--workspace", "--all-targets"]);
+    assert_eq!(both.run("my-app"), format!("my-app {COLOR}"));
+
+    let (place, work) = (&both.place, both.place.work());
+    let common = |build: &Build, commands: &Commands| -> Vec<String> {
+        let all = build.graph.order().into_iter().filter(|unit| commands.is_common(*unit));
+        let named = |unit| {
+            let Unit { target, mode, .. } = build.graph.unit(unit);
+            format!("{} {:?} {mode:?}", build.package(unit).name, target.kind)
+        };
+        all.map(named).collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    let mut commands = Commands::new(&both.build, &place.environment, &both.folders, 4);
+    let (one, three) = (["one Library Build", "one Script Build", "one Script RunScript"], "three Library Build");
+    assert_eq!(common(&both.build, &commands), [&one[..], &[three]].concat());
+
+    // What needs something that the project has for itself is for the project too. Only the script is not touched by this.
+    for unit in both.build.graph.order() {
+        if both.build.graph.unit(unit).mode == Mode::RunScript {
+            commands.keep_apart(unit);
+        }
+        commands.follow(unit);
+    }
+    assert_eq!(common(&both.build, &commands), ["one Script Build"]);
+
+    let asked = |arguments: &[&str]| {
+        let build = place.find(&work, arguments, None).expect("a build");
+        common(&build, &Commands::new(&build, &place.environment, &both.folders, 4))
+    };
+    // The user wants to have this one, so it is a part of the project.
+    assert_eq!(asked(&["build", "-p", "three"]), one);
+    // `two` is patched, and somebody can change it.
+    place.change(&format!("{registry}/three/Cargo.toml"), "one = \"1\"", "one = \"1\"\ntwo = \"1\"");
+    assert_eq!(asked(&["build"]), one);
 }
 
 #[test]

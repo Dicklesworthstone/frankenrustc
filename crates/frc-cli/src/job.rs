@@ -1,9 +1,10 @@
 //! Builds one unit, or finds that it is built already.
 
 use crate::child::run;
+use crate::common::{self, Common, Found};
 use crate::linker;
 use crate::publish::{publish, remove};
-use crate::record::{Record, contents, look, stamp};
+use crate::record::{Record, contents, look, stamp, stamps};
 use crate::report::{Diagnostic, Report};
 use crate::start::Shown;
 use crate::tools::{LIBRARY_PATH, Tools, add_folder};
@@ -28,6 +29,8 @@ pub struct Shared {
     pub tools: Tools,
     pub environment: Environment,
     pub folders: Folders,
+    /// The store, if there is one. Its folder is [`Folders::common`].
+    pub common: Option<Common>,
     /// Which program we are ourselves. What we linked has to be linked again if that changes.
     pub own: String,
     /// The file that tells our linkers that this build goes on. See [`linker`].
@@ -53,6 +56,12 @@ pub struct Job {
     pub command: Command,
     /// What was built before that it needs, by [`Record::id`].
     pub needs: Vec<String>,
+    /// Whether it belongs to the store.
+    pub is_common: bool,
+    /// The [`Record::id`] of what the project has used from the store before.
+    pub known: Option<String>,
+    /// The folder with everything about the unit: that of the project, or the store.
+    pub home: PathBuf,
     /// The folder for the results.
     pub folder: PathBuf,
     pub results: Vec<PathBuf>,
@@ -63,7 +72,16 @@ pub struct Job {
     pub links_with_us: bool,
 }
 
+impl Job {
+    /// The file that says what the results rest on.
+    pub fn record(&self) -> PathBuf {
+        self.home.join("records").join(format!("{}.json", self.name))
+    }
+}
+
 pub enum Event {
+    /// Somebody else builds the unit, in the store.
+    Waiting(u32),
     /// A unit was not there already, so this command is about to run.
     Started(u32, String),
     /// Others can read what they have to know about a unit. The text is its [`Record::id`].
@@ -172,13 +190,9 @@ impl Shared {
         )
     }
 
-    fn record(&self, job: &Job) -> PathBuf {
-        self.folders.units.join("records").join(format!("{}.json", job.name))
-    }
-
-    /// The record of a job, if nothing has changed since then. A [`Record::package`] has to be looked at besides.
-    fn old(&self, job: &Job, inputs: &str) -> Option<Record> {
-        Record::read(&self.record(job)).filter(|record| record.holds(inputs, |name| self.variable(&job.command, name)))
+    /// Whether the results of a job would be the same again. A [`Record::package`] has to be looked at besides.
+    pub fn holds(&self, job: &Job, record: &Record, inputs: &str) -> bool {
+        record.holds(inputs, |name| self.variable(&job.command, name))
     }
 
     /// Gets everything out of the way before the unit is built. From now on there is no record, until the new one is complete.
@@ -186,17 +200,33 @@ impl Shared {
         let command = Shown(&job.command).to_string();
         drop(sender.send(Event::Started(job.n, command)));
         // The names under which people know the old results are other names of the same files. Nobody may write into those.
-        for path in iter::once(&self.record(job)).chain(&job.results) {
+        for path in iter::once(&job.record()).chain(&job.results) {
             remove(path).map_err(at(path))?;
+        }
+        if job.is_common {
+            // What a build that was killed has left must not get into something that others use.
+            return start_empty(&job.folder);
         }
         fs::create_dir_all(&job.folder).map_err(at(&job.folder))
     }
+}
+
+/// Makes a folder of the store with nothing in it.
+fn start_empty(folder: &Path) -> Result<(), String> {
+    common::empty(folder).and_then(|()| fs::create_dir_all(folder)).map_err(at(folder))
 }
 
 /// Another text each time.
 fn new_id(n: u32) -> String {
     let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     format!("{}-{n}", time.as_nanos())
+}
+
+/// A text for what rustc made in the store. If somebody removes it and it is built again, what was built with it still fits.
+fn common_id(inputs: &str, made: Option<&PathBuf>) -> Result<String, String> {
+    let made = made.ok_or("rustc makes nothing")?;
+    let bytes = fs::read(made).map_err(at(made))?;
+    Ok(digest(format!("{inputs} {}", digest(&bytes)).as_bytes()))
 }
 
 /// A unit for rustc or Igor.
@@ -207,17 +237,30 @@ async fn compile(
     start: Instant,
     sender: &UnboundedSender<Event>,
 ) -> Result<Outcome, String> {
-    let is_local = shared.build.package(job.n).is_local;
+    let package = shared.build.package(job.n);
+    let is_local = package.is_local;
     if is_local && shared.build.is_nightly {
         // Then rustc says for each file what it has read, and not only that it has.
         job.command.arguments.push("-Zchecksum-hash-algorithm=sha256".into());
     }
-    let log = shared.folders.units.join("records").join(format!("{}.links", job.name));
+    let log = job.home.join("records").join(format!("{}.links", job.name));
     if job.who == Who::Igor {
         for_igor(&mut job, shared, &log);
     }
     let inputs = shared.inputs(&job);
-    if let Some(record) = shared.old(&job, &inputs) {
+    let mut lock = None;
+    let old = if job.is_common {
+        match common::find(cx, shared, &job, &inputs, sender).await? {
+            Found::Ready(record) => Some(*record),
+            Found::Free(free) => {
+                lock = Some(free);
+                None
+            }
+        }
+    } else {
+        Record::read(&job.record()).filter(|record| shared.holds(&job, record, &inputs))
+    };
+    if let Some(record) = old {
         publish_all(&job)?;
         let report = Report { diagnostics: record.diagnostics, ..Report::default() };
         return Ok(Outcome { id: record.id, is_fresh: true, report, ..Outcome::new(End::Good, start) });
@@ -227,15 +270,24 @@ async fn compile(
     if job.links_with_us {
         fs::write(&log, "").map_err(at(&log))?;
     }
-    let id = new_id(job.n);
+    // What others need to know about a crate, or the program.
+    let is_metadata = |path: &&PathBuf| path.extension().is_some_and(|extension| extension == "rmeta");
+    let made = job.results.iter().find(is_metadata).or(job.results.first());
+    let mut id = if job.is_common { None } else { Some(new_id(job.n)) };
+    let source = job.is_common.then(|| common::look_at(package));
     let began = SystemTime::now();
     let mut report = Report::default();
     let ending = run(cx, &job.command, &shared.environment, |line| {
         if report.add(line) {
-            drop(sender.send(Event::Metadata(job.n, id.clone())));
+            // If it cannot be read, that is an error at the end.
+            id = id.take().or_else(|| common_id(&inputs, made).ok());
+            id.iter().for_each(|id| drop(sender.send(Event::Metadata(job.n, id.clone()))));
         }
     });
-    let ending = ending.await?;
+    let ending = match &mut lock {
+        Some(lock) => lock.during(ending).await?,
+        None => ending.await?,
+    };
     report.others.extend(String::from_utf8_lossy(&ending.output).lines().map(str::to_owned));
     let links = if job.links_with_us { links(&log) } else { Vec::new() };
     if !ending.status.success() {
@@ -248,14 +300,18 @@ async fn compile(
                 |code| format!("ended with exit code {code}"),
             );
             let what = report.doubt.clone().unwrap_or(how);
-            End::Doubtful(format!("`{}`: {what}", shared.build.package(job.n).name))
+            End::Doubtful(format!("`{}`: {what}", package.name))
         };
         return Ok(Outcome { report, links, ..Outcome::new(end, start) });
     }
 
+    let id = id.map_or_else(|| common_id(&inputs, made), Ok)?;
     let mut record = Record { inputs, id: id.clone(), ..Record::default() };
     let sources = fs::read_to_string(&job.sources).map_err(at(&job.sources))?;
-    record.add_sources(&sources, &job.command.folder, began, is_local).map_err(at(&job.sources))?;
+    // A macro can read a file of the user for a package that Cargo has downloaded.
+    let is_elsewhere = |path: &Path| !path.starts_with(&package.folder) && !path.starts_with(&job.home);
+    let can_change = |path: &Path| is_local || job.is_common && is_elsewhere(path);
+    record.add_sources(&sources, &job.command.folder, began, can_change).map_err(at(&job.sources))?;
     for path in &job.results {
         let stamp = stamp(path).ok_or_else(|| format!("rustc has not made {}", path.display()))?;
         record.results.push((path.clone(), stamp));
@@ -263,8 +319,13 @@ async fn compile(
     if is_local {
         record.diagnostics.clone_from(&report.diagnostics);
     }
-    let file = shared.record(&job);
+    // If somebody has changed it in the meantime, nobody else uses this.
+    record.package = source.filter(|source| *source == common::look_at(package));
+    let file = job.record();
     record.write(&file).map_err(at(&file))?;
+    if let Some(common) = shared.common.as_ref().filter(|_| job.is_common) {
+        common.add(&record);
+    }
     publish_all(&job)?;
     Ok(Outcome { id, report, links, ..Outcome::new(End::Good, start) })
 }
@@ -286,7 +347,7 @@ fn for_igor(job: &mut Job, shared: &Shared, log: &Path) {
     if job.links_with_us {
         variables.insert("FRC_LD_LOG".into(), log.display().to_string());
         variables.insert(linker::BUILD.into(), shared.goes_on.display().to_string());
-        let folder = shared.folders.units.join("linker");
+        let folder = job.home.join("linker");
         job.command.arguments.push("-Clinker-features=-lld".into());
         job.command.arguments.push(format!("-Clink-arg=-B{}", folder.display()));
     }
@@ -308,8 +369,15 @@ fn publish_all(job: &Job) -> Result<(), String> {
 
 /// How much of what a build script made is read to see whether it is something new.
 const MOST: u64 = 16 << 20;
+/// The same for the store. What cannot be compared has no place there, and neither has all that is built with it.
+const MOST_IN_STORE: u64 = 64 << 20;
+/// How many files of a build script are looked at each time to see whether they are still there.
+const MOST_FILES: usize = 1_000;
 
 /// The run of a build script.
+///
+/// Nobody knows what it reads. So each project runs it once. If it makes the same as what is in the store, the project uses
+/// that, and if not, it gets results of its own.
 async fn script(
     cx: &Cx,
     shared: &Shared,
@@ -319,7 +387,24 @@ async fn script(
 ) -> Result<Outcome, String> {
     let package = shared.build.package(job.n);
     let inputs = shared.inputs(job);
-    let mut old = shared.old(job, &inputs);
+    // In the store there is another record, of the run that has made what is there.
+    let own = shared.folders.units.join("records").join(format!("{}.json", job.name));
+    let mut old = Record::read(&own).filter(|record| shared.holds(job, record, &inputs));
+    let (mut lock, mut theirs) = (None, None);
+    if job.is_common {
+        let file = job.record();
+        let is_same = |old: &Record, theirs: &Option<Record>| theirs.as_ref().is_some_and(|theirs| theirs.id == old.id);
+        theirs = Record::read(&file);
+        old = old.filter(|old| is_same(old, &theirs));
+        if old.is_none() || !common::is_safe(&file) {
+            lock = Some(common::lock(cx, job, sender).await?);
+            theirs = Record::read(&file).filter(Record::is_complete);
+            old = old.filter(|old| is_same(old, &theirs));
+            if theirs.is_some() {
+                common::touch(&file)?;
+            }
+        }
+    }
     if old.as_ref().is_some_and(|record| record.package.is_some()) {
         let now = look(&files(cx, package, &shared.folders.target, &shared.environment).await, None);
         old = old.filter(|record| record.package.as_ref() == Some(&now));
@@ -336,16 +421,34 @@ async fn script(
         });
     }
 
-    shared.prepare(job, sender)?;
+    if let Some(theirs) = &theirs
+        && (theirs.id.is_empty() || theirs.inputs != inputs)
+    {
+        return Err(format!("the store cannot have what the build script of `{}` makes here", package.name));
+    }
+    let mut command = job.command.clone();
+    let mut folder = job.folder.clone();
+    if let (Some(_), Some(common)) = (&theirs, &shared.common) {
+        folder = common.trial(&job.name);
+        start_empty(&folder)?;
+        command.variables.insert("OUT_DIR".into(), folder.display().to_string());
+        drop(sender.send(Event::Started(job.n, Shown(&command).to_string())));
+    } else {
+        shared.prepare(job, sender)?;
+    }
     let began = SystemTime::now();
     let mut errors = Vec::new();
-    let ending = run(cx, &job.command, &shared.environment, |line| {
+    let ending = run(cx, &command, &shared.environment, |line| {
         errors.push(String::from_utf8_lossy(line).into_owned());
     });
-    let ending = ending.await?;
+    let ending = match &mut lock {
+        Some(lock) => lock.during(ending).await?,
+        None => ending.await?,
+    };
     // A line that is not UTF-8 cannot be for Cargo.
     let printed = ending.output.split(|byte| *byte == b'\n').filter_map(|line| str::from_utf8(line).ok());
     let printed: String = printed.flat_map(|line| [line, "\n"]).collect();
+    let printed = printed.replace(&folder.display().to_string(), &job.folder.display().to_string());
     let said = Said::read(printed.as_bytes(), package)?;
     if !ending.status.success() || !said.errors.is_empty() {
         let what = said.errors.first().or(errors.last()).map(|line| format!(": {line}")).unwrap_or_default();
@@ -355,8 +458,24 @@ async fn script(
     let mut record = Record { inputs, ..Record::default() };
     // If it made the same again, what was built with it does not have to be built again. What lies elsewhere we do not know.
     let is_inside = said.library_folders.iter().all(|folder| folder_of(folder).starts_with(&job.folder));
-    let same = if is_inside { contents(&job.folder, MOST) } else { None };
-    record.id = same.map_or_else(|| new_id(job.n), |files| digest(format!("{files}\n{printed}").as_bytes()));
+    let most = if job.is_common { MOST_IN_STORE } else { MOST };
+    let same = if is_inside { contents(&folder, &job.folder, most) } else { None };
+    let id = same.map(|files| digest(format!("{files}\n{printed}").as_bytes()));
+    match (id, &theirs) {
+        (Some(id), Some(theirs)) if id == theirs.id => {
+            record.id = id;
+            record.results.clone_from(&theirs.results);
+            common::empty(&folder).map_err(at(&folder))?;
+        }
+        (_, Some(_)) => return Err(format!("the build script of `{}` makes something else here", package.name)),
+        (None, None) if job.is_common => {
+            // Without an id it tells the next project not to try it.
+            let file = job.record();
+            record.write(&file).map_err(at(&file))?;
+            return Err(format!("nobody can compare what the build script of `{}` makes", package.name));
+        }
+        (id, None) => record.id = id.unwrap_or_else(|| new_id(job.n)),
+    }
     record.watch(said.rerun_if_changed.iter().map(|path| package.folder.join(path)), began);
     for name in &said.rerun_if_variable_changed {
         record.variables.push((name.clone(), shared.variable(&job.command, name).cloned()));
@@ -367,8 +486,13 @@ async fn script(
         record.package = Some(look(&files, Some(began)));
     }
     record.said = printed;
-    let file = shared.record(job);
-    record.write(&file).map_err(at(&file))?;
+    if let Some(common) = shared.common.as_ref().filter(|_| job.is_common && theirs.is_none()) {
+        record.results = stamps(&job.folder, MOST_FILES);
+        let file = job.record();
+        record.write(&file).map_err(at(&file))?;
+        common.add(&record);
+    }
+    record.write(&own).map_err(at(&own))?;
     let report = Report { diagnostics: warnings(&said, package), ..Report::default() };
     Ok(Outcome { id: record.id, said: Some(said), report, ..Outcome::new(End::Good, start) })
 }

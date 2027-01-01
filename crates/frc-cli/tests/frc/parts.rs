@@ -61,7 +61,7 @@ fn record(place: &Place, start: SystemTime) -> Record {
     );
     let mut record =
         Record { inputs: "inputs".into(), id: "7-1".into(), said: "a \"b\"\n\u{e9}\n".into(), ..Record::default() };
-    record.add_sources(&sources, &work, start, true).expect("the files are there");
+    record.add_sources(&sources, &work, start, |_| true).expect("the files are there");
     record.results.push((work.join("result"), stamp(&work.join("result")).expect("a file")));
     record.watch([work.join("input")], start);
     record.package = Some(look(&package(place), Some(start)));
@@ -197,7 +197,7 @@ fn a_folder_says_the_same_if_everything_in_it_does() {
     symlink("../far", out.join("link")).expect("a link");
     symlink("nowhere", out.join("nothing")).expect("a link");
     symlink("..", out.join("in/up")).expect("a link");
-    let all = || contents(&out, 100);
+    let all = || contents(&out, &out, 100);
     let first = all().expect("it is not much");
     for (file, text, is_same) in [("out/a", "one", true), ("far/c", "three", true), ("far/c", "3", false)] {
         place.write(&format!("work/{file}"), text);
@@ -207,7 +207,7 @@ fn a_folder_says_the_same_if_everything_in_it_does() {
     assert_eq!(all().as_ref(), Some(&first));
     place.write("work/out/nowhere", "");
     assert_ne!(all().as_ref(), Some(&first), "there is a new file");
-    assert_eq!(contents(&out, 10), None, "three files with 11 bytes");
+    assert_eq!(contents(&out, &out, 10), None, "three files with 11 bytes");
     // It could be anything, and reading it could take for ever.
     symlink("/dev/null", out.join("device")).expect("a link");
     assert_eq!(all(), None);

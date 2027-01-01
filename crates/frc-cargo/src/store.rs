@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The version of the format. Another one is not read.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 /// The file for one request.
 pub struct Store {
@@ -163,6 +163,7 @@ fn write_package(package: &Package) -> Value<'static> {
         ("version", text(&package.version)),
         ("folder", path(&package.folder)),
         ("is_local", Value::Bool(package.is_local)),
+        ("is_downloaded", Value::Bool(package.is_downloaded)),
         ("variables", pairs(&package.variables)),
         ("lints", texts(&package.lints)),
         ("features", texts(&package.features)),
@@ -181,6 +182,7 @@ fn read_package(package: &Value) -> Option<Package> {
         version: package.at(&["version"])?.text()?.to_owned(),
         folder: package.at(&["folder"])?.text()?.into(),
         is_local: package.at(&["is_local"])?.bool()?,
+        is_downloaded: package.at(&["is_downloaded"])?.bool()?,
         variables: read_pairs(package.at(&["variables"])?)?,
         lints: package.at(&["lints"])?.texts()?,
         features: package.at(&["features"])?.texts()?,
