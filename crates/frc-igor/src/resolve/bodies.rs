@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use frc_scalpel::names::{Def, DefKind, Ident, Name, Names, PathUse, Resolved, Scope, Scopes, Space, World};
+use frc_scalpel::tree::NodeKind;
 use rustc_ast::token;
 use rustc_ast::visit::{self, AssocCtxt, BoundKind, FnKind, Visitor};
 use rustc_ast::{
@@ -21,6 +22,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
 use rustc_span::{ByteSymbol, Span, sym};
 
+use super::kept;
 use super::lifetimes::Site;
 use super::outside::local;
 use super::replay::Told;
@@ -100,6 +102,12 @@ pub struct Events {
     pub literals: Vec<(Literal, Span)>,
     /// Where lifetimes are or may be left out, except for the same.
     pub lifetimes: Vec<(Site, Span)>,
+    /// The items that Cortex reads, then each `impl` type and each constant that is an argument or a length. Except for the
+    /// same.
+    pub items: Vec<(NodeKind, NodeId)>,
+    pub unnamed: Vec<NodeId>,
+    /// Names that are arguments.
+    pub arguments: FxHashSet<u32>,
 }
 
 #[derive(Clone)]
@@ -286,6 +294,18 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
         }
     }
 
+    fn add_item(&mut self, kind: Option<NodeKind>, node: NodeId) {
+        if let Some(kind) = kind.filter(|_| !self.in_unwritten) {
+            self.events.items.push((kind, node));
+        }
+    }
+
+    fn unnamed(&mut self, node: NodeId) {
+        if !self.in_unwritten {
+            self.events.unnamed.push(node);
+        }
+    }
+
     /// The path of a type or trait, whose names can leave out lifetimes.
     fn lifetimes_of_path(&mut self, path: &ast::Path) {
         path.segments.iter().for_each(|segment| self.lifetime(Site::Segment(segment.id), path.span));
@@ -422,7 +442,7 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
                         self.type_of_param(ty);
                     }
                     if let Some(default) = default {
-                        let inside = |this: &mut Self| this.constant(&default.value, Constant::Argument);
+                        let inside = |this: &mut Self| this.argument(default, Constant::Argument);
                         self.too_early(coming, true, in_type, inside);
                     }
                 }
@@ -463,6 +483,12 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
     fn may_have_params(&self, value: &ast::Expr) -> bool {
         let features = self.features();
         value.is_potential_trivial_const_arg() || features.generic_const_exprs() || features.gca()
+    }
+
+    /// A constant that is a definition without a name.
+    fn argument(&mut self, value: &'ast ast::AnonConst, constant: Constant) {
+        self.unnamed(value.id);
+        self.constant(&value.value, constant);
     }
 
     fn constant(&mut self, value: &'ast ast::Expr, constant: Constant) {
@@ -556,6 +582,7 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
             }
             AssocItemKind::MacCall(_) | AssocItemKind::DelegationMac(_) => unreachable!("rustc has expanded it"),
         };
+        self.add_item(kept::of_member(&item.kind), item.id);
         self.visit_vis(&item.vis);
         match &item.kind {
             AssocItemKind::Fn(member) => self.unstable_parts(&member.define_opaque, member.eii_impl.as_deref()),
@@ -677,6 +704,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
             self.say(Event::StartUnwritten);
             self.in_unwritten = true;
         }
+        self.add_item(kept::of_item(&item.kind), item.id);
         self.visit_vis(&item.vis);
         match &item.kind {
             ItemKind::TyAlias(alias) => {
@@ -768,6 +796,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
     }
 
     fn visit_foreign_item(&mut self, item: &'ast ast::ForeignItem) {
+        self.add_item(kept::of_foreign(&item.kind), item.id);
         self.visit_vis(&item.vis);
         let params = match &item.kind {
             ast::ForeignItemKind::Fn(function) => &function.generics.params[..],
@@ -856,7 +885,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
     fn visit_generic_arg(&mut self, argument: &'ast ast::GenericArg) {
         match argument {
             ast::GenericArg::Lifetime(lifetime) => self.lifetime(Site::One(lifetime.id), lifetime.ident.span),
-            ast::GenericArg::Const(value) => self.constant(&value.value, Constant::Argument),
+            ast::GenericArg::Const(value) => self.argument(value, Constant::Argument),
             ast::GenericArg::Type(ty) => {
                 if let TyKind::Path(None, path) = &ty.kind
                     && let Some(name) = path.as_single_argless_ident()
@@ -864,6 +893,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                     self.lifetimes_of_path(path);
                     let (name, node) = (self.ident(name), self.node(ty.id, ty.span));
                     self.say(Event::Argument(name, node));
+                    self.events.arguments.insert(node);
                     self.visit_path(path);
                 } else {
                     self.visit_ty(ty);
@@ -877,7 +907,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
         match &constraint.kind {
             ast::AssocItemConstraintKind::Equality { term: ast::Term::Ty(ty) } => self.visit_ty(ty),
             ast::AssocItemConstraintKind::Equality { term: ast::Term::Const(value) } => {
-                self.constant(&value.value, Constant::Argument);
+                self.argument(value, Constant::Argument);
             }
             ast::AssocItemConstraintKind::Bound { bounds } => {
                 bounds.iter().for_each(|bound| self.visit_param_bound(bound, BoundKind::Bound));
@@ -928,7 +958,11 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
             }
             TyKind::Array(element, length) => {
                 self.visit_ty(element);
-                self.constant(&length.value, Constant::Argument);
+                self.argument(length, Constant::Argument);
+            }
+            TyKind::ImplTrait(node, _) => {
+                self.unnamed(*node);
+                visit::walk_ty(self, ty);
             }
             TyKind::Gca(value) => {
                 let scope = Scope::Constant { sees: [true; 2], is_item: false };
@@ -941,7 +975,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
     fn visit_ty_pat(&mut self, pattern: &'ast ast::TyPat) {
         match &pattern.kind {
             ast::TyPatKind::Range(start, end, _) => {
-                start.iter().chain(end).for_each(|value| self.constant(&value.value, Constant::Argument));
+                start.iter().chain(end).for_each(|value| self.argument(value, Constant::Argument));
             }
             ast::TyPatKind::Or(patterns) => patterns.iter().for_each(|pattern| self.visit_ty_pat(pattern)),
             ast::TyPatKind::NotNull | ast::TyPatKind::Err(_) => {}
@@ -1119,7 +1153,7 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
             ExprKind::Gen(..) => self.scope(Scope::Function, |this| visit::walk_expr(this, expr)),
             ExprKind::Repeat(element, length) => {
                 self.visit_expr(element);
-                self.constant(&length.value, Constant::Repeated);
+                self.argument(length, Constant::Repeated);
             }
             ExprKind::ConstBlock(value) => self.constant(&value.value, Constant::Free),
             ExprKind::Call(function, inputs) if is_plain_path(function) && !inputs.is_empty() => {

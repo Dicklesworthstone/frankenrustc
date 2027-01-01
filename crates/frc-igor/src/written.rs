@@ -2,9 +2,9 @@
 //!
 //! Names are resolved there, and the lifetimes that may be left out have declarations. Nothing else is decided here.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use frc_base::Term;
 use frc_cortex::facts::ParamKind;
 use frc_cortex::types::Kind;
 use frc_cortex::written::{
@@ -47,25 +47,26 @@ struct Reader<'a, 'tcx, 's> {
     params: HashMap<LocalDefId, ParamId>,
     ids: HashMap<LocalDefId, ItemId>,
     defs: Vec<LocalDefId>,
-    wrong: Cell<Option<Wrong>>,
+    /// What is not read here.
+    known: HashSet<LocalDefId>,
     /// Whether the bounds of an `impl Trait` in the inputs of a function are being read.
     is_impl_trait: bool,
 }
 
 pub fn read(items: &Items<'_, '_>) -> Read {
-    let wrong = match std::env::var("FRC_IGOR_WRONG_ITEMS").as_deref() {
-        Ok("type") => Some(Wrong::Type),
-        Ok("lifetime") => Some(Wrong::Lifetime),
-        _ => None,
-    };
+    rest(items, Written::default(), Vec::new())
+}
+
+/// Adds all items that are not there yet. `defs` are those in `written`.
+pub fn rest(items: &Items<'_, '_>, written: Written, defs: Vec<LocalDefId>) -> Read {
     let mut reader = Reader {
         tcx: items.tcx,
         items,
-        written: Written::default(),
+        written,
         params: HashMap::new(),
         ids: HashMap::new(),
-        defs: Vec::new(),
-        wrong: Cell::new(wrong),
+        known: defs.iter().copied().collect(),
+        defs,
         is_impl_trait: false,
     };
     let tcx = items.tcx;
@@ -83,6 +84,55 @@ pub fn read(items: &Items<'_, '_>) -> Read {
         reader.foreign_item(tcx.hir_foreign_item(id));
     }
     Read { written: reader.written, items: reader.defs }
+}
+
+/// Changes one type or one lifetime of a signature if `FRC_IGOR_WRONG_ITEMS` says so, in the first function of the crate
+/// that has one.
+pub fn spoil(Read { written, items }: &mut Read) {
+    let wrong = match std::env::var("FRC_IGOR_WRONG_ITEMS").as_deref() {
+        Ok("type") => Wrong::Type,
+        Ok("lifetime") => Wrong::Lifetime,
+        _ => return,
+    };
+    // The order of the items depends on who read them.
+    let mut all: Vec<_> = items.iter().zip(&written.items).collect();
+    all.sort_by_key(|(def, _)| def.local_def_index);
+    let mut inputs = all.into_iter().filter_map(|(_, item)| match item.kind {
+        ItemKind::Function { types, .. } => types.places().next().filter(|_| types.places().len() > 1),
+        _ => None,
+    });
+    let input = inputs.find_map(|place| match (wrong, written.ty(written.lists[place])) {
+        (Wrong::Type, _) => Some((place, Ty::Ptr(written.lists[place], false))),
+        (_, Ty::Ref(Lifetime::Param(_), to, is_mut)) => Some((place, Ty::Ref(Lifetime::Static, to, is_mut))),
+        _ => None,
+    });
+    if let Some((place, ty)) = input {
+        written.lists[place] = written.add_type(ty);
+    }
+}
+
+pub fn primitive(items: &Items<'_, '_>, ty: PrimTy) -> Term {
+    let tcx = items.tcx;
+    let ty = match ty {
+        PrimTy::Int(int) => ty::Ty::new_int(tcx, int),
+        PrimTy::Uint(int) => ty::Ty::new_uint(tcx, int),
+        PrimTy::Float(float) => ty::Ty::new_float(tcx, float),
+        PrimTy::Str => tcx.types.str_,
+        PrimTy::Bool => tcx.types.bool,
+        PrimTy::Char => tcx.types.char,
+    };
+    items.ty(ty, Aliases::Open)
+}
+
+/// The value of a constant that is an argument or a length.
+pub fn anonymous(items: &Items<'_, '_>, of: LocalDefId) -> Const {
+    let tcx = items.tcx;
+    if has_wrong_value(tcx, of) {
+        return Const::Other("a constant with an error in it");
+    }
+    let kind = ty::AliasConstKind::Anon { def_id: of.to_def_id() };
+    let value = ty::AliasConst::new(tcx, kind, ty::GenericArgs::identity_for_item(tcx, of));
+    Const::Value(items.constant(ty::Const::new_alias(tcx, ty::IsRigid::No, value)))
 }
 
 /// What a trait or an `impl` declares, without what rustc makes of `-> impl Trait`.
@@ -289,6 +339,9 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
         generics: &'tcx hir::Generics<'tcx>,
         kind: impl FnOnce(&mut Self) -> ItemKind,
     ) {
+        if self.known.contains(&def) {
+            return;
+        }
         let own = self.items.def(def.to_def_id());
         let is_trait = self.tcx.def_kind(def) == DefKind::Trait;
         // First the declarations alone, so that types can mention them.
@@ -363,11 +416,7 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
     }
 
     fn function(&mut self, def: LocalDefId, sig: &hir::FnSig<'tcx>, abi: ExternAbi, has_body: bool) -> ItemKind {
-        let is_wrong = self.wrong.get().is_some() && !sig.decl.inputs.is_empty();
         let mut all = self.signature(sig.decl);
-        if is_wrong {
-            self.spoil(&mut all);
-        }
         if abi == ExternAbi::RustCall {
             all.push(self.written.add_type(Ty::Other("the `rust-call` ABI")));
         }
@@ -377,18 +426,6 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             has_body,
             is_method: self.tcx.opt_associated_item(def.to_def_id()).is_some_and(|item| item.is_method()),
         }
-    }
-
-    /// Changes one type or one lifetime of a signature, if it has it, and only once.
-    fn spoil(&mut self, all: &mut [TyId]) {
-        let input = self.written.ty(all[0]);
-        let wrong = match (self.wrong.get(), input) {
-            (Some(Wrong::Type), _) => Ty::Ptr(all[0], false),
-            (Some(Wrong::Lifetime), Ty::Ref(Lifetime::Param(_), to, mutable)) => Ty::Ref(Lifetime::Static, to, mutable),
-            _ => return,
-        };
-        all[0] = self.written.add_type(wrong);
-        self.wrong.set(None);
     }
 
     /// The inputs, then the output.
@@ -452,14 +489,8 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
 
     fn path(&mut self, of: Option<&'tcx hir::Ty<'tcx>>, path: &'tcx hir::Path<'tcx>) -> Reads<Ty> {
         let tcx = self.tcx;
-        let leaf = |ty| Ty::Leaf(self.items.ty(ty, Aliases::Open));
         Ok(match path.res {
-            Res::PrimTy(PrimTy::Int(int)) => leaf(ty::Ty::new_int(tcx, int)),
-            Res::PrimTy(PrimTy::Uint(int)) => leaf(ty::Ty::new_uint(tcx, int)),
-            Res::PrimTy(PrimTy::Float(float)) => leaf(ty::Ty::new_float(tcx, float)),
-            Res::PrimTy(PrimTy::Str) => leaf(tcx.types.str_),
-            Res::PrimTy(PrimTy::Bool) => leaf(tcx.types.bool),
-            Res::PrimTy(PrimTy::Char) => leaf(tcx.types.char),
+            Res::PrimTy(ty) => Ty::Leaf(primitive(self.items, ty)),
             Res::Def(DefKind::Struct | DefKind::Enum | DefKind::Union, def) => {
                 Ty::Adt(self.items.def(def), self.last_args(path, def)?)
             }
@@ -603,15 +634,7 @@ impl<'tcx> Reader<'_, 'tcx, '_> {
             hir::ConstArgKind::Literal { lit: LitKind::Bool(value), .. } => {
                 Const::Value(self.items.constant(ty::Const::from_bool(tcx, value)))
             }
-            hir::ConstArgKind::Anon(of) if has_wrong_value(tcx, of.def_id) => {
-                Const::Other("a constant with an error in it")
-            }
-            hir::ConstArgKind::Anon(of) => {
-                let kind = ty::AliasConstKind::Anon { def_id: of.def_id.to_def_id() };
-                let args = ty::GenericArgs::identity_for_item(tcx, of.def_id);
-                let value = ty::AliasConst::new(tcx, kind, args);
-                Const::Value(self.items.constant(ty::Const::new_alias(tcx, ty::IsRigid::No, value)))
-            }
+            hir::ConstArgKind::Anon(of) => anonymous(self.items, of.def_id),
             _ => Const::Other("a constant that is an argument"),
         }
     }

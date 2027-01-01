@@ -8,6 +8,7 @@
 mod alone;
 mod bodies;
 mod functions;
+mod kept;
 mod lifetimes;
 mod outside;
 mod own;
@@ -43,6 +44,7 @@ use rustc_span::{Symbol, sym};
 use self::alone::{Asked, Theirs};
 use self::bodies::{Events, Meanings};
 use self::functions::Functions;
+pub use self::kept::{Kept, take};
 use self::outside::{Numbers, Outside, local, node_of};
 use self::own::Own;
 use self::replay::{Replayed, Setup, Told};
@@ -277,6 +279,8 @@ pub struct Resolve<'tcx> {
     alone: Option<(Outside<'tcx>, Setup)>,
     /// What Scalpel found out about lifetimes, if all else is the same.
     lifetimes: Option<lifetimes::Found>,
+    /// Scalpel's tree, under the same condition.
+    found: Option<kept::Found<'tcx>>,
 }
 
 /// What the names of a crate depend on.
@@ -347,6 +351,7 @@ impl<'tcx> Resolve<'tcx> {
             functions: Functions::new(tcx),
             alone: Some(new(Numbers::OfScalpel)),
             lifetimes: None,
+            found: None,
         }
     }
 
@@ -447,7 +452,9 @@ impl<'tcx> Resolve<'tcx> {
             };
             alone::expand(&root, world, &setup, &rules, &theirs)
         });
-        let mut outcome = outcome.unwrap_or_else(|why| alone::Outcome { left: Some(why), ..Default::default() });
+        let (mut outcome, found) =
+            outcome.unwrap_or_else(|why| (alone::Outcome { left: Some(why), ..Default::default() }, None));
+        self.found = found.filter(|_| crate::phases().items);
         self.lifetimes = outcome.lifetimes.take();
         with_seen(|seen| {
             (seen.alone_pieces, seen.alone_steps) = (outcome.pieces, outcome.steps);

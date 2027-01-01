@@ -50,7 +50,7 @@ use crate::lex::Edition;
 pub struct Name(pub u32);
 
 /// The words that have a fixed number, in the order of these numbers.
-const FIXED: [&str; 31] = [
+const FIXED: [&str; 36] = [
     "{{root}}",
     "crate",
     "$crate",
@@ -82,6 +82,11 @@ const FIXED: [&str; 31] = [
     "rustc_macro_transparency",
     "edition_panic",
     "include",
+    "repr",
+    "target_feature",
+    "thread_local",
+    "rustc_default_body_unstable",
+    "rustc_must_implement_one_of",
 ];
 
 impl Name {
@@ -117,6 +122,11 @@ impl Name {
     pub(crate) const RUSTC_MACRO_TRANSPARENCY: Name = Name(28);
     pub(crate) const EDITION_PANIC: Name = Name(29);
     pub(crate) const INCLUDE: Name = Name(30);
+    pub(crate) const REPR: Name = Name(31);
+    pub(crate) const TARGET_FEATURE: Name = Name(32);
+    pub(crate) const THREAD_LOCAL: Name = Name(33);
+    pub(crate) const UNSTABLE_BODY: Name = Name(34);
+    pub(crate) const ONE_OF: Name = Name(35);
 
     /// Whether it says where a path starts, so that no item can have this name.
     pub(crate) fn is_path_word(self) -> bool {

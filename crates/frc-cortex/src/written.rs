@@ -1,6 +1,6 @@
 //! The items of a crate as they are written: names are resolved, and nothing else is decided.
 //!
-//! Whoever resolves names makes this. For spike K10 (plan §26.3) Igor makes it from rustc's HIR.
+//! [`crate::read`] makes this from Scalpel's tree. Igor can also make it from rustc's HIR, as for spike K10 (plan §26.3).
 
 use std::fmt;
 use std::marker::PhantomData;

@@ -569,6 +569,7 @@ name = "frc-cortex"
 version = "0.0.0"
 dependencies = [
  "frc-base",
+ "frc-scalpel",
 ]
 
 [[package]]

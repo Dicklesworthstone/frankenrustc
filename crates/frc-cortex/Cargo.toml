@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 frc-base = { path = "../frc-base" }
+frc-scalpel = { path = "../frc-scalpel" }
 
 [lints]
 workspace = true

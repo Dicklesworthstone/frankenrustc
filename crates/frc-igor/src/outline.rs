@@ -33,6 +33,8 @@ use rustc_span::Symbol;
 use crate::clock;
 use crate::facts::{Aliases, Items, known};
 use crate::lower::binder_depth;
+use crate::read::{self, How};
+use crate::resolve;
 use crate::written::{self, Read};
 
 /// Tells Cortex about other crates, and how long that took. rustc's time for the same is not counted either.
@@ -533,6 +535,8 @@ impl Comparison<'_, '_, '_> {
 /// What Cortex found, and what it cost.
 #[derive(Default)]
 pub struct Found {
+    /// How the items were read, if that was from Scalpel's tree.
+    pub how: Option<How>,
     /// Signatures, generics, clauses and bounds against rustc's.
     pub signatures: Step,
     /// Whether items are well formed. For those that Cortex cannot accept, rustc would have to decide.
@@ -639,7 +643,21 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Fou
     let mut found = Found::default();
     let terms = Terms::new(None);
     let items = Items::new(tcx, &terms);
-    let Read { written, items: defs } = written::read(&items);
+    let (mut read, how) = match resolve::take() {
+        Some(kept) => {
+            let (read, how) = read::items(&items, &kept);
+            (read, Some(how))
+        }
+        None => (written::read(&items), None),
+    };
+    written::spoil(&mut read);
+    let Read { written, items: defs } = read;
+    if let Some(how) = &how {
+        how.faults.iter().for_each(|fault| {
+            found.signatures.reasons.entry("another tree".to_owned()).or_default().push(fault.clone())
+        });
+    }
+    found.how = how;
     let trait_of = |one| known(tcx, one).map(|def| items.def(def));
     let [Some(sized), Some(meta_sized), Some(pointee_sized)] =
         [Known::Sized, Known::MetaSized, Known::PointeeSized].map(trait_of)
@@ -769,9 +787,13 @@ pub fn collect(tcx: TyCtxt<'_>, rejected: Option<&FxHashSet<LocalDefId>>) -> Fou
 }
 
 impl Found {
-    /// For each step one line with its numbers, then up to twenty examples for each reason. The first one of a reason has
+    /// If the items come from Scalpel, a line that says how many do, how many come from rustc, and how many nanoseconds that
+    /// took. Then for each step one line with its numbers, and up to twenty examples for each reason. The first one of a reason has
     /// their number.
     pub fn write(&self, out: &mut String) {
+        if let Some(How { counts: [ours, theirs], time, .. }) = &self.how {
+            let _ = writeln!(out, "Scalpel: items\t{ours}\t{theirs}\t{time}");
+        }
         for (name, step) in [("signatures", &self.signatures), ("checks", &self.checks)] {
             let [empty, full] = step.times;
             let _ = writeln!(out, "Cortex: {name}\t{}\t{}\t{empty}\t{full}", step.items, step.equal);

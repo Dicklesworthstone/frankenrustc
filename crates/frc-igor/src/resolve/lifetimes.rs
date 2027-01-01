@@ -87,6 +87,8 @@ impl Resolve<'_> {
             let place = theirs.map(|&(span, _)| self.tcx.sess.source_map().span_to_diagnostic_string(span));
             let what = format!("after {same}: {ours:?}, and {:?} in rustc at {place:?}", theirs.map(|theirs| theirs.1));
             with_seen(|seen| seen.find("another lifetime alone", "", what));
+        } else {
+            self.keep(&pairs);
         }
         let mut wrong: Vec<u16> = faults
             .iter()

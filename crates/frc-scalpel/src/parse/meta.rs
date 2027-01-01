@@ -90,6 +90,19 @@ pub fn names(tokens: View, edition: Edition, group: u32) -> Parsed<Said<Vec<u32>
     Ok(Said::new(found, &mut parser))
 }
 
+/// The names in `#[repr(a, b(1))]` and the literals in their brackets, by their tokens. Anything else is left out.
+pub fn hints(tokens: View, edition: Edition, group: u32) -> Parsed<Vec<(u32, Option<u32>)>> {
+    let mut parser = Parser::new(tokens, edition, group, Tree::default());
+    let mut found = Vec::new();
+    parser.each(|this| {
+        if let Some(name) = this.entry()?.and_then(|entry| this.single(entry.path)) {
+            found.push((name, (name + 1..this.at).find(|&token| tokens.list[token as usize].kind.is_literal())));
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// The name that comes first in `#[a(b(c), d)]`, by its token.
 pub fn first(tokens: View, edition: Edition, group: u32) -> Parsed<Option<u32>> {
     let mut parser = Parser::new(tokens, edition, group, Tree::default());

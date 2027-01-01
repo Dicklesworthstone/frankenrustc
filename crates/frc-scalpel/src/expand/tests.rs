@@ -4,7 +4,8 @@ use super::*;
 use crate::config::Config;
 use crate::files::Memory;
 use crate::names::{Children, ForeignModule, Lifetime, Resolved, Uses, What};
-use crate::piece::Step;
+use crate::piece::{Hint, Step};
+use crate::tree::NodeKind;
 
 /// No other crate, and a function `twice` that writes what it is called with two times.
 #[derive(Default)]
@@ -145,7 +146,7 @@ fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<C
     config.set("yes", None);
     let add = |name: &str, world: &mut Alone| world.words.add(name);
     let names = "allow allow_internal_unstable cfg cfg_attr doc ignore macro_export macro_use no_core path \
-                 rustc_builtin_macro rustc_macro_transparency should_panic";
+                 repr rustc_builtin_macro rustc_macro_transparency should_panic";
     let attributes: Vec<Name> = names.split(' ').map(|name| add(name, &mut world)).collect();
     let builtins = [
         ("derive", Uses::ATTRIBUTE),
@@ -652,5 +653,60 @@ fn a_lifetime_is_seen_where_it_was_written() {
         ("macro_rules! m { () => { &S } } fn f(a: m!()) -> m!() { a }", "&A(f) &A(f)"),
     ] {
         assert_eq!(lifetimes(text), expected, "{text}");
+    }
+}
+
+/// What later stages see of the items: each with what is in it, what the compiler's attributes say, and for one in another
+/// item its place.
+fn seen(text: &str) -> String {
+    let krate = crate_of(Edition::E2021, false, &[("lib.rs", &format!("struct S; {text}"))]);
+    let mut krate = krate.unwrap_or_else(|left| panic!("{text}: {left:?}"));
+    krate.names.finish();
+    let found = krate.bodies().expect("all names are plain");
+    let (all, _) = krate.finish(found);
+    let whole = all.whole();
+    fn show(whole: Whole<'_>, at: At<'_>) -> String {
+        let inside: Vec<_> = whole.list(&at).into_iter().map(|at| show(whole, at)).collect();
+        if inside.is_empty() { at.text().to_owned() } else { format!("{}({})", at.text(), inside.join(" ")) }
+    }
+    let items = all.meanings.items.iter().enumerate().filter_map(|(place, item)| {
+        let at = whole.item(item);
+        if matches!(at.kind(), NodeKind::Mod | NodeKind::MacroRules | NodeKind::MacroDef) || at.text() == "S" {
+            return None;
+        }
+        let hints = all.hints(&at).map(|hint| match hint {
+            Hint::Repr(word, Some(value)) => format!(" #{word}={value}"),
+            Hint::Repr(word, None) => format!(" #{word}"),
+            other => format!(" {other:?}"),
+        });
+        let parent = item.parent.map_or_else(String::new, |parent| format!("{}<", place as u32 - parent));
+        Some(format!("{parent}{}{}", show(whole, at), hints.collect::<String>()))
+    });
+    items.collect::<Vec<_>>().join("; ")
+}
+
+#[test]
+fn later_stages_see_the_tree_without_calls_and_conditions() {
+    for (text, expected) in [
+        ("struct A { #[cfg(yes)] a: S, #[cfg(no)] b: S, c: S }", "A(a(S) c(S))"),
+        // What a call makes stands in its place, also if another call makes it.
+        (
+            "macro_rules! one { () => { S } } macro_rules! two { () => { one!() } } struct A { a: (S, two!()), b: [S; one!()] }",
+            "A(a(((S S)) b([(S S)))",
+        ),
+        // Members know in what they are, so many places before them.
+        (
+            "macro_rules! m { ($($a:ident)*) => { $(fn $a();)* } } trait T { m!(a b); #[cfg(no)] fn c(); const D: S; }",
+            "T(a b D(S)); 1<a; 2<b; 3<D(S)",
+        ),
+        ("mod m { fn f() { struct A(S); } }", "f({(A(S(S)))); A(S(S))"),
+        // All that the compiler's attributes say, also those under a condition.
+        (
+            "#[cfg_attr(yes, repr(C, packed(2)))] #[cfg_attr(no, repr(u8))] #[repr(align(0x10))] struct A(S);",
+            "A(S(S)) #C #packed=2 #align=0x10",
+        ),
+        ("macro_rules! m { ($r:ident) => { #[repr($r)] enum E { A } } } m!(u8);", "E(A) #u8"),
+    ] {
+        assert_eq!(seen(text), expected, "{text}");
     }
 }

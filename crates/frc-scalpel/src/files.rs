@@ -64,7 +64,7 @@ pub enum Trouble {
 pub const MOST_NODES: u32 = 1 << 30;
 
 /// Where files come from.
-pub trait Source {
+pub trait Source: Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
 }

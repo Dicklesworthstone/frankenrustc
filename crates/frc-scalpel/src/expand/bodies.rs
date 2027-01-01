@@ -8,20 +8,19 @@
 
 use std::collections::HashMap;
 
-use super::{Crate, Left, Literal, MADE, Made, Others, Part, Tokens};
-use crate::files::Files;
-use crate::hygiene::Expansion;
+use super::whole::{At, Whole, by_call, is_name, may_differ, name_of, number, parts, roots};
+use super::{Crate, Left, Literal, Others, Part};
 use crate::lex::Edition;
-use crate::macros::{Output, bare};
+use crate::macros::bare;
 use crate::names::{
     Around, Def, DefKind, Fault, Few, Ident, Lifetime, Lifetimes, Name, PathUse, Resolved, Scope, Scopes, Space,
 };
 use crate::parse::{Stop, Why};
 use crate::piece::{Fate, Grown, Input};
-use crate::token::{Fragment, Kind, Texts, Word};
+use crate::token::{Fragment, Kind, Word};
 use crate::tree::{
     ASYNC, CONST, ELSE, GEN, GLOB, GLOBAL, LOADED, MUT, NAMED, NESTED, Node, NodeKind, OF_TRAIT, PIN, REF, REF_MUT,
-    SEGMENTS, SEMI, SHORT, TRY, TURBOFISH, TYPED, children,
+    SEGMENTS, SHORT, TRY, TURBOFISH, TYPED, children,
 };
 
 /// What [`Crate::bodies`] finds. A node is given by its number in the crate, see [`Input::first_node`].
@@ -39,6 +38,20 @@ pub struct Meanings {
     pub hidden: Vec<u32>,
     /// What is wrong with the lifetimes.
     pub faults: Vec<Fault>,
+    /// All items, also those in bodies, and each one behind the one around it.
+    pub items: Vec<Item>,
+    /// Each `impl` type, and each constant that is an argument or a length. They are definitions without a name.
+    pub unnamed: Vec<u32>,
+}
+
+/// An item, or a member of a trait or `impl`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Item {
+    pub(super) part: u32,
+    pub(super) text: u32,
+    pub(super) node: u32,
+    /// The trait, `impl` or `extern` block that it stands in, as a place in [`Meanings::items`].
+    pub parent: Option<u32>,
 }
 
 /// The unstable features that change what a name can mean.
@@ -66,14 +79,6 @@ enum Constant {
     Repeated,
 }
 
-/// A node, and the part that says what became of it and of what is in it.
-#[derive(Clone, Copy)]
-struct At<'a> {
-    on: Input<'a>,
-    node: usize,
-    part: &'a Part,
-}
-
 /// A generic parameter with its name.
 type Param<'a> = (At<'a>, Ident);
 
@@ -95,12 +100,7 @@ struct OfSelf {
 
 struct Bodies<'a, W> {
     scopes: Scopes<'a, W>,
-    files: &'a Files,
-    output: &'a Output,
-    made: &'a [Made],
-    parts: &'a [Part],
-    /// The part that each call made.
-    by_call: Vec<u32>,
+    whole: Whole<'a>,
     /// The one that the walk is in.
     part: &'a Part,
     features: Features,
@@ -124,6 +124,8 @@ struct Bodies<'a, W> {
     of_self: Option<OfSelf>,
     /// `'_`.
     underscore: Name,
+    /// The item around the members that come now.
+    parent: Option<u32>,
 }
 
 /// What is done with a node that is there.
@@ -142,11 +144,7 @@ impl<W: Others> Crate<'_, W> {
             never_patterns: has("never_patterns"),
         };
         let Crate { names, files, output, made, parts, .. } = self;
-        let calls = parts.iter().map(|part| part.expansion.0 as usize + 1).max().unwrap_or(0);
-        let mut by_call = vec![u32::MAX; calls];
-        for (part, at) in parts.iter().zip(0..) {
-            by_call[part.expansion.0 as usize] = at;
-        }
+        let whole = Whole { files, output, made, parts, by_call: &by_call(parts) };
         let mut counts = HashMap::new();
         for &(def, count) in parts.iter().flat_map(|part| &part.piece.lifetimes) {
             counts.insert(def, count);
@@ -157,11 +155,7 @@ impl<W: Others> Crate<'_, W> {
         let underscore = names.world.words().add("'_");
         let mut bodies = Bodies {
             scopes: Scopes::new(names),
-            files,
-            output,
-            made,
-            parts,
-            by_call,
+            whole,
             part: &parts[0],
             features,
             found: Meanings::default(),
@@ -175,9 +169,9 @@ impl<W: Others> Crate<'_, W> {
             own_type: None,
             of_self: None,
             underscore,
+            parent: None,
         };
-        // The harness of a test build comes last, and belongs to nobody either.
-        for part in parts.iter().filter(|part| part.expansion == Expansion::ROOT) {
+        for part in roots(parts) {
             bodies.part = part;
             bodies.grown(&mut |this, on, node| this.item(on, node));
         }
@@ -189,71 +183,9 @@ impl<W: Others> Crate<'_, W> {
     }
 }
 
-/// The parts of a node without its attributes and its label.
-fn parts<'t>(on: &Input<'t>, node: usize) -> impl Iterator<Item = usize> + use<'t> {
-    let nodes = on.nodes;
-    children(nodes, node)
-        .filter(|&child| !matches!(nodes[child].kind, NodeKind::Attr | NodeKind::Doc | NodeKind::Label))
-}
-
 /// The first part of this kind.
 fn part_of(on: &Input, node: usize, kind: NodeKind) -> Option<usize> {
     children(on.nodes, node).find(|&child| on.kind(child) == kind)
-}
-
-fn number(on: &Input, node: usize) -> u32 {
-    on.first_node + node as u32
-}
-
-/// Whether the piece may know more about a node than what is written: it is a call, or has attributes. These can also stand
-/// at the start of its content, or of its file.
-fn may_differ(on: &Input, node: usize) -> bool {
-    let kind = on.kind(node);
-    kind == NodeKind::MacroCall
-        || kind == NodeKind::Mod
-        || on.nodes[node].size > 1
-            && (matches!(on.kind(node + 1), NodeKind::Attr | NodeKind::Doc)
-                || matches!(kind, NodeKind::Fn | NodeKind::Block | NodeKind::Match)
-                || matches!(kind, NodeKind::Impl | NodeKind::Trait | NodeKind::ForeignMod))
-}
-
-/// Whether a path is one name and nothing else.
-fn is_name(on: &Input, node: usize) -> bool {
-    let path = on.nodes[node];
-    path.kind == NodeKind::Path
-        && path.count == 1
-        && !path.has(GLOBAL | SEGMENTS)
-        && (path.size == 1 || parts(on, node).next().is_none())
-}
-
-/// The arguments of a name in a path, which is given by its place from the end.
-fn arguments_of(on: &Input, node: usize, place: usize) -> Option<usize> {
-    let count = |path: usize| match on.nodes[path].has(SEGMENTS) {
-        true => children(on.nodes, path).filter(|&child| on.kind(child) == NodeKind::Segment).count(),
-        false => on.nodes[path].count as usize,
-    };
-    let (path, place) = if on.kind(node) == NodeKind::QPath {
-        // In `<a as b>::c`, `b` stands before `c`.
-        let paths: Vec<usize> = parts(on, node).skip(1).collect();
-        let last = *paths.last()?;
-        match place.checked_sub(count(last)) {
-            Some(place) if paths.len() > 1 => (paths[0], place),
-            Some(_) => return None,
-            None => (last, place),
-        }
-    } else {
-        (node, place)
-    };
-    if on.nodes[path].has(SEGMENTS) {
-        let at = count(path).checked_sub(place + 1)?;
-        let segment = children(on.nodes, path).filter(|&child| on.kind(child) == NodeKind::Segment).nth(at)?;
-        parts(on, segment).next()
-    } else if place == 0 {
-        // Only the last name can have arguments then.
-        parts(on, path).next()
-    } else {
-        None
-    }
 }
 
 /// The arguments of the last name of a path.
@@ -276,28 +208,9 @@ fn mode_of(flags: u16) -> (bool, u8) {
 impl<'a, W: Others> Bodies<'a, W> {
     // Where the walk is.
 
-    fn input(&self, text: u32) -> Input<'a> {
-        let (files, output) = (self.files, self.output);
-        if text & MADE == 0 {
-            return files.list[text as usize].input();
-        }
-        let Made { tokens, tree, first_node, .. } = &self.made[(text & !MADE) as usize];
-        let tokens = match tokens {
-            Tokens::File(file) => files.list[*file as usize].input().tokens,
-            Tokens::Made(range) => output.view(range.clone(), Texts::All(&files.texts)),
-        };
-        Input { tokens, nodes: &tree.nodes, number: text, first_node: *first_node }
-    }
-
-    /// What a call of a part made. There is nothing for the derives of the compiler, whose impls are not written yet.
-    fn made_by(&self, part: &Part, call: u32) -> Option<&'a Part> {
-        let made = *self.by_call.get((part.first_call + call) as usize)?;
-        self.parts.get(made as usize)
-    }
-
     /// Goes to all that a call of this part made.
     fn call_of(&mut self, call: u32, inside: &mut Inside<'_, 'a, W>) {
-        if let Some(part) = self.made_by(self.part, call) {
+        if let Some(part) = self.whole.made_by(self.part, call) {
             self.in_part(part, |this| this.grown(inside));
         }
     }
@@ -307,7 +220,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         for grown in &self.part.piece.grown {
             match *grown {
                 Grown::Nodes { text, ref nodes } => {
-                    let on = &self.input(text);
+                    let on = &self.whole.input(text);
                     let mut next = nodes.start;
                     while next < nodes.end {
                         self.each(on, next, inside);
@@ -317,13 +230,13 @@ impl<'a, W: Others> Bodies<'a, W> {
                 Grown::Call(call) => self.call_of(call, inside),
                 Grown::Value(ref value) => self.scopes.names.world.literal(Literal::Value(value)),
                 Grown::Format(ref pieces) => self.scopes.names.world.literal(Literal::Format(pieces)),
-                Grown::Constant { text, node } => self.constant(&self.input(text), node, Constant::Free),
+                Grown::Constant { text, node } => self.constant(&self.whole.input(text), node, Constant::Free),
                 Grown::Symbol { text, node } => {
-                    self.scope(Scope::Symbol, |this| this.path(&this.input(text), node, PathUse::Value));
+                    self.scope(Scope::Symbol, |this| this.path(&this.whole.input(text), node, PathUse::Value));
                 }
                 Grown::Opaque { text, ref nodes } => {
                     for &node in nodes {
-                        self.ask(&self.input(text), node, PathUse::Opaque);
+                        self.ask(&self.whole.input(text), node, PathUse::Opaque);
                     }
                 }
             }
@@ -358,43 +271,6 @@ impl<'a, W: Others> Bodies<'a, W> {
     /// Goes to a node of [`Bodies::list`].
     fn at(&mut self, at: &At<'a>, inside: impl FnOnce(&mut Self, &Input<'a>, usize)) {
         self.in_part(at.part, |this| inside(this, &at.on, at.node));
-    }
-
-    /// Adds what stands in the place of a node to the list, and whether a `;` ends it.
-    fn add_all(&self, at: At<'a>, found: &mut Vec<(At<'a>, bool)>) {
-        let has_end = at.on.nodes[at.node].has(SEMI);
-        let fate = if may_differ(&at.on, at.node) { at.part.piece.fate(number(&at.on, at.node)) } else { None };
-        match fate {
-            None | Some(Fate::Open) => found.push((at, has_end)),
-            Some(Fate::Gone) => {}
-            Some(Fate::Call(call)) => {
-                let before = found.len();
-                let part = self.made_by(at.part, call);
-                for grown in part.iter().flat_map(|part| &part.piece.grown) {
-                    let (Some(part), Grown::Nodes { text, nodes }) = (part, grown) else { continue };
-                    let on = self.input(*text);
-                    let mut next = nodes.start;
-                    while next < nodes.end {
-                        self.add_all(At { on, node: next, part }, found);
-                        next += on.nodes[next].size as usize;
-                    }
-                }
-                if has_end {
-                    // It ends the last of these. If there is none, or it has an end, this is a statement of its own.
-                    match found[before..].last_mut() {
-                        Some((_, has_end @ false)) => *has_end = true,
-                        _ => found.push((at, true)),
-                    }
-                }
-            }
-        }
-    }
-
-    /// The one node that stands in the place of another one, and whether there is a `;` behind it.
-    fn one(&self, nodes: impl Iterator<Item = At<'a>>) -> Option<(At<'a>, bool)> {
-        let mut found = Vec::new();
-        nodes.for_each(|at| self.add_all(at, &mut found));
-        if let [one] = found[..] { Some(one) } else { None }
     }
 
     fn scope(&mut self, scope: Scope, inside: impl FnOnce(&mut Self)) {
@@ -564,7 +440,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         };
         self.found(on, node, found);
         if matches!(how, PathUse::Type | PathUse::Trait | PathUse::Bound) {
-            self.lifetimes_of_path(on, node, found, |place| arguments_of(on, node, place));
+            self.lifetimes_of_path(on, node, found, |place| name_of(on, node, place)?.1);
         }
         found
     }
@@ -700,7 +576,10 @@ impl<'a, W: Others> Bodies<'a, W> {
                     this.signature(outside, false, false);
                 });
             }
-            NodeKind::ImplType => self.around(Around::ImplType, |this| this.bounds(on, node)),
+            NodeKind::ImplType => {
+                self.found.unnamed.push(number(on, node));
+                self.around(Around::ImplType, |this| this.bounds(on, node));
+            }
             NodeKind::DynType => self.bounds(on, node),
             NodeKind::UnsafeBinder => self.binder(on, node, false, |this| {
                 this.around(Around::Refused, |this| {
@@ -929,20 +808,8 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     /// Whether generic parameters may stand in a constant that is an argument.
     fn may_have_params(&self, on: &Input<'a>, node: usize) -> bool {
-        self.features.generic_const_exprs || self.features.generic_const_args || self.is_only_name(on, node)
-    }
-
-    /// Whether a value is a name, perhaps in a block.
-    fn is_only_name(&self, on: &Input<'a>, node: usize) -> bool {
-        let Some((at, _)) = self.one([At { on: *on, node, part: self.part }].into_iter()) else { return false };
-        let is_block = at.on.kind(at.node) == NodeKind::Block
-            && !at.on.nodes[at.node].has(CONST | ASYNC | GEN | TRY)
-            && part_of(&at.on, at.node, NodeKind::Label).is_none();
-        if !is_block {
-            return is_name(&at.on, at.node);
-        }
-        let statements = parts(&at.on, at.node).map(|node| At { node, ..at });
-        self.one(statements).is_some_and(|(at, has_end)| !has_end && is_name(&at.on, at.node))
+        let at = At { on: *on, node, part: self.part };
+        self.features.generic_const_exprs || self.features.generic_const_args || self.whole.only_name(at).is_some()
     }
 
     /// The constant in a [`NodeKind::ConstArg`].
@@ -951,6 +818,9 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     fn constant(&mut self, on: &Input<'a>, node: usize, constant: Constant) {
+        if matches!(constant, Constant::Argument | Constant::Repeated) {
+            self.found.unnamed.push(number(on, node));
+        }
         let sees = match constant {
             Constant::Discriminant => [false; 2],
             Constant::Free | Constant::Item => [true; 2],
@@ -1001,7 +871,20 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     /// An item of a module or block.
     fn item(&mut self, on: &Input<'a>, node: usize) {
+        if matches!(on.kind(node), NodeKind::Attr | NodeKind::Doc) {
+            return;
+        }
+        let outside = self.parent.take();
+        let number = self.found.items.len() as u32;
+        self.add_item(on, node);
+        self.parent = Some(number);
         self.around(Around::Item, |this| this.item_inside(on, node));
+        self.parent = outside;
+    }
+
+    fn add_item(&mut self, on: &Input<'a>, node: usize) {
+        let item = Item { part: self.part.number, text: on.number, node: node as u32, parent: self.parent };
+        self.found.items.push(item);
     }
 
     fn item_inside(&mut self, on: &Input<'a>, node: usize) {
@@ -1070,7 +953,7 @@ impl<'a, W: Others> Bodies<'a, W> {
             if on.nodes[node].has(LOADED) {
                 this.items_in(on, node, node, item);
             } else {
-                let file = this.files.known_module(number).expect("the crate is expanded");
+                let file = this.whole.files.known_module(number).expect("the crate is expanded");
                 this.items_in(&file.input(), 0, 0, item);
             }
         });
@@ -1163,7 +1046,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         let ty = header.next().expect("it has a type");
         let first = self.found.paths.len();
         self.ty(on, ty);
-        let own_type = self.one([At { on: *on, node: ty, part: self.part }].into_iter()).and_then(|(at, _)| {
+        let own_type = self.whole.one([At { on: *on, node: ty, part: self.part }].into_iter()).and_then(|(at, _)| {
             let &(node, found) = self.found.paths.get(first)?;
             let is_type = matches!(found.def.kind, DefKind::Struct | DefKind::Union | DefKind::Enum)
                 || found.def.kind == DefKind::Primitive;
@@ -1181,6 +1064,7 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     /// A member of an `impl` or trait.
     fn member(&mut self, on: &Input<'a>, node: usize, is_of_trait: bool) {
+        self.add_item(on, node);
         let kind = match on.kind(node) {
             NodeKind::Const => DefKind::MemberConstant,
             NodeKind::TypeAlias => DefKind::MemberType,
@@ -1223,6 +1107,7 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     fn foreign_item(&mut self, on: &Input<'a>, node: usize) {
+        self.add_item(on, node);
         match on.kind(node) {
             NodeKind::Fn => self.function(on, node, Scope::Item, true, |_| ()),
             NodeKind::TypeAlias => self.item_of(on, node, Scope::Item, |this, params| this.alias(on, node, params)),
@@ -1515,7 +1400,7 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     /// Whether a pattern matches nothing, because `!` is in it.
     fn is_never(&self, at: At<'a>) -> bool {
-        let Some((at, _)) = self.one([at].into_iter()) else { return false };
+        let Some((at, _)) = self.whole.one([at].into_iter()) else { return false };
         let is_never = |node| self.is_never(At { node, ..at });
         match at.on.kind(at.node) {
             NodeKind::NeverPat => true,
@@ -1699,6 +1584,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         let function = all.next().expect("something is called");
         self.expr(on, function);
         let is_plain = self
+            .whole
             .one([At { on: *on, node: function, part: self.part }].into_iter())
             .is_some_and(|(at, _)| at.on.kind(at.node) == NodeKind::Path && last_arguments(&at.on, at.node).is_none());
         let constants = match self.found.paths.last() {
@@ -1730,10 +1616,10 @@ impl<'a, W: Others> Bodies<'a, W> {
         match fate {
             None | Some(Fate::Open) => true,
             Some(Fate::Gone) => false,
-            Some(Fate::Call(call)) => self.made_by(part, call).is_none_or(|part| {
+            Some(Fate::Call(call)) => self.whole.made_by(part, call).is_none_or(|part| {
                 part.piece.grown.iter().any(|grown| match grown {
                     Grown::Nodes { text, nodes } => {
-                        !nodes.is_empty() && self.is_there(&self.input(*text), nodes.start, part)
+                        !nodes.is_empty() && self.is_there(&self.whole.input(*text), nodes.start, part)
                     }
                     _ => true,
                 })

@@ -1,7 +1,7 @@
 //! Cortex, the front end: here the parts that make signatures of written items and find the types of a function body (plan
 //! §11).
 //!
-//! [`collect::Collector`] takes the items of a crate as [`written::Written`] and makes their generics, clauses, signatures
+//! [`read::read`] reads the items of a crate off Scalpel's tree. [`collect::Collector`] takes them as [`written::Written`] and makes their generics, clauses, signatures
 //! and bounds, with their lifetimes. [`wellformed::Checker`] checks what can be checked without bodies, and
 //! [`home::Home`] makes facts for the solver from what was collected. [`exact::Exact`] makes the same facts with their
 //! lifetimes, for the few places where these matter. Spike K10 measures all of this.
@@ -24,6 +24,7 @@ mod lifetimes;
 mod method;
 pub mod nature;
 mod pattern;
+pub mod read;
 mod settle;
 mod solve;
 pub mod tree;

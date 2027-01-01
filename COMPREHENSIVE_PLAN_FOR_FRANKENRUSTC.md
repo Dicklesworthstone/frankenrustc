@@ -1055,7 +1055,7 @@ How long it takes: 69 ms for ripgrep with its libraries in the first repetition 
 | The standard library | 31 | 42,587 | 0 |
 | `rustc`'s own `tests/ui`, with helper crates | 19,984 | 54,982 | 0 |
 
-Lifetimes that an expression leaves out, as in `f::<u8>(x)`, are always found later and are not in these numbers. The first run found one mistake: in `where 'a: 'b`, the walk had forgotten `'a`. It also found that `'r#static` is `'static`. The errors count as well. In `tests/ui`, both sides find the same set of errors about lifetimes in each crate, with one exception: `rustc` refuses a lifetime in `const { … }` only as it checks types, if an unstable feature for constants is on. Whether a parameter is bound early or late is decided in Cortex. Lints about lifetimes are missing.
+Lifetimes that an expression leaves out, as in `f::<u8>(x)`, are always found later and are not in these numbers. The first run found one mistake: in `where 'a: 'b`, the walk had forgotten `'a`. It also found that `'r#static` is `'static`. The errors count as well. In `tests/ui`, both sides find the same set of errors about lifetimes in each crate, with one exception: `rustc` refuses a lifetime in `const { … }` only as it checks types, if an unstable feature for constants is on. Whether a parameter is bound early or late is decided in Cortex, which now reads these lifetimes (§11.10) and decides it as `rustc` does. Lints about lifetimes are missing.
 
 **Glob imports and shadowing** follow `rustc`'s rules, including the ambiguity errors that arise when an expansion later introduces a conflicting name. The resolver keeps the reason for each binding so that a late conflict is reported exactly.
 
@@ -1338,12 +1338,25 @@ Paths at the pinned commit. Sizes `[OBSERVED]`.
 | Closure signatures | `rustc_hir_typeck/src/closure.rs` | 47 | F-14 |
 | Casts, operators, calls | `cast.rs`, `op.rs`, `callee.rs` | 165 | F-02, F-10, F-15 |
 | Lowering written types | `rustc_hir_analysis/src/hir_ty_lowering/` | 330 | F-05 to F-08 |
+| The order of parameters, clauses and arguments | `rustc_ast_lowering/src/item.rs`, `path.rs`, `lib.rs` | 252 | F-05 |
 | Well-formedness | `rustc_hir_analysis/src/check/wfcheck.rs` | 122 | F-05, F-06 |
 | Impl items against trait items | `check/compare_impl_item.rs` | 116 | F-06, F-19 |
 | Lifetime binding | `collect/resolve_bound_vars.rs` | 118 | F-21 |
 | Coherence | `rustc_hir_analysis/src/coherence/`, `rustc_trait_selection/src/traits/coherence.rs` | 110 | F-06 |
 
 `fn_ctxt/suggestions.rs`, `method/suggest.rs` and the `error_reporting` trees, together more than 1.5 MB, are not ported.
+
+**From Scalpel's trees to signatures, what exists** `[OBSERVED]`. `frc-cortex/src/read.rs` reads each item off the expanded tree, as it is written (`CTX.04/1`). It puts the parts in the order that `rustc`'s lowering has: parameters that nobody wrote behind the others, every bound as a clause, and `Fn(u8) -> u8` as the arguments of a trait. The prototype from K10 (§26.3) makes signatures from that and checks the items, as it did before from `rustc`'s HIR. So both can be compared item by item, with the same code behind them and with `rustc`'s own signatures beside them.
+
+| Compared | Crates | Items from Scalpel | From `rustc` | Signatures the same | Left out | Different |
+|---|---|---|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 1,050,621 | 238,568 | 1,284,824 | 4,365 | 0 |
+| Four of them with `--all-targets`, so with tests | 404 | 244,445 | 52,779 | 296,901 | 323 | 0 |
+| The standard library | 31 | 85,744 | 10,290 | 95,824 | 210 | 0 |
+
+The items from `rustc` are the `impl`s of the compiler's derives, which Scalpel does not write yet (`SCL.06`). What the projects leave out are functions that return a hidden type, such as `impl Iterator` or that of an `async fn` (`CTX.14`). The standard library also has the `rust-call` ABI, pattern types, aliases of traits and `const` bounds. In each of these crates both ways lead to the same verdicts about items, for the same reasons. In `tests/ui`, 23,396 crates were compared, and Scalpel's tree could be read in 18,524 of them. The counts differ in 207. In all but one of the differences between reasons, the new reader leaves an item out, and nothing is accepted that was not accepted before. All 207 are tests with errors or with unstable features, such as pinned references. `rustc` still computes the constants in types, such as the length of an array.
+
+`tests/ui` found five mistakes in the first version that the projects and the standard library had not shown. The worst one: an `impl Debug` that only stands inside the length of an array became a parameter of the function around it.
 
 ### 11.11 Where an independent checker silently differs
 

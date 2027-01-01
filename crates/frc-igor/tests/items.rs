@@ -14,16 +14,41 @@ struct Run {
     signatures: Compared,
     checks: Compared,
     messages: String,
+    /// How many items Cortex read off Scalpel's tree, and how many off rustc's because Scalpel does not write them yet.
+    from: [usize; 2],
 }
 
+/// Cortex reads the items from rustc's tree, then from Scalpel's. Nothing else may be different.
 fn run(program: &str, folder: &str, with: &[(&str, &str)]) -> Run {
+    let [theirs, ours] = ["items", "resolve,items"].map(|phases| run_one(program, folder, phases, with));
+    assert_eq!(theirs.from, [0, 0]);
+    assert!(ours.from[0] > 0 && ours.from[0] + ours.from[1] == ours.signatures.items, "{:?}", ours.from);
+    // The items have another order, and so their definitions have other numbers.
+    let sorted = |step: &Compared| {
+        let plain = |line: &String| {
+            let mut parts =
+                line.split("Def(").map(|part| part.trim_start_matches(|digit: char| digit.is_ascii_digit()));
+            let count = line.split('\t').nth(1).map_or(0, str::len);
+            parts.by_ref().collect::<Vec<_>>().join("Def(")[2 + count..].to_owned()
+        };
+        let mut lines: Vec<_> = step.others.iter().map(plain).collect();
+        lines.sort();
+        (step.items, step.equal, lines)
+    };
+    for (one, other) in [(&theirs.signatures, &ours.signatures), (&theirs.checks, &ours.checks)] {
+        assert_eq!(sorted(one), sorted(other), "{program}");
+    }
+    ours
+}
+
+fn run_one(program: &str, folder: &str, phases: &str, with: &[(&str, &str)]) -> Run {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("items-{folder}"));
     std::fs::create_dir_all(&out).unwrap();
     // The folder stays from one run to the next, and an old answer must not count.
     let file = out.join(program).with_extension("items");
     std::fs::write(&file, "").unwrap();
     let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
-    igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "items");
+    igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", phases);
     igor.envs(with.iter().copied());
     igor.arg(format!("tests/items/{program}.rs")).args(["--edition=2024", "--crate-type=rlib", "--emit=metadata"]);
     let done = igor.arg("--out-dir").arg(&out).output().unwrap();
@@ -41,7 +66,11 @@ fn run(program: &str, folder: &str, with: &[(&str, &str)]) -> Run {
         let others = text.lines().filter(is_here).map(str::to_owned).collect();
         Compared { items: number(), equal: number(), others }
     };
-    Run { signatures: step("signatures"), checks: step("checks"), messages }
+    let from = text.lines().find_map(|line| line.strip_prefix("Scalpel: items\t")).map_or([0, 0], |line| {
+        let mut numbers = line.split('\t').map(|number| number.parse().unwrap());
+        [numbers.next().unwrap(), numbers.next().unwrap()]
+    });
+    Run { signatures: step("signatures"), checks: step("checks"), messages, from }
 }
 
 #[test]
@@ -54,6 +83,18 @@ fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
         assert_eq!(step.items, 90);
     }
     assert!(!run.messages.contains("error"), "{}", run.messages);
+}
+
+/// Here `run` already compares the two trees. The derives make two `impl`s with a function each, which Scalpel does not write.
+#[test]
+fn items_from_macros_and_under_conditions_are_read_off_scalpels_tree() {
+    let run = run("made", "made", &[]);
+    assert!(!run.messages.contains("error"), "{}", run.messages);
+    assert_eq!(run.from, [38, 4]);
+    for step in [run.signatures, run.checks] {
+        assert!(step.others.is_empty(), "{:#?}", step.others);
+        assert_eq!(step.equal, step.items);
+    }
 }
 
 /// One type and one lifetime that are read wrongly are enough to be noticed.

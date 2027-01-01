@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{Call, Called, Defined, Fate, Grown, Piece, Seen, Spot, Step};
+use super::{Call, Called, Defined, Fate, Grown, Hint, Piece, Seen, Spot, Step};
 use crate::config::Config;
 use crate::files::{Directory, File, Files, MOST_NODES, Trouble};
 use crate::hygiene::{Context, Transparency};
@@ -161,6 +161,7 @@ impl<'w> Walk<'w> {
 
     pub fn finish(mut self) -> Piece {
         self.piece.fates.sort_unstable_by_key(|&(node, _)| node);
+        self.piece.hints.sort_by_key(|&(node, _)| node);
         self.piece
     }
 
@@ -638,6 +639,31 @@ impl<'w> Walk<'w> {
         Ok(())
     }
 
+    /// Writes down what the attributes of an item say to later stages.
+    fn hints(&mut self, on: &Input, node: usize, list: &[Attr]) -> Walked {
+        let number = on.first_node + node as u32;
+        for attribute in list {
+            match attribute.name.map(|name| name.name) {
+                Some(Name::REPR | Name::ONE_OF) => {
+                    let Value::Group(group) = attribute.value else { continue };
+                    let said = self.checked(meta::hints(on.tokens, self.rules.edition, group))?.unwrap_or_default();
+                    for (word, literal) in said {
+                        let word = bare(on.tokens.text(word)).into();
+                        let is_repr = attribute.name.is_some_and(|name| name.name == Name::REPR);
+                        let literal = literal.map(|literal| on.tokens.text(literal).into());
+                        let hint = if is_repr { Hint::Repr(word, literal) } else { Hint::OneOf(word) };
+                        self.piece.hints.push((number, hint));
+                    }
+                }
+                Some(Name::UNSTABLE_BODY) => self.piece.hints.push((number, Hint::UnstableBody)),
+                Some(Name::TARGET_FEATURE) => self.piece.hints.push((number, Hint::TargetFeature)),
+                Some(Name::THREAD_LOCAL) => self.piece.hints.push((number, Hint::ThreadLocal)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The same for those of a module or of the crate.
     fn own_attributes(&mut self, on: &Input, list: &[Attr]) -> Walked {
         let before = std::mem::replace(&mut self.in_attribute, true);
@@ -712,6 +738,7 @@ impl<'w> Walk<'w> {
             return self.bang(on, node, spot);
         }
         self.late_gate(on, node);
+        self.hints(on, node, &attributes)?;
         let in_attribute = std::mem::take(&mut self.in_attribute);
         match kind {
             NodeKind::Use => {
@@ -1196,6 +1223,7 @@ impl<'w> Walk<'w> {
             return self.bang(on, node, spot);
         }
         self.late_gate(on, node);
+        self.hints(on, node, &attributes)?;
         let vis = self.visibility(on, node)?;
         let is_foreign = spot == Spot::ForeignItems;
         let (space, kind) = match on.kind(node) {

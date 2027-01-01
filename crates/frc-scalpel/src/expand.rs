@@ -12,14 +12,16 @@
 
 mod bodies;
 mod compiler;
+mod whole;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use self::bodies::Meanings;
+pub use self::bodies::{Item, Meanings};
 use self::compiler::{Native, Test};
+pub use self::whole::{At, Expanded, Whole};
 use crate::files::{Directory, File, Files, Trouble};
 use crate::format;
 use crate::hygiene::{Context, Expansion, ExpansionData, Transparency};
@@ -176,6 +178,8 @@ impl Does {
 
 /// A piece that was taken in.
 struct Part {
+    /// Its place in the list of all.
+    number: u32,
     piece: Piece,
     expansion: Expansion,
     depth: u32,
@@ -331,7 +335,7 @@ impl<'r, W: Others> Crate<'r, W> {
             self.next.extend(all.clone().rev().filter(|call| !is_derive(call)).map(open));
             self.next.extend(all.rev().filter(is_derive).map(open));
         }
-        self.parts.push(Part { piece, expansion, depth, first_call: first.map_or(0, |first| first.0) });
+        self.parts.push(Part { number: part, piece, expansion, depth, first_call: first.map_or(0, |first| first.0) });
         Ok(())
     }
 

@@ -227,6 +227,19 @@ pub enum Value {
     Other,
 }
 
+/// What an attribute of the compiler says that changes what an item means to later stages.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Hint {
+    /// A word in `#[repr(…)]`, and the number in its brackets.
+    Repr(Box<str>, Option<Box<str>>),
+    TargetFeature,
+    ThreadLocal,
+    /// The body of a member of a trait counts only for those who allow a feature.
+    UnstableBody,
+    /// A member of a trait. Each `impl` must have at least one of all that are named so.
+    OneOf(Box<str>),
+}
+
 /// Something that a piece was made of: what stands in the place of its call, or in the crate.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Grown {
@@ -297,6 +310,8 @@ pub struct Piece {
     pub wrong: Vec<Wrong>,
     /// How many lifetimes each of its types and traits has, if there are any.
     pub lifetimes: Vec<(Def, u32)>,
+    /// By the numbers of the nodes, in their order.
+    pub hints: Vec<(u32, Hint)>,
     /// By the numbers of the nodes, see [`walk::Input::first_node`].
     fates: Vec<(u32, Fate)>,
     pub grown: Vec<Grown>,

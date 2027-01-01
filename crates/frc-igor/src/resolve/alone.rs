@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use frc_scalpel::expand::{Crate, Left, Literal, Loaded, Others, What};
+use frc_scalpel::expand::{Crate, Left, Literal, Loaded, Meanings as OurMeanings, Others, What};
 use frc_scalpel::files::{Disk, Files};
 use frc_scalpel::format::{self, Align, Count, Hex, How, Sign};
 use frc_scalpel::hygiene::{Context, Expansion, Hygiene, Transparency as OurTransparency};
@@ -39,6 +39,7 @@ use rustc_span::{Span, Symbol};
 use rustc_structures::CrateType;
 
 use super::bodies::{self, Events, Meanings};
+use super::kept;
 use super::lifetimes;
 use super::outside::{Facts, Outside};
 use super::own::{Class, Lines, Pairs, compare};
@@ -111,7 +112,7 @@ pub fn expand<'tcx>(
     setup: &Setup,
     rules: &Rules,
     theirs: &Theirs<'_, 'tcx>,
-) -> Outcome {
+) -> (Outcome, Option<kept::Found<'tcx>>) {
     let ids = theirs.names.world.local_expansions().map(|(id, expansion)| (expansion, id)).collect();
     let deepest = world.tcx.recursion_limit().0.try_into().unwrap_or(u32::MAX);
     let alone = Alone {
@@ -131,6 +132,7 @@ pub fn expand<'tcx>(
     let left = krate.expand(root);
     krate.names.finish();
     let mut spent = [start.elapsed(), Duration::ZERO];
+    let mut meanings = None;
     if let Err(left) = left {
         let mut why = format!("{left:?} at {}", krate.names.world.place(krate.last));
         if let Left::Syntax(stop) = left {
@@ -140,10 +142,15 @@ pub fn expand<'tcx>(
     } else if krate.names.world.result.findings.is_empty() {
         compare_all(&mut krate, theirs);
         if krate.names.world.result.findings.is_empty() {
-            spent[1] = compare_bodies(&mut krate, theirs);
+            (spent[1], meanings) = compare_bodies(&mut krate, theirs);
         }
     }
-    Outcome { spent, ..krate.names.world.result }
+    let outcome = Outcome { spent, ..std::mem::take(&mut krate.names.world.result) };
+    let found = meanings.map(|(meanings, arguments)| {
+        let (expanded, alone) = krate.finish(meanings);
+        kept::Found { expanded, world: alone.world, numbers: alone.numbers, arguments }
+    });
+    (outcome, found)
 }
 
 /// The last tokens that a macro made, up to one that the parser did not like.
@@ -704,7 +711,10 @@ fn written<'a, T>(all: &'a [T], first: usize, meanings: &'a Meanings, list: usiz
 }
 
 /// Compares what each name in a signature or body means, and where each jump leads. Returns what Scalpel took to find out.
-fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) -> Duration {
+/// What names mean, and the arguments that are names.
+type Found = (OurMeanings, Vec<(u32, Span)>);
+
+fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) -> (Duration, Option<Found>) {
     let before = [krate.names.faults.len(), krate.names.lints.len()];
     let start = Instant::now();
     let found = krate.bodies();
@@ -713,7 +723,7 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
         Ok(found) => found,
         Err(why) => {
             krate.names.world.result.left = Some(format!("{why:?} in a body"));
-            return spent;
+            return (spent, None);
         }
     };
     let mut pairs = std::mem::replace(&mut krate.names.world.numbers, Pairs::new([]));
@@ -743,13 +753,17 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
         findings.push(("other literals alone", what));
     }
     let mut names = 0;
+    let mut arguments = Vec::new();
     let (mut ours, mut others) = (found.paths.iter(), written(&theirs.meanings.paths, 0, theirs.meanings, 0));
     loop {
         // After the first difference, nothing says what belongs together.
         let what = match (ours.next(), others.next()) {
             (None, None) => break,
-            (Some(&(_, ours)), Some(&(_, theirs))) if ours.left == theirs.left && is_same(ours.def, theirs.def) => {
+            (Some(&(node, ours)), Some(&(there, other))) if ours.left == other.left && is_same(ours.def, other.def) => {
                 names += 1;
+                if theirs.events.arguments.contains(&there) {
+                    arguments.push((node, theirs.events.spans[&there]));
+                }
                 continue;
             }
             (Some(&(node, ours)), Some(&(there, theirs))) => {
@@ -787,10 +801,14 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
         findings.push(("other complaints alone", format!("in bodies {ours:?}, and {others:?} in rustc")));
     }
     let all = found.lifetimes.iter().map(|&(node, lifetime)| (krate.text_of(node).to_owned(), lifetime));
-    let lifetimes = lifetimes::Found { lifetimes: all.collect(), faults: found.faults };
+    let lifetimes = lifetimes::Found { lifetimes: all.collect(), faults: found.faults.clone() };
+    krate.names.world.numbers = pairs;
     let result = &mut krate.names.world.result;
-    result.lifetimes = findings.is_empty().then_some(lifetimes);
+    let is_same = findings.is_empty();
+    // Nothing reads the types of a crate with wrong names.
+    let is_right = is_same && krate.names.faults.is_empty() && found.faults.is_empty();
+    result.lifetimes = is_same.then_some(lifetimes);
     result.names = names + found.jumps.len();
     result.findings = findings;
-    spent
+    (spent, is_right.then_some((found, arguments)))
 }
