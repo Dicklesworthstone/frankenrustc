@@ -45,8 +45,9 @@
 //!   `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
 //! - `FRC_IGOR_WRONG_MACROS`: `edition`, `groups`, `hygiene`, `name` or `spacing`. With `macros`, tells Scalpel something
 //!   wrong of that kind about the macros, their calls or what those made. The comparison has to notice it.
-//! - `FRC_IGOR_WRONG_NAMES`: `chain`, `hygiene`, `imports`, `rules` or `vis`. With `resolve`, tells Scalpel something wrong
-//!   of that kind about the crate, or asks it too late. The comparison has to notice it.
+//! - `FRC_IGOR_WRONG_NAMES`: `cfg`, `chain`, `constants`, `hygiene`, `imports`, `lifetimes`, `rules` or `vis`. With
+//!   `resolve`, tells Scalpel something wrong of that kind about the crate, or asks it too late. The comparison has to
+//!   notice it.
 
 #![feature(rustc_private)]
 

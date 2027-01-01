@@ -21,6 +21,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
 use rustc_span::{ByteSymbol, Span, sym};
 
+use super::lifetimes::Site;
 use super::outside::local;
 use super::replay::Told;
 use super::{Resolve, Wrong, owners, with_seen};
@@ -97,6 +98,8 @@ pub struct Events {
     left: FxHashSet<u32>,
     /// All literals, except for those in what Scalpel does not write yet.
     pub literals: Vec<(Literal, Span)>,
+    /// Where lifetimes are or may be left out, except for the same.
+    pub lifetimes: Vec<(Site, Span)>,
 }
 
 #[derive(Clone)]
@@ -277,6 +280,23 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
         }
     }
 
+    fn lifetime(&mut self, site: Site, span: Span) {
+        if !self.in_unwritten {
+            self.events.lifetimes.push((site, span));
+        }
+    }
+
+    /// The path of a type or trait, whose names can leave out lifetimes.
+    fn lifetimes_of_path(&mut self, path: &ast::Path) {
+        path.segments.iter().for_each(|segment| self.lifetime(Site::Segment(segment.id), path.span));
+    }
+
+    fn lifetime_params(&mut self, params: &[ast::GenericParam]) {
+        for param in params.iter().filter(|param| matches!(param.kind, GenericParamKind::Lifetime)) {
+            self.lifetime(Site::One(param.id), param.ident.span);
+        }
+    }
+
     /// Notes where a node stands that gets an answer.
     fn node(&mut self, node: NodeId, span: Span) -> u32 {
         self.events.spans.insert(node.as_u32(), span);
@@ -299,6 +319,9 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
     }
 
     fn path(&mut self, node: NodeId, of_type: &Option<Box<ast::QSelf>>, path: &ast::Path, how: PathUse) {
+        if matches!(how, PathUse::Type | PathUse::Trait | PathUse::Bound) {
+            self.lifetimes_of_path(path);
+        }
         let node = self.node(node, path.span);
         let words = self.words(path);
         self.say(match of_type {
@@ -353,6 +376,7 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
         inputs: &[ast::Param],
         inside: impl FnOnce(&mut Self),
     ) {
+        self.lifetime_params(params);
         self.scope(scope, |this| {
             this.params(params, false);
             for input in inputs {
@@ -367,6 +391,7 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
 
     /// `for<…>`.
     fn binder(&mut self, params: &'ast [ast::GenericParam], inside: impl FnOnce(&mut Self)) {
+        self.lifetime_params(params);
         if params.iter().all(|param| matches!(param.kind, GenericParamKind::Lifetime)) {
             return inside(self);
         }
@@ -496,6 +521,7 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
             let of_trait = of_trait.as_ref().map(|of_trait| &of_trait.trait_ref);
             let start = match of_trait {
                 Some(of_trait) => {
+                    this.lifetimes_of_path(&of_trait.path);
                     let node = this.node(of_trait.ref_id, of_trait.path.span);
                     Event::StartImplOf(this.words(&of_trait.path), node)
                 }
@@ -810,22 +836,32 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
         });
     }
 
+    fn visit_lifetime(&mut self, lifetime: &'ast ast::Lifetime, _: visit::LifetimeCtxt) {
+        self.lifetime(Site::One(lifetime.id), lifetime.ident.span);
+    }
+
     fn visit_precise_capturing_arg(&mut self, argument: &'ast ast::PreciseCapturingArg) {
-        if let ast::PreciseCapturingArg::Arg(path, node) = argument {
-            let (name, node) = (self.ident(path.segments[0].ident), self.node(*node, path.span));
-            self.say(Event::Captured(name, node));
-            self.visit_path(path);
+        match argument {
+            ast::PreciseCapturingArg::Lifetime(lifetime) => {
+                self.lifetime(Site::One(lifetime.id), lifetime.ident.span);
+            }
+            ast::PreciseCapturingArg::Arg(path, node) => {
+                let (name, node) = (self.ident(path.segments[0].ident), self.node(*node, path.span));
+                self.say(Event::Captured(name, node));
+                self.visit_path(path);
+            }
         }
     }
 
     fn visit_generic_arg(&mut self, argument: &'ast ast::GenericArg) {
         match argument {
-            ast::GenericArg::Lifetime(_) => {}
+            ast::GenericArg::Lifetime(lifetime) => self.lifetime(Site::One(lifetime.id), lifetime.ident.span),
             ast::GenericArg::Const(value) => self.constant(&value.value, Constant::Argument),
             ast::GenericArg::Type(ty) => {
                 if let TyKind::Path(None, path) = &ty.kind
                     && let Some(name) = path.as_single_argless_ident()
                 {
+                    self.lifetimes_of_path(path);
                     let (name, node) = (self.ident(name), self.node(ty.id, ty.span));
                     self.say(Event::Argument(name, node));
                     self.visit_path(path);
@@ -886,6 +922,10 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
                 this.parts_of_params(&binder.generic_params, false);
                 this.visit_ty(&binder.inner_ty);
             }),
+            TyKind::Ref(None, ..) | TyKind::PinnedRef(None, ..) => {
+                self.lifetime(Site::Reference(ty.id), ty.span);
+                visit::walk_ty(self, ty);
+            }
             TyKind::Array(element, length) => {
                 self.visit_ty(element);
                 self.constant(&length.value, Constant::Argument);

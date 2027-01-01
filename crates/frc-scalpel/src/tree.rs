@@ -91,7 +91,7 @@ pub enum NodeKind {
     ConstParam,
     /// Predicates.
     Where,
-    /// `'a: 'b`: lifetimes.
+    /// `'a: 'b`: the lifetimes behind the `:`. The token is the first one.
     WhereLifetime,
     /// [Binder], type, bounds. The token is the `:`.
     WhereType,

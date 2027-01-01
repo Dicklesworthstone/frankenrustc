@@ -55,6 +55,14 @@ impl<W: World> Names<W> {
         own.map(|(_, module)| (module.def, named(module))).collect()
     }
 
+    /// The types that stand in a trait of this crate.
+    pub(crate) fn types_in(&self, of_trait: Def) -> impl Iterator<Item = Def> {
+        let module = self.known_module(of_trait).map(|module| self.module(module));
+        let entries = module.into_iter().flat_map(|module| &module.entries);
+        let defs = entries.filter_map(|&entry| Some(self.decl(self.table.entry(entry).best()?).def));
+        defs.filter(|def| def.kind == DefKind::MemberType)
+    }
+
     fn named(&self, entry: super::EntryId) -> Option<Named> {
         let entry = self.table.entry(entry);
         let best = entry.best().filter(|&best| self.decl(best).def != Def::ERROR)?;

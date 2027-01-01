@@ -1031,7 +1031,7 @@ The first version was too slow: `rustc` needed only 1.5 to 2.3 times as long for
 
 Another 8,162 paths in 209 crates of `tests/ui` belong to unstable syntax for delegation and are left to `rustc`. Wrong programs count as well. In `tests/ui`, 1,069 errors with a number, counted once per crate and number, come from both sides. The rest has known causes. Only `rustc` has those about lifetimes, unstable syntax for delegation and return types, the constructor `Self` of an outer item, which its type checker refuses, and one about a visibility. Only Scalpel has those in crates that `rustc` gives up for another reason, such as a missing library or a syntax error, and one where `rustc` says it in another way. Of the crates that `rustc` accepts, Scalpel still finds a fault only in `imports/dummy-import-ice`. One test has expected meanings that were written by hand before any program had seen its text, and a planted fault, constants in patterns taken for variables, is noticed. Twice while these tests were written, the expectation was wrong and Scalpel right.
 
-Not there yet: lifetimes, which traits a method call can see, links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other.
+Not there yet: which traits a method call can see, links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other.
 
 In this comparison `rustc`'s tree says what stands in signatures and bodies. The next one does without that tree. After its own expansion (§9.4), Scalpel walks over its own trees, and where a call stood, over what it made. The piece of each call says which nodes a condition took away and which became another call, so nothing is decided twice. All names, new variables, targets of labels and complaints must be the same as before, in the same order. Only the `impl`s of the compiler's derives are left out on both sides, because Scalpel does not write them yet.
 
@@ -1045,6 +1045,17 @@ In this comparison `rustc`'s tree says what stands in signatures and bodies. The
 These are the crates of §9.4, and those that are left are the same. Of the others in `tests/ui`, `rustc` accepts 10,117 and rejects 9,867. The first run over them found 33 differences. Most of them were labels in complaints, and two were rules that nobody had thought of: a constant like `{ empty! {} N }` is still a single name once the macro is gone, and a `$a:expr` that stands where a pattern should be stays an expression. This walk has not been made fast, and its time was not compared with `rustc`.
 
 How long it takes: 69 ms for ripgrep with its libraries in the first repetition and 61 ms in the fastest of three, 175 and 155 ms for just, 298 and 247 ms for eza, 141 and 126 ms for hyperfine, 95 and 83 ms for fd. By its own report, `rustc` needs 554, 1,282, 1,976, 1,591 and 711 ms for its pass `late_resolve_crate`, in runs right before these. That is 6.6 to 9.1 times as long, but not for the same work: `rustc`'s pass also walks over the tree, resolves lifetimes, collects the traits in scope and finds unused labels. The host was busy, so this supports no claim.
+
+**Lifetimes, what exists** `[OBSERVED]`. `rustc` decides in the same pass what each lifetime means, so Scalpel's walk does too (`CTX.04/2`). It knows what may be left out at each place, and what that stands for: a parameter that nobody wrote, the only lifetime of the inputs or that of `self`, `'static` in a constant, or one that is found later in a body. For the path of a type it has to know how many lifetimes the type has, which it asks about types of other crates. Igor then compares one lifetime after the other. Parameters have other numbers on both sides, so the same one must stand for the same one everywhere.
+
+| Compared | Crates | Lifetimes | Different |
+|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 786,999 | 0 |
+| Five of them with `--all-targets`, so with tests | 586 | 252,264 | 0 |
+| The standard library | 31 | 42,587 | 0 |
+| `rustc`'s own `tests/ui`, with helper crates | 19,984 | 54,982 | 0 |
+
+Lifetimes that an expression leaves out, as in `f::<u8>(x)`, are always found later and are not in these numbers. The first run found one mistake: in `where 'a: 'b`, the walk had forgotten `'a`. It also found that `'r#static` is `'static`. The errors count as well. In `tests/ui`, both sides find the same set of errors about lifetimes in each crate, with one exception: `rustc` refuses a lifetime in `const { … }` only as it checks types, if an unstable feature for constants is on. Whether a parameter is bound early or late is decided in Cortex. Lints about lifetimes are missing.
 
 **Glob imports and shadowing** follow `rustc`'s rules, including the ambiguity errors that arise when an expansion later introduces a conflicting name. The resolver keeps the reason for each binding so that a late conflict is reported exactly.
 

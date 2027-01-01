@@ -6,12 +6,16 @@
 //!
 //! The order and the rules are those of `rustc_resolve/src/late.rs` at 6f5af70d5 (MIT or Apache-2.0).
 
+use std::collections::HashMap;
+
 use super::{Crate, Left, Literal, MADE, Made, Others, Part, Tokens};
 use crate::files::Files;
 use crate::hygiene::Expansion;
 use crate::lex::Edition;
 use crate::macros::{Output, bare};
-use crate::names::{Def, DefKind, Ident, Name, PathUse, Resolved, Scope, Scopes, Space};
+use crate::names::{
+    Around, Def, DefKind, Fault, Few, Ident, Lifetime, Lifetimes, Name, PathUse, Resolved, Scope, Scopes, Space,
+};
 use crate::parse::{Stop, Why};
 use crate::piece::{Fate, Grown, Input};
 use crate::token::{Fragment, Kind, Texts, Word};
@@ -28,6 +32,13 @@ pub struct Meanings {
     pub paths: Vec<(u32, Resolved)>,
     /// The loop or block that each `break 'a` and `continue 'a` means.
     pub jumps: Vec<(u32, Option<u32>)>,
+    /// What each lifetime stands for, each one that is a parameter, and each one that a reference or the path of a type
+    /// leaves out. A path has one for each. Those that an expression leaves out are not here.
+    pub lifetimes: Vec<(u32, Lifetime)>,
+    /// The node that each parameter belongs to that nobody wrote.
+    pub hidden: Vec<u32>,
+    /// What is wrong with the lifetimes.
+    pub faults: Vec<Fault>,
 }
 
 /// The unstable features that change what a name can mean.
@@ -66,6 +77,22 @@ struct At<'a> {
 /// A generic parameter with its name.
 type Param<'a> = (At<'a>, Ident);
 
+/// The part of a signature behind its parameters, and the node that the parameters belong to that nobody wrote.
+#[derive(Clone, Copy)]
+struct Outside<'i, 'a> {
+    owner: u32,
+    inputs: &'i [At<'a>],
+    output: Option<(&'i Input<'a>, usize)>,
+}
+
+/// What is known about the type of `self`.
+struct OfSelf {
+    /// How often it was named up to now.
+    seen: u32,
+    /// The lifetimes of the references to it.
+    lifetimes: Few,
+}
+
 struct Bodies<'a, W> {
     scopes: Scopes<'a, W>,
     files: &'a Files,
@@ -88,6 +115,15 @@ struct Bodies<'a, W> {
     last_macro: Option<u32>,
     /// A name that Scalpel cannot compare with others.
     unknown: Option<Stop>,
+    lifetimes: Lifetimes,
+    /// How many lifetimes each type and trait has, and for a type in a trait, how many that trait has.
+    counts: HashMap<Def, u32>,
+    /// What the `impl` is for, if that is a struct or the like and nothing else.
+    own_type: Option<Def>,
+    /// The type of `self` that the walk is in.
+    of_self: Option<OfSelf>,
+    /// `'_`.
+    underscore: Name,
 }
 
 /// What is done with a node that is there.
@@ -111,6 +147,14 @@ impl<W: Others> Crate<'_, W> {
         for (part, at) in parts.iter().zip(0..) {
             by_call[part.expansion.0 as usize] = at;
         }
+        let mut counts = HashMap::new();
+        for &(def, count) in parts.iter().flat_map(|part| &part.piece.lifetimes) {
+            counts.insert(def, count);
+            if def.kind == DefKind::Trait {
+                counts.extend(names.types_in(def).map(|inner| (inner, count)));
+            }
+        }
+        let underscore = names.world.words().add("'_");
         let mut bodies = Bodies {
             scopes: Scopes::new(names),
             files,
@@ -126,14 +170,20 @@ impl<W: Others> Crate<'_, W> {
             in_params: false,
             last_macro: None,
             unknown: None,
+            lifetimes: Lifetimes::default(),
+            counts,
+            own_type: None,
+            of_self: None,
+            underscore,
         };
         // The harness of a test build comes last, and belongs to nobody either.
         for part in parts.iter().filter(|part| part.expansion == Expansion::ROOT) {
             bodies.part = part;
             bodies.grown(&mut |this, on, node| this.item(on, node));
         }
+        let Lifetimes { hidden, faults, .. } = bodies.lifetimes;
         match bodies.unknown {
-            None => Ok(bodies.found),
+            None => Ok(Meanings { hidden, faults, ..bodies.found }),
             Some(stop) => Err(Left::Syntax(stop)),
         }
     }
@@ -174,6 +224,36 @@ fn is_name(on: &Input, node: usize) -> bool {
         && path.count == 1
         && !path.has(GLOBAL | SEGMENTS)
         && (path.size == 1 || parts(on, node).next().is_none())
+}
+
+/// The arguments of a name in a path, which is given by its place from the end.
+fn arguments_of(on: &Input, node: usize, place: usize) -> Option<usize> {
+    let count = |path: usize| match on.nodes[path].has(SEGMENTS) {
+        true => children(on.nodes, path).filter(|&child| on.kind(child) == NodeKind::Segment).count(),
+        false => on.nodes[path].count as usize,
+    };
+    let (path, place) = if on.kind(node) == NodeKind::QPath {
+        // In `<a as b>::c`, `b` stands before `c`.
+        let paths: Vec<usize> = parts(on, node).skip(1).collect();
+        let last = *paths.last()?;
+        match place.checked_sub(count(last)) {
+            Some(place) if paths.len() > 1 => (paths[0], place),
+            Some(_) => return None,
+            None => (last, place),
+        }
+    } else {
+        (node, place)
+    };
+    if on.nodes[path].has(SEGMENTS) {
+        let at = count(path).checked_sub(place + 1)?;
+        let segment = children(on.nodes, path).filter(|&child| on.kind(child) == NodeKind::Segment).nth(at)?;
+        parts(on, segment).next()
+    } else if place == 0 {
+        // Only the last name can have arguments then.
+        parts(on, path).next()
+    } else {
+        None
+    }
 }
 
 /// The arguments of the last name of a path.
@@ -242,7 +322,9 @@ impl<'a, W: Others> Bodies<'a, W> {
                     self.scope(Scope::Symbol, |this| this.path(&this.input(text), node, PathUse::Value));
                 }
                 Grown::Opaque { text, ref nodes } => {
-                    nodes.iter().for_each(|&node| self.ask(&self.input(text), node, PathUse::Opaque));
+                    for &node in nodes {
+                        self.ask(&self.input(text), node, PathUse::Opaque);
+                    }
                 }
             }
         }
@@ -321,6 +403,17 @@ impl<'a, W: Others> Bodies<'a, W> {
         self.scopes.close();
     }
 
+    fn around(&mut self, around: Around, inside: impl FnOnce(&mut Self)) {
+        let before = self.lifetimes.open(around);
+        inside(self);
+        self.lifetimes.close(before);
+    }
+
+    /// What is left out is found later, as in a body.
+    fn inferred(&mut self, inside: impl FnOnce(&mut Self)) {
+        self.around(Around::Same { lifetime: Lifetime::Inferred, in_paths: true }, inside);
+    }
+
     fn last_macro(&mut self, number: Option<u32>) {
         if self.last_macro != number {
             self.last_macro = number;
@@ -344,12 +437,90 @@ impl<'a, W: Others> Bodies<'a, W> {
         Ident { name, context: on.context(token) }
     }
 
-    /// The name of a label, which starts with `'`.
+    /// The name of a label or lifetime, which starts with `'`.
     fn label(&mut self, on: &Input<'a>, label: usize) -> Ident {
         let token = on.nodes[label].token;
-        let name = format!("'{}", bare(on.tokens.text(token)));
+        let text = on.tokens.text(token);
+        let name = bare(text);
         let context = self.ident(on, token).context;
-        Ident { name: self.scopes.names.world.words().add(&name), context }
+        let words = self.scopes.names.world.words();
+        let name = if text.len() == name.len() + 1 { words.add(text) } else { words.add(&format!("'{name}")) };
+        Ident { name, context }
+    }
+
+    // Lifetimes.
+
+    /// The name of a lifetime as it counts for others.
+    fn name_of_lifetime(&mut self, on: &Input<'a>, node: usize) -> Ident {
+        let Ident { name, context } = self.label(on, node);
+        Ident { name, context: self.scopes.names.contexts.hygiene.of_macros(context) }
+    }
+
+    fn lifetime(&mut self, on: &Input<'a>, node: usize) -> Lifetime {
+        let found = match bare(on.tokens.text(on.nodes[node].token)) {
+            // `'r#static` is the same.
+            "static" => self.lifetimes.used(Lifetime::Static),
+            "_" => self.lifetimes.left_out(self.underscore),
+            _ => {
+                let name = self.name_of_lifetime(on, node);
+                self.lifetimes.named(name)
+            }
+        };
+        self.found.lifetimes.push((number(on, node), found));
+        found
+    }
+
+    fn lifetimes_in(&mut self, on: &Input<'a>, node: usize) {
+        for lifetime in parts(on, node).filter(|&part| on.kind(part) == NodeKind::Lifetime) {
+            self.lifetime(on, lifetime);
+        }
+    }
+
+    /// The lifetime of a reference, which is its first part or left out.
+    fn lifetime_of_reference(&mut self, on: &Input<'a>, node: usize) -> Lifetime {
+        if let Some(lifetime) = parts(on, node).next().filter(|&part| on.kind(part) == NodeKind::Lifetime) {
+            return self.lifetime(on, lifetime);
+        }
+        let found = self.lifetimes.left_out(self.underscore);
+        self.found.lifetimes.push((number(on, node), found));
+        found
+    }
+
+    /// The lifetimes that the path of a type or trait leaves out. They belong to the name that `found` is, or to the trait
+    /// that it stands in. `arguments` are those of a name, which is given by its place from the end.
+    fn lifetimes_of_path(
+        &mut self,
+        on: &Input<'a>,
+        node: usize,
+        found: Resolved,
+        arguments: impl FnOnce(usize) -> Option<usize>,
+    ) {
+        use DefKind::*;
+        if !matches!(found.def.kind, Struct | Union | Enum | Alias | Trait | MemberType) {
+            return;
+        }
+        let world = &mut self.scopes.names.world;
+        let count = *self.counts.entry(found.def).or_insert_with(|| world.lifetimes(found.def));
+        if count == 0 {
+            return;
+        }
+        let place = found.left as usize + usize::from(found.def.kind == MemberType);
+        let has_own = arguments(place).is_some_and(|arguments| {
+            on.kind(arguments) != NodeKind::Args
+                || parts(on, arguments).any(|argument| on.kind(argument) == NodeKind::Lifetime)
+        });
+        if !has_own {
+            let all = &mut self.found.lifetimes;
+            self.lifetimes.left_out_in_path(self.underscore, count, |found| all.push((number(on, node), found)));
+        }
+    }
+
+    /// Notes what the path of a type stands for, if it is in the type of `self`.
+    fn sees_type(&mut self, found: Resolved) {
+        if let Some(of_self) = &mut self.of_self {
+            let is_self = matches!(found.def.kind, DefKind::SelfParam | DefKind::SelfType);
+            of_self.seen += u32::from(found.left == 0 && (is_self || self.own_type == Some(found.def)));
+        }
     }
 
     fn found(&mut self, on: &Input<'a>, node: usize, found: Resolved) {
@@ -376,7 +547,7 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     /// Asks what a path means, but not what stands in it.
-    fn ask(&mut self, on: &Input<'a>, node: usize, how: PathUse) {
+    fn ask(&mut self, on: &Input<'a>, node: usize, how: PathUse) -> Resolved {
         self.words.clear();
         let found = if on.kind(node) == NodeKind::QPath {
             let mut paths = parts(on, node).skip(1);
@@ -392,6 +563,10 @@ impl<'a, W: Others> Bodies<'a, W> {
             self.scopes.path(&self.words, how)
         };
         self.found(on, node, found);
+        if matches!(how, PathUse::Type | PathUse::Trait | PathUse::Bound) {
+            self.lifetimes_of_path(on, node, found, |place| arguments_of(on, node, place));
+        }
+        found
     }
 
     fn path(&mut self, on: &Input<'a>, node: usize, how: PathUse) {
@@ -418,24 +593,21 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     /// `<…>`, `(…) -> …` or `(..)` behind a name.
     fn arguments(&mut self, on: &Input<'a>, node: usize) {
-        let kind = on.kind(node);
+        if on.kind(node) == NodeKind::ParenArgs {
+            return self.arguments_of_function(on, node);
+        }
         for child in parts(on, node) {
             match on.kind(child) {
-                NodeKind::Lifetime => {}
-                NodeKind::Output => self.types_in(on, child),
+                NodeKind::Lifetime => drop(self.lifetime(on, child)),
                 NodeKind::ConstArg => self.constant_in(on, child, Constant::Argument),
                 NodeKind::AssocArg => self.constraint(on, child),
-                // The parameters in `Fn(a: u8)` have names with a feature, but nothing sees them.
-                NodeKind::Param => self.each(on, child, &mut |this, on, node| {
-                    let has_pattern = on.nodes[node].has(NAMED);
-                    parts(on, node).skip(usize::from(has_pattern)).for_each(|ty| this.ty(on, ty));
-                }),
-                _ if kind == NodeKind::ParenArgs => self.ty(on, child),
                 _ => self.each(on, child, &mut |this, on, node| {
                     if is_name(on, node) {
                         let name = this.ident(on, on.nodes[node].token);
                         let found = this.scopes.argument(name);
                         this.found(on, node, found);
+                        this.lifetimes_of_path(on, node, found, |_| None);
+                        this.sees_type(found);
                     } else {
                         this.this_type(on, node);
                     }
@@ -444,11 +616,31 @@ impl<'a, W: Others> Bodies<'a, W> {
         }
     }
 
+    /// `(u8) -> u8` in `Fn(u8) -> u8`.
+    fn arguments_of_function(&mut self, on: &Input<'a>, node: usize) {
+        let is_output = |&part: &usize| on.kind(part) == NodeKind::Output;
+        let output = parts(on, node).find(is_output).map(|output| (on, output));
+        let inputs = self.list(on, parts(on, node).filter(|part| !is_output(part)));
+        match self.lifetimes.bound() {
+            Some(owner) => {
+                let outside = Outside { owner, inputs: &inputs, output };
+                self.around(Around::New { owner, in_paths: true }, |this| this.types_outside(outside));
+            }
+            // It is no bound, which is wrong.
+            None => {
+                inputs.iter().for_each(|at| self.type_of_input(at));
+                output.into_iter().for_each(|(on, output)| self.types_in(on, output));
+            }
+        }
+    }
+
     /// `Item = u8` or `Item: Copy`.
     fn constraint(&mut self, on: &Input<'a>, node: usize) {
         for part in parts(on, node) {
             match on.kind(part) {
-                NodeKind::Args | NodeKind::ParenArgs | NodeKind::ElidedArgs => self.arguments(on, part),
+                NodeKind::Args | NodeKind::ParenArgs | NodeKind::ElidedArgs => {
+                    self.around(Around::Refused, |this| this.arguments(on, part));
+                }
                 NodeKind::ConstArg => self.constant_in(on, part, Constant::Argument),
                 NodeKind::Bounds => self.bounds(on, part),
                 _ => self.ty(on, part),
@@ -471,10 +663,29 @@ impl<'a, W: Others> Bodies<'a, W> {
             NodeKind::Path | NodeKind::QPath => {
                 let last = if on.kind(node) == NodeKind::Path { Some(node) } else { parts(on, node).last() };
                 let arguments = last.and_then(|last| last_arguments(on, last));
+                let mut is_trait = false;
                 if arguments.is_none_or(|arguments| on.kind(arguments) != NodeKind::ElidedArgs) {
-                    self.ask(on, node, PathUse::Type);
+                    let found = self.ask(on, node, PathUse::Type);
+                    if on.kind(node) == NodeKind::Path {
+                        self.sees_type(found);
+                        is_trait = found.left == 0 && matches!(found.def.kind, DefKind::Trait | DefKind::TraitAlias);
+                    }
                 }
-                self.in_path(on, node);
+                if is_trait {
+                    // It is a `dyn` that somebody left out.
+                    let around = Around::Params { owner: number(on, node), is_bound: true };
+                    self.around(around, |this| this.in_path(on, node));
+                } else {
+                    self.in_path(on, node);
+                }
+            }
+            NodeKind::RefType => {
+                let lifetime = self.lifetime_of_reference(on, node);
+                let before = self.of_self.as_ref().map(|of_self| of_self.seen);
+                self.types_in(on, node);
+                if let Some(of_self) = self.of_self.as_mut().filter(|of_self| Some(of_self.seen) != before) {
+                    of_self.lifetimes.add(lifetime);
+                }
             }
             NodeKind::ArrayType => {
                 let mut all = parts(on, node);
@@ -482,18 +693,21 @@ impl<'a, W: Others> Bodies<'a, W> {
                 self.constant(on, all.next().expect("it has a length"), Constant::Argument);
             }
             NodeKind::FnType => {
-                self.binder(on, part_of(on, node, NodeKind::Binder), |this| {
-                    let inputs = this.inputs(on, node);
-                    this.signature(&inputs, part_of(on, node, NodeKind::Output).map(|output| (on, output)), false);
+                self.binder(on, node, false, |this| {
+                    let inputs = &this.inputs(on, node);
+                    let output = part_of(on, node, NodeKind::Output).map(|output| (on, output));
+                    let outside = Outside { owner: number(on, node), inputs, output };
+                    this.signature(outside, false, false);
                 });
             }
-            NodeKind::ImplType | NodeKind::DynType => self.bounds(on, node),
-            NodeKind::UnsafeBinder => {
-                let binder = part_of(on, node, NodeKind::Binder);
-                self.binder(on, binder, |this| {
-                    parts(on, node).filter(|&part| Some(part) != binder).for_each(|ty| this.ty(on, ty));
+            NodeKind::ImplType => self.around(Around::ImplType, |this| this.bounds(on, node)),
+            NodeKind::DynType => self.bounds(on, node),
+            NodeKind::UnsafeBinder => self.binder(on, node, false, |this| {
+                this.around(Around::Refused, |this| {
+                    let is_type = |&part: &usize| on.kind(part) != NodeKind::Binder;
+                    parts(on, node).filter(is_type).for_each(|ty| this.ty(on, ty));
                 });
-            }
+            }),
             NodeKind::Internal => self.internal_type(on, node),
             NodeKind::NeverType | NodeKind::InferType | NodeKind::VariadicType => {}
             _ => self.types_in(on, node),
@@ -506,8 +720,7 @@ impl<'a, W: Others> Bodies<'a, W> {
         let first = all.next().expect("something stands in it");
         match bare(on.tokens.text(on.nodes[node].token)) {
             "gca" => {
-                let scope = Scope::Constant { sees: [true; 2], is_item: false };
-                self.scope(scope, |this| this.expr(on, first));
+                self.constant_scope([true; 2], false, |this| this.expr(on, first));
             }
             // The names behind the type are those of fields.
             "field_of" => self.ty(on, first),
@@ -529,20 +742,23 @@ impl<'a, W: Others> Bodies<'a, W> {
     fn bounds(&mut self, on: &Input<'a>, node: usize) {
         for bound in parts(on, node) {
             match on.kind(bound) {
-                NodeKind::TraitBound => {
-                    self.binder(on, part_of(on, bound, NodeKind::Binder), |this| {
-                        let path = part_of(on, bound, NodeKind::Path).expect("a bound has a path");
-                        this.path(on, path, PathUse::Bound);
-                    });
-                }
+                NodeKind::TraitBound => self.binder(on, bound, true, |this| {
+                    let path = part_of(on, bound, NodeKind::Path).expect("a bound has a path");
+                    this.path(on, path, PathUse::Bound);
+                }),
                 NodeKind::UseBound => {
-                    for path in parts(on, bound).filter(|&part| on.kind(part) == NodeKind::Path) {
-                        let name = self.ident(on, on.nodes[path].token);
-                        let found = self.scopes.captured(name);
-                        self.found(on, path, found);
-                        self.in_path(on, path);
+                    for part in parts(on, bound) {
+                        if on.kind(part) == NodeKind::Lifetime {
+                            self.lifetime(on, part);
+                        } else {
+                            let name = self.ident(on, on.nodes[part].token);
+                            let found = self.scopes.captured(name);
+                            self.found(on, part, found);
+                            self.in_path(on, part);
+                        }
                     }
                 }
+                NodeKind::Lifetime => drop(self.lifetime(on, bound)),
                 _ => {}
             }
         }
@@ -572,27 +788,49 @@ impl<'a, W: Others> Bodies<'a, W> {
         }
     }
 
-    /// `for<…>`.
-    fn binder(&mut self, on: &Input<'a>, binder: Option<usize>, inside: impl FnOnce(&mut Self)) {
-        let params = self.params_in(on, binder);
-        self.binder_of(&params, |this| {
+    /// Binds those of the parameters that are lifetimes. They belong to a node, which may be a bound.
+    fn lifetime_params(&mut self, owner: u32, is_bound: bool, params: &[Param<'a>], inside: impl FnOnce(&mut Self)) {
+        self.around(Around::Params { owner, is_bound }, |this| {
+            for (at, _) in params.iter().filter(|(at, _)| at.on.kind(at.node) == NodeKind::LifetimeParam) {
+                let name = this.name_of_lifetime(&at.on, at.node);
+                let text = bare(at.on.tokens.text(at.on.nodes[at.node].token));
+                let node = number(&at.on, at.node);
+                let found = this.lifetimes.param(name, text, node);
+                this.found.lifetimes.push((node, found));
+            }
+            inside(this);
+        });
+    }
+
+    /// Something that can start with `for<…>`.
+    fn binder(&mut self, on: &Input<'a>, node: usize, is_bound: bool, inside: impl FnOnce(&mut Self)) {
+        let params = self.params_in(on, part_of(on, node, NodeKind::Binder));
+        self.binder_of(number(on, node), is_bound, &params, |this| {
             this.parts_of_params(&params, false);
             inside(this);
         });
     }
 
-    fn binder_of(&mut self, params: &[Param<'a>], inside: impl FnOnce(&mut Self)) {
-        if params.iter().all(|(at, _)| at.on.kind(at.node) == NodeKind::LifetimeParam) {
-            return inside(self);
-        }
-        self.scope(Scope::Plain, |this| {
-            this.bind_params(params, true);
-            inside(this);
+    fn binder_of(&mut self, owner: u32, is_bound: bool, params: &[Param<'a>], inside: impl FnOnce(&mut Self)) {
+        self.lifetime_params(owner, is_bound, params, |this| {
+            if params.iter().all(|(at, _)| at.on.kind(at.node) == NodeKind::LifetimeParam) {
+                return inside(this);
+            }
+            this.scope(Scope::Plain, |this| {
+                this.bind_params(params, true);
+                inside(this);
+            });
         });
     }
 
     /// The bounds, types and defaults of parameters.
     fn parts_of_params(&mut self, params: &[Param<'a>], in_type: bool) {
+        if !params.is_empty() {
+            self.around(Around::Refused, |this| this.all_parts_of_params(params, in_type));
+        }
+    }
+
+    fn all_parts_of_params(&mut self, params: &[Param<'a>], in_type: bool) {
         for (index, (at, _)) in params.iter().enumerate() {
             // Neither this parameter nor one after it is known yet. Of two with the same name, the second one is an error.
             let coming = params[index..].iter().filter(|(coming, name)| {
@@ -622,7 +860,7 @@ impl<'a, W: Others> Bodies<'a, W> {
                         this.too_early(coming, true, in_type, inside);
                     }
                 }
-                _ => {}
+                _ => this.lifetimes_in(on, node),
             });
         }
     }
@@ -653,7 +891,7 @@ impl<'a, W: Others> Bodies<'a, W> {
             return self.ty(on, ty);
         }
         let scope = Scope::ParamType { sees_self: self.features.const_params_of_any_type };
-        self.scope(scope, |this| this.ty(on, ty));
+        self.scope(scope, |this| this.around(Around::ParamType, |this| this.ty(on, ty)));
     }
 
     /// What an item says about its parameters: in `<…>`, and behind each `where`.
@@ -662,16 +900,21 @@ impl<'a, W: Others> Bodies<'a, W> {
         for clause in children(on.nodes, node).filter(|&child| on.kind(child) == NodeKind::Where) {
             for predicate in parts(on, clause) {
                 self.each(on, predicate, &mut |this, on, node| {
-                    if on.kind(node) == NodeKind::WhereType {
-                        this.predicate(on, node);
-                    }
+                    this.around(Around::Refused, |this| match on.kind(node) {
+                        NodeKind::WhereType => this.predicate(on, node),
+                        // The node is the first lifetime itself.
+                        _ => {
+                            this.lifetime(on, node);
+                            this.lifetimes_in(on, node);
+                        }
+                    });
                 });
             }
         }
     }
 
     fn predicate(&mut self, on: &Input<'a>, node: usize) {
-        self.binder(on, part_of(on, node, NodeKind::Binder), |this| {
+        self.binder(on, node, false, |this| {
             for part in parts(on, node) {
                 match on.kind(part) {
                     NodeKind::Binder => {}
@@ -715,8 +958,19 @@ impl<'a, W: Others> Bodies<'a, W> {
             Constant::Argument => [false; 2],
             Constant::Repeated => [false, true],
         };
-        let is_item = constant == Constant::Item;
-        self.scope(Scope::Constant { sees, is_item }, |this| this.expr(on, node));
+        self.constant_scope(sees, constant == Constant::Item, |this| this.expr(on, node));
+    }
+
+    fn constant_scope(&mut self, sees: [bool; 2], is_item: bool, inside: impl FnOnce(&mut Self)) {
+        let of_self = self.of_self.take();
+        self.scope(Scope::Constant { sees, is_item }, |this| {
+            if sees[0] {
+                this.inferred(inside);
+            } else {
+                this.around(Around::Constant, |this| this.inferred(inside));
+            }
+        });
+        self.of_self = of_self;
     }
 
     // Items.
@@ -737,14 +991,20 @@ impl<'a, W: Others> Bodies<'a, W> {
     /// An item with its parameters.
     fn item_of(&mut self, on: &Input<'a>, node: usize, scope: Scope, inside: impl FnOnce(&mut Self, &[Param<'a>])) {
         let params = self.params_in(on, part_of(on, node, NodeKind::Generics));
-        self.scope(scope, |this| {
-            this.bind_params(&params, false);
-            inside(this, &params);
+        self.lifetime_params(number(on, node), false, &params, |this| {
+            this.scope(scope, |this| {
+                this.bind_params(&params, false);
+                inside(this, &params);
+            });
         });
     }
 
     /// An item of a module or block.
     fn item(&mut self, on: &Input<'a>, node: usize) {
+        self.around(Around::Item, |this| this.item_inside(on, node));
+    }
+
+    fn item_inside(&mut self, on: &Input<'a>, node: usize) {
         let kind = on.kind(node);
         match kind {
             NodeKind::TypeAlias => self.item_of(on, node, Scope::Item, |this, params| this.alias(on, node, params)),
@@ -786,8 +1046,7 @@ impl<'a, W: Others> Bodies<'a, W> {
                 this.value(on, node, Constant::Item);
             }),
             NodeKind::ConstItem => self.scope(Scope::Item, |this| {
-                let scope = Scope::Constant { sees: [true; 2], is_item: false };
-                this.scope(scope, |this| {
+                this.constant_scope([true; 2], false, |this| {
                     let block = part_of(on, node, NodeKind::Block).expect("it has a block");
                     this.block(on, block);
                 });
@@ -824,7 +1083,13 @@ impl<'a, W: Others> Bodies<'a, W> {
     fn value(&mut self, on: &Input<'a>, node: usize, constant: Constant) {
         let mut all = parts(on, node)
             .filter(|&part| !matches!(on.kind(part), NodeKind::Visibility | NodeKind::Generics | NodeKind::Where));
-        self.ty(on, all.next().expect("it has a type"));
+        let ty = all.next().expect("it has a type");
+        if constant == Constant::Item {
+            self.around(Around::Same { lifetime: Lifetime::Static, in_paths: true }, |this| this.ty(on, ty));
+        } else {
+            // It is a member, whose parts are all in the same place.
+            self.ty(on, ty);
+        }
         if let Some(value) = all.next() {
             self.constant(on, value, constant);
         }
@@ -872,32 +1137,46 @@ impl<'a, W: Others> Bodies<'a, W> {
 
     fn implementation(&mut self, on: &Input<'a>, node: usize) {
         self.item_of(on, node, Scope::Item, |this, params| {
-            // In the path of the trait, `Self` means nothing.
-            this.scopes.own_type(Def { kind: DefKind::SelfParam, number: 0 });
-            let is_header =
-                |&part: &usize| !matches!(on.kind(part), NodeKind::Visibility | NodeKind::Generics | NodeKind::Where);
-            let mut header = parts(on, node).filter(is_header);
-            let of_trait = on.nodes[node].has(OF_TRAIT).then(|| header.next().expect("the flag says so"));
-            match of_trait {
-                Some(of_trait) => {
-                    this.ask(on, of_trait, PathUse::Trait);
-                    let found = this.found.paths.last().expect("it was just asked for").1;
-                    this.scopes.start_members(Some(found.def));
-                }
-                None => this.scopes.start_members(None),
-            }
-            this.scopes.own_type(Self::def(on, node, DefKind::SelfType));
-            if let Some(of_trait) = of_trait {
-                this.in_path(on, of_trait);
-            }
-            let ty = header.next().expect("it has a type");
-            this.ty(on, ty);
-            this.generics(on, node, params);
-            this.scopes.own_type(Self::def(on, node, DefKind::SelfConstructor));
-            // The type can be a call too.
-            this.items_in(on, node, ty, &mut |this, on, node| this.member(on, node, of_trait.is_some()));
-            this.scopes.end_members();
+            let around = Around::New { owner: number(on, node), in_paths: false };
+            this.around(around, |this| this.implementation_inside(on, node, params));
         });
+    }
+
+    fn implementation_inside(&mut self, on: &Input<'a>, node: usize, params: &[Param<'a>]) {
+        // In the path of the trait, `Self` means nothing.
+        self.scopes.own_type(Def { kind: DefKind::SelfParam, number: 0 });
+        let is_header =
+            |&part: &usize| !matches!(on.kind(part), NodeKind::Visibility | NodeKind::Generics | NodeKind::Where);
+        let mut header = parts(on, node).filter(is_header);
+        let of_trait = on.nodes[node].has(OF_TRAIT).then(|| header.next().expect("the flag says so"));
+        match of_trait {
+            Some(of_trait) => {
+                let found = self.ask(on, of_trait, PathUse::Trait);
+                self.scopes.start_members(Some(found.def));
+            }
+            None => self.scopes.start_members(None),
+        }
+        self.scopes.own_type(Self::def(on, node, DefKind::SelfType));
+        if let Some(of_trait) = of_trait {
+            self.in_path(on, of_trait);
+        }
+        let ty = header.next().expect("it has a type");
+        let first = self.found.paths.len();
+        self.ty(on, ty);
+        let own_type = self.one([At { on: *on, node: ty, part: self.part }].into_iter()).and_then(|(at, _)| {
+            let &(node, found) = self.found.paths.get(first)?;
+            let is_type = matches!(found.def.kind, DefKind::Struct | DefKind::Union | DefKind::Enum)
+                || found.def.kind == DefKind::Primitive;
+            let is_path = at.on.kind(at.node) == NodeKind::Path && number(&at.on, at.node) == node;
+            (is_path && is_type && found.left == 0).then_some(found.def)
+        });
+        self.generics(on, node, params);
+        self.scopes.own_type(Self::def(on, node, DefKind::SelfConstructor));
+        let outside = std::mem::replace(&mut self.own_type, own_type);
+        // The type can be a call too.
+        self.items_in(on, node, ty, &mut |this, on, node| this.member(on, node, of_trait.is_some()));
+        self.own_type = outside;
+        self.scopes.end_members();
     }
 
     /// A member of an `impl` or trait.
@@ -931,12 +1210,14 @@ impl<'a, W: Others> Bodies<'a, W> {
             NodeKind::Fn => self.function(on, node, Scope::Member, false, name),
             NodeKind::Const => self.item_of(on, node, Scope::Member, |this, params| {
                 name(this);
-                this.generics(on, node, params);
-                this.value(on, node, Constant::Free);
+                this.around(Around::Same { lifetime: Lifetime::Static, in_paths: false }, |this| {
+                    this.generics(on, node, params);
+                    this.value(on, node, Constant::Free);
+                });
             }),
             _ => self.item_of(on, node, Scope::Member, |this, params| {
                 name(this);
-                this.alias(on, node, params);
+                this.around(Around::Refused, |this| this.alias(on, node, params));
             }),
         }
     }
@@ -994,13 +1275,14 @@ impl<'a, W: Others> Bodies<'a, W> {
             for at in &constants {
                 this.at(at, |this, on, node| {
                     let ty = parts(on, node).nth(1).expect("it has a type");
-                    this.type_of_param(on, ty);
+                    this.around(Around::Refused, |this| this.type_of_param(on, ty));
                 });
             }
             let output = part_of(on, node, NodeKind::Output).map(|output| (on, output));
-            this.signature(&inputs, output, body.is_some());
+            let outside = Outside { owner: number(on, node), inputs: &inputs, output };
+            this.signature(outside, body.is_some(), on.nodes[node].has(ASYNC | GEN));
             if let Some(body) = body {
-                this.block(on, body);
+                this.inferred(|this| this.block(on, body));
                 this.scopes.close();
             }
         });
@@ -1014,40 +1296,83 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     /// The parameters and the result of a function. Without a body, the parameters have no names that count.
-    fn signature(&mut self, inputs: &[At<'a>], output: Option<(&Input<'a>, usize)>, has_body: bool) {
-        if has_body {
-            let before = std::mem::replace(&mut self.in_params, true);
-            self.scopes.start_pattern();
-            for at in inputs {
-                self.at(at, |this, on, node| {
-                    if on.kind(node) == NodeKind::SelfParam {
-                        // Behind `&`, `mut` belongs to the type.
-                        let flags = on.nodes[node].flags;
-                        let flags = if flags & REF != 0 { 0 } else { flags & MUT };
-                        this.new_name(on, node, flags, false);
-                    } else if on.nodes[node].has(NAMED) {
-                        this.pattern(on, parts(on, node).next().expect("the flag says that it is there"));
-                    }
-                });
+    fn signature(&mut self, outside: Outside<'_, 'a>, has_body: bool, is_async: bool) {
+        // In an `async fn`, a path cannot hide that it has lifetimes.
+        let around = Around::New { owner: outside.owner, in_paths: !(has_body && is_async) };
+        self.around(around, |this| {
+            if has_body {
+                this.inferred(|this| this.names_of_inputs(outside.inputs));
             }
-            self.scopes.end_pattern();
-            self.in_params = before;
-        }
+            this.types_outside(outside);
+        });
+    }
+
+    fn names_of_inputs(&mut self, inputs: &[At<'a>]) {
+        let before = std::mem::replace(&mut self.in_params, true);
+        self.scopes.start_pattern();
         for at in inputs {
             self.at(at, |this, on, node| {
-                let is_self = on.kind(node) == NodeKind::SelfParam;
-                if is_self && !on.nodes[node].has(TYPED) {
-                    let found = this.scopes.implicit_self();
-                    return this.found(on, node, found);
+                if on.kind(node) == NodeKind::SelfParam {
+                    // Behind `&`, `mut` belongs to the type.
+                    let flags = on.nodes[node].flags;
+                    let flags = if flags & REF != 0 { 0 } else { flags & MUT };
+                    this.new_name(on, node, flags, false);
+                } else if on.nodes[node].has(NAMED) {
+                    this.pattern(on, parts(on, node).next().expect("the flag says that it is there"));
                 }
-                let has_pattern = !is_self && on.nodes[node].has(NAMED);
-                let mut types = parts(on, node).skip(usize::from(has_pattern));
-                types.by_ref().filter(|&part| on.kind(part) != NodeKind::Lifetime).for_each(|ty| this.ty(on, ty));
             });
         }
-        if let Some((on, output)) = output {
-            self.types_in(on, output);
+        self.scopes.end_pattern();
+        self.in_params = before;
+    }
+
+    fn type_of_input(&mut self, at: &At<'a>) {
+        self.at(at, |this, on, node| match on.kind(node) {
+            NodeKind::SelfParam if !on.nodes[node].has(TYPED) => {
+                let lifetime = on.nodes[node].has(REF).then(|| this.lifetime_of_reference(on, node));
+                let found = this.scopes.implicit_self();
+                this.found(on, node, found);
+                if let (Some(of_self), Some(lifetime)) = (&mut this.of_self, lifetime) {
+                    of_self.lifetimes.add(lifetime);
+                }
+            }
+            NodeKind::SelfParam => this.types_in(on, node),
+            NodeKind::Param => {
+                let has_pattern = on.nodes[node].has(NAMED);
+                parts(on, node).skip(usize::from(has_pattern)).for_each(|ty| this.ty(on, ty));
+            }
+            // In `Fn(u8)`, an input is nothing but a type.
+            _ => this.this_type(on, node),
+        });
+    }
+
+    /// The types of a signature. What the output leaves out is the lifetime of `self`, or the only one that the inputs have.
+    fn types_outside(&mut self, Outside { inputs, output, .. }: Outside<'_, 'a>) {
+        let mut of_inputs = Few::Nothing;
+        let mut of_self = Few::Nothing;
+        for at in inputs {
+            let start = self.lifetimes.start_input();
+            if at.on.kind(at.node) == NodeKind::SelfParam {
+                // Only the lifetimes of references to it count.
+                let outside = self.of_self.replace(OfSelf { seen: 0, lifetimes: Few::Nothing });
+                self.type_of_input(at);
+                let seen = std::mem::replace(&mut self.of_self, outside);
+                of_self = seen.map_or(Few::Nothing, |seen| seen.lifetimes);
+                self.lifetimes.end_input(start);
+                continue;
+            }
+            self.type_of_input(at);
+            match self.lifetimes.end_input(start) {
+                Few::Nothing => {}
+                found => of_inputs = if of_inputs == Few::Nothing { found } else { Few::Many },
+            }
         }
+        let Some((on, output)) = output else { return };
+        let around = match (of_self, of_inputs) {
+            (Few::One(lifetime), _) | (Few::Nothing, Few::One(lifetime)) => Around::Same { lifetime, in_paths: true },
+            _ => Around::Unclear,
+        };
+        self.around(around, |this| this.types_in(on, output));
     }
 
     // Blocks.
@@ -1313,8 +1638,7 @@ impl<'a, W: Others> Bodies<'a, W> {
     fn block_expr(&mut self, on: &Input<'a>, node: usize) {
         let block = on.nodes[node];
         if block.has(CONST) {
-            let scope = Scope::Constant { sees: [true; 2], is_item: false };
-            self.scope(scope, |this| this.block(on, node));
+            self.constant_scope([true; 2], false, |this| this.block(on, node));
         } else if block.has(ASYNC | GEN) {
             self.scope(Scope::Function, |this| this.block(on, node));
         } else if block.has(TRY) {
@@ -1346,16 +1670,27 @@ impl<'a, W: Others> Bodies<'a, W> {
     }
 
     fn closure(&mut self, on: &Input<'a>, node: usize) {
-        let params = self.params_in(on, part_of(on, node, NodeKind::Binder));
-        self.binder_of(&params, |this| {
+        let binder = part_of(on, node, NodeKind::Binder);
+        let params = self.params_in(on, binder);
+        let owner = number(on, node);
+        let inside = |this: &mut Self| {
             this.scope(Scope::Function, |this| {
                 this.parts_of_params(&params, this.in_type);
                 let inputs = this.inputs(on, node);
                 let output = part_of(on, node, NodeKind::Output);
-                this.signature(&inputs, output.map(|output| (on, output)), true);
-                this.expr(on, parts(on, node).last().expect("a closure has a body"));
+                let new = Around::New { owner, in_paths: true };
+                this.around(if binder.is_some() { Around::Refused } else { new }, |this| {
+                    this.inferred(|this| this.names_of_inputs(&inputs));
+                    inputs.iter().for_each(|at| this.type_of_input(at));
+                });
+                let inferred = Around::Same { lifetime: Lifetime::Inferred, in_paths: true };
+                this.around(if binder.is_some() { Around::Refused } else { inferred }, |this| {
+                    output.into_iter().for_each(|output| this.types_in(on, output));
+                });
+                this.inferred(|this| this.expr(on, parts(on, node).last().expect("a closure has a body")));
             });
-        });
+        };
+        if binder.is_some() { self.binder_of(owner, false, &params, inside) } else { inside(self) }
     }
 
     /// `f(…)`. Some arguments of a few functions of the library have to be constants.
@@ -1379,8 +1714,8 @@ impl<'a, W: Others> Bodies<'a, W> {
             index += u32::from(self.is_there(on, input, self.part));
             self.each(on, input, &mut |this, on, node| {
                 if is_constant {
-                    let scope = Scope::Constant { sees: [this.may_have_params(on, node); 2], is_item: false };
-                    this.scope(scope, |this| this.this_expr(on, node));
+                    let sees = [this.may_have_params(on, node); 2];
+                    this.constant_scope(sees, false, |this| this.this_expr(on, node));
                 } else {
                     this.this_expr(on, node);
                 }

@@ -374,8 +374,9 @@ crates/frc-scalpel/src/expand.rs
 crates/frc-scalpel/src/expand/bodies.rs
     from compiler/rustc_resolve/src/late.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    In which order signatures and bodies are walked, which scopes they open, and what each of them
-    can see. Walks over flat trees and over what each macro call made, and leaves lifetimes out.
+    In which order signatures and bodies are walked, which scopes they open, what each of them can
+    see, and which lifetimes each part of a signature can leave out. Walks over flat trees and over
+    what each macro call made.
 
 crates/frc-scalpel/src/expand/compiler.rs
     from compiler/rustc_builtin_macros/src/alloc_error_handler.rs
@@ -483,6 +484,12 @@ crates/frc-scalpel/src/names/contexts.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     Where a name that a `macro` wrote is looked up, from `adjust`, `glob_adjust` and
     `reverse_glob_adjust`. Works on Scalpel's table of contexts.
+
+crates/frc-scalpel/src/names/lifetimes.rs
+    from compiler/rustc_resolve/src/late.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What a lifetime means that is written or left out, and the number of the error if it means
+    nothing. Keeps one list of parameters for all scopes, and makes no suggestions.
 
 crates/frc-scalpel/src/names/scopes.rs
     from compiler/rustc_resolve/src/ident.rs

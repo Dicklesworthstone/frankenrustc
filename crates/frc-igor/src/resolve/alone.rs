@@ -39,6 +39,7 @@ use rustc_span::{Span, Symbol};
 use rustc_structures::CrateType;
 
 use super::bodies::{self, Events, Meanings};
+use super::lifetimes;
 use super::outside::{Facts, Outside};
 use super::own::{Class, Lines, Pairs, compare};
 use super::replay::{Setup, Step};
@@ -79,6 +80,8 @@ pub struct Outcome {
     pub names: usize,
     /// Literals that say the same there, those of them that a macro made, and those that Scalpel does not know.
     pub literals: [usize; 3],
+    /// There is nothing if something else is different.
+    pub lifetimes: Option<lifetimes::Found>,
     /// What the expansion took, and the walk through signatures and bodies.
     pub spent: [Duration; 2],
     /// Why Scalpel leaves the crate to rustc.
@@ -272,6 +275,10 @@ impl World for Alone<'_, '_> {
 
     fn constant_inputs(&mut self, function: Def) -> Vec<u32> {
         self.world.constant_inputs(function)
+    }
+
+    fn lifetimes(&mut self, of: Def) -> u32 {
+        self.world.lifetimes(of)
     }
 }
 
@@ -779,7 +786,10 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
     if ours != others && findings.is_empty() {
         findings.push(("other complaints alone", format!("in bodies {ours:?}, and {others:?} in rustc")));
     }
+    let all = found.lifetimes.iter().map(|&(node, lifetime)| (krate.text_of(node).to_owned(), lifetime));
+    let lifetimes = lifetimes::Found { lifetimes: all.collect(), faults: found.faults };
     let result = &mut krate.names.world.result;
+    result.lifetimes = findings.is_empty().then_some(lifetimes);
     result.names = names + found.jumps.len();
     result.findings = findings;
     spent

@@ -416,3 +416,13 @@ fn what_scalpel_is_told_wrongly_is_noticed() {
     assert_eq!(names, ["LIMIT", "LIMIT", "LIMIT", "Nothing"]);
     assert!(run.findings.contains_key("another name alone"), "{:#?}", run.findings);
 }
+
+#[test]
+fn lifetimes_stand_for_the_same_in_both() {
+    let right = run("lifetimes", 2021, None);
+    expands(&right);
+    // Counted by hand.
+    assert_eq!(right.numbers["lifetimes"], 53, "{:?}", right.numbers);
+    let wrong = run("lifetimes", 2021, Some("lifetimes"));
+    assert!(wrong.findings.contains_key("another lifetime alone"), "{:#?}", wrong.findings);
+}

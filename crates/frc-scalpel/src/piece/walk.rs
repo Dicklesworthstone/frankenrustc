@@ -814,13 +814,32 @@ impl<'w> Walk<'w> {
 
     /// Everything that belongs to an item but its attributes and its own items, fields and variants.
     fn signature(&mut self, on: &Input, node: usize) -> Walked {
+        let kind = on.kind(node);
+        let def = match kind {
+            NodeKind::TypeAlias => Some(DefKind::Alias),
+            NodeKind::Struct => Some(DefKind::Struct),
+            NodeKind::Union => Some(DefKind::Union),
+            NodeKind::Enum => Some(DefKind::Enum),
+            NodeKind::Trait => Some(DefKind::Trait),
+            _ => None,
+        };
         // The parameters come first, and what `where` says about them.
         for wanted in [NodeKind::Generics, NodeKind::Where] {
             for child in children(on.nodes, node).filter(|&child| on.kind(child) == wanted) {
+                let before = self.piece.fates.len();
                 self.node(on, child, Role::Type)?;
+                let Some(def) = def else { continue };
+                let gone = &self.piece.fates[before..];
+                let is_lifetime = |&param: &usize| {
+                    on.kind(param) == NodeKind::LifetimeParam
+                        && !gone.contains(&(on.first_node + param as u32, Fate::Gone))
+                };
+                let lifetimes = children(on.nodes, child).filter(is_lifetime).count();
+                if lifetimes > 0 {
+                    self.piece.lifetimes.push((Walk::def(on, def, node), lifetimes as u32));
+                }
             }
         }
-        let kind = on.kind(node);
         let parts = on.parts(node);
         if kind == NodeKind::Field {
             // Its value comes before its type.

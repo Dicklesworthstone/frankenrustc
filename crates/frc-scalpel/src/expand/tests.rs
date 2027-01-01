@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::config::Config;
 use crate::files::Memory;
-use crate::names::{Children, ForeignModule, Resolved, Uses};
+use crate::names::{Children, ForeignModule, Lifetime, Resolved, Uses, What};
 use crate::piece::Step;
 
 /// No other crate, and a function `twice` that writes what it is called with two times.
@@ -50,6 +50,10 @@ impl World for Alone {
 
     fn constant_inputs(&mut self, _: Def) -> Vec<u32> {
         self.constant_inputs.clone()
+    }
+
+    fn lifetimes(&mut self, _: Def) -> u32 {
+        0
     }
 }
 
@@ -553,4 +557,100 @@ fn a_label_leads_to_the_loop_of_who_wrote_it() {
     let in_file = |node: u32| (node as usize) < krate.files.list[0].tree.nodes.len();
     let targets: Vec<_> = found.jumps.iter().map(|&(_, target)| in_file(target.expect("there is a loop"))).collect();
     assert_eq!(targets, [true, false]);
+}
+
+/// What the lifetimes of a crate stand for, in the order of the walk. Each parameter has a number, and one that nobody wrote
+/// has a letter and what it belongs to. `_` is found later, `!` is `'static`, and `?` is wrong. At the end are the errors.
+fn lifetimes(text: &str) -> String {
+    let krate = crate_of(Edition::E2021, false, &[("lib.rs", &format!("struct S; {text}"))]);
+    let mut krate = krate.unwrap_or_else(|left| panic!("{text}: {left:?}"));
+    krate.names.finish();
+    let found = krate.bodies().expect("all names are plain");
+    let mut numbers = HashMap::new();
+    let shown = found.lifetimes.iter().map(|&(node, lifetime)| {
+        let next = numbers.len() + 1;
+        let what = match lifetime {
+            Lifetime::Static => "!".to_owned(),
+            Lifetime::Param(param) => numbers.entry(param).or_insert(next).to_string(),
+            Lifetime::Hidden(at) => {
+                format!("{}({})", (b'A' + at as u8) as char, krate.text_of(found.hidden[at as usize]))
+            }
+            Lifetime::Inferred => "_".to_owned(),
+            Lifetime::Error => "?".to_owned(),
+        };
+        format!("{}{what}", krate.text_of(node))
+    });
+    let shown: Vec<_> = shown.collect();
+    let faults = found.faults.iter().map(|fault| match fault.what {
+        What::Error(number) => number.to_string(),
+        ref other => format!("{other:?}"),
+    });
+    let faults: Vec<_> = faults.collect();
+    format!("{} {}", shown.join(" "), faults.join(" ")).trim_end().to_owned()
+}
+
+#[test]
+fn a_lifetime_that_is_left_out_is_a_parameter_or_one_of_the_inputs() {
+    for (text, expected) in [
+        ("fn f<'a, 'b: 'a>(a: &'a S, b: &S) -> &'b S where 'b: 'a { a }", "'a1 'b2 'a1 'b2 'a1 'a1 &A(f) 'b2"),
+        // The output has the only one of the inputs, or that of `self`.
+        ("fn f(a: &S, b: S) -> &S { let c: &S = a; c }", "&A(f) &A(f) &_"),
+        ("fn f<'a>(a: &'a &'a S) -> &S { a }", "'a1 'a1 'a1 &1"),
+        ("fn f(a: &'static S) -> &S { a }", "'static! &!"),
+        ("fn f(a: &'r#static S) -> &S { a }", "'r#static! &!"),
+        ("fn f(a: &'static S, b: &'static S) -> &S { a }", "'static! 'static! &? 106"),
+        ("fn f(a: &S, b: &S) -> &S { a }", "&A(f) &B(f) &? 106"),
+        ("fn f() -> &S { S }", "&? 106"),
+        ("trait T { fn f(&self, a: &S) -> &S; fn g(self, a: &S) -> &S; }", "selfA(f) &B(f) &A(f) &C(g) &C(g)"),
+        ("struct P<T>(T); trait T { fn f(self: P<&Self>, a: &S) -> &S; }", "&A(f) &B(f) &A(f)"),
+        ("trait T { fn f<'a>(self: &'a &Self, a: &S) -> &S; }", "'a1 'a1 &A(f) &B(f) &? 106"),
+        // Here the type of the `impl` is as good as `Self`, but only if it is its plain name.
+        ("impl S { fn f(self: &S, a: &S) -> &S { a } }", "&A(f) &B(f) &A(f)"),
+        ("struct P<T>(T); impl P<S> { fn f(self: &S, a: &P<S>) -> &S { a } }", "&A(f) &B(f) &B(f)"),
+        // A path says nothing about it, except in an `async fn` or the head of an `impl`.
+        ("struct R<'a>(&'a S); fn f(a: R) -> R { let b: R = a; b }", "'a1 'a1 RA(f) RA(f) R_"),
+        ("struct R<'a>(&'a S); async fn f(a: R) {}", "'a1 'a1 R? 726"),
+        ("struct R<'a>(&'a S); impl R { fn f(a: R<'_>) -> R { a } }", "'a1 'a1 R? '_A(f) RA(f) 726"),
+        ("struct R<'a>(&'a S); impl R<'_> { const C: &S = &S; const D: R = R(&S); }", "'a1 'a1 '_A(impl) &! R? 726"),
+        ("struct R<'a, T = S>(&'a T); fn f(a: R<S>, b: R<'static>) {}", "'a1 'a1 RA(f) 'static!"),
+        ("struct R<#[cfg(no)] 'a, 'b>(&'b S); fn f(a: R) {}", "'b1 'b1 RA(f)"),
+        (
+            "macro_rules! m { () => { type A; } } trait T<'a> { m!(); } fn f<X: for<'b> T<'b>>(a: <X as T>::A) -> &S { a }",
+            "'a1 'b2 'b2 <A(f) &A(f)",
+        ),
+        // `Fn(&S)` has parameters of its own, and so has `fn(&S)`.
+        ("trait F<A> {} fn f<'b>(a: &S, b: fn(&S) -> &S) -> &S { a }", "'b1 &A(f) &B(fn) &B(fn) &A(f)"),
+        ("trait F<A> {} fn f(a: impl F(&S) -> &S, b: &S) -> &S { b }", "&A(F) &A(F) &B(f) &B(f)"),
+        ("trait F<A> {} struct D(Box<dyn F(&S) -> S>); struct Box<T: ?Sized>(T); trait Sized {}", "&A(F)"),
+        // Lifetimes in an `impl` type do not count, and those of a `for` neither.
+        ("trait A<'a> {} fn f<'a>(a: impl A<'a>, b: &S) -> &S { b }", "'a1 'a2 'a2 &A(f) &A(f)"),
+        ("trait A<'a> {} fn f<'a>(a: &dyn for<'b> A<'b>) -> &S { a }", "'a1 'a2 &A(f) 'b3 'b3 &A(f)"),
+        ("fn f() { |a: &S, b: S| -> &S { a }; for<'a> |a: &'a S| -> S { S } }", "&A(|) &_ 'a1 'a1"),
+        ("const C: &S = &S; static D: &S = { const E: &S = &S; E };", "&! &! &!"),
+    ] {
+        assert_eq!(lifetimes(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_lifetime_is_seen_where_it_was_written() {
+    for (text, expected) in [
+        ("fn f(a: &'a S) {}", "'a? 261"),
+        ("fn f<'a>() { fn g(a: &'a S) {} }", "'a1 'a? 401"),
+        ("struct R<'a>(&S, &'a S);", "'a1 &? 'a1 106"),
+        ("fn f<'a, 'a>() {}", "'a1 'a? 403"),
+        ("struct R<'a>(fn() -> S, for<'a> fn(&'a S));", "'a1 'a? 'a1 496"),
+        ("impl<'a> S { fn f<'a>() {} }", "'a1 'a? 496"),
+        ("fn f<'static, '_>() {}", "'static? '_? 262 637"),
+        ("fn f<T>() where T: F<&S>, '_: 'static {} trait F<A> {}", "&? '_? 'static! 637 637"),
+        ("trait A { type B; } impl A for S { type B = &S; }", "&? 637"),
+        ("struct P<const N: &'static S>; struct Q<'a, const N: &'a S>;", "'static! 'a1 'a? 770"),
+        ("struct P<const N: S>; fn f<'a>() -> P<{ let a: &'a S; S }> { P }", "'a1 'a? 0"),
+        // A macro with rules knows the lifetimes around it, and the one of a `macro` is another one.
+        ("macro_rules! m { ($l:lifetime) => { fn f<'a, $l>(a: &'a &$l S) {} } } m!('b);", "'a1 'b2 'a1 'b2"),
+        ("macro_rules! m { ($t:ty) => { fn f<'a>(a: $t) {} } } m!(&'a S);", "'a1 'a1"),
+        ("macro_rules! m { () => { &S } } fn f(a: m!()) -> m!() { a }", "&A(f) &A(f)"),
+    ] {
+        assert_eq!(lifetimes(text), expected, "{text}");
+    }
 }

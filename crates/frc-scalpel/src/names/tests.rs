@@ -63,6 +63,10 @@ impl World for Other {
     fn constant_inputs(&mut self, _: Def) -> Vec<u32> {
         Vec::new()
     }
+
+    fn lifetimes(&mut self, _: Def) -> u32 {
+        0
+    }
 }
 
 struct Crate {

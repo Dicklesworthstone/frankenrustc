@@ -559,4 +559,8 @@ impl World for Replay<'_> {
         let Step::ConstantInputs(inputs) = self.answer() else { panic!("{ANOTHER}") };
         inputs.clone()
     }
+
+    fn lifetimes(&mut self, _: Def) -> u32 {
+        unreachable!("only the walk over a crate that Scalpel expanded asks for that")
+    }
 }

@@ -19,6 +19,7 @@ mod finish;
 mod foreign;
 mod globs;
 mod imports;
+mod lifetimes;
 mod lookup;
 mod scopes;
 mod table;
@@ -36,6 +37,8 @@ pub use self::finish::{Link, Meaning, Named};
 pub use self::foreign::Children;
 use self::foreign::Foreign;
 use self::globs::Globs;
+pub use self::lifetimes::Lifetime;
+pub(crate) use self::lifetimes::{Around, Few, Lifetimes};
 pub use self::scopes::{PathUse, Resolved, Scope, Scopes};
 pub use self::table::Key;
 use self::table::{EntryId, Slot, Table};
@@ -588,6 +591,8 @@ pub trait World {
     fn builtin(&mut self, of_macro: Def) -> Option<Name>;
     /// The arguments of a function that have to be constants, as for some in `std::arch`. Only those of another crate count.
     fn constant_inputs(&mut self, function: Def) -> Vec<u32>;
+    /// How many lifetimes a type or trait of another crate has, and for a type in a trait, how many that trait has.
+    fn lifetimes(&mut self, of: Def) -> u32;
 }
 
 #[derive(Clone, Copy, Debug)]

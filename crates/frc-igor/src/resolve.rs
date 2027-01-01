@@ -8,6 +8,7 @@
 mod alone;
 mod bodies;
 mod functions;
+mod lifetimes;
 mod outside;
 mod own;
 mod replay;
@@ -66,6 +67,8 @@ pub enum Wrong {
     Constants,
     /// Nothing is set that `cfg` can ask for.
     Cfg,
+    /// No type of another crate has lifetimes.
+    Lifetimes,
 }
 
 impl Wrong {
@@ -78,6 +81,7 @@ impl Wrong {
             "chain" => Wrong::Chain,
             "constants" => Wrong::Constants,
             "cfg" => Wrong::Cfg,
+            "lifetimes" => Wrong::Lifetimes,
             other => panic!("FRC_IGOR_WRONG_NAMES={other} is unknown"),
         })
     }
@@ -124,6 +128,8 @@ struct Seen {
     alone_names: usize,
     /// Literals there: all that say the same, those of them that a macro made, and those that Scalpel does not know.
     literals: [usize; 3],
+    /// Lifetimes that stand for the same there.
+    lifetimes: usize,
     left_alone: u64,
     /// What the expansion took, and the walk through signatures and bodies.
     alone_time: [Duration; 2],
@@ -206,7 +212,7 @@ pub fn text(crate_name: &str) -> String {
         text += &format!(
             "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}\t\
              alone pieces {}\talone steps {}\talone names {}\tliterals {}\tmade literals {}\tunknown literals {}\t\
-             left alone {}\talone ns {}\talone body ns {}",
+             lifetimes {}\tleft alone {}\talone ns {}\talone body ns {}",
             seen.own_steps,
             seen.own_calls,
             seen.files,
@@ -219,6 +225,7 @@ pub fn text(crate_name: &str) -> String {
             seen.literals[0],
             seen.literals[1],
             seen.literals[2],
+            seen.lifetimes,
             seen.left_alone,
             seen.alone_time[0].as_nanos(),
             seen.alone_time[1].as_nanos(),
@@ -268,6 +275,8 @@ pub struct Resolve<'tcx> {
     functions: Functions<'tcx>,
     /// The world for Scalpel alone.
     alone: Option<(Outside<'tcx>, Setup)>,
+    /// What Scalpel found out about lifetimes, if all else is the same.
+    lifetimes: Option<lifetimes::Found>,
 }
 
 /// What the names of a crate depend on.
@@ -337,6 +346,7 @@ impl<'tcx> Resolve<'tcx> {
             asked: FxHashMap::default(),
             functions: Functions::new(tcx),
             alone: Some(new(Numbers::OfScalpel)),
+            lifetimes: None,
         }
     }
 
@@ -437,8 +447,9 @@ impl<'tcx> Resolve<'tcx> {
             };
             alone::expand(&root, world, &setup, &rules, &theirs)
         });
+        let mut outcome = outcome.unwrap_or_else(|why| alone::Outcome { left: Some(why), ..Default::default() });
+        self.lifetimes = outcome.lifetimes.take();
         with_seen(|seen| {
-            let outcome = outcome.unwrap_or_else(|why| alone::Outcome { left: Some(why), ..Default::default() });
             (seen.alone_pieces, seen.alone_steps) = (outcome.pieces, outcome.steps);
             seen.alone_names = outcome.names;
             seen.literals = outcome.literals;
@@ -662,6 +673,7 @@ impl Observer for Resolve<'_> {
         self.compare_imports(nodes);
         self.compare_modules(all);
         self.compare_bodies(nodes);
+        self.compare_lifetimes(nodes);
         self.compare_faults(nodes);
         with_seen(|seen| {
             seen.is_done = true;

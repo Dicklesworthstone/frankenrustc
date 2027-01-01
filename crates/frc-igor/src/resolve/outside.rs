@@ -394,6 +394,10 @@ impl World for Outside<'_> {
         self.log.push(Step::ConstantInputs(inputs.clone()));
         inputs
     }
+
+    fn lifetimes(&mut self, of: Def) -> u32 {
+        super::lifetimes::count(self, of)
+    }
 }
 
 impl Outside<'_> {

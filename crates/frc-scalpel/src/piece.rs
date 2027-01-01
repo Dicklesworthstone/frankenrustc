@@ -295,6 +295,8 @@ pub struct Piece {
     pub mixed: Vec<(u32, [Context; 2])>,
     /// What rustc would complain about. The crate goes to it if there is anything.
     pub wrong: Vec<Wrong>,
+    /// How many lifetimes each of its types and traits has, if there are any.
+    pub lifetimes: Vec<(Def, u32)>,
     /// By the numbers of the nodes, see [`walk::Input::first_node`].
     fates: Vec<(u32, Fate)>,
     pub grown: Vec<Grown>,
