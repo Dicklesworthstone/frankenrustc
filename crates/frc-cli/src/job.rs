@@ -70,6 +70,8 @@ pub struct Job {
     pub published: Vec<(PathBuf, PathBuf)>,
     /// Whether rustc calls a linker for it, and that is ours.
     pub links_with_us: bool,
+    /// For rustc's front end, if it should be another number than usual.
+    pub threads: Option<usize>,
 }
 
 impl Job {
@@ -266,6 +268,9 @@ async fn compile(
         return Ok(Outcome { id: record.id, is_fresh: true, report, ..Outcome::new(End::Good, start) });
     }
 
+    // This comes after everything that looks for results of an earlier build, because it does not change them.
+    let threads = job.threads.filter(|_| shared.tools.is_parallel() && !says_threads(&job.command.arguments));
+    job.command.arguments.extend(threads.map(|threads| format!("-Zthreads={threads}")));
     shared.prepare(&job, sender)?;
     if job.links_with_us {
         fs::write(&log, "").map_err(at(&log))?;
@@ -328,6 +333,14 @@ async fn compile(
     }
     publish_all(&job)?;
     Ok(Outcome { id, report, links, ..Outcome::new(End::Good, start) })
+}
+
+/// Whether the user has told rustc how many threads it gets. Then nobody else has a say.
+fn says_threads(arguments: &[String]) -> bool {
+    let is_about = |argument: &String| {
+        argument.strip_prefix("-Z").unwrap_or(argument).starts_with("threads=") || argument.starts_with("--jobs")
+    };
+    arguments.iter().any(is_about)
 }
 
 /// Turns a command for rustc into one for Igor.

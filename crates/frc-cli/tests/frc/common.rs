@@ -1,14 +1,19 @@
 //! The store: what one project has compiled of the packages from a registry, others use, and nobody gets anything wrong by it.
 
-use crate::both::{Ran, run};
+use crate::both::{self, Ran, run};
 use crate::builds::with_igor;
 use crate::place::{Place, tools};
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use std::{env, thread};
+#[cfg(target_os = "linux")]
+use std::{
+    io::{BufRead as _, BufReader},
+    process::{Command, Stdio},
+    time::Instant,
+};
 
 /// Where Cargo has its downloads. The names in it are like those of a registry.
 const REGISTRY: &str = "home/cargo/registry/src/here";
@@ -61,8 +66,13 @@ const FILES: &[(&str, &str)] = &[
             let wanted = env::var("WANTED").unwrap_or_default();
             let silent = fs::read_to_string(env::var("HOME").unwrap() + "/silent").unwrap();
             if let Some(seconds) = env::args().nth(1) {
-                thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
+                let (home, mut left) = (env::var("HOME").unwrap(), seconds.parse::<u32>().unwrap() * 100);
+                while left > 0 && fs::metadata(format!("{home}/end")).is_err() {
+                    thread::sleep(Duration::from_millis(10));
+                    left -= 1;
+                }
                 fs::write(out + "/made.rs", "pub const WANTED: usize = 99; pub const SILENT: usize = 99;").unwrap();
+                fs::write(home + "/ended", "").unwrap();
                 return;
             }
             if let Ok(seconds) = env::var("SLOW") {
@@ -403,18 +413,28 @@ fn two_builds_at_the_same_time_build_everything_once() {
     assert_eq!((built("plain"), built("maker"), built("scripted")), (1, 1, 3));
 }
 
-/// Kills a build while a build script works, which leaves a program behind for some seconds.
-fn kill_one(place: &Place, seconds: &str) {
-    let started = place.folder.join("home/started");
-    let mut first = Command::new(env!("CARGO_BIN_EXE_frc")); // ubs:ignore - the program of this package
-    first.arg("check").current_dir(place.folder.join("one")).env_clear().envs(&place.environment);
-    first.env("CARGO", tools().0).env(USUAL.0, USUAL.1).env("SLOW", seconds).stderr(Stdio::null());
-    let mut first = first.spawn().expect("frc starts");
+/// `frc check` in a project, for a test that does something while it runs.
+#[cfg(target_os = "linux")]
+fn start(place: &Place, project: &str) -> Command {
+    let mut command = both::command(place, Path::new(env!("CARGO_BIN_EXE_frc")), &place.folder.join(project));
+    command.arg("check").env(USUAL.0, USUAL.1);
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for(path: &Path) {
     let start = Instant::now();
-    while !started.exists() {
-        assert!(start.elapsed() < Duration::from_secs(60), "the build script does not start");
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "there is no {}", path.display());
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Kills a build while a build script works. That leaves a program behind, for some seconds or until there is a file `end`.
+#[cfg(target_os = "linux")]
+fn kill_one(place: &Place, seconds: &str) {
+    let mut first = start(place, "one").env("SLOW", seconds).stderr(Stdio::null()).spawn().expect("frc starts");
+    wait_for(&place.folder.join("home/started"));
     first.kill().expect("our own child");
     first.wait().expect("it is gone");
 }
@@ -424,10 +444,19 @@ fn kill_one(place: &Place, seconds: &str) {
 #[cfg(target_os = "linux")]
 fn nobody_builds_while_programs_of_a_killed_build_still_work() {
     let place = new_place("orphan");
-    kill_one(&place, "3");
-    let second = check(&place, "two", &[]);
-    assert!(second.messages.iter().any(|line| line.contains("Blocking")), "{}", second.all());
-    thread::sleep(Duration::from_secs(4));
+    kill_one(&place, "60");
+    let mut second = start(&place, "two").stderr(Stdio::piped()).spawn().expect("frc starts");
+    let lines = BufReader::new(second.stderr.take().expect("a pipe")).lines();
+    let mut said = Vec::new();
+    for line in lines.map(|line| line.expect("UTF-8")) {
+        if line.contains("Blocking") {
+            place.write("home/end", "");
+        }
+        said.push(line);
+    }
+    assert!(second.wait().expect("our own child").success(), "{said:?}");
+    assert!(said.iter().any(|line| line.contains("Blocking")), "{said:?}");
+    wait_for(&place.folder.join("home/ended"));
     // Nobody has spoiled it afterwards.
     assert_eq!(check(&place, "two", &[]).built(), [""; 0]);
     assert_eq!(check(&place, "three", &[]).built(), ["scripted", "three"]);

@@ -30,6 +30,19 @@ pub enum Verdict {
 /// How long we think that a unit takes, in milliseconds, if nobody has built it yet.
 const UNKNOWN: u64 = 1_000;
 
+/// The most threads for rustc's front end. More of them take time from the processor and save none for the user.
+const MOST_THREADS: usize = 12;
+/// How many it has if nobody says anything.
+const USUAL_THREADS: usize = 2;
+
+/// How many threads rustc's front end gets for a unit, if so many units run or could. `None` leaves that to rustc.
+///
+/// Near the end, and wherever a long chain of crates waits for each other, only few units can run. Then the other cores
+/// would have nothing to do.
+fn threads(jobs: usize, busy: usize) -> Option<usize> {
+    Some((jobs / busy.max(1)).min(MOST_THREADS)).filter(|threads| *threads > USUAL_THREADS)
+}
+
 /// What is left of a build.
 pub struct Built {
     pub verdict: Verdict,
@@ -221,7 +234,8 @@ impl<'a, 'b> Schedule<'a, 'b> {
                 && (!is_wrong || keeps_going)
                 && let Some((_, Reverse(n))) = self.ready.pop()
             {
-                let job = self.job(n)?;
+                let busy = 1 + self.running.len() + self.ready.len();
+                let job = Job { threads: threads(jobs, busy), ..self.job(n)? };
                 let (shared, sender) = (Arc::clone(&self.shared), self.sender.clone());
                 let task = cx.spawn(move |cx| carry_out(cx, shared, job, sender));
                 self.running.insert(n, task.map_err(|error| format!("cannot start a task: {error}"))?);
@@ -400,6 +414,7 @@ impl<'a, 'b> Schedule<'a, 'b> {
             sources: self.commands.sources(n),
             published: self.commands.published(n)?,
             links_with_us: who == Who::Igor && is_linked(build, n) && self.other_linker(n).is_none(),
+            threads: None,
         })
     }
 
@@ -434,4 +449,26 @@ fn write_times(file: &Path, times: &BTreeMap<String, u64>) -> io::Result<()> {
     let mut text = String::new();
     json::write(&Value::Table(table), &mut text);
     replace(file, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads;
+
+    #[test]
+    fn who_is_alone_gets_more_threads() {
+        for (jobs, busy, expected) in [
+            (128, 1, Some(12)),
+            (128, 10, Some(12)),
+            (128, 11, Some(11)),
+            (128, 42, Some(3)),
+            (128, 43, None),
+            (8, 1, Some(8)),
+            (8, 3, None),
+            (2, 1, None),
+            (1, 1, None),
+        ] {
+            assert_eq!(threads(jobs, busy), expected, "{busy} of {jobs}");
+        }
+    }
 }

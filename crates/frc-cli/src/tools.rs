@@ -16,6 +16,9 @@ use std::{env, fs, io};
 /// The variable in which the system looks for folders with shared libraries.
 pub const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
+/// The date of the first nightly whose front end has two threads by itself (plan §1).
+const PARALLEL_SINCE: &str = "2026-11-14";
+
 /// What a build needs besides the project.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tools {
@@ -44,6 +47,14 @@ impl Tools {
     /// Our own platform, as rustc calls it.
     pub fn host(&self) -> &str {
         self.version.lines().find_map(|line| line.strip_prefix("host: ")).unwrap_or_default()
+    }
+
+    /// Whether rustc's front end works with several threads unless it is told otherwise. Before, that was an experiment.
+    pub fn is_parallel(&self) -> bool {
+        let value = |name: &str| self.version.lines().find_map(|line| line.strip_prefix(name)).unwrap_or_default();
+        let date = value("commit-date: ");
+        // Somebody who has built rustc may have no date.
+        value("release: ").ends_with("-nightly") && date.starts_with('2') && date >= PARALLEL_SINCE
     }
 
     /// The folder with the libraries of rustc itself. Igor needs them.
@@ -196,6 +207,24 @@ fn read(file: &Value) -> Option<Tools> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_versions_get_more_threads() {
+        for (release, date, is_parallel) in [
+            ("1.103.0-nightly", "2026-12-25", true),
+            ("1.103.0-nightly", "2026-11-14", true),
+            ("1.103.0-nightly", "2026-11-13", false),
+            ("1.104.0-nightly", "2027-01-20", true),
+            ("1.103.0-beta.2", "2027-01-20", false),
+            ("1.103.0", "2027-03-01", false),
+            ("1.103.0-nightly", "unknown", false),
+        ] {
+            let version = format!("rustc {release}\nbinary: rustc\ncommit-date: {date}\nrelease: {release}\n");
+            let (sysroot, cargo, rustc) = (PathBuf::new(), PathBuf::new(), PathBuf::new());
+            let tools = Tools { sysroot, cargo, rustc, version, igor: Err(String::new()) };
+            assert_eq!(tools.is_parallel(), is_parallel, "{release} {date}");
+        }
+    }
 
     #[test]
     fn folders_for_libraries_come_after_those_of_the_user() {

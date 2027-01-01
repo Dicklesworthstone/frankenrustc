@@ -352,6 +352,40 @@ fn no_more_runs_at_a_time_than_the_user_allows() {
     ran.assert_says(&["rung R1", ": 8 compiled, 4 build scripts run, 0 up to date"]);
 }
 
+/// What the command line for a crate says about the threads of rustc's front end.
+#[track_caller]
+fn threads_of<'r>(name: &str, ran: &'r Ran) -> Vec<&'r str> {
+    let name = format!("--crate-name {name} ");
+    let is_it = |line: &&String| line.starts_with("     Running `") && line.contains(&name);
+    let line = ran.messages.iter().find(is_it).map(String::as_str).unwrap_or_default();
+    assert!(!line.is_empty(), "nobody builds it: {}", ran.all());
+    line.split(['`', ' ', '\'']).filter_map(|word| word.split_once("threads=")).map(|(_, number)| number).collect()
+}
+
+#[test]
+fn a_unit_that_runs_alone_gets_more_threads() {
+    let place = Place::with("threads", LAYERS);
+    let ran = frc(&place, &["check", "-v", "-j8"], &[]);
+    // Two libraries and two build scripts start together. The program needs all of them, so it is alone at the end.
+    for (name, expected) in [("build_script_build", vec![]), ("low", vec![]), ("derive", vec![]), ("app", vec!["8"])] {
+        assert_eq!((ran.code, threads_of(name, &ran)), (Some(0), expected), "{name}: {}", ran.all());
+    }
+    // That is no reason to build anything again.
+    for jobs in ["-j1", "-j5"] {
+        frc(&place, &["check", "-v", jobs], &[]).assert_says(NOTHING);
+    }
+    for (text, jobs, flags, expected) in [
+        ("fn main() { println!(\"1\"); }\n", "-j2", "", &[][..]),
+        ("fn main() { println!(\"2\"); }\n", "-j8", "-Zthreads=3", &["3"]),
+        ("fn main() { println!(\"3\"); }\n", "-j8", "-Z threads=3", &["3"]),
+        ("fn main() { println!(\"4\"); }\n", "-j4", "", &["4"]),
+    ] {
+        place.write("work/src/main.rs", text);
+        let ran = frc(&place, &["check", "-v", jobs], &[("RUSTFLAGS", flags)]);
+        assert_eq!((ran.code, threads_of("app", &ran)), (Some(0), expected.to_vec()), "{jobs} {flags}: {}", ran.all());
+    }
+}
+
 #[test]
 fn a_workspace_with_everything_is_the_same() {
     let place = Place::with_workspace("everything");

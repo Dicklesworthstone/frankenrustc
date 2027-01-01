@@ -74,11 +74,19 @@ pub fn named(place: &Place, name: &str) -> PathBuf {
     path
 }
 
-/// Runs a program of the test with the Cargo that runs this test.
-pub fn run(place: &Place, program: &Path, folder: &Path, arguments: &[&str], more: &[(&str, &str)]) -> Ran {
+/// A program with the environment of the test and the Cargo that runs it.
+pub fn command(place: &Place, program: &Path, folder: &Path) -> Command {
     let mut command = Command::new(program); // ubs:ignore - frc or Cargo
-    command.args(arguments).current_dir(folder).env_clear().envs(&place.environment).env("CARGO", tools().0);
-    command.envs(more.iter().copied());
+    // There can be an Igor beside frc in the folder for builds. Only the tests that name one use it.
+    command.current_dir(folder).env_clear().env("FRC_IGOR", "/nowhere/frc-igor");
+    command.envs(&place.environment).env("CARGO", tools().0);
+    command
+}
+
+/// Runs a program of the test.
+pub fn run(place: &Place, program: &Path, folder: &Path, arguments: &[&str], more: &[(&str, &str)]) -> Ran {
+    let mut command = command(place, program, folder);
+    command.args(arguments).envs(more.iter().copied());
     if let Ok(input) = File::open(place.folder.join("input")) {
         command.stdin(input);
     }
