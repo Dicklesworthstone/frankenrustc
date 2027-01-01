@@ -6,6 +6,7 @@
 //! What a construct means follows the part of `rustc` that makes instructions for LLVM from the same bodies, at
 //! 6f5af70d5 (MIT or Apache-2.0):
 //! - `compiler/rustc_codegen_llvm/src/intrinsic.rs`
+//! - `compiler/rustc_codegen_ssa/src/common.rs`
 //! - `compiler/rustc_codegen_ssa/src/mir/analyze.rs`
 //! - `compiler/rustc_codegen_ssa/src/mir/block.rs`
 //! - `compiler/rustc_codegen_ssa/src/mir/intrinsic.rs`
@@ -15,7 +16,6 @@
 //! - `compiler/rustc_codegen_ssa/src/mir/rvalue.rs`
 //! - `compiler/rustc_codegen_ssa/src/mir/statement.rs`
 //! - `compiler/rustc_codegen_ssa/src/size_of_val.rs`
-//! - `compiler/rustc_const_eval/src/util/check_validity_requirement.rs`
 //! - `compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs`
 //!
 //! Nothing is skipped in silence: a construct without a meaning here stops the import of its instance, and [`Missing`]

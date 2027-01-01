@@ -294,11 +294,13 @@ crates/frc-igor/src/borrows.rs
     as facts for Custody.
 
 crates/frc-igor/src/collect.rs
+    from compiler/rustc_codegen_ssa/src/mir/block.rs
     from compiler/rustc_middle/src/mir/consts.rs
     from compiler/rustc_monomorphize/src/collector.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place
-    looks like, from `span_as_caller_location`. Writes records in place of items and constants.
+    Which function stands behind an intrinsic, from `visit_instance_use`, what a failed assertion
+    about a type reports, from `codegen_panic_intrinsic`, and what a caller's place looks like, from
+    `span_as_caller_location`. Writes records in place of items and constants.
 
 crates/frc-igor/src/driver.rs
     from compiler/rustc_interface/src/passes.rs
@@ -592,6 +594,7 @@ crates/frc-scalpel/src/text.rs
 
 crates/frc-sinew/src/import.rs
     from compiler/rustc_codegen_llvm/src/intrinsic.rs
+    from compiler/rustc_codegen_ssa/src/common.rs
     from compiler/rustc_codegen_ssa/src/mir/analyze.rs
     from compiler/rustc_codegen_ssa/src/mir/block.rs
     from compiler/rustc_codegen_ssa/src/mir/intrinsic.rs
@@ -601,19 +604,25 @@ crates/frc-sinew/src/import.rs
     from compiler/rustc_codegen_ssa/src/mir/rvalue.rs
     from compiler/rustc_codegen_ssa/src/mir/statement.rs
     from compiler/rustc_codegen_ssa/src/size_of_val.rs
-    from compiler/rustc_const_eval/src/util/check_validity_requirement.rs
     from compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     What each construct of a final body means, for the files below `import/`, whose rows say more.
     Reads Igor's export and writes instructions of Sinew, not of LLVM.
+
+crates/frc-sinew/src/import/assembly.rs
+    from compiler/rustc_codegen_ssa/src/common.rs
+    from compiler/rustc_codegen_ssa/src/mir/block.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What the operands of inline assembly are, and how constants become text. Writes one operation
+    with a description of the registers. Jumps to blocks of Rust, names of items and unwinding are
+    refused by name.
 
 crates/frc-sinew/src/import/calls.rs
     from compiler/rustc_codegen_ssa/src/mir/block.rs
     from compiler/rustc_codegen_ssa/src/mir/mod.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
     How arguments and results travel, what a call, a drop and a check do, and where they go when
-    they unwind. A call does not end its block. Tail calls and most inline assembly are refused by
-    name.
+    they unwind. A call does not end its block. Tail calls are refused by name.
 
 crates/frc-sinew/src/import/flow.rs
     from compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs
@@ -635,11 +644,9 @@ crates/frc-sinew/src/import/function.rs
 crates/frc-sinew/src/import/intrinsics.rs
     from compiler/rustc_codegen_llvm/src/intrinsic.rs
     from compiler/rustc_codegen_ssa/src/mir/intrinsic.rs
-    from compiler/rustc_const_eval/src/util/check_validity_requirement.rs
     at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
-    What intrinsics mean, which of them are functions of the C library, and which types refuse to be
-    zero or without a value. Intrinsics of LLVM itself are refused by name, except for the one
-    behind `spin_loop`.
+    What intrinsics mean, and which of them are functions of the C library. Intrinsics of LLVM
+    itself are in `import/llvm.rs`.
 
 crates/frc-sinew/src/import/locals.rs
     from compiler/rustc_codegen_ssa/src/mir/analyze.rs
@@ -733,6 +740,90 @@ scripts/baseline/attribute_work.py
     at commit d3d4cac8b18d53b55e6d5425371a4422c9d83c86
     How a self-profile is laid out, and how nested events share their time, from `split_streams`,
     `RawEvent`, `StringTable` and `perform_analysis`. In Python, and reads the whole file at once.
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+====================================================================================================
+Cargo, https://github.com/rust-lang/cargo
+Licence: MIT OR Apache-2.0
+
+crates/frc-cargo/src/command.rs
+    from src/compiler/artifact.rs
+    from src/compiler/build_runner/compilation_files.rs
+    from src/compiler/build_runner/mod.rs
+    from src/compiler/compilation.rs
+    from src/compiler/crate_type.rs
+    from src/compiler/custom_build.rs
+    from src/compiler/job_queue/mod.rs
+    from src/compiler/lto.rs
+    from src/compiler/mod.rs
+    from src/compiler/unit.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    Which arguments and variables rustc and build scripts get, in which order, what waits for what,
+    and where results go. Starts from Cargo's own unit graph, and has names of its own for units.
+    What it does not know is refused by name.
+
+crates/frc-cargo/src/config.rs
+    from crates/cargo-platform/src/cfg.rs
+    from crates/cargo-util-config/src/config_value.rs
+    from crates/cargo-util-config/src/de.rs
+    from crates/cargo-util-config/src/loader.rs
+    from crates/cargo-util-config/src/reader.rs
+    from src/compiler/build_context/target_info.rs
+    from src/context/mod.rs
+    from src/context/target.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    Which files of configuration count, how they are merged, and where flags and linkers come from.
+    Only the settings that reach rustc.
+
+crates/frc-cargo/src/manifest.rs
+    from src/workspace/manifest.rs
+    from src/workspace/parser/mod.rs
+    from src/workspace/parser/targets.rs
+    from src/workspace/summary.rs
+    from src/workspace/workspace.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    What a manifest says about lints, features, metadata and targets. Does not look for mistakes,
+    because Cargo has read the manifest before.
+
+crates/frc-cargo/src/script.rs
+    from src/compiler/custom_build.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    The syntax of what build scripts print, and which lines are errors.
+
+crates/frc-cargo/src/tools.rs
+    from src/compiler/build_context/target_info.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    What rustc is asked about a platform, and how its answer is read.
+
+crates/frc-cargo/src/workspace.rs
+    from src/util/workspace.rs
+    from src/workspace/workspace.rs
+    at commit 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d
+    Which folder is the root of a workspace, and which packages belong to it. Only to know which
+    files the answer of Cargo rests on.
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

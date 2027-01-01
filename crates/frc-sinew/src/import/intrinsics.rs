@@ -1,9 +1,8 @@
 //! Functions that the compiler itself knows. For those that this file does not know, the Rust function behind them is
 //! called, if there is one.
 //!
-//! What they mean follows `compiler/rustc_codegen_ssa/src/mir/intrinsic.rs`,
-//! `compiler/rustc_codegen_llvm/src/intrinsic.rs` and
-//! `compiler/rustc_const_eval/src/util/check_validity_requirement.rs` of `rustc` at 6f5af70d5 (MIT or Apache-2.0).
+//! What they mean follows `compiler/rustc_codegen_ssa/src/mir/intrinsic.rs` and
+//! `compiler/rustc_codegen_llvm/src/intrinsic.rs` of `rustc` at 6f5af70d5 (MIT or Apache-2.0).
 
 use std::borrow::Cow;
 

@@ -100,6 +100,79 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 """
 
+[[source]]
+name = "Cargo"
+url = "https://github.com/rust-lang/cargo"
+licence = "MIT OR Apache-2.0"
+# LICENSE-MIT at 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d. It names no copyright holder.
+notice = """
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+"""
+
+[[port]]
+file = "crates/frc-cargo/src/command.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["src/compiler/artifact.rs", "src/compiler/build_runner/compilation_files.rs", "src/compiler/build_runner/mod.rs", "src/compiler/compilation.rs", "src/compiler/crate_type.rs", "src/compiler/custom_build.rs", "src/compiler/job_queue/mod.rs", "src/compiler/lto.rs", "src/compiler/mod.rs", "src/compiler/unit.rs"]
+changes = "Which arguments and variables rustc and build scripts get, in which order, what waits for what, and where results go. Starts from Cargo's own unit graph, and has names of its own for units. What it does not know is refused by name."
+
+[[port]]
+file = "crates/frc-cargo/src/config.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["crates/cargo-platform/src/cfg.rs", "crates/cargo-util-config/src/config_value.rs", "crates/cargo-util-config/src/de.rs", "crates/cargo-util-config/src/loader.rs", "crates/cargo-util-config/src/reader.rs", "src/compiler/build_context/target_info.rs", "src/context/mod.rs", "src/context/target.rs"]
+changes = "Which files of configuration count, how they are merged, and where flags and linkers come from. Only the settings that reach rustc."
+
+[[port]]
+file = "crates/frc-cargo/src/manifest.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["src/workspace/manifest.rs", "src/workspace/parser/mod.rs", "src/workspace/parser/targets.rs", "src/workspace/summary.rs", "src/workspace/workspace.rs"]
+changes = "What a manifest says about lints, features, metadata and targets. Does not look for mistakes, because Cargo has read the manifest before."
+
+[[port]]
+file = "crates/frc-cargo/src/script.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["src/compiler/custom_build.rs"]
+changes = "The syntax of what build scripts print, and which lines are errors."
+
+[[port]]
+file = "crates/frc-cargo/src/tools.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["src/compiler/build_context/target_info.rs"]
+changes = "What rustc is asked about a platform, and how its answer is read."
+
+[[port]]
+file = "crates/frc-cargo/src/workspace.rs"
+from = "Cargo"
+commit = "09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d"
+paths = ["src/util/workspace.rs", "src/workspace/workspace.rs"]
+changes = "Which folder is the root of a workspace, and which packages belong to it. Only to know which files the answer of Cargo rests on."
+
 [[port]]
 file = "crates/frc-cortex/src/check.rs"
 from = "rustc"
@@ -356,8 +429,8 @@ changes = "The regions of a signature, and what the caller promises about them. 
 file = "crates/frc-igor/src/collect.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_middle/src/mir/consts.rs", "compiler/rustc_monomorphize/src/collector.rs"]
-changes = "Which function stands behind an intrinsic, from `visit_instance_use`, and what a caller's place looks like, from `span_as_caller_location`. Writes records in place of items and constants."
+paths = ["compiler/rustc_codegen_ssa/src/mir/block.rs", "compiler/rustc_middle/src/mir/consts.rs", "compiler/rustc_monomorphize/src/collector.rs"]
+changes = "Which function stands behind an intrinsic, from `visit_instance_use`, what a failed assertion about a type reports, from `codegen_panic_intrinsic`, and what a caller's place looks like, from `span_as_caller_location`. Writes records in place of items and constants."
 
 [[port]]
 file = "crates/frc-igor/src/driver.rs"
@@ -637,15 +710,22 @@ changes = "What happens to a byte-order mark and to line ends, from `normalize_s
 file = "crates/frc-sinew/src/import.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/analyze.rs", "compiler/rustc_codegen_ssa/src/mir/block.rs", "compiler/rustc_codegen_ssa/src/mir/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/mod.rs", "compiler/rustc_codegen_ssa/src/mir/operand.rs", "compiler/rustc_codegen_ssa/src/mir/place.rs", "compiler/rustc_codegen_ssa/src/mir/rvalue.rs", "compiler/rustc_codegen_ssa/src/mir/statement.rs", "compiler/rustc_codegen_ssa/src/size_of_val.rs", "compiler/rustc_const_eval/src/util/check_validity_requirement.rs", "compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs"]
+paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs", "compiler/rustc_codegen_ssa/src/common.rs", "compiler/rustc_codegen_ssa/src/mir/analyze.rs", "compiler/rustc_codegen_ssa/src/mir/block.rs", "compiler/rustc_codegen_ssa/src/mir/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/mod.rs", "compiler/rustc_codegen_ssa/src/mir/operand.rs", "compiler/rustc_codegen_ssa/src/mir/place.rs", "compiler/rustc_codegen_ssa/src/mir/rvalue.rs", "compiler/rustc_codegen_ssa/src/mir/statement.rs", "compiler/rustc_codegen_ssa/src/size_of_val.rs", "compiler/rustc_mir_transform/src/remove_noop_landing_pads.rs"]
 changes = "What each construct of a final body means, for the files below `import/`, whose rows say more. Reads Igor's export and writes instructions of Sinew, not of LLVM."
+
+[[port]]
+file = "crates/frc-sinew/src/import/assembly.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_codegen_ssa/src/common.rs", "compiler/rustc_codegen_ssa/src/mir/block.rs"]
+changes = "What the operands of inline assembly are, and how constants become text. Writes one operation with a description of the registers. Jumps to blocks of Rust, names of items and unwinding are refused by name."
 
 [[port]]
 file = "crates/frc-sinew/src/import/calls.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
 paths = ["compiler/rustc_codegen_ssa/src/mir/block.rs", "compiler/rustc_codegen_ssa/src/mir/mod.rs"]
-changes = "How arguments and results travel, what a call, a drop and a check do, and where they go when they unwind. A call does not end its block. Tail calls and most inline assembly are refused by name."
+changes = "How arguments and results travel, what a call, a drop and a check do, and where they go when they unwind. A call does not end its block. Tail calls are refused by name."
 
 [[port]]
 file = "crates/frc-sinew/src/import/flow.rs"
@@ -665,8 +745,8 @@ changes = "Places, operands, constants, casts, arithmetic, aggregates, discrimin
 file = "crates/frc-sinew/src/import/intrinsics.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
-paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/intrinsic.rs", "compiler/rustc_const_eval/src/util/check_validity_requirement.rs"]
-changes = "What intrinsics mean, which of them are functions of the C library, and which types refuse to be zero or without a value. Intrinsics of LLVM itself are refused by name, except for the one behind `spin_loop`."
+paths = ["compiler/rustc_codegen_llvm/src/intrinsic.rs", "compiler/rustc_codegen_ssa/src/mir/intrinsic.rs"]
+changes = "What intrinsics mean, and which of them are functions of the C library. Intrinsics of LLVM itself are in `import/llvm.rs`."
 
 [[port]]
 file = "crates/frc-sinew/src/import/locals.rs"
