@@ -2,15 +2,19 @@
 //!
 //! That a body is sound does not say that it does the same as the function. Only running it can show that.
 
+#[path = "support/exports.rs"]
+mod exports;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use frc_export as x;
 use frc_sinew::import::{Import, Importer, Program, Target};
 use frc_sinew::ops::{Op, Word};
 use frc_sinew::{Body, Fault, NONE, Named, Names, verify};
+
+use crate::exports::exports;
 
 /// What became of the functions of some crates.
 #[derive(Default)]
@@ -30,8 +34,7 @@ impl Count {
     /// Imports all functions of a crate, and hands the sound bodies on.
     fn add(&mut self, file: &[u8], mut with: impl FnMut(&str, &mut Body)) {
         let export = x::Export::open(file).expect("Igor writes this version");
-        export.check().expect("Igor writes no dangling references");
-        let program = Program::new(export).unwrap();
+        let program = Program::checked(export).unwrap_or_else(|flaw| panic!("{flaw}"));
         let mut importer = Importer::new(&program);
         let mut old = Import::default();
         for inst in program.here() {
@@ -107,52 +110,10 @@ impl Names for Links<'_, '_> {
     }
 }
 
-/// Compiles a program with Igor and returns the export.
-fn export(program: &str, run: &str, flags: &[&str]) -> Vec<u8> {
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("import-{run}"));
-    std::fs::create_dir_all(&out).unwrap();
-    // What an earlier run has left here must not count if Igor writes nothing now.
-    let file = out.join(Path::new(program).file_name().unwrap()).with_extension("frcx");
-    std::fs::write(&file, "").unwrap();
-    let mut igor = Command::new(env!("CARGO_BIN_EXE_frc-igor"));
-    igor.current_dir(env!("CARGO_MANIFEST_DIR")).env("RUSTC_ICE", "0").env("FRC_IGOR_PHASES", "runtime");
-    igor.arg(format!("tests/{program}.rs")).arg("--emit=obj").args(flags);
-    let done = igor.arg("--out-dir").arg(&out).output().unwrap();
-    assert!(done.status.success(), "{program}: {}", String::from_utf8_lossy(&done.stderr));
-    std::fs::read(file).unwrap()
-}
-
-/// Programs that use every construct, compiled in the ways that change what rustc hands on.
-fn exports(of: &str) -> Vec<Vec<u8>> {
-    const LIBRARY: &[&str] = &["--edition=2024", "--crate-type=rlib", "-Cdebug-assertions=on"];
-    const OPTIMIZED: &[&str] = &["--edition=2024", "--crate-type=rlib", "-Copt-level=3"];
-    const ABORTS: &[&str] = &["--edition=2024", "--crate-type=rlib", "-Cpanic=abort"];
-    const COUNTED: &[&str] =
-        &["--edition=2024", "--crate-type=rlib", "-Cpanic=abort", "-Cinstrument-coverage", "-Zno-profiler-runtime"];
-    const PROGRAM: &[&str] = &["--edition=2024"];
-    let all = [
-        ("programs/constructs", "library", LIBRARY),
-        ("programs/constructs", "optimized", OPTIMIZED),
-        ("programs/shapes", "aborts", ABORTS),
-        ("programs/shapes", "counted", COUNTED),
-        ("run/data", "data", PROGRAM),
-        ("run/ends", "ends", PROGRAM),
-        ("run/floats", "floats", PROGRAM),
-        ("run/ints", "ints", PROGRAM),
-        ("run/lines", "lines", PROGRAM),
-        ("run/maps", "maps", PROGRAM),
-        ("run/packed", "packed", PROGRAM),
-        ("run/panics", "panics", PROGRAM),
-        ("run/shared", "shared", PROGRAM),
-    ];
-    // Tests run at the same time and must not write to the same folder.
-    all.iter().map(|(program, run, flags)| export(program, &format!("{of}-{run}"), flags)).collect()
-}
-
 #[test]
 fn every_function_is_imported_or_says_why_not() {
     let mut all = Count::default();
-    for file in exports("all") {
+    for (_, file) in exports("all") {
         all.add(&file, |_, _| ());
     }
     println!("{}", all.report());
@@ -168,7 +129,7 @@ fn every_function_is_imported_or_says_why_not() {
 fn a_lost_cleanup_is_noticed() {
     let mut lost = 0;
     let mut all = Count::default();
-    for file in exports("lost") {
+    for (_, file) in exports("lost") {
         all.add(&file, |symbol, body| {
             for at in 0..body.insts.len() {
                 let words = body.insts[at].op.row().words;

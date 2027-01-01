@@ -219,12 +219,18 @@ impl<'tcx> Collect<'tcx> {
                 .then(|| self.tables.str(tcx.symbol_name(instance).name)),
             behind: self.behind(instance),
             objection: self.objection(instance),
+            sig: intrinsic.then(|| self.signature(instance)),
             here,
             track_caller: self.takes_location(instance),
             abi: if intrinsic { None } else { self.abi_of(instance, ty::List::empty()) },
             attributes,
             filled: here.then(|| self.fill(instance)),
         }
+    }
+
+    fn signature(&mut self, instance: Instance<'tcx>) -> x::Signature {
+        let sig = self.tcx.fn_sig(instance.def_id()).instantiate(self.tcx, instance.args).skip_norm_wip();
+        self.tables.signature(self.tcx.normalize_erasing_late_bound_regions(self.env, sig))
     }
 
     /// The function behind an intrinsic. The rule is ported from `visit_instance_use` in

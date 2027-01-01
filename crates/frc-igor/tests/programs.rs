@@ -44,7 +44,8 @@ struct Built {
 fn open(path: &Path) -> Program<'static> {
     // These live as long as the tests.
     let file = Vec::leak(std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display())));
-    Program::new(x::Export::open(file).expect("Igor writes this version")).unwrap()
+    Program::checked(x::Export::open(file).expect("Igor writes this version"))
+        .unwrap_or_else(|flaw| panic!("{}: {flaw}", path.display()))
 }
 
 fn age(path: &Path) -> SystemTime {
@@ -596,13 +597,13 @@ fn check(file: &Path, revision: &str, more: &[String], folder: &Path) -> Result<
     let exports = whole(file, revision, more, folder, |file, flags, output| compiled(file, flags, output, folder))?;
     let mut programs = Vec::new();
     for export in &exports {
-        match x::Export::open(export).map(Program::new) {
-            Ok(Ok(export)) => {
+        match x::Export::open(export).map_err(x::Flaw::from).and_then(Program::checked) {
+            Ok(export) => {
                 // A crate that is the same to `rustc` has replaced the file of the one before.
                 programs.retain(|other: &Program<'_>| other.export.crate_id != export.export.crate_id);
                 programs.push(export);
             }
-            Ok(Err(fault)) | Err(fault) => return Ok(Verdict::Different(format!("an export is wrong: {fault}"))),
+            Err(flaw) => return Ok(Verdict::Different(format!("an export is wrong: {flaw}"))),
         }
     }
     Ok(compare(&folder.join(PROGRAM), [&BUILT.library, &programs], &[], folder, MANY, order(file)))

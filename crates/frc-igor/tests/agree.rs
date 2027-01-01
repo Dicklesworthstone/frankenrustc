@@ -442,12 +442,13 @@ fn reasons(of: &Compiled) -> Result<String, String> {
 }
 
 #[test]
-fn every_field_has_an_offset() {
-    all(places);
+fn exports_keep_to_every_rule() {
+    all(rules);
 }
 
-fn places(of: &Compiled) -> Result<String, String> {
-    x::places::check(&of.export()).map(|places| format!("{places} places"))
+fn rules(of: &Compiled) -> Result<String, String> {
+    let (_, found) = x::Tables::checked(of.export()).map_err(|flaw| flaw.to_string())?;
+    Ok(format!("{} instances with {} places", found.instances, found.places))
 }
 
 #[test]
@@ -1110,7 +1111,7 @@ fn a_damaged_export_is_refused_or_read() {
                         for id in 0..export.table::<x::Body>().len() {
                             _ = Printer::generic(export, x::BodyId(id)).and_then(|body| body.print());
                         }
-                        export.check().is_ok() && x::places::check(&export).is_ok()
+                        x::Tables::checked(export).is_ok()
                     });
                     refused.fetch_add(usize::from(!accepted), Ordering::Relaxed);
                     file[at..at + 4].copy_from_slice(&old);
@@ -1228,7 +1229,7 @@ fn a_project_agrees() {
         ("complete", complete),
         ("instances", instances),
         ("reasons", reasons),
-        ("places", places),
+        ("rules", rules),
         ("bodies", bodies),
         ("locations", locations),
     ];
@@ -1361,7 +1362,7 @@ fn checking_alone_exports_checked_bodies() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let file = std::fs::read(out.join("constructs.frcx")).unwrap();
     let export = x::Export::open(&file).unwrap();
-    assert_eq!(export.check(), Ok(()));
+    assert_eq!(x::Tables::checked(export).map(drop), Ok(()));
     let bodies = export.table::<x::Body>();
     assert!(
         bodies.iter().map(Result::unwrap).all(|body| {
@@ -1465,7 +1466,7 @@ fn a_program_is_linked_from_what_the_export_names() {
     let export = std::fs::read(igor.join("renamed.frcx")).unwrap();
     let (name, file) = ("linked".into(), "renamed".into());
     let of = Compiled { name, rustc, file, keeps_all: true, project: false, items, export };
-    assert_eq!(of.export().check(), Ok(()));
+    assert_eq!(x::Tables::checked(of.export()).map(drop), Ok(()));
     println!("{}", instances(&of).unwrap());
     let export = of.export();
     // rustc calls `lang_start` with the address of `main` first, and last with what to do about closed pipes.
@@ -1501,7 +1502,7 @@ fn a_rejected_crate_leaves_its_errors_and_no_bodies() {
     let plain = plain.stderr;
     let file = std::fs::read(out.join("rejected.frcx")).unwrap();
     let export = x::Export::open(&file).unwrap();
-    assert_eq!(export.check(), Ok(()));
+    assert_eq!(x::Tables::checked(export).map(drop), Ok(()));
     assert_eq!(export.meta().unwrap().verdict, x::Verdict::Rejected);
     assert_eq!((export.table::<x::Body>().len(), export.table::<x::Instance>().len()), (0, 0));
     let errors: Vec<_> = export

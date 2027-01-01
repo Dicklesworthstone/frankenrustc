@@ -149,6 +149,16 @@ impl Tables {
         tys.iter().map(|ty| self.ty(*ty)).collect()
     }
 
+    pub fn signature(&mut self, sig: ty::FnSig<'_>) -> x::Signature {
+        x::Signature {
+            inputs: self.tys(sig.inputs()),
+            output: self.ty(sig.output()),
+            abi: self.str(sig.abi().as_str()),
+            unsafe_: sig.safety().is_unsafe(),
+            variadic: sig.c_variadic(),
+        }
+    }
+
     pub fn ty(&mut self, ty: Ty<'_>) -> TyId {
         let address = std::ptr::from_ref(ty.kind_ref()).addr();
         if let Some(&id) = self.types.get(&address) {
@@ -175,18 +185,7 @@ impl Tables {
                 x::Type::Ref { region: self.region(region), to: self.ty(to), mutable: mutability.is_mut() }
             }
             ty::FnDef(def, args) => x::Type::FnDef { def: self.def(def), args: self.args(args.skip_binder()) },
-            ty::FnPtr(tys, header) => {
-                let tys = tys.skip_binder();
-                x::Type::FnPtr {
-                    sig: x::Signature {
-                        inputs: self.tys(tys.inputs()),
-                        output: self.ty(tys.output()),
-                        abi: self.str(header.abi().as_str()),
-                        unsafe_: header.safety().is_unsafe(),
-                        variadic: header.c_variadic(),
-                    },
-                }
-            }
+            ty::FnPtr(tys, header) => x::Type::FnPtr { sig: self.signature(tys.with(header).skip_binder()) },
             ty::UnsafeBinder(of) => x::Type::Binder { of: self.ty(of.skip_binder()) },
             ty::Dynamic(predicates, region) => {
                 x::Type::Dyn { predicates: self.predicates(predicates), region: self.region(region) }
