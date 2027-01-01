@@ -20,7 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use self::bodies::{Item, Meanings};
-use self::compiler::{Native, Test};
+pub use self::compiler::writes;
+use self::compiler::{Derive, Derives, Native, Test};
 pub use self::whole::{At, Expanded, There, Whole};
 use crate::files::{Directory, File, Files, Trouble};
 use crate::format;
@@ -32,6 +33,7 @@ use crate::names::{
 };
 use crate::parse::{self, Gate, Parsed, Slot, Stop, Tree};
 use crate::piece::{self, Call, Called, Input, Piece, Rules, Spot, Value, Walk, Wrong, both};
+use crate::print::plain;
 use crate::token::{Kind, Source, Texts, View};
 use crate::tree::Node;
 
@@ -227,9 +229,13 @@ pub struct Crate<'r, W> {
     checked: usize,
     /// Those that can be looked up, the next one last.
     next: Vec<Open>,
-    /// The derives of the compiler. They add no names, so nothing that is looked up waits for them, and the names of the
-    /// crate are final before they have run. Their impls are still to be written (plan §9.9).
-    pub impls: Vec<Expansion>,
+    /// The derives of the compiler that are still to be written. They add no names, so nothing that is looked up waits for
+    /// them, and the names of the crate are final before they have run (plan §9.9).
+    impls: Vec<Derive>,
+    /// The texts that they made.
+    derived: Vec<u32>,
+    /// What the calls of `#[derive(…)]` say about all traits in them.
+    derives: HashMap<Expansion, Derives>,
     /// The call that was tried last, for who wants to say where something went wrong.
     pub last: Expansion,
 }
@@ -255,6 +261,8 @@ impl<'r, W: Others> Crate<'r, W> {
             checked: 0,
             next: Vec::new(),
             impls: Vec::new(),
+            derived: Vec::new(),
+            derives: HashMap::new(),
             last: Expansion::ROOT,
         }
     }
@@ -279,6 +287,10 @@ impl<'r, W: Others> Crate<'r, W> {
         loop {
             let Some(mut open) = self.next.pop() else {
                 self.names.resolve_imports();
+                if waiting.is_empty() && !self.impls.is_empty() {
+                    self.write_impls()?;
+                    continue;
+                }
                 if waiting.is_empty() {
                     return if self.rules.is_test { self.harness(file.number, directory) } else { Ok(()) };
                 }
@@ -422,6 +434,20 @@ impl<'r, W: Others> Crate<'r, W> {
         let first_node = self.files.add_nodes(tree.nodes.len()).ok_or(Left::TooLarge)?;
         self.made.push(Made { tokens, tree, first_node, by, file });
         Ok(MADE | (self.made.len() as u32 - 1))
+    }
+
+    /// What the derives of the compiler made, one [`plain`] text for each call. `name` says what to write for `$crate`.
+    pub fn derived(&mut self, name: impl Fn(&W, Def) -> String) -> Vec<String> {
+        let (made, names) = (&self.made, &mut self.names);
+        let texts = self.derived.iter().map(|&text| {
+            let Tokens::Made(tokens) = &made[(text & !MADE) as usize].tokens else { unreachable!("a derive made it") };
+            let on = self.output.view(tokens.clone(), Texts::All(&self.files.texts));
+            plain(on, |token| {
+                let krate = names.dollar_crate(on.marks[token as usize].context());
+                name(&names.world, krate)
+            })
+        });
+        texts.collect()
     }
 
     /// What is written at the token of a node, see [`Input::first_node`].

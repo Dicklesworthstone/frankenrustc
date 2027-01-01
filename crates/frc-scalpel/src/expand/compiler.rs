@@ -1,9 +1,9 @@
 //! The macros that the compiler expands by itself (`SCL.06`).
 //!
 //! What such a macro makes is seldom made of tokens here. `concat!`, `env!`, `line!` and the like are a [`Value`], and
-//! `format_args!` is its arguments and the parts of its text. A built-in derive says nothing that a name could find, so it
-//! makes nothing at all: what its `impl` says is decided by the type that it stands on. A panic and an assertion with a
-//! message call another macro, and that call is made as rustc makes it.
+//! `format_args!` is its arguments and the parts of its text. A built-in derive says nothing that a name could find, so its
+//! `impl` is written when all else is done. A panic and an assertion with a message call another macro, and that call is
+//! made as rustc makes it.
 //!
 //! Some macros want to know what their arguments say before they do anything. If one of these is a call, it is expanded
 //! first, on the side: no name can be declared in it.
@@ -14,22 +14,26 @@
 //! `rustc_builtin_macros/src/source_util.rs`, and for the names of files after `rustc_span/src/source_map.rs`, at 6f5af70d5
 //! (MIT or Apache-2.0).
 
+mod derive;
 mod harness;
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use self::derive::Trait;
+pub use self::derive::writes;
+pub(super) use self::derive::{Derive, Derives};
 pub(super) use self::harness::Test;
 use super::{Crate, Does, Known, Left, MADE, Made, Open, Tokens, piece_of};
 use crate::hygiene::{Context, Expansion, Transparency};
 use crate::lex::{Edition, lex};
 use crate::literal::Meaning;
 use crate::macros::{bare, mark_of};
-use crate::names::{Answer, Ident, Name, Space, Use};
+use crate::names::{Answer, Def, DefKind, Ident, Name, Space, Use};
 use crate::parse::{self, Argument, Assembly, Operand, Slot, Tree, meta};
 use crate::piece::{Call, Called, Grown, Hint, Input, Piece, Seen, Spot, Step, Value, Wrong};
 use crate::text::Text;
-use crate::token::{Fragment, Kind, Mark, Spacing, Stream, Token, Word};
+use crate::token::{Fragment, Kind, Mark, Spacing, Token, Word};
 use crate::tree::{Node, NodeKind, children};
 use crate::{format, literal, print};
 
@@ -63,9 +67,9 @@ pub(super) enum Native {
     },
     GlobalAllocator,
     AllocErrorHandler,
-    /// `#[derive(…)]`, and one of the traits in it.
+    /// `#[derive(…)]`, and one of the traits in it. Without a trait, it is one that is not written here.
     Derive,
-    Trait,
+    Trait(Option<Trait>),
     /// `#[define_opaque(…)]` only says more about a function.
     DefineOpaque,
     /// Puts the body of a function into another block, or something else in its place for `rustdoc`.
@@ -118,15 +122,14 @@ impl Native {
             "derive" | "derive_const" => Native::Derive,
             "define_opaque" => Native::DefineOpaque,
             "rustdoc_skip_body" => Native::SkipBody,
-            "Clone" | "Copy" | "Debug" | "Default" | "Eq" | "Hash" | "Ord" | "PartialEq" | "PartialOrd" | "From"
-            | "CoercePointee" | "CoerceShared" | "ConstParamTy" | "Reborrow" => Native::Trait,
+            "From" | "CoercePointee" | "CoerceShared" | "ConstParamTy" | "Reborrow" => Native::Trait(None),
             "concat_bytes" => Native::ConcatBytes,
             "cfg_eval" => Native::CfgEval,
             "cfg_accessible" => Native::CfgAccessible,
             "test" | "bench" => Native::Test { is_bench: name == "bench" },
             "test_case" => Native::TestCase,
             "quote" | "contracts_requires" | "contracts_ensures" => Native::Function,
-            other => Native::Unknown(other.into()),
+            other => Trait::of(other).map_or_else(|| Native::Unknown(other.into()), |of| Native::Trait(Some(of))),
         }
     }
 }
@@ -149,11 +152,13 @@ impl<W: super::Others> Crate<'_, W> {
         let group = match &call.what {
             &Called::Bang { group } => group,
             Called::Attribute { .. } => return self.attribute(native, call, open, force),
-            Called::Derive { .. } if *native == Native::Trait => {
-                self.impls.push(by);
+            Called::Derive { .. } => {
+                let &Native::Trait(what) = native else { return Err(unknown(native)) };
+                let with = self.derives.get(&self.parts[open.part as usize].expansion).copied().unwrap_or_default();
+                // No name waits for it, so its `impl` is written at the end.
+                self.impls.extend(what.map(|what| Derive { open: *open, what, with }));
                 return Ok(Some(Piece::default()));
             }
-            Called::Derive { .. } => return Err(unknown(native)),
         };
         match native {
             Native::Concat
@@ -250,6 +255,7 @@ impl<W: super::Others> Crate<'_, W> {
                 if let Some(at) = meant.iter().position(Option::is_none) {
                     return Err(Left::NoMacro(super::shown(self.names.world.words(), &paths[at])));
                 }
+                self.says_derive(open, &meant);
                 let mut piece = self.again(call, by)?;
                 for (path, &writers) in paths.iter().zip(&found.writers) {
                     piece.add_derive(path, writers, call);
@@ -298,6 +304,20 @@ impl<W: super::Others> Crate<'_, W> {
             &Native::Test { is_bench } => self.test(call, by, is_bench).map(Some),
             _ => Err(unknown(native)),
         }
+    }
+
+    /// Writes down what rustc also wants to know when it makes one of these derives.
+    fn says_derive(&mut self, open: &Open, derives: &[Option<Def>]) {
+        let around = self.parts[open.part as usize].expansion;
+        let mut all = self.derives.get(&around).copied().unwrap_or_default();
+        let world = &mut self.names.world;
+        let mut is = |def: Def, name: &str| world.builtin(def).is_some_and(|found| world.words().text(found) == name);
+        all.is_const = open.found.is_some_and(|attribute| is(attribute, "derive_const"));
+        for &def in derives.iter().flatten().filter(|def| matches!(def.kind, DefKind::Macro(_))) {
+            all.has_copy |= is(def, "Copy");
+            all.has_ord |= is(def, "Ord");
+        }
+        self.derives.insert(open.expansion, all);
     }
 
     /// The paths in the brackets of an attribute, as [`Piece::paths`].
@@ -767,7 +787,7 @@ impl<W: super::Others> Crate<'_, W> {
         }
         let (token, start, mark) = self.name_of(&on, on.nodes[node].token);
         let mut written = Written::new(self, by, call.input);
-        written.text(text, |tokens| tokens.push(token, start, mark));
+        written.text(text, |on| on.output.tokens.push(token, start, mark));
         let tokens = written.end();
         let slot = call.spot.slot().expect("items can stand there");
         let made = self.parse(tokens, slot, call, by)?;
@@ -811,8 +831,9 @@ impl<W: super::Others> Crate<'_, W> {
         if end == close || message == close {
             // It says what the condition is, but how rustc writes that is not known here yet.
             let (caller, edition) = (written.caller, written.edition);
-            written.text("$crate::panicking::panic($)", |tokens| {
-                tokens.push(Token::unknown(Kind::Str), MADE, Mark::new(caller, edition, Spacing::Alone));
+            written.text("$crate::panicking::panic($)", |on| {
+                let mark = Mark::new(caller, edition, Spacing::Alone);
+                on.output.tokens.push(Token::unknown(Kind::Str), MADE, mark);
             });
         } else if written.is_2021 {
             written.call("panic", message..close);
@@ -944,7 +965,7 @@ impl<'c, 'r, W: super::Others> Written<'c, 'r, W> {
     }
 
     /// Rust with `$crate`. All of it is the compiler's own, and `other` writes what a `$` alone stands for.
-    fn text(&mut self, text: &str, mut other: impl FnMut(&mut Stream)) {
+    fn text(&mut self, text: &str, mut other: impl FnMut(&mut Crate<'r, W>)) {
         let text = Text::from_str(text);
         let tokens = lex(&text, Edition::E2024);
         let view = tokens.view(&text);
@@ -956,7 +977,7 @@ impl<'c, 'r, W: super::Others> Written<'c, 'r, W> {
             } else if let Some((&word, at)) = list.next_if(|(next, _)| next.is(Word::Crate)) {
                 self.push_with(word.dollar_crate(), view.text(at), mark);
             } else {
-                other(&mut self.on.output.tokens);
+                other(self.on);
             }
         }
     }

@@ -317,6 +317,14 @@ impl<'tcx> Outside<'tcx> {
         facts
     }
 
+    /// What the compiler calls a derive that `core`, this crate, declares. This works before rustc says which definition has which node,
+    /// because such a macro has the name of the derive.
+    pub fn builtin_of_crate(&mut self, of_macro: DefId) -> Option<Name> {
+        let name = self.tcx.opt_item_name(of_macro)?;
+        let name = self.name(name);
+        self.macros.iter().any(|(&def, facts)| def.is_multiple_of(2) && facts.builtin == Some(name)).then_some(name)
+    }
+
     pub fn facts_of(&mut self, name: Symbol, attributes: &[Attribute]) -> Facts {
         let found = find_attr!(attributes, RustcBuiltinMacro { builtin_name, helper_attrs } => {
             (builtin_name.unwrap_or(name), helper_attrs.clone())

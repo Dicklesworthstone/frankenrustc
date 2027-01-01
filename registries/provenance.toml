@@ -552,6 +552,13 @@ paths = ["compiler/rustc_builtin_macros/src/alloc_error_handler.rs", "compiler/r
 changes = "What the macros of the compiler want, which other macros they call, what they say, and how `file!` shows a path. Makes values and lists of parts in place of syntax trees."
 
 [[port]]
+file = "crates/frc-scalpel/src/expand/compiler/derive.rs"
+from = "rustc"
+commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"
+paths = ["compiler/rustc_builtin_macros/src/deriving/generic/mod.rs", "compiler/rustc_builtin_macros/src/deriving/mod.rs", "compiler/rustc_builtin_macros/src/deriving/clone.rs", "compiler/rustc_builtin_macros/src/deriving/copy.rs", "compiler/rustc_builtin_macros/src/deriving/debug.rs", "compiler/rustc_builtin_macros/src/deriving/default.rs", "compiler/rustc_builtin_macros/src/deriving/eq.rs", "compiler/rustc_builtin_macros/src/deriving/hash.rs", "compiler/rustc_builtin_macros/src/deriving/ord.rs", "compiler/rustc_builtin_macros/src/deriving/partial_eq.rs", "compiler/rustc_builtin_macros/src/deriving/partial_ord.rs"]
+changes = "What the standard derives write: bounds, special cases, the order of fields and what is compared first. Writes Rust that is then parsed, in place of syntax trees."
+
+[[port]]
 file = "crates/frc-scalpel/src/expand/compiler/harness.rs"
 from = "rustc"
 commit = "6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf"

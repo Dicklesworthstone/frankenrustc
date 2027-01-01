@@ -424,6 +424,22 @@ crates/frc-scalpel/src/expand/compiler.rs
     What the macros of the compiler want, which other macros they call, what they say, and how
     `file!` shows a path. Makes values and lists of parts in place of syntax trees.
 
+crates/frc-scalpel/src/expand/compiler/derive.rs
+    from compiler/rustc_builtin_macros/src/deriving/generic/mod.rs
+    from compiler/rustc_builtin_macros/src/deriving/mod.rs
+    from compiler/rustc_builtin_macros/src/deriving/clone.rs
+    from compiler/rustc_builtin_macros/src/deriving/copy.rs
+    from compiler/rustc_builtin_macros/src/deriving/debug.rs
+    from compiler/rustc_builtin_macros/src/deriving/default.rs
+    from compiler/rustc_builtin_macros/src/deriving/eq.rs
+    from compiler/rustc_builtin_macros/src/deriving/hash.rs
+    from compiler/rustc_builtin_macros/src/deriving/ord.rs
+    from compiler/rustc_builtin_macros/src/deriving/partial_eq.rs
+    from compiler/rustc_builtin_macros/src/deriving/partial_ord.rs
+    at commit 6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf
+    What the standard derives write: bounds, special cases, the order of fields and what is compared
+    first. Writes Rust that is then parsed, in place of syntax trees.
+
 crates/frc-scalpel/src/expand/compiler/harness.rs
     from compiler/rustc_builtin_macros/src/test.rs
     from compiler/rustc_builtin_macros/src/test_harness.rs

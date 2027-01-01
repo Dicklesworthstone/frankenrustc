@@ -85,12 +85,12 @@ fn signatures_generics_clauses_and_bounds_are_those_of_rustc() {
     assert!(!run.messages.contains("error"), "{}", run.messages);
 }
 
-/// Here `run` already compares the two trees. The derives make two `impl`s with a function each, which Scalpel does not write.
+/// Here `run` already compares the two trees.
 #[test]
 fn items_from_macros_and_under_conditions_are_read_off_scalpels_tree() {
     let run = run("made", "made", &[]);
     assert!(!run.messages.contains("error"), "{}", run.messages);
-    assert_eq!(run.from, [38, 4]);
+    assert_eq!(run.from, [42, 0]);
     for step in [run.signatures, run.checks] {
         assert!(step.others.is_empty(), "{:#?}", step.others);
         assert_eq!(step.equal, step.items);

@@ -3,8 +3,11 @@ use std::collections::HashMap;
 use super::*;
 use crate::config::Config;
 use crate::files::Memory;
+use crate::lex::lex;
 use crate::names::{Children, ForeignModule, Lifetime, Resolved, Uses, What};
 use crate::piece::{Hint, Step};
+use crate::print::plain;
+use crate::text::Text;
 use crate::tree::NodeKind;
 
 /// No other crate, and a function `twice` that writes what it is called with two times.
@@ -130,8 +133,16 @@ mod library {
     #[rustc_builtin_macro(core_panic)] #[allow_internal_unstable(edition_panic)] macro_rules! panic { ($($x:tt)*) => {} }
 }
 #[rustc_builtin_macro] pub macro derive($item:item) {}
+#[rustc_builtin_macro] pub macro derive_const($item:item) {}
 #[rustc_builtin_macro] pub macro test($item:item) {}
 #[rustc_builtin_macro] pub macro Clone($item:item) {}
+#[rustc_builtin_macro] pub macro Copy($item:item) {}
+#[rustc_builtin_macro] pub macro Debug($item:item) {}
+#[rustc_builtin_macro] pub macro Eq($item:item) {}
+#[rustc_builtin_macro] pub macro Hash($item:item) {}
+#[rustc_builtin_macro] pub macro Ord($item:item) {}
+#[rustc_builtin_macro] pub macro PartialEq($item:item) {}
+#[rustc_builtin_macro] pub macro PartialOrd($item:item) {}
 #[rustc_builtin_macro(Default, attributes(default))] pub macro Default($item:item) {}
 pub mod panic {
     pub macro panic_2015($($x:tt)*) { { mod of_2015 {} ($($x)*) } }
@@ -145,23 +156,15 @@ fn crate_of(edition: Edition, is_test: bool, files: &[(&str, &str)]) -> Result<C
     let mut config = Config::new([1, 90, 0]);
     config.set("yes", None);
     let add = |name: &str, world: &mut Alone| world.words.add(name);
-    let names = "allow allow_internal_unstable cfg cfg_attr doc ignore macro_export macro_use no_core path \
-                 repr rustc_builtin_macro rustc_macro_transparency should_panic";
+    let names = "allow allow_internal_unstable cfg cfg_attr doc ignore macro_export macro_use no_core non_exhaustive \
+                 path repr rustc_builtin_macro rustc_macro_transparency should_panic";
     let attributes: Vec<Name> = names.split(' ').map(|name| add(name, &mut world)).collect();
-    let builtins = [
-        ("derive", Uses::ATTRIBUTE),
-        ("test", Uses::ATTRIBUTE),
-        ("Clone", Uses::DERIVE),
-        ("Default", Uses::DERIVE),
-    ]
-    .into_iter()
-    .chain(
-        "concat concat_bytes env include include_str stringify line column file module_path cfg cfg_select format_args assert"
-            .split(' ')
-            .map(|name| (name, Uses::CALL)),
-    )
-    .map(|(name, uses)| (add(name, &mut world), uses))
-    .collect();
+    let calls = "concat concat_bytes env include include_str stringify line column file module_path cfg cfg_select \
+                 format_args assert";
+    let derives = "Clone Copy Debug Default Eq Hash Ord PartialEq PartialOrd";
+    let all = [("derive derive_const test", Uses::ATTRIBUTE), (derives, Uses::DERIVE), (calls, Uses::CALL)];
+    let builtins = all.iter().flat_map(|&(names, uses)| names.split(' ').map(move |name| (name, uses)));
+    let builtins = builtins.map(|(name, uses)| (add(name, &mut world), uses)).collect();
     let rules = Box::leak(Box::new(Rules {
         config,
         is_test,
@@ -267,11 +270,10 @@ fn attributes_and_derives_come_one_after_the_other() {
         fn is_gone() {}
         #[derive(Clone)] struct S;";
     assert_eq!(expand(text), "S");
-    // The derives of the compiler are still to be written, and nothing has waited for them.
-    let krate = crate_of(Edition::E2021, false, &[("lib.rs", text)]).expect("nothing is wrong");
-    assert_eq!(krate.impls.len(), 4);
+    let mut krate = crate_of(Edition::E2021, false, &[("lib.rs", text)]).expect("nothing is wrong");
+    assert_eq!(krate.derived(|_, _| String::new()).len(), 4);
     assert_eq!(fails("#[derive(Clone)] enum E { #[default] A }"), Left::NoMacro("default".to_owned()));
-    assert_eq!(fails("#[derive(Copy)] struct S;"), Left::NoMacro("Copy".to_owned()));
+    assert_eq!(fails("#[derive(Move)] struct S;"), Left::NoMacro("Move".to_owned()));
 }
 
 #[test]
@@ -708,5 +710,43 @@ fn later_stages_see_the_tree_without_calls_and_conditions() {
         ("macro_rules! m { ($r:ident) => { #[repr($r)] enum E { A } } } m!(u8);", "E(A) #u8"),
     ] {
         assert_eq!(seen(text), expected, "{text}");
+    }
+}
+
+/// `derives.txt` is what `rustc -Zunpretty=expanded --edition=2024 derives.rs` wrote at 6f5af70d5.
+#[test]
+fn derives_write_what_rustc_writes() {
+    let text = Text::from_str(include_str!("derives.txt"));
+    let theirs = plain(lex(&text, Edition::E2024).view(&text), |_| unreachable!("rustc writes the name"));
+    let (_, types) =
+        include_str!("derives.rs").split_once("\n\n").expect("what the crate says about itself comes first");
+    let mut krate = crate_of(Edition::E2024, false, &[("lib.rs", types)]).expect("nothing is wrong");
+    let ours = krate.derived(|_, _| ":: core".to_owned());
+    for one in &ours {
+        let (head, _) = one.split_once('{').expect("it has a body");
+        let found = theirs.find(&format!("{head}{{")).unwrap_or_else(|| panic!("rustc has nothing like this: {one}"));
+        let theirs = &theirs[found..];
+        assert!(theirs.starts_with(one), "rustc writes\n{}\nand not\n{one}", theirs.get(..900).unwrap_or(theirs));
+    }
+    // Nothing is missing.
+    let impls = |text: &String| text.split(' ').filter(|&word| word == "impl").count();
+    assert_eq!(ours.iter().map(impls).sum::<usize>(), impls(&theirs));
+    assert!(ours.len() > 150, "{}", ours.len());
+}
+
+#[test]
+fn derives_leave_what_is_wrong_to_rustc() {
+    for wrong in [
+        "#[derive(Default)] enum E { A }",
+        "#[derive(Default)] enum E { #[default] A, #[default] B }",
+        "#[derive(Default)] enum E { #[default] A(u8) }",
+        "#[derive(Default)] enum E { #[default] #[non_exhaustive] A }",
+        "#[derive(Default)] enum E { #[default = 1] A }",
+        "#[derive(Default)] struct S { #[default] a: u8 }",
+        "#[derive(Debug)] union U { a: u8 }",
+        "macro_rules! m { () => { u8 } } #[derive(Clone)] struct S<T>(T, m!());",
+    ] {
+        let found = try_expand(Edition::E2021, &[("lib.rs", wrong)]);
+        assert!(matches!(found, Err(Left::Syntax(_))), "{wrong}: {found:?}");
     }
 }

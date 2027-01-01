@@ -116,9 +116,9 @@ impl<W: Others> Crate<'_, W> {
         }
         others.push((token, start, mark));
         let mut others = others.into_iter();
-        written.text(&text, |tokens| {
+        written.text(&text, |on| {
             let (token, start, mark) = others.next().expect("there is one for each `$`");
-            tokens.push(token, start, mark);
+            on.output.tokens.push(token, start, mark);
         });
         let tokens = written.end();
         let slot = call.spot.slot().expect("items can stand there");
@@ -196,9 +196,9 @@ impl<W: Others> Crate<'_, W> {
         let by = self.of_compiler(ModuleId::EMPTY);
         let mut names = names.into_iter();
         let mut written = Written::new(self, by, input);
-        written.text(&text, |tokens| {
+        written.text(&text, |on| {
             let (token, start, mark) = names.next().expect("there is a `$` for each");
-            tokens.push(token, start, mark);
+            on.output.tokens.push(token, start, mark);
         });
         let tokens = written.end();
         let site = Call {

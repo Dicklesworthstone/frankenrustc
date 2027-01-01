@@ -1,0 +1,1564 @@
+#![feature(prelude_import)]
+#![feature(derive_const, const_trait_impl, const_clone, const_cmp,
+const_default)]
+#![allow(dead_code)]
+extern crate std;
+#[prelude_import]
+use std::prelude::rust_2024::*;
+
+struct Plain {
+    a: u8,
+    b: Unit,
+    c: u8,
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Plain { }
+#[automatically_derived]
+impl ::core::clone::Clone for Plain {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        let _: ::core::clone::AssertParamIsClone<u8>;
+        let _: ::core::clone::AssertParamIsClone<Unit>;
+        *self
+    }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Plain { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Plain {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field3_finish(f, "Plain a b c",
+            &self.a, &self.b, &&self.c)
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Plain {
+    #[inline]
+    fn default() -> Self {
+        Plain {
+            a: ::core::default::Default::default(),
+            b: ::core::default::Default::default(),
+            c: ::core::default::Default::default(),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Plain { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Plain {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.a == other.a && self.c == other.c && self.b == other.b
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Plain {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<u8>;
+        let _: ::core::cmp::AssertParamIsEq<Unit>;
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Plain {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Plain {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match ::core::cmp::Ord::cmp(&self.a, &other.a) {
+            ::core::cmp::Ordering::Equal =>
+                match ::core::cmp::Ord::cmp(&self.b, &other.b) {
+                    ::core::cmp::Ordering::Equal =>
+                        ::core::cmp::Ord::cmp(&self.c, &other.c),
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Plain {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&self.a, state);
+        ::core::hash::Hash::hash(&self.b, state);
+        ::core::hash::Hash::hash(&self.c, state)
+    }
+}
+struct Unit;
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Unit { }
+#[automatically_derived]
+impl ::core::clone::Clone for Unit {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Unit { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Unit {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f, "Unit")
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Unit {
+    #[inline]
+    fn default() -> Self { Unit {} }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Unit { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Unit {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { true }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Unit { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Unit {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Unit {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ordering::Equal
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Unit {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {}
+}
+struct Braces {}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Braces { }
+#[automatically_derived]
+impl ::core::clone::Clone for Braces {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Braces { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Braces {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f, "Braces")
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Braces {
+    #[inline]
+    fn default() -> Self { Braces {} }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Braces { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Braces {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { true }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Braces { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Braces {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Braces {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ordering::Equal
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Braces {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {}
+}
+struct Parens();
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Parens { }
+#[automatically_derived]
+impl ::core::clone::Clone for Parens {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Parens { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Parens {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f, "Parens")
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Parens {
+    #[inline]
+    fn default() -> Self { Parens {} }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Parens { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Parens {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { true }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Parens { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Parens {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Parens {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ordering::Equal
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Parens {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {}
+}
+struct Pair<'a: 'static, T: Iterator = std::vec::IntoIter<u8>, const N : usize
+    = 3>(T::Item, &'a [u8; N], Option<T>) where T: Clone;
+#[automatically_derived]
+impl<'a: 'static, T: ::core::clone::Clone + Iterator, const N : usize>
+    ::core::clone::Clone for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::clone::Clone {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        Pair(::core::clone::Clone::clone(&self.0),
+            ::core::clone::Clone::clone(&self.1),
+            ::core::clone::Clone::clone(&self.2))
+    }
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::fmt::Debug + Iterator, const N : usize>
+    ::core::fmt::Debug for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::fmt::Debug {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field3_finish(f, "Pair", &self.0,
+            &self.1, &&self.2)
+    }
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::cmp::PartialEq + Iterator, const N : usize>
+    ::core::marker::StructuralPartialEq for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::cmp::PartialEq {
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::cmp::PartialEq + Iterator, const N : usize>
+    ::core::cmp::PartialEq for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::cmp::PartialEq {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1 && self.2 == other.2
+    }
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::cmp::Eq + Iterator, const N : usize>
+    ::core::cmp::Eq for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::cmp::Eq {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<T::Item>;
+        let _: ::core::cmp::AssertParamIsEq<&'a [u8; N]>;
+        let _: ::core::cmp::AssertParamIsEq<Option<T>>;
+    }
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::cmp::PartialOrd + Iterator, const N : usize>
+    ::core::cmp::PartialOrd for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::cmp::PartialOrd {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        match ::core::cmp::PartialOrd::partial_cmp(&self.0, &other.0) {
+            ::core::option::Option::Some(::core::cmp::Ordering::Equal) =>
+                match ::core::cmp::PartialOrd::partial_cmp(&self.1, &other.1)
+                    {
+                    ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                        => ::core::cmp::PartialOrd::partial_cmp(&self.2, &other.2),
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::cmp::Ord + Iterator, const N : usize>
+    ::core::cmp::Ord for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::cmp::Ord {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match ::core::cmp::Ord::cmp(&self.0, &other.0) {
+            ::core::cmp::Ordering::Equal =>
+                match ::core::cmp::Ord::cmp(&self.1, &other.1) {
+                    ::core::cmp::Ordering::Equal =>
+                        ::core::cmp::Ord::cmp(&self.2, &other.2),
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl<'a: 'static, T: ::core::hash::Hash + Iterator, const N : usize>
+    ::core::hash::Hash for Pair<'a, T, N> where T: Clone,
+    T::Item: ::core::hash::Hash {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&self.0, state);
+        ::core::hash::Hash::hash(&self.1, state);
+        ::core::hash::Hash::hash(&self.2, state)
+    }
+}
+#[repr(C, packed(2))]
+struct Packed {
+    a: u8,
+    b: u32,
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Packed { }
+#[automatically_derived]
+impl ::core::clone::Clone for Packed {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        let _: ::core::clone::AssertParamIsClone<u8>;
+        let _: ::core::clone::AssertParamIsClone<u32>;
+        *self
+    }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Packed { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Packed {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field2_finish(f, "Packed a b",
+            &{ self.a }, &&{ self.b })
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Packed {
+    #[inline]
+    fn default() -> Self {
+        Packed {
+            a: ::core::default::Default::default(),
+            b: ::core::default::Default::default(),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Packed { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Packed {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ({ self.a }) == ({ other.a }) && ({ self.b }) == ({ other.b })
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Packed {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<u8>;
+        let _: ::core::cmp::AssertParamIsEq<u32>;
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Packed {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Packed {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match ::core::cmp::Ord::cmp(&{ self.a }, &{ other.a }) {
+            ::core::cmp::Ordering::Equal =>
+                ::core::cmp::Ord::cmp(&{ self.b }, &{ other.b }),
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Packed {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&{ self.a }, state);
+        ::core::hash::Hash::hash(&{ self.b }, state)
+    }
+}
+#[repr(packed)]
+struct PackedOf<T>(T, (), u16) where T: Copy;
+#[automatically_derived]
+impl<T: ::core::clone::Clone + ::core::marker::Copy> ::core::clone::Clone for
+    PackedOf<T> where T: Copy {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        PackedOf(::core::clone::Clone::clone(&{ self.0 }),
+            ::core::clone::Clone::clone(&{ self.1 }),
+            ::core::clone::Clone::clone(&{ self.2 }))
+    }
+}
+#[automatically_derived]
+impl<T: ::core::fmt::Debug + ::core::marker::Copy> ::core::fmt::Debug for
+    PackedOf<T> where T: Copy {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field3_finish(f, "PackedOf",
+            &{ self.0 }, &{ self.1 }, &&{ self.2 })
+    }
+}
+#[automatically_derived]
+impl<T: ::core::default::Default> ::core::default::Default for PackedOf<T>
+    where T: Copy {
+    #[inline]
+    fn default() -> Self {
+        PackedOf(::core::default::Default::default(),
+            ::core::default::Default::default(),
+            ::core::default::Default::default())
+    }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialEq> ::core::marker::StructuralPartialEq for
+    PackedOf<T> where T: Copy {
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialEq + ::core::marker::Copy> ::core::cmp::PartialEq
+    for PackedOf<T> where T: Copy {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ({ self.1 }) == ({ other.1 }) && ({ self.2 }) == ({ other.2 }) &&
+            ({ self.0 }) == ({ other.0 })
+    }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::Eq + ::core::marker::Copy> ::core::cmp::Eq for
+    PackedOf<T> where T: Copy {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<T>;
+        let _: ::core::cmp::AssertParamIsEq<()>;
+        let _: ::core::cmp::AssertParamIsEq<u16>;
+    }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialOrd + ::core::marker::Copy>
+    ::core::cmp::PartialOrd for PackedOf<T> where T: Copy {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        match ::core::cmp::PartialOrd::partial_cmp(&{ self.0 }, &{ other.0 })
+            {
+            ::core::option::Option::Some(::core::cmp::Ordering::Equal) =>
+                match ::core::cmp::PartialOrd::partial_cmp(&{ self.1 },
+                        &{ other.1 }) {
+                    ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                        =>
+                        ::core::cmp::PartialOrd::partial_cmp(&{ self.2 },
+                            &{ other.2 }),
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::Ord + ::core::marker::Copy> ::core::cmp::Ord for
+    PackedOf<T> where T: Copy {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match ::core::cmp::Ord::cmp(&{ self.0 }, &{ other.0 }) {
+            ::core::cmp::Ordering::Equal =>
+                match ::core::cmp::Ord::cmp(&{ self.1 }, &{ other.1 }) {
+                    ::core::cmp::Ordering::Equal =>
+                        ::core::cmp::Ord::cmp(&{ self.2 }, &{ other.2 }),
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl<T: ::core::hash::Hash + ::core::marker::Copy> ::core::hash::Hash for
+    PackedOf<T> where T: Copy {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&{ self.0 }, state);
+        ::core::hash::Hash::hash(&{ self.1 }, state);
+        ::core::hash::Hash::hash(&{ self.2 }, state)
+    }
+}
+enum Never {}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Never { }
+#[automatically_derived]
+impl ::core::clone::Clone for Never {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Never { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Never {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        match *self {}
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Never { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Never {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { match *self {} }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Never { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Never {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        match *self {}
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Never {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering { match *self {} }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Never {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        match *self {}
+    }
+}
+enum One {
+
+    #[default]
+    A,
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for One { }
+#[automatically_derived]
+impl ::core::clone::Clone for One {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for One { }
+#[automatically_derived]
+impl ::core::fmt::Debug for One {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f, "A")
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for One {
+    #[inline]
+    fn default() -> Self { Self::A }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for One { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for One {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { true }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for One { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for One {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for One {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ordering::Equal
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for One {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {}
+}
+enum OneBraces { A {}, }
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for OneBraces { }
+#[automatically_derived]
+impl ::core::clone::Clone for OneBraces {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for OneBraces { }
+#[automatically_derived]
+impl ::core::fmt::Debug for OneBraces {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f, "A")
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for OneBraces { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for OneBraces {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { true }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for OneBraces { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for OneBraces {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for OneBraces {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ordering::Equal
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for OneBraces {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {}
+}
+enum OneParens { A(), }
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for OneParens { }
+#[automatically_derived]
+impl ::core::clone::Clone for OneParens {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for OneParens { }
+#[automatically_derived]
+impl ::core::fmt::Debug for OneParens {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f, "A")
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for OneParens { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for OneParens {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { true }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for OneParens { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for OneParens {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for OneParens {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ordering::Equal
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for OneParens {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {}
+}
+enum OneField { A(u8), }
+#[automatically_derived]
+impl ::core::clone::Clone for OneField {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        match self {
+            Self::A(__self_0) =>
+                OneField::A(::core::clone::Clone::clone(__self_0)),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::fmt::Debug for OneField {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        match self {
+            Self::A(__self_0) =>
+                ::core::fmt::Formatter::debug_struct_field1_finish(f, "A",
+                    &__self_0),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for OneField { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for OneField {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::A(__self_0), Self::A(__arg1_0)) => __self_0 == __arg1_0,
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for OneField {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<u8>;
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for OneField {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for OneField {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match (self, other) {
+            (Self::A(__self_0), Self::A(__arg1_0)) =>
+                ::core::cmp::Ord::cmp(__self_0, __arg1_0),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for OneField {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        match self {
+            Self::A(__self_0) => ::core::hash::Hash::hash(__self_0, state),
+        }
+    }
+}
+enum Few {
+
+    #[default]
+    A,
+    B {},
+    C(),
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Few { }
+#[automatically_derived]
+impl ::core::clone::Clone for Few {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Few { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Few {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::write_str(f,
+            match self { Few::A => "A", Few::B {} => "B", Few::C() => "C", })
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Few {
+    #[inline]
+    fn default() -> Self { Self::A }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Few { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Few {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ::core::intrinsics::discriminant_value(self) ==
+            ::core::intrinsics::discriminant_value(other)
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Few { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Few {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Few {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ord::cmp(&::core::intrinsics::discriminant_value(self),
+            &::core::intrinsics::discriminant_value(other))
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Few {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&::core::intrinsics::discriminant_value(self),
+            state)
+    }
+}
+enum Many { A, Bb = 7, Ccc, D, E, }
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Many { }
+#[automatically_derived]
+impl ::core::clone::Clone for Many {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { *self }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Many { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Many {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_c_like_enum_write_str(f, "A Bb Ccc D E",
+            match self {
+                Many::A => 0usize,
+                Many::Bb => 2usize,
+                Many::Ccc => 5usize,
+                Many::D => 9usize,
+                Many::E => 11usize,
+            })
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Many { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Many {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ::core::intrinsics::discriminant_value(self) ==
+            ::core::intrinsics::discriminant_value(other)
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Many { }
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Many {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Many {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        ::core::cmp::Ord::cmp(&::core::intrinsics::discriminant_value(self),
+            &::core::intrinsics::discriminant_value(other))
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Many {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&::core::intrinsics::discriminant_value(self),
+            state)
+    }
+}
+#[allow(non_camel_case_types)]
+enum Mixed<T> {
+    A,
+    B(u8, T),
+    C {
+        x: Vec<Vec<T>>,
+    },
+    D,
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::clone::Clone> ::core::clone::Clone for Mixed<T> {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        match self {
+            Self::A => Mixed::A,
+            Self::B(__self_0, __self_1) =>
+                Mixed::B(::core::clone::Clone::clone(__self_0),
+                    ::core::clone::Clone::clone(__self_1)),
+            Self::C { x: __self_0 } =>
+                Mixed::C { x: ::core::clone::Clone::clone(__self_0) },
+            Self::D => Mixed::D,
+        }
+    }
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::fmt::Debug> ::core::fmt::Debug for Mixed<T> {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        match self {
+            Self::A => ::core::fmt::Formatter::write_str(f, "A"),
+            Self::B(__self_0, __self_1) =>
+                ::core::fmt::Formatter::debug_struct_field2_finish(f, "B",
+                    __self_0, &__self_1),
+            Self::C { x: __self_0 } =>
+                ::core::fmt::Formatter::debug_struct_field1_finish(f, "C x",
+                    &__self_0),
+            Self::D => ::core::fmt::Formatter::write_str(f, "D"),
+        }
+    }
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::cmp::PartialEq> ::core::marker::StructuralPartialEq for
+    Mixed<T> {
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::cmp::PartialEq> ::core::cmp::PartialEq for Mixed<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ::core::intrinsics::discriminant_value(self) ==
+                ::core::intrinsics::discriminant_value(other) &&
+            match (self, other) {
+                (Self::B(__self_0, __self_1), Self::B(__arg1_0, __arg1_1)) =>
+                    __self_0 == __arg1_0 && __self_1 == __arg1_1,
+                (Self::C { x: __self_0 }, Self::C { x: __arg1_0 }) =>
+                    __self_0 == __arg1_0,
+                _ => true,
+            }
+    }
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::cmp::Eq> ::core::cmp::Eq for Mixed<T> {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<u8>;
+        let _: ::core::cmp::AssertParamIsEq<T>;
+        let _: ::core::cmp::AssertParamIsEq<Vec<Vec<T>>>;
+    }
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::cmp::PartialOrd> ::core::cmp::PartialOrd for Mixed<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        match (self, other) {
+            (Self::B(__self_0, __self_1), Self::B(__arg1_0, __arg1_1)) =>
+                match ::core::cmp::PartialOrd::partial_cmp(__self_0, __arg1_0)
+                    {
+                    ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                        => ::core::cmp::PartialOrd::partial_cmp(__self_1, __arg1_1),
+                    cmp => cmp,
+                },
+            (Self::C { x: __self_0 }, Self::C { x: __arg1_0 }) =>
+                ::core::cmp::PartialOrd::partial_cmp(__self_0, __arg1_0),
+            _ =>
+                ::core::cmp::PartialOrd::partial_cmp(&::core::intrinsics::discriminant_value(self),
+                    &::core::intrinsics::discriminant_value(other)),
+        }
+    }
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::cmp::Ord> ::core::cmp::Ord for Mixed<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match (self, other) {
+            (Self::B(__self_0, __self_1), Self::B(__arg1_0, __arg1_1)) =>
+                match ::core::cmp::Ord::cmp(__self_0, __arg1_0) {
+                    ::core::cmp::Ordering::Equal =>
+                        ::core::cmp::Ord::cmp(__self_1, __arg1_1),
+                    cmp => cmp,
+                },
+            (Self::C { x: __self_0 }, Self::C { x: __arg1_0 }) =>
+                ::core::cmp::Ord::cmp(__self_0, __arg1_0),
+            _ =>
+                ::core::cmp::Ord::cmp(&::core::intrinsics::discriminant_value(self),
+                    &::core::intrinsics::discriminant_value(other)),
+        }
+    }
+}
+#[automatically_derived]
+#[allow(non_camel_case_types)]
+impl<T: ::core::hash::Hash> ::core::hash::Hash for Mixed<T> {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&::core::intrinsics::discriminant_value(self),
+            state);
+        match self {
+            Self::B(__self_0, __self_1) => {
+                ::core::hash::Hash::hash(__self_0, state);
+                ::core::hash::Hash::hash(__self_1, state)
+            }
+            Self::C { x: __self_0 } =>
+                ::core::hash::Hash::hash(__self_0, state),
+            _ => {}
+        }
+    }
+}
+enum Far { A(u8), B, C, D(u8), E, F(u8), }
+#[automatically_derived]
+impl ::core::clone::Clone for Far {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        match self {
+            Self::A(__self_0) =>
+                Far::A(::core::clone::Clone::clone(__self_0)),
+            Self::B => Far::B,
+            Self::C => Far::C,
+            Self::D(__self_0) =>
+                Far::D(::core::clone::Clone::clone(__self_0)),
+            Self::E => Far::E,
+            Self::F(__self_0) =>
+                Far::F(::core::clone::Clone::clone(__self_0)),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::fmt::Debug for Far {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        match self {
+            Self::A(__self_0) =>
+                ::core::fmt::Formatter::debug_struct_field1_finish(f, "A",
+                    &__self_0),
+            Self::B => ::core::fmt::Formatter::write_str(f, "B"),
+            Self::C => ::core::fmt::Formatter::write_str(f, "C"),
+            Self::D(__self_0) =>
+                ::core::fmt::Formatter::debug_struct_field1_finish(f, "D",
+                    &__self_0),
+            Self::E => ::core::fmt::Formatter::write_str(f, "E"),
+            Self::F(__self_0) =>
+                ::core::fmt::Formatter::debug_struct_field1_finish(f, "F",
+                    &__self_0),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Far { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Far {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ::core::intrinsics::discriminant_value(self) ==
+                ::core::intrinsics::discriminant_value(other) &&
+            match (self, other) {
+                (Self::A(__self_0), Self::A(__arg1_0)) =>
+                    __self_0 == __arg1_0,
+                (Self::D(__self_0), Self::D(__arg1_0)) =>
+                    __self_0 == __arg1_0,
+                (Self::F(__self_0), Self::F(__arg1_0)) =>
+                    __self_0 == __arg1_0,
+                _ => true,
+            }
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Far {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<u8>;
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Far {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Far {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match ::core::cmp::Ord::cmp(&::core::intrinsics::discriminant_value(self),
+                &::core::intrinsics::discriminant_value(other)) {
+            ::core::cmp::Ordering::Equal =>
+                match (self, other) {
+                    (Self::A(__self_0), Self::A(__arg1_0)) =>
+                        ::core::cmp::Ord::cmp(__self_0, __arg1_0),
+                    (Self::D(__self_0), Self::D(__arg1_0)) =>
+                        ::core::cmp::Ord::cmp(__self_0, __arg1_0),
+                    (Self::F(__self_0), Self::F(__arg1_0)) =>
+                        ::core::cmp::Ord::cmp(__self_0, __arg1_0),
+                    _ => ::core::cmp::Ordering::Equal,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Far {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&::core::intrinsics::discriminant_value(self),
+            state);
+        match self {
+            Self::A(__self_0) => ::core::hash::Hash::hash(__self_0, state),
+            Self::D(__self_0) => ::core::hash::Hash::hash(__self_0, state),
+            Self::F(__self_0) => ::core::hash::Hash::hash(__self_0, state),
+            _ => {}
+        }
+    }
+}
+union Either<T: Copy> {
+    a: u8,
+    b: T,
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl<T: ::core::marker::Copy + ::core::clone::TrivialClone + Copy>
+    ::core::clone::TrivialClone for Either<T> {
+}
+#[automatically_derived]
+impl<T: ::core::marker::Copy + ::core::clone::Clone + Copy>
+    ::core::clone::Clone for Either<T> {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        let _: ::core::clone::AssertParamIsCopy<Self>;
+        *self
+    }
+}
+#[automatically_derived]
+impl<T: ::core::marker::Copy + Copy> ::core::marker::Copy for Either<T> { }
+struct Six {
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: [u8],
+}
+#[automatically_derived]
+impl ::core::fmt::Debug for Six {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_fields_finish(f,
+            "Six a b c d e f",
+            &[&self.a, &self.b, &self.c, &self.d, &self.e, &&self.f])
+    }
+}
+struct Wide<T: Trait<Y : Copy>> {
+    f: for<'b> fn(&'b <T as Trait>::X, Option<T::Y>),
+    g: std::rc::Rc<dyn for<'c> Fn(&'c T::Y) -> [T::Y; 1]>,
+    h: Vec<T::Y>,
+}
+#[automatically_derived]
+impl<T: ::core::clone::Clone + Trait<Y : Copy>> ::core::clone::Clone for
+    Wide<T> where for<'b> T::Y: ::core::clone::Clone,
+    for<'c> T::Y: ::core::clone::Clone, for<'c> T::Y: ::core::clone::Clone,
+    T::Y: ::core::clone::Clone {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        Wide {
+            f: ::core::clone::Clone::clone(&self.f),
+            g: ::core::clone::Clone::clone(&self.g),
+            h: ::core::clone::Clone::clone(&self.h),
+        }
+    }
+}
+trait Trait {
+    type X;
+    type Y;
+}
+struct Constant<T>(T);
+#[automatically_derived]
+const impl<T: [const] ::core::clone::Clone> ::core::clone::Clone for
+    Constant<T> {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { Constant(::core::clone::Clone::clone(&self.0)) }
+}
+#[automatically_derived]
+const impl<T: [const] ::core::default::Default> ::core::default::Default for
+    Constant<T> {
+    #[inline]
+    fn default() -> Self { Constant(::core::default::Default::default()) }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialEq> ::core::marker::StructuralPartialEq for
+    Constant<T> {
+}
+#[automatically_derived]
+const impl<T: [const] ::core::cmp::PartialEq> ::core::cmp::PartialEq for
+    Constant<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+struct Floats {
+    a: f32,
+    b: [u8; 2],
+    c: bool,
+    d: &'static str,
+    e: *const u8,
+    f: (),
+    g: char,
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Floats { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Floats {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.a == other.a && self.c == other.c && self.e == other.e &&
+                        self.f == other.f && self.g == other.g && self.b == other.b
+            && self.d == other.d
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Floats {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        match ::core::cmp::PartialOrd::partial_cmp(&self.a, &other.a) {
+            ::core::option::Option::Some(::core::cmp::Ordering::Equal) =>
+                match ::core::cmp::PartialOrd::partial_cmp(&self.b, &other.b)
+                    {
+                    ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                        =>
+                        match ::core::cmp::PartialOrd::partial_cmp(&self.c,
+                                &other.c) {
+                            ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                                =>
+                                match ::core::cmp::PartialOrd::partial_cmp(&self.d,
+                                        &other.d) {
+                                    ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                                        =>
+                                        match ::core::cmp::PartialOrd::partial_cmp(&self.e,
+                                                &other.e) {
+                                            ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                                                =>
+                                                match ::core::cmp::PartialOrd::partial_cmp(&self.f,
+                                                        &other.f) {
+                                                    ::core::option::Option::Some(::core::cmp::Ordering::Equal)
+                                                        => ::core::cmp::PartialOrd::partial_cmp(&self.g, &other.g),
+                                                    cmp => cmp,
+                                                },
+                                            cmp => cmp,
+                                        },
+                                    cmp => cmp,
+                                },
+                            cmp => cmp,
+                        },
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+macro_rules! made {
+    ($name:ident $field:ident $ty:ty) =>
+    {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord,
+        Hash)] struct $name { $field: $ty, other: $ty, cmp: [$ty; 2] }
+    }
+}
+struct Made {
+    state: Option<u8>,
+    other: Option<u8>,
+    cmp: [Option<u8>; 2],
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Made { }
+#[automatically_derived]
+impl ::core::clone::Clone for Made {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        let _: ::core::clone::AssertParamIsClone<Option<u8>>;
+        let _: ::core::clone::AssertParamIsClone<Option<u8>>;
+        let _: ::core::clone::AssertParamIsClone<[Option<u8>; 2]>;
+        *self
+    }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Made { }
+#[automatically_derived]
+impl ::core::fmt::Debug for Made {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field3_finish(f,
+            "Made state other cmp", &self.state, &self.other, &&self.cmp)
+    }
+}
+#[automatically_derived]
+impl ::core::default::Default for Made {
+    #[inline]
+    fn default() -> Self {
+        Made {
+            state: ::core::default::Default::default(),
+            other: ::core::default::Default::default(),
+            cmp: ::core::default::Default::default(),
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Made { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Made {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state && self.other == other.other &&
+            self.cmp == other.cmp
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Eq for Made {
+    #[inline]
+    #[doc(hidden)]
+    #[coverage(off)]
+    fn assert_fields_are_eq(&self) {
+        let _: ::core::cmp::AssertParamIsEq<Option<u8>>;
+        let _: ::core::cmp::AssertParamIsEq<Option<u8>>;
+        let _: ::core::cmp::AssertParamIsEq<[Option<u8>; 2]>;
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Made {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::option::Option::Some(::core::cmp::Ord::cmp(self, other))
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::Ord for Made {
+    #[inline]
+    fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
+        match ::core::cmp::Ord::cmp(&self.state, &other.state) {
+            ::core::cmp::Ordering::Equal =>
+                match ::core::cmp::Ord::cmp(&self.other, &other.other) {
+                    ::core::cmp::Ordering::Equal =>
+                        ::core::cmp::Ord::cmp(&self.cmp, &other.cmp),
+                    cmp => cmp,
+                },
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+impl ::core::hash::Hash for Made {
+    #[inline]
+    fn hash<__H: ::core::hash::Hasher>(&self, state: &mut __H) {
+        ::core::hash::Hash::hash(&self.state, state);
+        ::core::hash::Hash::hash(&self.other, state);
+        ::core::hash::Hash::hash(&self.cmp, state)
+    }
+}
+struct Twice(u8, Inner<u8>);
+#[automatically_derived]
+impl ::core::fmt::Debug for Twice {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field2_finish(f, "Twice",
+            &self.0, &&self.1)
+    }
+}
+#[automatically_derived]
+impl ::core::marker::StructuralPartialEq for Twice { }
+#[automatically_derived]
+impl ::core::cmp::PartialEq for Twice {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+#[automatically_derived]
+impl ::core::cmp::PartialOrd for Twice {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        match ::core::cmp::PartialOrd::partial_cmp(&self.0, &other.0) {
+            ::core::option::Option::Some(::core::cmp::Ordering::Equal) =>
+                ::core::cmp::PartialOrd::partial_cmp(&self.1, &other.1),
+            cmp => cmp,
+        }
+    }
+}
+#[automatically_derived]
+#[doc(hidden)]
+unsafe impl ::core::clone::TrivialClone for Twice { }
+#[automatically_derived]
+impl ::core::clone::Clone for Twice {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self {
+        let _: ::core::clone::AssertParamIsClone<u8>;
+        let _: ::core::clone::AssertParamIsClone<Inner<u8>>;
+        *self
+    }
+}
+#[automatically_derived]
+impl ::core::marker::Copy for Twice { }
+struct Inner<T>(T);
+#[automatically_derived]
+impl<T: ::core::clone::Clone> ::core::clone::Clone for Inner<T> {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn clone(&self) -> Self { Inner(::core::clone::Clone::clone(&self.0)) }
+}
+#[automatically_derived]
+impl<T: ::core::marker::Copy> ::core::marker::Copy for Inner<T> { }
+#[automatically_derived]
+impl<T: ::core::fmt::Debug> ::core::fmt::Debug for Inner<T> {
+    #[inline]
+    #[rustc_trivial_field_reads]
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        ::core::fmt::Formatter::debug_struct_field1_finish(f, "Inner",
+            &&self.0)
+    }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialEq> ::core::marker::StructuralPartialEq for
+    Inner<T> {
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialEq> ::core::cmp::PartialEq for Inner<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+#[automatically_derived]
+impl<T: ::core::cmp::PartialOrd> ::core::cmp::PartialOrd for Inner<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self)
+        -> ::core::option::Option<::core::cmp::Ordering> {
+        ::core::cmp::PartialOrd::partial_cmp(&self.0, &other.0)
+    }
+}
+fn main() {
+    struct Local<T>(T);
+    #[automatically_derived]
+    impl<T: ::core::clone::Clone> ::core::clone::Clone for Local<T> {
+        #[inline]
+        #[rustc_trivial_field_reads]
+        fn clone(&self) -> Self {
+            Local(::core::clone::Clone::clone(&self.0))
+        }
+    }
+    #[automatically_derived]
+    impl<T: ::core::fmt::Debug> ::core::fmt::Debug for Local<T> {
+        #[inline]
+        #[rustc_trivial_field_reads]
+        fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+            ::core::fmt::Formatter::debug_struct_field1_finish(f, "Local",
+                &&self.0)
+        }
+    }
+    #[automatically_derived]
+    impl<T: ::core::cmp::PartialEq> ::core::marker::StructuralPartialEq for
+        Local<T> {
+    }
+    #[automatically_derived]
+    impl<T: ::core::cmp::PartialEq> ::core::cmp::PartialEq for Local<T> {
+        #[inline]
+        fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    }
+    let _ = Local(1).clone() == Local(1);
+}

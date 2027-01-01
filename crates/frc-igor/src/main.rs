@@ -46,9 +46,9 @@
 //!   `clauses`, Cortex does not hear of a body's clauses when Custody asks it.
 //! - `FRC_IGOR_WRONG_MACROS`: `edition`, `groups`, `hygiene`, `name` or `spacing`. With `macros`, tells Scalpel something
 //!   wrong of that kind about the macros, their calls or what those made. The comparison has to notice it.
-//! - `FRC_IGOR_WRONG_NAMES`: `cfg`, `chain`, `constants`, `hygiene`, `imports`, `lifetimes`, `rules` or `vis`. With
-//!   `resolve`, tells Scalpel something wrong of that kind about the crate, or asks it too late. The comparison has to
-//!   notice it.
+//! - `FRC_IGOR_WRONG_NAMES`: `cfg`, `chain`, `constants`, `derives`, `hygiene`, `imports`, `lifetimes`, `rules`, `traits` or
+//!   `vis`. With `resolve`, tells Scalpel something wrong of that kind about the crate, asks it too late, or changes what it
+//!   wrote. The comparison has to notice it.
 //! - `FRC_IGOR_WRONG_TYPES`: `1`, `backwards`, `nature`, `replay` or `tree`. With `types`, makes numbers without a type
 //!   `i64`, some answers about types wrong, or a borrow in each body from Scalpel's trees one of the other kind. The
 //!   comparison has to notice it.

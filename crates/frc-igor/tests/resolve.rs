@@ -429,6 +429,17 @@ fn the_same_traits_are_in_scope_in_both() {
     assert!(wrong.findings.contains_key("other traits alone"), "{:#?}", wrong.findings);
 }
 
+/// With the types that Scalpel's own test has.
+#[test]
+fn derives_write_the_same_in_both() {
+    let run = |wrong| run_file("../frc-scalpel/src/expand/derives.rs", "derives", 2024, wrong, &[]);
+    let right = run(None);
+    expands(&right);
+    assert!(right.numbers["derived"] > 150, "{:?}", right.numbers);
+    let wrong = run(Some("derives"));
+    assert!(wrong.findings.contains_key("another derive alone"), "{:#?}", wrong.findings);
+}
+
 #[test]
 fn lifetimes_stand_for_the_same_in_both() {
     let right = run("lifetimes", 2021, None);

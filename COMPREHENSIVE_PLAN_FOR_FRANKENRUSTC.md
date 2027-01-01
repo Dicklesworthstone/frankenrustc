@@ -1006,7 +1006,17 @@ In this comparison `rustc`'s syntax tree says what the crate declares. The next 
 
 In `tests/ui`, `rustc` rejects 1,710 of the crates that are left to it. The other 253 have almost only unstable syntax and macros in them, some headers before the first item and marks for the direction of text, attributes from the command, or macros nested too deep. Outside of `tests/ui`, no crate is left.
 
-Not there yet: calling the functions of macro crates (Marionette, §10), the worklist and parallel calls, closing S1 module by module (§9.10), `cfg_accessible`, and `macro_rules!` with rules for attributes and derives. The `impl`s of the compiler's derives and the calls that a `format_args!` becomes are still missing (`SCL.06`). How long all of this takes was not compared with `rustc`.
+Not there yet: calling the functions of macro crates (Marionette, §10), the worklist and parallel calls, closing S1 module by module (§9.10), `cfg_accessible`, and `macro_rules!` with rules for attributes and derives. The calls that a `format_args!` becomes are no text here. They are made when bodies are read (§11.10). How long all of this takes was not compared with `rustc`.
+
+**Standard derives, what exists** `[OBSERVED]`. `expand/compiler/derive.rs` writes the `impl`s of `Clone`, `Copy`, `Debug`, `Default`, `Eq`, `Hash`, `Ord`, `PartialEq` and `PartialOrd` (`SCL.06/1`). Each is written as Rust and then parsed like what any other macro makes. Names, bounds and types are copied from the type, so they still belong to who wrote them. No derive declares a name, so all are written at the end, when nothing else waits. The text of each call is compared with what `rustc`'s printer says about the same call, without attributes for lints, documentation and LLVM, which Scalpel does not write yet.
+
+| Compared | Crates | Calls with the same text | Crates with another text |
+|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 114,355 | 0 |
+| The standard library | 31 | 5,106 | 0 |
+| `rustc`'s own `tests/ui` | 24,888 | 3,790 | 1 |
+
+The crate that differs, `proc-macro/derive-cfg-nested-tokens`, has a `#[cfg]` inside the length of an array. `rustc` decides it before the derive runs, and Scalpel afterwards, in the copy. The result is the same. In types with a macro call, `rustc` shows what the call made, so only what stands in front of it is compared. The option `-Zfmt-debug`, which changes what `Debug` writes, leaves the crate to `rustc`. Text was worth comparing beside meaning: it showed that Scalpel did not know this option, which no name had shown. A planted mistake, `self` for `&self`, is noticed.
 
 **Literals and formats, what exists** `[OBSERVED, busy host]`. Scalpel knows what `concat!`, `concat_bytes!`, `env!`, `option_env!`, `stringify!`, `include_str!`, `include_bytes!`, `line!`, `column!`, `file!`, `module_path!` and `cfg!` say, also when one of them is an argument of another macro. For `stringify!` that takes `rustc`'s printer for tokens, with its rules about spaces and long lines, and for `line!` the outermost call. A `format_args!` becomes a list of texts and arguments, each with the number of the argument, its trait, width and precision. A test build describes each test by its name, its place and the message of `#[ignore]`. Igor compares every literal in every body with the one in `rustc`'s expanded tree, by its value and by how it is written, and every format part by part.
 
@@ -1033,7 +1043,7 @@ Another 8,162 paths in 209 crates of `tests/ui` belong to unstable syntax for de
 
 Not there yet: links in documentation, the search for `main`, and unstable syntax for delegation, return types and `move(…)`. Bodies are done one after the other.
 
-In this comparison `rustc`'s tree says what stands in signatures and bodies. The next one does without that tree. After its own expansion (§9.4), Scalpel walks over its own trees, and where a call stood, over what it made. The piece of each call says which nodes a condition took away and which became another call, so nothing is decided twice. All names, new variables, targets of labels and complaints must be the same as before, in the same order. Only the `impl`s of the compiler's derives are left out on both sides, because Scalpel does not write them yet.
+In this comparison `rustc`'s tree says what stands in signatures and bodies. The next one does without that tree. After its own expansion (§9.4), Scalpel walks over its own trees, and where a call stood, over what it made. The piece of each call says which nodes a condition took away and which became another call, so nothing is decided twice. All names, new variables, targets of labels and complaints must be the same as before, in the same order. The `impl`s of the standard derives are compared as text (§9.4), because `rustc` and Scalpel write them at different times.
 
 | Compared | Crates | Names in signatures and bodies | Different | Crates left to `rustc` |
 |---|---|---|---|---|
@@ -1362,24 +1372,24 @@ Paths at the pinned commit. Sizes `[OBSERVED]`.
 
 | Compared | Crates | Items from Scalpel | From `rustc` | Signatures the same | Left out | Different |
 |---|---|---|---|---|---|---|
-| The seven projects with their libraries | 1,342 | 1,050,621 | 238,568 | 1,284,824 | 4,365 | 0 |
+| The seven projects with their libraries | 1,342 | 1,289,049 | 140 | 1,284,824 | 4,365 | 0 |
 | Four of them with `--all-targets`, so with tests | 404 | 244,445 | 52,779 | 296,901 | 323 | 0 |
-| The standard library | 31 | 85,744 | 10,290 | 95,824 | 210 | 0 |
+| The standard library | 31 | 96,032 | 2 | 95,824 | 210 | 0 |
 
-The items from `rustc` are the `impl`s of the compiler's derives, which Scalpel does not write yet (`SCL.06`). What the projects leave out are functions that return a hidden type, such as `impl Iterator` or that of an `async fn` (`CTX.14`). The standard library also has the `rust-call` ABI, pattern types, aliases of traits and `const` bounds. In each of these crates both ways lead to the same verdicts about items, for the same reasons. In `tests/ui`, 23,396 crates were compared, and Scalpel's tree could be read in 18,524 of them. The counts differ in 207. In all but one of the differences between reasons, the new reader leaves an item out, and nothing is accepted that was not accepted before. All 207 are tests with errors or with unstable features, such as pinned references. `rustc` still computes the constants in types, such as the length of an array.
+The items from `rustc` are the lists of functions that it adds to macro crates. The row with tests is older: there the `impl`s of derives still came from `rustc`, 52,779 with those lists. What the projects leave out are functions that return a hidden type, such as `impl Iterator` or that of an `async fn` (`CTX.14`). The standard library also has the `rust-call` ABI, pattern types, aliases of traits and `const` bounds. In each of these crates both ways lead to the same verdicts about items, for the same reasons. In `tests/ui`, 23,396 crates were compared, and Scalpel's tree could be read in 18,524 of them. The counts differ in 207. In all but one of the differences between reasons, the new reader leaves an item out, and nothing is accepted that was not accepted before. All 207 are tests with errors or with unstable features, such as pinned references. `rustc` still computes the constants in types, such as the length of an array.
 
 `tests/ui` found five mistakes in the first version that the projects and the standard library had not shown. The worst one: an `impl Debug` that only stands inside the length of an array became a parameter of the function around it.
 
 **From Scalpel's trees to bodies, what exists** `[OBSERVED]`. The prototype from K7 got each body from `rustc`'s HIR. `frc-cortex/src/read/bodies.rs` now reads the bodies of functions and constants off the expanded tree instead, with the meaning of names, the traits in scope and the lifetimes that Scalpel found. `for`, `?`, `.await`, `format_args!`, `let … else` and some others become what they stand for, in the same order as in `rustc`'s lowering, because the order decides what is inferred. Cortex checks each body as before. The type of every expression, each coercion and each chosen method is compared with `rustc`'s.
 
-| Compared | Crates | Bodies | From Scalpel | From `rustc`: derives | From `rustc`: others | The same as in `rustc` | Left out by Cortex | Different |
-|---|---|---|---|---|---|---|---|---|
-| The seven projects with their libraries | 1,342 | 803,959 | 702,071 | 100,852 | 1,036 | 803,672 | 287 | 0 |
-| The standard library | 31 | 65,471 | 59,955 | 4,531 | 985 | 65,339 | 113 | 19 |
+| Compared | Crates | Bodies | From Scalpel | From `rustc` | The same as in `rustc` | Left out by Cortex | Different |
+|---|---|---|---|---|---|---|---|
+| The seven projects with their libraries | 1,342 | 803,959 | 800,398 | 3,561 | 803,672 | 287 | 0 |
+| The standard library | 31 | 65,471 | 64,147 | 1,324 | 65,339 | 113 | 19 |
 
-The functions of derives will come from Scalpel once it writes them (`SCL.06/1`). The other 1,036 bodies of the projects are left to `rustc` because a function wants one of its arguments to be a constant (433), because of inline assembly (278), because the crate `ahash` turns on the unstable `min_specialization` (305), and for other reasons (20). A crate that uses one of 47 unstable features which Scalpel's rules do not cover goes to `rustc` as a whole. In the standard library, which was read in spite of its features, Cortex gives the same answers from both trees. The 19 that differ there are types with a pattern in them, such as `1..`.
+Most of what the projects leave to `rustc` has to do with functions that want some of their arguments to be constants, such as `_mm_shuffle_epi8`: 433 bodies call one, and 2,385 others are such constants. 140 are the lists of functions that `rustc` adds to macro crates. An earlier version of this table counted these 2,525, and 339 such bodies in the standard library, as functions of derives, which was wrong. The rest has inline assembly (278), is in the crate `ahash`, which turns on the unstable `min_specialization` (305), or has other reasons (20). A crate that uses one of 47 unstable features which Scalpel's rules do not cover goes to `rustc` as a whole. In the standard library, which was read in spite of its features, Cortex gives the same answers from both trees. The 19 that differ there are types with a pattern in them, such as `1..`.
 
-In `tests/ui`, 23,320 crates have 89,285 bodies, and 61,080 of these come from Scalpel. What counts there is that a wrong program stays wrong: compared with a run that reads HIR, no body went from rejected to accepted. In 16 crates a reason is worded differently or a goal stays open instead. Three crates were in only one of the runs. In two of them, both with procedural macros that the same crate calls, Igor stops with a panic. In the third, `type-alias/lack-of-wfcheck`, the run never ended, because it asked for the value of `{ loop {} }` in an alias that nobody uses. That is repaired.
+In `tests/ui`, 23,320 crates have 89,286 bodies, and 63,431 of these come from Scalpel. What counts there is that a wrong program stays wrong: compared with a run that reads HIR, no body went from rejected to accepted. In 16 crates a reason is worded differently or a goal stays open instead. Three crates were in only one of the runs. In two of them, both with procedural macros that the same crate calls, Igor stops with a panic. In the third, `type-alias/lack-of-wfcheck`, the run never ended, because it asked for the value of `{ loop {} }` in an alias that nobody uses. That is repaired.
 
 A planted mistake, a borrow of the other kind in each body, is noticed in every body that has a borrow.
 

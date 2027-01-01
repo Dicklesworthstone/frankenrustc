@@ -15,11 +15,12 @@ use rustc_ast::{
     self as ast, AssocItemKind, ExprKind, GenericParamKind, ItemKind, NodeId, PatKind, StmtKind, TyKind,
     WherePredicateKind,
 };
+use rustc_ast_pretty::pprust::item_to_string;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def::Res;
 use rustc_middle::middle::resolve::ResolverAstLowering;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::hygiene::{AstPass, ExpnKind, MacroKind};
+use rustc_span::hygiene::{AstPass, ExpnId, ExpnKind, MacroKind};
 use rustc_span::{ByteSymbol, Span, sym};
 
 use super::kept;
@@ -110,6 +111,8 @@ pub struct Events {
     pub unnamed: Vec<NodeId>,
     /// Names that are arguments.
     pub arguments: FxHashSet<u32>,
+    /// What each call of a derive of the compiler made, as rustc prints it. Some make two items.
+    pub derived: Vec<(ExpnId, String)>,
 }
 
 #[derive(Clone)]
@@ -654,22 +657,38 @@ impl<'ast, 'tcx> Bodies<'_, 'tcx> {
     }
 }
 
-/// Whether Scalpel does not write this yet when it expands the crate by itself: the `impl` of a derive of the compiler, and
-/// the list of functions behind a macro crate.
-fn is_unwritten(names: &mut Told<'_>, item: &ast::Item) -> bool {
+/// What the compiler wrote, and whether Scalpel writes it too when it expands the crate by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfCompiler {
+    Derived,
+    /// The `impl` of a derive that Scalpel does not know, or the list of functions behind a macro crate.
+    Unwritten,
+}
+
+fn of_compiler(names: &mut Told<'_>, item: &ast::Item) -> Option<OfCompiler> {
     let data = item.span.ctxt().outer_expn_data();
     match data.kind {
-        ExpnKind::AstPass(AstPass::ProcMacroHarness) => true,
-        // No crate can use the derives that are functions in it.
-        ExpnKind::Macro(MacroKind::Derive, _) => data.macro_def_id.is_some_and(|of_macro| {
+        ExpnKind::AstPass(AstPass::ProcMacroHarness) => Some(OfCompiler::Unwritten),
+        ExpnKind::Macro(MacroKind::Derive, _) => {
             let world = &mut names.world;
-            of_macro.is_local() || {
+            let of_macro = data.macro_def_id?;
+            let builtin = if of_macro.is_local() {
+                world.builtin_of_crate(of_macro)
+            } else {
                 let of_macro = world.def(of_macro);
-                world.facts(of_macro).builtin.is_some()
-            }
-        }),
-        _ => false,
+                world.facts(of_macro).builtin
+            };
+            let builtin = builtin?;
+            let is_written = frc_scalpel::expand::writes(world.words.text(builtin));
+            Some(if is_written { OfCompiler::Derived } else { OfCompiler::Unwritten })
+        }
+        _ => None,
     }
+}
+
+/// Whether a derive wrote what stands there.
+fn is_derived(span: Span) -> bool {
+    matches!(span.ctxt().outer_expn_data().kind, ExpnKind::Macro(MacroKind::Derive, _))
 }
 
 /// Whether a pattern matches nothing, because `!` is in it.
@@ -710,7 +729,15 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
     }
 
     fn visit_item(&mut self, item: &'ast ast::Item) {
-        let is_unwritten = is_unwritten(self.names, item);
+        let of_compiler = of_compiler(self.names, item);
+        if of_compiler == Some(OfCompiler::Derived) {
+            let (call, text) = (item.span.ctxt().outer_expn(), item_to_string(item));
+            match self.events.derived.last_mut() {
+                Some((last, before)) if *last == call => *before += &text,
+                _ => self.events.derived.push((call, text)),
+            }
+        }
+        let is_unwritten = of_compiler == Some(OfCompiler::Unwritten);
         if is_unwritten {
             self.say(Event::StartUnwritten);
             self.in_unwritten = true;
@@ -896,6 +923,12 @@ impl<'ast> Visitor<'ast> for Bodies<'_, '_> {
     fn visit_generic_arg(&mut self, argument: &'ast ast::GenericArg) {
         match argument {
             ast::GenericArg::Lifetime(lifetime) => self.lifetime(Site::One(lifetime.id), lifetime.ident.span),
+            // Only a derive writes the name of a parameter like this. It means the same as the path of everybody else.
+            ast::GenericArg::Const(value)
+                if is_derived(value.value.span) && value.value.is_potential_trivial_const_arg() =>
+            {
+                self.constant(&value.value, Constant::Argument);
+            }
             ast::GenericArg::Const(value) => self.argument(value, Constant::Argument),
             ast::GenericArg::Type(ty) => {
                 if let TyKind::Path(None, path) = &ty.kind

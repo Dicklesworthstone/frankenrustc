@@ -848,6 +848,12 @@ impl<W: World> Names<W> {
     }
 
     /// The root of the crate that `crate`, `$crate` or `::` names.
+    /// The crate that `$crate` means.
+    pub(crate) fn dollar_crate(&mut self, context: Context) -> Def {
+        let root = self.crate_root(Ident { name: Name::DOLLAR_CRATE, context });
+        self.def_of(root)
+    }
+
     fn crate_root(&mut self, ident: Ident) -> ModuleId {
         let hygiene = &self.contexts.hygiene;
         let taken = if ident.name == Name::DOLLAR_CRATE {

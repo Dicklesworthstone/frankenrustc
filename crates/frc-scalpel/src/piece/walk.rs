@@ -102,6 +102,18 @@ enum Value {
     Expr(Option<Arc<Tree>>, usize),
 }
 
+/// An attribute of something that a derive reads.
+pub struct Says {
+    /// Empty if it is no single name.
+    pub name: String,
+    /// What is in the brackets.
+    pub tokens: Range<u32>,
+    /// Its arguments, from this bracket on.
+    pub group: Option<u32>,
+    /// Whether it says nothing but its name.
+    pub is_word: bool,
+}
+
 /// What an attribute says behind its name.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Told {
@@ -524,6 +536,23 @@ impl<'w> Walk<'w> {
         let what = Called::Attribute { text: on.number, token, node, is_inner, derives };
         self.call(on, [node, token as usize], what, path.clone(), [on.tokens.writer(token); 2], spot);
         Ok(true)
+    }
+
+    /// The attributes of a node once all conditions are decided, or `None` if they take it away.
+    pub fn attributes_of(&mut self, on: &Input, node: usize) -> Walked<Option<Vec<Says>>> {
+        let mut list = Vec::new();
+        for child in children(on.nodes, node).filter(|&child| on.kind(child) == NodeKind::Attr) {
+            if !self.attribute(on, None, child, &mut list, true)? {
+                return Ok(None);
+            }
+        }
+        let says = |one: Attr| {
+            let group = if let Value::Group(group) = one.value { Some(group) } else { None };
+            let end = group.map_or(one.token, |group| on.tokens.partner(group)) + 1;
+            let name = one.name.map_or_else(String::new, |name| self.words.text(name.name).to_owned());
+            Says { name, tokens: one.token..end, group, is_word: matches!(one.value, Value::Nothing) }
+        };
+        Ok(Some(list.into_iter().map(says).collect()))
     }
 
     /// What an attribute of a node says, once all conditions are decided. `None` if there is none.

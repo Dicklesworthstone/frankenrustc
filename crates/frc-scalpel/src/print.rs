@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::lex::Edition;
-use crate::macros::mark_of;
+use crate::macros::{bare, mark_of};
 use crate::parse::is_reserved;
 use crate::token::{Kind, Spacing, Token, View, Word};
 
@@ -95,6 +95,35 @@ fn text(on: View<'_>, at: u32) -> &str {
         "" => on.text(at),
         sign => sign,
     }
+}
+
+/// What a derive made, without what rustc's printer of trees adds and leaves out there: attributes, all `,`, and `where` or
+/// `;` in front of a brace. `crate_at` says what to write for the `$crate` at a token.
+pub fn plain(tokens: View<'_>, mut crate_at: impl FnMut(u32) -> String) -> String {
+    let mut all: Vec<Cow<'_, str>> = Vec::new();
+    let mut at = 0;
+    while tokens.list[at as usize].kind != Kind::Eof {
+        let token = tokens.list[at as usize];
+        let before = all.last().map(|word| &**word);
+        match token.kind {
+            Kind::Pound if tokens.list[at as usize + 1].kind == Kind::OpenBracket => at = tokens.partner(at + 1),
+            Kind::Comma | Kind::OpenGroup | Kind::CloseGroup => {}
+            Kind::Shr => all.push("> >".into()),
+            Kind::Shl => all.push("< <".into()),
+            // The half of a longer sign has no text.
+            Kind::Gt => all.push(">".into()),
+            _ if token.is(Word::DollarCrate) => all.push(crate_at(at).into()),
+            kind => {
+                let is_extra = kind == Kind::OpenBrace && before == Some("where");
+                if is_extra || kind == Kind::CloseBrace && before == Some(";") {
+                    all.pop();
+                }
+                all.push(bare(tokens.text(at)).into());
+            }
+        }
+        at += 1;
+    }
+    all.join(" ")
 }
 
 fn is_name(kind: Kind) -> bool {

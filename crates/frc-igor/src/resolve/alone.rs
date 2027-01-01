@@ -15,7 +15,7 @@ use frc_scalpel::expand::{Crate, Left, Literal, Loaded, Meanings as OurMeanings,
 use frc_scalpel::files::{Disk, Files};
 use frc_scalpel::format::{self, Align, Count, Hex, How, Sign};
 use frc_scalpel::hygiene::{Context, Expansion, Hygiene, Transparency as OurTransparency};
-use frc_scalpel::lex::Edition;
+use frc_scalpel::lex::{Edition, lex};
 use frc_scalpel::literal;
 use frc_scalpel::macros::{Definition, Output, define};
 use frc_scalpel::names::{
@@ -23,6 +23,7 @@ use frc_scalpel::names::{
     Names, Use, Vis, Words, World,
 };
 use frc_scalpel::piece::{Called, Piece, Rules, Value};
+use frc_scalpel::print::plain;
 use frc_scalpel::text::Text;
 use frc_scalpel::token::{Kind, Sources, Texts};
 use rustc_ast::literal::LitError;
@@ -34,10 +35,12 @@ use rustc_ast::{
 use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_metadata::creader::{CStore, LoadedMacro};
-use rustc_span::hygiene::{LocalExpnId, Transparency};
+use rustc_session::config::FmtDebug;
+use rustc_span::hygiene::{ExpnId, LocalExpnId, Transparency};
 use rustc_span::{Span, Symbol};
 use rustc_structures::CrateType;
 
+use super::Wrong;
 use super::bodies::{self, Events, Meanings};
 use super::kept;
 use super::lifetimes;
@@ -81,6 +84,8 @@ pub struct Outcome {
     pub names: usize,
     /// Literals that say the same there, those of them that a macro made, and those that Scalpel does not know.
     pub literals: [usize; 3],
+    /// Derives of the compiler that wrote the same.
+    pub derived: usize,
     /// There is nothing if something else is different.
     pub lifetimes: Option<lifetimes::Found>,
     /// What the expansion took, and the walk through signatures and bodies.
@@ -113,6 +118,12 @@ pub fn expand<'tcx>(
     rules: &Rules,
     theirs: &Theirs<'_, 'tcx>,
 ) -> (Outcome, Option<kept::Found<'tcx>>) {
+    let options = &world.tcx.sess.opts.unstable_opts;
+    if options.fmt_debug != FmtDebug::Full || !options.flatten_format_args {
+        // These change what `Debug` and formats become.
+        let left = Some("an option for formats that Scalpel does not know".to_owned());
+        return (Outcome { left, ..Outcome::default() }, None);
+    }
     let ids = theirs.names.world.local_expansions().map(|(id, expansion)| (expansion, id)).collect();
     let deepest = world.tcx.recursion_limit().0.try_into().unwrap_or(u32::MAX);
     let alone = Alone {
@@ -722,6 +733,45 @@ fn written<'a, T>(all: &'a [T], first: usize, meanings: &'a Meanings, list: usiz
 /// What names mean, and the arguments that are names.
 type Found = (OurMeanings, Vec<(u32, Span)>);
 
+/// Whether the derives of the compiler wrote the same text. How many there are, or what only one of both has.
+fn compare_derived(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &[(ExpnId, String)]) -> Result<usize, String> {
+    let mut ours = krate.derived(|world, krate| {
+        let (tcx, world) = (world.world.tcx, &world.world);
+        if world.is_foreign(krate) {
+            format!(":: {}", tcx.crate_name(world.def_id(krate).krate))
+        } else {
+            "crate".into()
+        }
+    });
+    let world = &krate.names.world.world;
+    if world.wrong == Some(Wrong::Derives) {
+        ours.iter_mut().for_each(|text| *text = text.replace("& self", "self"));
+    }
+    let edition = edition(world.tcx.sess.edition());
+    let text = |(_, text): &(ExpnId, String)| {
+        let text = Text::from_str(text);
+        plain(lex(&text, edition).view(&text), |_| unreachable!("rustc writes the name"))
+    };
+    let mut theirs: Vec<_> = theirs.iter().map(text).collect();
+    // In a type with a call, rustc already shows what the call made. Scalpel looks at it later.
+    let call = |text: &str| [" ! (", " ! [", " ! {"].iter().filter_map(|call| text.find(call)).min();
+    let (with_calls, mut ours): (Vec<_>, Vec<_>) = ours.into_iter().partition(|text| call(text).is_some());
+    for text in &with_calls {
+        let before = &text[..call(text).unwrap_or(0)];
+        let before = &before[..before.rfind('<').unwrap_or(0)];
+        let Some(at) = theirs.iter().position(|theirs| theirs.starts_with(before)) else {
+            return Err(format!("{text:?}, and nothing like it in rustc"));
+        };
+        theirs.swap_remove(at);
+    }
+    ours.sort_unstable();
+    theirs.sort_unstable();
+    match (0..ours.len().max(theirs.len())).find(|&at| ours.get(at) != theirs.get(at)) {
+        None => Ok(ours.len() + with_calls.len()),
+        Some(at) => Err(format!("{:?}, and {:?} in rustc", ours.get(at), theirs.get(at))),
+    }
+}
+
 fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>) -> (Duration, Option<Found>) {
     let before = [krate.names.faults.len(), krate.names.lints.len()];
     let start = Instant::now();
@@ -737,6 +787,7 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
     let mut pairs = std::mem::replace(&mut krate.names.world.numbers, Pairs::new([]));
     let one_findings = std::mem::take(&mut krate.names.world.result.findings);
     let literals = krate.names.world.literals;
+    let derived = compare_derived(krate, &theirs.events.derived);
     let (one, other) = (&krate.names.world.world, &theirs.names.world);
     let mut is_same = |ours: Def, theirs: Def| {
         ours.kind == theirs.kind
@@ -756,6 +807,9 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
     };
     let place = |node| theirs.events.text_of(one.tcx, node);
     let mut findings = one_findings;
+    if let Err(what) = &derived {
+        findings.push(("another derive alone", what.clone()));
+    }
     if findings.is_empty() && literals != theirs.events.literals.len() {
         let what = format!("{literals}, and {} in rustc", theirs.events.literals.len());
         findings.push(("other literals alone", what));
@@ -817,6 +871,7 @@ fn compare_bodies(krate: &mut Crate<'_, Alone<'_, '_>>, theirs: &Theirs<'_, '_>)
     let is_right = is_same && krate.names.faults.is_empty() && found.faults.is_empty();
     result.lifetimes = is_same.then_some(lifetimes);
     result.names = names + found.jumps.len();
+    result.derived = derived.unwrap_or(0);
     result.findings = findings;
     (spent, is_right.then_some((found, arguments)))
 }

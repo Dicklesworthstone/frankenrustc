@@ -74,6 +74,8 @@ pub enum Wrong {
     Lifetimes,
     /// The last trait in scope is missing.
     Traits,
+    /// Derives write `self` for `&self`.
+    Derives,
 }
 
 impl Wrong {
@@ -88,6 +90,7 @@ impl Wrong {
             "cfg" => Wrong::Cfg,
             "lifetimes" => Wrong::Lifetimes,
             "traits" => Wrong::Traits,
+            "derives" => Wrong::Derives,
             other => panic!("FRC_IGOR_WRONG_NAMES={other} is unknown"),
         })
     }
@@ -134,6 +137,8 @@ struct Seen {
     alone_names: usize,
     /// Literals there: all that say the same, those of them that a macro made, and those that Scalpel does not know.
     literals: [usize; 3],
+    /// Derives of the compiler that wrote the same text.
+    derived: usize,
     /// Lifetimes that stand for the same there.
     lifetimes: usize,
     /// Method calls and paths there with the same traits in scope.
@@ -220,7 +225,7 @@ pub fn text(crate_name: &str) -> String {
         text += &format!(
             "\town steps {}\town calls {}\tfiles {}\tleft files {}\tfiles ns {}\town walk ns {}\t\
              alone pieces {}\talone steps {}\talone names {}\tliterals {}\tmade literals {}\tunknown literals {}\t\
-             lifetimes {}\ttraits {}\tleft alone {}\talone ns {}\talone body ns {}",
+             derived {}\tlifetimes {}\ttraits {}\tleft alone {}\talone ns {}\talone body ns {}",
             seen.own_steps,
             seen.own_calls,
             seen.files,
@@ -233,6 +238,7 @@ pub fn text(crate_name: &str) -> String {
             seen.literals[0],
             seen.literals[1],
             seen.literals[2],
+            seen.derived,
             seen.lifetimes,
             seen.traits,
             seen.left_alone,
@@ -467,6 +473,7 @@ impl<'tcx> Resolve<'tcx> {
             (seen.alone_pieces, seen.alone_steps) = (outcome.pieces, outcome.steps);
             seen.alone_names = outcome.names;
             seen.literals = outcome.literals;
+            seen.derived = outcome.derived;
             seen.alone_time = outcome.spent;
             if let Some(why) = outcome.left {
                 seen.left_alone += 1;
