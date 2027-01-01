@@ -1810,28 +1810,33 @@ fn numbers(last: u32) -> Vec<String> {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn run_the_same(runner: Runner) {
     std::thread::scope(|scope| {
-        // The last numbers say how many functions LLVM generates at least, for each of the generators. The older one has
-        // no code that makes an enum from 128 bits, none for inline assembly, and no message for types without values.
+        // The last numbers say how many functions LLVM generates at least, for each of the generators, and on AArch64. The
+        // older one has no code that makes an enum from 128 bits, none for inline assembly, and no message for types
+        // without values. Two of the programs do nothing on AArch64.
         let programs = [
-            ("assembly", 2, [13, 0]),
-            ("atomics", 0, [0, 0]),
-            ("data", 0, [0, 0]),
-            ("floats", 0, [0, 0]),
-            ("ints", 0, [2, 0]),
-            ("maps", 0, [0, 0]),
-            ("packed", 0, [0, 0]),
-            ("ends", 29, [6, 0]),
-            ("panics", 9, [0, 0]),
-            ("processor", 0, [100, 0]),
-            ("shared", 1, [3, 1]),
-            ("weak", 0, [0, 0]),
+            ("assembly", 2, [13, 0], 0),
+            ("atomics", 0, [0, 0], 0),
+            ("data", 0, [0, 0], 0),
+            ("floats", 0, [0, 0], 0),
+            ("ints", 0, [2, 0], 2),
+            ("maps", 0, [0, 0], 0),
+            ("packed", 0, [0, 0], 0),
+            ("ends", 29, [6, 0], 6),
+            ("panics", 9, [0, 0], 0),
+            ("processor", 0, [100, 0], 0),
+            ("shared", 1, [3, 1], 3),
+            ("weak", 0, [0, 0], 0),
         ];
-        for (program, endings, left) in programs {
+        let is_x64 = generators(runner).len() == 2;
+        for (program, endings, left, on_arm) in programs {
+            let left = if is_x64 { left } else { [on_arm, 0] };
             for panic in ["abort", "unwind"] {
+                // In one of the two, functions are inlined as in an optimized build.
+                let inlines = if panic == "unwind" { "-Zinline-mir=yes" } else { "-Zinline-mir=no" };
                 scope.spawn(move || {
                     let ours = generators(runner).iter().zip(left).map(|(by, left)| {
                         let mut igor = igor_program();
-                        igor.env("FRC_IGOR_CODEGEN", by);
+                        igor.env("FRC_IGOR_CODEGEN", by).arg(inlines);
                         let (ours, messages) = built(igor, runner, program, panic, &format!("reflex-{by}-{panic}"));
                         let about = format!("{program} {panic} {by}: {messages}");
                         let number = |before: &str, after: &str| {
@@ -1839,14 +1844,18 @@ fn run_the_same(runner: Runner) {
                             rest.split_once(after)?.0.parse::<u32>().ok()
                         };
                         assert_ne!(number(&format!("igor: {program} reflex "), " functions ").expect(&about), 0);
+                        // Of several inlined functions, one is left.
+                        let least = if panic == "unwind" { left.min(1) } else { left };
                         assert!(
-                            number(" us, llvm ", "\n").is_some_and(|n| n >= left && (n > 0) == (left > 0)),
+                            number(" us, llvm ", "\n").is_some_and(|n| n >= least && (n > 0) == (left > 0)),
                             "{about}"
                         );
                         ours
                     });
                     let ours: Vec<PathBuf> = ours.collect();
-                    let (theirs, _) = built(plain_rustc(), runner, program, panic, &format!("rustc-{panic}"));
+                    let mut rustc = plain_rustc();
+                    rustc.arg(inlines);
+                    let (theirs, _) = built(rustc, runner, program, panic, &format!("rustc-{panic}"));
                     for_each(&numbers(endings), 2, |_, ending| {
                         let args = [ending.to_string()];
                         let theirs = outcome(runner, &theirs, &args);

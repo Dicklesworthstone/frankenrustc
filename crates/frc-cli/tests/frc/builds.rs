@@ -250,13 +250,14 @@ const PLAIN: &str = "fn main() { println!(\"{}\", low::low()); }\n";
 #[test]
 #[ignore = "needs Igor, named by FRC_IGOR"]
 fn what_others_do_is_in_the_summary() {
-    // One function for LLVM: our assembler does not know labels yet.
-    let labels = "fn main() {\n    let mut n = low::low();\n    \
-        unsafe { std::arch::asm!(\"2:\", \"dec {0:e}\", \"jnz 2b\", inout(reg) n) };\n    println!(\"{n}\");\n}\n";
-    let place = small("labels", "", labels);
+    // One function for LLVM: our assembler does not know directives yet.
+    let bytes = "fn main() {\n    let mut n = low::low();\n    \
+        unsafe { std::arch::asm!(\"2:\", \"dec {0:e}\", \".byte 0x90\", \"jnz 2b\", inout(reg) n) };\n    \
+        println!(\"{n}\");\n}\n";
+    let place = small("directives", "", bytes);
     let ran = good(same(&place, &["build"], &[]));
     ran.assert_says(&["functions by frc, 1 by LLVM"]);
-    ran.assert_says(&["1 by LLVM in `app`: inline assembly: the label `2`"]);
+    ran.assert_says(&["1 by LLVM in `app`: inline assembly: the directive `.byte`"]);
     assert_eq!(says(&place), "0");
 
     // A whole crate for LLVM.

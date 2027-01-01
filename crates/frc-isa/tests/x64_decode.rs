@@ -315,8 +315,8 @@ fn assembled(text: &str) -> Result<Vec<u8>, String> {
 /// Every instruction of the table as text, with all registers, addresses and numbers.
 #[test]
 fn text_gives_the_bytes_of_rustc() {
-    // Where a jump leads is a name in a text, and those are for the linker.
-    let is_jump = |case: &Case| ["j", "call 0x"].iter().any(|start| case.expected.starts_with(start));
+    // A jump to a number is for the linker. Those to labels have a test of their own.
+    let is_jump = |case: &Case| ["j", "loop", "call 0x"].iter().any(|start| case.expected.starts_with(start));
     let (jumps, cases): (Vec<Case>, Vec<Case>) = cases().into_iter().partition(is_jump);
     let texts: Vec<String> = cases.into_iter().map(|case| case.expected).collect();
     println!("{} instructions, and {} jumps left out", texts.len(), jumps.len());
@@ -332,6 +332,78 @@ fn text_gives_the_bytes_of_rustc() {
     }
     let list: String = wrong.values().map(|(count, first)| format!("  {count} like {first}\n")).collect();
     assert!(wrong.is_empty(), "different bytes:\n{list}");
+}
+
+/// Programs of jumps and labels, with just enough between them that some jumps need their long form, and some only because
+/// another one does.
+#[test]
+fn labels_give_the_bytes_of_rustc() {
+    const SIZE: usize = 1024;
+    const FILL: [&str; 6] = [
+        "nop",
+        "dec eax",
+        "add rcx, 1000",
+        "mov rax, 0x123456789abcdef0",
+        "mov qword ptr [rbx + 1000], 1000",
+        "lock cmpxchg16b xmmword ptr [rdi]",
+    ];
+    let mut random = Random(SEED + 1);
+    let mut texts: Vec<String> = [
+        "2: jmp 2b",
+        "2: 3:\n4: nop; jne 3b",
+        "jmp 2f\n2:",
+        "2:\nlock cmpxchg16b xmmword ptr [rdi]\njne 2b",
+        "7: nop\n7: jz 7b\n7: jz 7f\n7:",
+        "10: jmp 10f\n10:",
+        "call 99f\nret\n99: loop 99b\njrcxz 99b",
+        "0: nop\njmp 0f\n0:",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    // The last distances that fit in a byte, and the next ones.
+    texts.extend((125..130).flat_map(|n| {
+        let nops = "nop\n".repeat(n);
+        [
+            format!("jmp 2f\n{nops}2:"),
+            format!("jne 2f\n{nops}2:"),
+            format!("2: {nops}jmp 2b"),
+            format!("2: {nops}jne 2b"),
+        ]
+    }));
+    for _ in 0..600 {
+        // Every number has a last label at the end and a first one at the start, so each jump leads somewhere.
+        let mut text = "2:\n3:\n".to_owned();
+        let all = ["jmp", "jne", "jb", "call"];
+        for _ in 0..20 + random.below(40) {
+            match random.below(8) {
+                0 => text += ["2: ", "3:\n"][random.below(2)],
+                1..4 => {
+                    let (jump, label) = (all[random.below(4)], ["2b", "2f", "3b", "3f"][random.below(4)]);
+                    text += &format!("{jump} {label}\n");
+                }
+                _ => text += &format!("{}\n", FILL[random.below(FILL.len())]),
+            }
+        }
+        texts.push(text + "2: 3:");
+    }
+    let (mut short, mut long, mut wrong) = (0, 0, Vec::new());
+    for (text, theirs) in texts.iter().zip(by_rustc("x64_labels", &texts, SIZE).expect("rustc knows all of these")) {
+        match assembled(text) {
+            Ok(ours) => {
+                // All long forms of the jumps without a condition, and short ones.
+                long += ours.iter().filter(|byte| **byte == 0xe9).count();
+                short += ours.iter().filter(|byte| **byte == 0xeb).count();
+                if filled(ours.clone(), SIZE) != theirs {
+                    wrong
+                        .push(format!("{text}\n    ours   {ours:02x?}\n    theirs {:02x?}", &theirs[..ours.len() + 8]));
+                }
+            }
+            Err(why) => wrong.push(format!("{text}\n    {why}")),
+        }
+    }
+    println!("{} programs, about {short} short and {long} long jumps without a condition", texts.len());
+    assert!(short > 100 && long > 100);
+    assert!(wrong.is_empty(), "{} are different, the first one:\n{}", wrong.len(), wrong[0]);
 }
 
 /// What the table does not print, but people write.
@@ -460,10 +532,16 @@ fn what_rustc_refuses_is_refused() {
         "mov eax, 09",
         "mov eax, 0FFh",
         "/* without an end",
+        // Labels that are not there.
+        "jmp 2b\n2:",
+        "2: jmp 2f",
+        "3: jmp 2b",
     ];
+    // And one that is too far away for the only form.
+    let far = format!("loop 2f\n{}2:", "nop\n".repeat(128));
     let mut wrong = String::new();
-    for text in TEXTS {
-        if let Ok(theirs) = by_rustc("x64_refused", &[(*text).to_owned()], 64) {
+    for text in TEXTS.iter().copied().chain([far.as_str()]) {
+        if let Ok(theirs) = by_rustc("x64_refused", &[text.to_owned()], 256) {
             wrong += &format!("  rustc takes `{text}`: {theirs:02x?}\n");
         }
         if let Ok(ours) = assembled(text) {
@@ -476,10 +554,13 @@ fn what_rustc_refuses_is_refused() {
 /// `rustc` takes these. We do not, and say why.
 #[test]
 fn what_is_not_known_is_named() {
-    const TEXTS: [(&str, &str); 8] = [
+    const TEXTS: [(&str, &str); 10] = [
         // LLVM makes 0xffffffff of this without a word.
         ("mov eax, 0x1ffffffff", "line 1: the operands of `mov eax, 0x1ffffffff`"),
-        ("nop\n2: dec eax\njne 2b", "line 2: the label `2`"),
+        ("nop\nsomewhere: dec eax", "line 2: the label `somewhere`"),
+        // For LLVM this is the number 1, and not the label before it.
+        ("1: dec eax\njne 1b", "line 2: the operand `1b`"),
+        ("2: lea rax, [rip + 2b]", "line 1: the operand `[rip + 2b]`"),
         (".byte 1", "line 1: the directive `.byte`"),
         ("vpaddb ymm0, ymm1, ymm2", "line 1: the operand `ymm0`"),
         ("fld1", "line 1: the instruction `fld1`"),

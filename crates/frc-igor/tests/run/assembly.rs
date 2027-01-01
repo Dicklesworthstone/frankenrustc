@@ -8,6 +8,8 @@ fn main() {
     x64::memory();
     x64::places();
     x64::vectors();
+    x64::jumps();
+    x64::aligned();
     x64::calls();
     x64::hidden();
     x64::processor();
@@ -203,6 +205,81 @@ mod x64 {
             asm!("paddd xmm15, xmm0", in("xmm0") a, inlateout("xmm15") b => sum);
             println!("{sum:?}");
         }
+    }
+
+    /// Two copies of this in one function have the same labels.
+    #[inline(always)]
+    fn steps(mut n: u64) -> u64 {
+        let mut count = 0_u64;
+        unsafe {
+            asm!("2:", "test {n}, {n}", "jz 3f", "test {n:l}, 1", "jz 4f", "lea {n}, [{n} + 2*{n} + 1]", "jmp 5f",
+                "4: shr {n}, 1", "5:", "inc {count}", "cmp {n}, 1", "jne 2b", "3:", n = inout(reg) n,
+                count = inout(reg) count, options(pure, nomem, nostack));
+        }
+        count * 1000 + n
+    }
+
+    macro_rules! sixteen_of {
+        ($text:literal) => {
+            concat!(
+                $text, $text, $text, $text, $text, $text, $text, $text, $text, $text, $text, $text, $text, $text,
+                $text, $text
+            )
+        };
+    }
+
+    pub fn jumps() {
+        println!("{} {} {}", steps(27), steps(97), steps(0));
+        for n in [0_u64, 5] {
+            // 160 bytes are too far for the short form of a jump, in both directions.
+            let (mut x, mut left) = (n, 3_u64);
+            unsafe {
+                asm!("2:", "test {x}, {x}", "jz 3f", sixteen_of!("mov {y}, 0x123456789abcdef0\n"), "xor {x}, {y}", "3:",
+                    "add {x}, {left}", "dec {left}", "jnz 2b", x = inout(reg) x, y = out(reg) _,
+                    left = inout(reg) left);
+            }
+            println!("{x:x} {left}");
+            let (mut sum, count, mut is_zero): (u64, u64, u8);
+            (sum, is_zero) = (0, 7);
+            unsafe {
+                asm!("jrcxz 3f", "2: add {0}, rcx", "loop 2b", "jmp 4f", "3: mov {1}, 1", "4:", inout(reg) sum,
+                    inout(reg_byte) is_zero, inout("rcx") n => count);
+            }
+            println!("{sum} {count} {is_zero}");
+        }
+    }
+
+    #[repr(align(16))]
+    struct Aligned([u64; 2]);
+
+    pub fn aligned() {
+        // As `portable-atomic` reads and changes 128 bits at once.
+        let mut cell = Aligned([u64::MAX, 7]);
+        let (mut low, mut high) = (0_u64, 0_u64);
+        unsafe {
+            asm!("mov {old}, rbx", "2:", "mov rbx, rax", "mov rcx, rdx", "add rbx, 1", "adc rcx, 0",
+                "lock cmpxchg16b xmmword ptr [rdi]", "jne 2b", "mov rbx, {old}", old = out(reg) _,
+                in("rdi") &raw mut cell, inout("rax") low, inout("rdx") high, out("rcx") _, options(nostack));
+        }
+        println!("{low:x} {high:x} {:x?}", cell.0);
+        (low, high) = (cell.0[1], cell.0[0]);
+        if is_x86_feature_detected!("avx") {
+            let (copy, other): (__m128i, __m128i);
+            let mut to = [Aligned([0; 2]), Aligned([1; 2]), Aligned([2; 2])];
+            unsafe {
+                asm!("vmovdqa {0}, xmmword ptr [{1}]", "vmovdqa xmmword ptr [{2}], {0}", "vmovups {3}, [{1} + 8]",
+                    "vmovaps [{2} + 16], {3}", "vmovdqu xmm14, {3}", "vmovapd xmm3, xmm14", "vmovupd [{2} + 24], xmm3",
+                    out(xmm_reg) copy, in(reg) &[Aligned([low, high]), Aligned([5, 6])], in(reg) to.as_mut_ptr(),
+                    out(xmm_reg) other, out("xmm3") _, out("xmm14") _, options(nostack));
+            }
+            println!("{copy:x?} {other:x?} {:x?}", to.map(|one| one.0));
+        }
+        let (same, copy): (__m128i, __m128i);
+        unsafe {
+            asm!("movdqa {0}, [{2}]", "movdqu {1}, [{2} + 0]", "movdqa [{2}], {1}", "movapd {1}, {0}", out(xmm_reg) same,
+                out(xmm_reg) copy, in(reg) &raw mut cell, options(nostack));
+        }
+        println!("{same:x?} {copy:x?} {:x?}", cell.0);
     }
 
     extern "C" fn noted(a: u64, b: f64) -> u64 {

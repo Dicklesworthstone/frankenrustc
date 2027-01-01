@@ -1,8 +1,9 @@
 //! Reads assembly in Intel's syntax, which is that of `asm!`, and encodes it.
 //!
 //! LLVM decides what a text means, and which bytes it gives: of all forms that fit, the shortest one. The forms are the rows
-//! of the table, so hardly anything is known here about a single instruction. Whatever is not known is an error with its
-//! name: labels, directives, names of items, and every instruction without a row.
+//! of the table, so hardly anything is known here about a single instruction. A label with a number can be the target of a
+//! jump. Whatever is not known is an error with its name: other labels, directives, names of items, and every instruction
+//! without a row.
 
 use alloc::borrow::ToOwned;
 use alloc::format;
@@ -22,14 +23,62 @@ pub struct Wrong {
 /// Appends the code of some assembly, or nothing if there is a mistake in it. The program has asked for these instructions,
 /// so they need no feature.
 pub fn assemble(c: &mut Code, text: &str) -> Result<(), Wrong> {
-    let before = c.bytes.len();
-    let done = statements(text).and_then(|all| {
-        all.iter().try_for_each(|(line, one)| instruction(c, one).map_err(|why| Wrong { line: *line, why }))
-    });
-    if done.is_err() {
-        c.bytes.truncate(before);
+    let all = statements(text)?;
+    // Every label with the number of the instruction behind it.
+    let mut labels: Vec<(u64, usize)> = Vec::new();
+    let mut codes: Vec<Vec<u8>> = Vec::new();
+    let mut jumps = Vec::new();
+    for (line, one) in &all {
+        let wrong = |why| Wrong { line: *line, why };
+        let mut rest = one.trim();
+        while let Some((label, after)) = rest.split_once(':').filter(|(label, _)| !label.contains([' ', '\t', '['])) {
+            let number = label_number(label).ok_or_else(|| wrong(format!("the label `{label}`")))?;
+            labels.push((number, codes.len()));
+            rest = after.trim_start();
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        let instruction = Instruction::read(rest).map_err(wrong)?;
+        // For now each jump leads to itself, so it gets the shortest form that it has.
+        let code = instruction.encode(0).map_err(wrong)?;
+        if let Some(label) = instruction.label {
+            jumps.push((*line, codes.len(), instruction, label));
+        }
+        codes.push(code);
     }
-    done
+
+    let mut targets = Vec::with_capacity(jumps.len());
+    for (line, at, instruction, label) in &jumps {
+        let to = match *label {
+            Label::Before(number) => labels.iter().rev().find(|(one, to)| *one == number && to <= at),
+            Label::After(number) => labels.iter().find(|(one, to)| *one == number && to > at),
+        };
+        let why = || Wrong { line: *line, why: format!("there is no label for `{}`", instruction.text) };
+        targets.push(to.ok_or_else(why)?.1);
+    }
+    // A jump to a label that is too far away gets a longer form, which may put another label too far away for another
+    // jump. Nothing ever gets shorter by this, so it comes to an end.
+    loop {
+        let mut starts = Vec::with_capacity(codes.len() + 1);
+        let mut end = 0;
+        for code in &codes {
+            starts.push(end);
+            end += code.len() as i64;
+        }
+        starts.push(end);
+        let mut is_done = true;
+        for ((line, at, instruction, _), to) in jumps.iter().zip(&targets) {
+            let code = instruction.encode(starts[*to] - starts[*at]).map_err(|why| Wrong { line: *line, why })?;
+            is_done &= code.len() == codes[*at].len();
+            codes[*at] = code;
+        }
+        if is_done {
+            break;
+        }
+    }
+    codes.iter().for_each(|code| c.bytes.extend_from_slice(code));
+    Ok(())
 }
 
 /// The statements without their comments, each with the line in which it ends.
@@ -75,86 +124,109 @@ enum Given {
     /// With its size in bits, if the text says it.
     Memory(Mem, Option<u32>),
     Number(i128),
+    Label(Label),
 }
 
-fn instruction(c: &mut Code, text: &str) -> Result<(), String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(());
-    }
-    if let Some((label, _)) = text.split_once(':').filter(|(label, _)| !label.contains([' ', '\t', '['])) {
-        return Err(format!("the label `{label}`"));
-    }
-    let (first, mut rest) = split_word(text);
-    if first.starts_with('.') {
-        return Err(format!("the directive `{first}`"));
-    }
-    let mut name = first.to_owned();
-    if first == "lock" {
-        let (next, others) = split_word(rest);
-        rest = others;
-        name = format!("lock {next}");
-    }
-    let mut given = match rest {
-        "" => Vec::new(),
-        _ => rest.split(',').map(operand).collect::<Result<Vec<_>, _>>()?,
-    };
-    if let ("rol" | "ror" | "shl" | "shr" | "sar", [_, Given::Number(1)]) = (name.as_str(), &given[..]) {
-        // Without the number, this is the form for one bit.
-        given.pop();
+/// A label with a number, as jumps name it: `2b` is the last one with this number before the jump, and `2f` the next one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Label {
+    Before(u64),
+    After(u64),
+}
+
+struct Instruction<'t> {
+    text: &'t str,
+    name: String,
+    given: Vec<Given>,
+    /// Where it jumps to.
+    label: Option<Label>,
+}
+
+impl Instruction<'_> {
+    fn read(text: &str) -> Result<Instruction<'_>, String> {
+        let (first, mut rest) = split_word(text);
+        if first.starts_with('.') {
+            return Err(format!("the directive `{first}`"));
+        }
+        let mut name = first.to_owned();
+        if first == "lock" {
+            let (next, others) = split_word(rest);
+            rest = others;
+            name = format!("lock {next}");
+        }
+        let mut given = match rest {
+            "" => Vec::new(),
+            _ => rest.split(',').map(operand).collect::<Result<Vec<_>, _>>()?,
+        };
+        if let ("rol" | "ror" | "shl" | "shr" | "sar", [_, Given::Number(1)]) = (name.as_str(), &given[..]) {
+            // Without the number, this is the form for one bit.
+            given.pop();
+        }
+        let label = given.iter().find_map(|given| if let Given::Label(label) = given { Some(*label) } else { None });
+        Ok(Instruction { text, name, given, label })
     }
 
-    if let Some(bytes) = exchange(&name, &given) {
-        c.bytes.extend_from_slice(&bytes);
-        return Ok(());
-    }
+    /// The code, if the label lies `to` bytes behind the start of this instruction.
+    fn encode(&self, to: i64) -> Result<Vec<u8>, String> {
+        let Instruction { text, name, given, label } = self;
+        if let Some(bytes) = exchange(name, given) {
+            return Ok(bytes);
+        }
 
-    let mut best: Option<Vec<u8>> = None;
-    // The sizes of memory that a form exists for, one bit for each.
-    let mut sizes = 0;
-    let mut is_known = false;
-    for row in &ROWS {
-        let Some((condition, forms)) = operands_of(row.template, &name) else { continue };
-        is_known = true;
-        let Some(mut operands) = fit(row, condition, forms, &given) else { continue };
-        let mut take = |operands: &[Operand]| {
-            let mut code = Code::new(&[]);
-            // An error is a number that is too large for this form.
-            let fits = code.asked_for(|c| encode(c, row.row, operands)).is_ok();
-            if fits && best.as_ref().is_none_or(|best| code.bytes.len() < best.len()) {
-                best = Some(code.bytes);
+        let mut best: Option<Vec<u8>> = None;
+        // The sizes of memory that a form exists for, one bit for each.
+        let mut sizes = 0;
+        let mut is_known = false;
+        for row in &ROWS {
+            let Some((condition, forms)) = operands_of(row.template, name) else { continue };
+            is_known = true;
+            let Some(mut operands) = fit(row, condition, forms, given) else { continue };
+            // None is for a number that is too large for this form.
+            let bytes = |operands: &[Operand]| {
+                let mut code = Code::new(&[]);
+                code.asked_for(|c| encode(c, row.row, operands)).is_ok().then_some(code.bytes)
+            };
+            let mut take = |operands: &mut [Operand]| {
+                let mut code = bytes(operands);
+                if let (Some(_), Some(first), Some(Operand::Imm(distance))) = (label, &code, operands.last_mut()) {
+                    // A jump counts from its end.
+                    *distance = to - first.len() as i64;
+                    code = bytes(operands);
+                }
+                let fits = code.is_some();
+                if let Some(code) = code.filter(|code| best.as_ref().is_none_or(|best| code.len() < best.len())) {
+                    best = Some(code);
+                }
+                fits
+            };
+            if !take(&mut operands) {
+                continue;
             }
-            fits
-        };
-        if !take(&operands) {
-            continue;
-        }
-        sizes |= row.operands.iter().filter_map(|operand| memory_bits(operand.kind)).sum::<u32>();
-        let pair = match &mut operands[..] {
-            [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_)] if row.either => Some((one, other)),
-            // These comparisons do not ask which number is larger: equal, not equal, and whether one is not a number.
-            [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_), Operand::Imm(which)]
-                if matches!(name.as_str(), "vcmpps" | "vcmppd") && matches!(*which & 7, 0 | 3 | 4 | 7) =>
-            {
-                Some((one, other))
+            sizes |= row.operands.iter().filter_map(|operand| memory_bits(operand.kind)).sum::<u32>();
+            let pair = match &mut operands[..] {
+                [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_)] if row.either => Some((one, other)),
+                // These comparisons do not ask which number is larger: equal, not equal, and whether one is not a number.
+                [.., one @ Operand::Xmm(_), other @ Operand::Xmm(_), Operand::Imm(which)]
+                    if matches!(name.as_str(), "vcmpps" | "vcmppd") && matches!(*which & 7, 0 | 3 | 4 | 7) =>
+                {
+                    Some((one, other))
+                }
+                _ => None,
+            };
+            if let Some((one, other)) = pair {
+                // The prefix can be shorter the other way round.
+                core::mem::swap(one, other);
+                take(&mut operands);
             }
-            _ => None,
-        };
-        if let Some((one, other)) = pair {
-            // The prefix can be shorter the other way round.
-            core::mem::swap(one, other);
-            take(&operands);
         }
+        if !is_known {
+            return Err(format!("the instruction `{name}`"));
+        }
+        if sizes.count_ones() > 1 {
+            return Err(format!("`{text}` does not say how large the memory is"));
+        }
+        best.ok_or_else(|| format!("the operands of `{text}`"))
     }
-    if !is_known {
-        return Err(format!("the instruction `{name}`"));
-    }
-    if sizes.count_ones() > 1 {
-        return Err(format!("`{text}` does not say how large the memory is"));
-    }
-    let best = best.ok_or_else(|| format!("the operands of `{text}`"))?;
-    c.bytes.extend_from_slice(&best);
-    Ok(())
 }
 
 /// The short form of `xchg` with `rax`. It cannot be a row: for `eax` with itself, these bytes are `nop`, which leaves the
@@ -257,6 +329,8 @@ fn fit(row: &RowInfo, condition: Option<Cond>, forms: &str, given: &[Given]) -> 
                 Operand::Mem(memory)
             }
             (_, Given::Number(number)) => Operand::Imm(immediate(kind, number, width)?),
+            // How far away it is comes later.
+            (Kind::Rel8 | Kind::Rel32, Given::Label(_)) => Operand::Imm(0),
             _ => return None,
         });
     }
@@ -318,6 +392,13 @@ fn operand(text: &str) -> Result<Given, String> {
     }
     if let Some(number) = number(text) {
         return Ok(Given::Number(number));
+    }
+    if let Some(number) = text.strip_suffix('f').and_then(label_number) {
+        return Ok(Given::Label(Label::After(number)));
+    }
+    // LLVM takes `10b` for the number 2.
+    if let Some(digits) = text.strip_suffix('b').filter(|digits| digits.contains(|c| c > '1')) {
+        return label_number(digits).map(|number| Given::Label(Label::Before(number))).ok_or_else(unknown);
     }
     let (word, rest) = split_word(text);
     let size = SIZES.iter().find(|(name, _)| *name == word).map(|(_, bits)| *bits);
@@ -395,6 +476,12 @@ fn address(text: &str) -> Option<Mem> {
         (false, None, Some((index, scale))) => Mem::scaled(index, scale, distance),
         (false, None, None) => Mem::absolute(distance),
     })
+}
+
+/// The number of a label. Labels with names are not known here.
+fn label_number(text: &str) -> Option<u64> {
+    let is_number = text.bytes().all(|digit| digit.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    if is_number { text.parse().ok() } else { None }
 }
 
 /// A register that can be part of an address.

@@ -212,6 +212,10 @@ j{cc} {rel32}                           | 0F 80+cc cd                | r:oszpc
 jmp {rel8}                              | EB cb                      | -
 jmp {rel32}                             | E9 cd                      | -
 jmp {rm64 r}                            | FF /4                      | -
+jrcxz {rel8}                            | E3 cb                      | -        | in:rcx
+loop {rel8}                             | E2 cb                      | -        | in:rcx out:rcx
+loope {rel8}                            | E1 cb                      | r:z      | in:rcx out:rcx
+loopne {rel8}                           | E0 cb                      | r:z      | in:rcx out:rcx
 call {rel32}                            | E8 cd                      | -        | in:rsp out:rsp
 call {rm64 r}                           | FF /2                      | -        | in:rsp out:rsp
 ret                                     | C3                         | -        | in:rsp out:rsp
@@ -313,10 +317,23 @@ movq {r64.rm w}, {x r}                  | 66 REX.W 0F 7E /r          | -
 
 # Whole registers. The forms named "a" need memory that is aligned to 16 bytes, as do the logical operations.
 
-movaps {x w}, {xm128 r}                 | 0F 28 /r                   | -
-movaps {m128 w}, {x r}                  | 0F 29 /r                   | -
-movups {x w}, {m128 r}                  | 0F 10 /r                   | -
-movups {m128 w}, {x r}                  | 0F 11 /r                   | -
+table whole: op      q   v   l   s
+             movaps  -   NP  28  29
+             movups  -   NP  10  11
+             movapd  66  66  28  29
+             movupd  66  66  10  11
+             movdqa  66  66  6F  7F
+             movdqu  F3  F3  6F  7F
+
+# Those with a `v` clear the rest of a wider register. Between two registers they have a second form, which is shorter if
+# only the source is one of the last eight.
+for whole:
+    <op> {x w}, {xm128 r}               | <q> 0F <l> /r              | -
+    <op> {m128 w}, {x r}                | <q> 0F <s> /r              | -
+    v<op> {x w}, {xm128 r}              | VEX.<v>.0F <l> /r          | -        | +avx
+    v<op> {m128 w}, {x r}               | VEX.<v>.0F <s> /r          | -        | +avx
+    v<op> {x.rm w}, {x r}               | VEX.<v>.0F <s> /r          | -        | +avx name:v<op>_other
+
 andps {x rw}, {xm128 r}                 | 0F 54 /r                   | -
 andnps {x rw}, {xm128 r}                | 0F 55 /r                   | -
 orps {x rw}, {xm128 r}                  | 0F 56 /r                   | -
