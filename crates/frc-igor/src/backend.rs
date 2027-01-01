@@ -47,12 +47,22 @@ pub fn wanted() -> bool {
 /// Puts Reflex in LLVM's place.
 pub fn prepare(config: &mut Config) {
     config.make_codegen_backend = Some(Box::new(make));
-    // rustc would not notice that Reflex now leaves other functions to LLVM, and take an old object file.
-    config.opts.incremental = None;
+    // rustc may use again what it found out about the source, but no object file: it would not notice that Reflex now leaves
+    // other functions to LLVM. What it keeps also depends on these, so each Igor has a folder of its own.
+    config.opts.unstable_opts.disable_incr_comp_backend_caching = true;
+    config.opts.incremental = config.opts.incremental.take().zip(own_name()).map(|(folder, name)| folder.join(name));
     if config.opts.optimize == OptLevel::No {
         // LLVM gets a few functions at most, and one object file is enough for them.
         config.opts.cg.codegen_units = Some(1);
     }
+}
+
+/// A name for this Igor with this generator. Reading the whole program would take longer than compiling a small crate.
+fn own_name() -> Option<String> {
+    let about = std::env::current_exe().and_then(std::fs::metadata).ok()?;
+    let changed = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let generator = std::env::var("FRC_IGOR_CODEGEN").ok()?;
+    Some(format!("igor-{generator}-{:x}-{changed:x}", about.len()))
 }
 
 fn make(session: &EarlySession) -> Box<dyn CodegenBackend> {

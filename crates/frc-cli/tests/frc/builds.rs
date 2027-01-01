@@ -280,6 +280,49 @@ fn what_others_do_is_in_the_summary() {
     assert_eq!(says(&place), "4");
 }
 
+/// After an edit, `rustc` uses again what it knows about the rest of the crate. No object file is used again, for it would not
+/// notice that Reflex now leaves other functions to LLVM.
+#[test]
+#[ignore = "needs Igor, named by FRC_IGOR"]
+fn after_an_edit_everything_is_as_if_built_from_the_start() {
+    let main = |ours: u32, by_llvm: u32, more: &str| {
+        format!(
+            "fn by_llvm(mut n: u32) -> u32 {{\n    \
+             unsafe {{ std::arch::asm!(\".byte 0x90\", \"add {{0:e}}, {by_llvm}\", inout(reg) n) }};\n    n\n}}\n\
+             fn warned() {{\n    let unused = 1;\n}}\n\
+             fn main() {{\n    warned();\n    println!(\"{{}} {{}}\", by_llvm(low::low()), {ours});\n    {more}\n}}\n"
+        )
+    };
+    let place = small("edited", "", &main(1, 1, ""));
+    let mut programs = Vec::new();
+    for (ours, by_llvm, more, expected) in [
+        (1, 1, "", "5 1"),
+        (2, 1, "", "5 2"),
+        (2, 3, "", "7 2"),
+        (2, 3, "println!(\"{:?}\", vec![by_llvm(1); 2]);", "7 2\n[4, 4]"),
+        (1, 1, "", "5 1"),
+    ] {
+        place.write("work/src/main.rs", &main(ours, by_llvm, more));
+        // The warning is the same as Cargo's, also if `rustc` only remembers it.
+        let ran = good(same(&place, &["build"], &[]));
+        assert!(ran.all().contains("unused variable: `unused`"), "{}", ran.all());
+        ran.assert_says(&["1 by LLVM in `app`: inline assembly: the directive `.byte`"]);
+        assert_eq!(says(&place), expected);
+        programs.push(fs::read(app(&place)).expect("the program"));
+    }
+    assert!(programs.first() == programs.last(), "the same source gives other bytes after some edits");
+
+    let (mut files, mut folders) = (Vec::new(), vec![place.work().join("target/frc/debug/incremental")]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).expect("a folder of what rustc knows").flatten() {
+            let is_folder = entry.path().is_dir();
+            if is_folder { folders.push(entry.path()) } else { files.push(entry.file_name()) }
+        }
+    }
+    assert!(files.iter().any(|name| name == "query-cache.bin"), "rustc keeps nothing: {files:?}");
+    assert!(files.iter().all(|name| !name.as_encoded_bytes().ends_with(b".o")), "{files:?}");
+}
+
 #[test]
 #[ignore = "needs Igor, named by FRC_IGOR"]
 fn if_our_part_fails_cargo_builds_everything() {

@@ -1897,6 +1897,34 @@ fn arithmetic_wraps_if_the_build_says_so() {
     }
 }
 
+/// Both generators, one after the other, with one folder for what `rustc` wants to use again. They leave different functions
+/// to LLVM, and `rustc` checks that everything it remembers is what it would find out now.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn what_rustc_remembers_is_for_one_generator() {
+    // Nobody else has used this one.
+    let folder = scratch(&format!("run/remembered-{}", std::process::id()));
+    let outcomes = |program: &Path| -> Vec<_> {
+        numbers(2).iter().map(|ending| outcome(HERE, program, std::slice::from_ref(ending))).collect()
+    };
+    let (theirs, _) = built(plain_rustc(), HERE, "assembly", "unwind", "rustc-remembered");
+    let theirs = outcomes(&theirs);
+    let mut left = Vec::new();
+    for by in ["1", "sinew", "1", "sinew"] {
+        let mut igor = igor_program();
+        igor.env("FRC_IGOR_CODEGEN", by).arg("-Zincremental-verify-ich");
+        igor.arg(format!("-Cincremental={}", folder.display()));
+        let (ours, messages) = built(igor, HERE, "assembly", "unwind", "reflex-remembered");
+        left.push(messages.split_once(" us, llvm ").unwrap().1.lines().next().unwrap().to_string());
+        assert_eq!(outcomes(&ours), theirs, "{by}: {messages}");
+    }
+    assert!(left[0] == left[2] && left[1] == left[3] && left[0] != "0" && left[1] == "0", "{left:?}");
+    for start in ["igor-1-", "igor-sinew-"] {
+        let mut names = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name());
+        assert!(names.any(|name| name.as_encoded_bytes().starts_with(start.as_bytes())), "no folder {start}");
+    }
+}
+
 /// In a program, the linker makes up for an address that was wrongly taken as near. In a shared library, it refuses it.
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
