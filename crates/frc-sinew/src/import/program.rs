@@ -3,7 +3,7 @@
 use std::ops::Deref;
 
 use frc_export as x;
-use frc_export::{AbiId, AllocId, BodyId, ConstId, Export, Fault, InstId, Tables, TyId};
+use frc_export::{AbiId, AllocId, BodyId, Checker, ConstId, Export, Fault, Flaw, InstId, Tables, TyId};
 
 use super::{Missing, Result, Target, missing};
 use crate::types::{Scalar, Type};
@@ -48,10 +48,27 @@ impl<'a> Deref for Program<'a> {
 }
 
 impl<'a> Program<'a> {
-    /// Takes an export whose references lead somewhere, which [`Export::check`] shows.
+    /// Takes an export that comes straight from Igor.
     pub fn new(export: Export<'a>) -> std::result::Result<Program<'a>, Fault> {
-        let tables = Tables::new(export)?;
-        let names = tables.instances.iter().map(|instance| name(&export, instance));
+        Program::of(Tables::new(export)?)
+    }
+
+    /// Takes an export from a file, if it keeps to every [`Rule`](x::Rule).
+    pub fn checked(export: Export<'a>) -> std::result::Result<Program<'a>, Flaw> {
+        Program::checked_by(export, |checker| checker.all().map(drop))
+    }
+
+    /// The same, for callers that have several threads for the bodies.
+    pub fn checked_by(
+        export: Export<'a>,
+        bodies: impl FnOnce(&Checker<'_, 'a>) -> std::result::Result<(), Flaw>,
+    ) -> std::result::Result<Program<'a>, Flaw> {
+        let (tables, ()) = Tables::checked_by(export, bodies)?;
+        Ok(Program::of(tables)?)
+    }
+
+    fn of(tables: Tables<'a>) -> std::result::Result<Program<'a>, Fault> {
+        let names = tables.instances.iter().map(|instance| name(&tables.export, instance));
         Ok(Program {
             names: names.collect::<std::result::Result<_, _>>()?,
             bool_: tables.types.iter().position(|ty| *ty == x::Type::Bool).map(|at| TyId(at as u32)),

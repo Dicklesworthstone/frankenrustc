@@ -83,6 +83,12 @@ fn one_as(of: Scalar) -> Option<u128> {
     })
 }
 
+/// The number of a lane, if the vector has it. `rustc` generates no code for a constant that names another one.
+fn lane_of(vector: Type, index: u128) -> Result<u32> {
+    let index = u32::try_from(index).ok().filter(|index| vector.lanes().is_some_and(|lanes| *index < lanes));
+    index.ok_or(missing("a lane that the vector does not have"))
+}
+
 impl Function<'_, '_, '_> {
     /// Does what the intrinsic `simd_` and this name does.
     pub fn lanes(&mut self, name: &str, inst: InstId, args: &[Argument], into: Into) -> Result<Done> {
@@ -132,14 +138,14 @@ impl Function<'_, '_, '_> {
             "extract" | "extract_dyn" => {
                 let (lane, index) = (Type::scalar(of.lane().ok_or(OTHER)?), arg(1)?);
                 match self.known(index) {
-                    Some(index) => self.b.push(Op::Lane, none, lane, [first.0, index as u32, 0, 0]),
+                    Some(index) => self.b.push(Op::Lane, none, lane, [first.0, lane_of(of, index)?, 0, 0]),
                     None => self.b.two(Op::LaneAt, none, lane, first, index),
                 }
             }
             "insert" | "insert_dyn" => {
                 let (index, value) = (arg(1)?, arg(2)?);
                 match self.known(index) {
-                    Some(index) => self.b.push(Op::SetLane, none, of, [first.0, value.0, index as u32, 0]),
+                    Some(index) => self.b.push(Op::SetLane, none, of, [first.0, value.0, lane_of(of, index)?, 0]),
                     None => self.b.push(Op::SetLaneAt, none, of, [first.0, value.0, index.0, 0]),
                 }
             }
@@ -147,6 +153,10 @@ impl Function<'_, '_, '_> {
                 let ty = self.register(to)?.ty;
                 let mut numbers = std::mem::take(&mut self.w.numbers);
                 self.indices(args.get(2).ok_or(OTHER)?.held, ty.lanes().ok_or(OTHER)?, &mut numbers)?;
+                let both = 2 * of.lanes().ok_or(OTHER)?;
+                if numbers.iter().any(|number| *number >= both) {
+                    return Err(missing("a shuffle with a lane that neither vector has"));
+                }
                 let list = self.b.numbers(&numbers);
                 self.w.numbers = numbers;
                 // This only moves lanes, and nobody has registers for single floats of this size.
