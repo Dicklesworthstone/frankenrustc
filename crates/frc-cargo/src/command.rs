@@ -12,7 +12,7 @@
 use crate::Build;
 use crate::config::Environment;
 use crate::facts::digest;
-use crate::graph::{Kind, Lto, Mode, Unit};
+use crate::graph::{Kind, Lto, Mode, Profile, Unit};
 use crate::manifest::{Package, relative};
 use crate::script::{LinkFor, Said, folder_of};
 use std::cmp::Ordering;
@@ -149,6 +149,11 @@ impl<'b> Commands<'b> {
         self.build.package(unit)
     }
 
+    /// What build scripts get to know about the name of a profile.
+    fn profile_kind(&self, unit: &Unit) -> &'static str {
+        if self.build.is_release(&unit.profile.name) { "release" } else { "debug" }
+    }
+
     /// Finds the hashes of a unit. Those of what it needs must be there already.
     fn name(&mut self, n: u32) {
         let unit = self.build.graph.unit(n);
@@ -160,8 +165,10 @@ impl<'b> Commands<'b> {
             unit.package.clone()
         };
         let target = &unit.target;
+        // `dev` and `test` are the same profile under two names. Nobody gets to know the name.
+        let profile = Profile { name: self.profile_kind(unit).into(), ..unit.profile.clone() };
         let mut identity = format!(
-            "frc-cargo 1\n{}\n{place}\n{:?} {} {:?}\n{:?} {:?} {}\n{:?}\n{:?} {:?}\n",
+            "frc-cargo 2\n{}\n{place}\n{:?} {} {:?}\n{:?} {:?} {}\n{:?}\n{profile:?} {:?}\n",
             self.build.version,
             target.kind,
             target.name,
@@ -170,7 +177,6 @@ impl<'b> Commands<'b> {
             unit.platform,
             unit.is_std,
             unit.features,
-            unit.profile,
             self.bitcode[n as usize],
         );
         let mut whole = String::new();
@@ -883,7 +889,7 @@ impl<'b> Commands<'b> {
         set("HOST", self.build.platforms[0].triple.clone());
         set("DEBUG", (profile.debug != "0").to_string());
         set("OPT_LEVEL", profile.opt_level.clone());
-        set("PROFILE", if self.build.is_release(&profile.name) { "release" } else { "debug" }.to_owned());
+        set("PROFILE", self.profile_kind(unit).to_owned());
         set("RUSTC", text(&self.build.rustc));
         set("RUSTDOC", text(&self.build.rustc.with_file_name("rustdoc")));
         platform.linker.iter().for_each(|linker| drop(set("RUSTC_LINKER", linker.clone())));

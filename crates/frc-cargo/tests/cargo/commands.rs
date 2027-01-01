@@ -328,6 +328,26 @@ fn some_tests_start_the_same() {
     compare(Place::with("shared-tests", SHARED), "work", &["test"]);
 }
 
+/// A profile has another name for tests. What it says is the same, so nothing has to be built twice.
+#[test]
+fn a_test_needs_what_a_build_makes() {
+    let place = Place::with("names", SHARED);
+    // This one starts the program.
+    place.write("work/tests/all.rs", "");
+    let names = |arguments: &[&str]| {
+        let build = place.find(&place.work(), arguments, None).expect("a build");
+        let folders = folders(&build, &place.folder.join("output"));
+        let commands = Commands::new(&build, &place.environment, &folders, 4);
+        let units =
+            (0..).zip(&build.graph.units).filter(|(_, unit)| matches!(unit.mode, Mode::Build | Mode::RunScript));
+        units.map(|(unit, _)| commands.unique_name(unit)).collect::<BTreeSet<_>>()
+    };
+    let (built, tested) = (names(&["build"]), names(&["test"]));
+    assert!(built.len() > 4 && built.is_subset(&tested), "{built:?} {tested:?}");
+    let other = names(&["build", "--release"]);
+    assert!(other.is_disjoint(&built), "{built:?} {other:?}");
+}
+
 #[test]
 fn a_program_starts_the_same() {
     let arguments = ["run", "--bin", "my-app", "--release", "a b", "--release", "--", "-q", "", "é'"];

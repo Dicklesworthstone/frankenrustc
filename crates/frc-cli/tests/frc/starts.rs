@@ -137,6 +137,8 @@ impl Pair {
         assert_eq!(after_build(&self.ours, &ours), after_build(&self.theirs, &theirs), "{told}");
         assert_eq!(comparable(&self.ours, &ours.output), comparable(&self.theirs, &theirs.output), "{told}");
         assert_eq!(ours.code, theirs.code, "{told}");
+        // Nobody changes anything between two runs, so there is as much left to do for both.
+        assert_eq!(ours.built(), theirs.built(), "{told}");
         if arguments.contains(&"-q") {
             assert!(ours.summary.is_empty(), "{told}");
         } else {
@@ -226,6 +228,23 @@ fn all_tests_run_in_the_same_order() {
         ("two", &["test", "--manifest-path", "../one/Cargo.toml", "--test", "own"]),
     ] {
         pair.same(folder, arguments, &[]);
+    }
+}
+
+/// What one command has made is there for the next one. The other tests show this only for commands of the same kind.
+#[test]
+#[ignore = "needs Igor, named by FRC_IGOR"]
+fn what_is_built_is_there_for_tests() {
+    let pair = Pair::with_tests("in-turn", [1]);
+    for (arguments, built) in [
+        (&["build", "--workspace"][..], &["one", "two"][..]),
+        // `one` is not among the packages that were asked for now.
+        (&["test", "-p", "two", "--no-run"], &["two"]),
+        (&["run", "-p", "one"], &[]),
+        (&["test", "--workspace", "--no-run"], &["one"]),
+        (&["build", "-p", "two"], &[]),
+    ] {
+        assert_eq!(pair.same("", arguments, &[]).built(), built, "{arguments:?}");
     }
 }
 

@@ -154,8 +154,8 @@ impl Shared {
     /// What the results of a job rest on, besides files and variables that only the run itself knows.
     fn inputs(&self, job: &Job) -> String {
         let Command { program, folder, arguments, variables, without } = &job.command;
-        // These do not change the results.
-        let is_none = |name: &str| matches!(name, "NUM_JOBS" | LIBRARY_PATH | linker::BUILD);
+        // These do not change the results. What a crate reads itself, rustc says.
+        let is_none = |name: &str| matches!(name, "NUM_JOBS" | "CARGO_PRIMARY_PACKAGE" | LIBRARY_PATH | linker::BUILD);
         let variables = variables.iter().filter(|(name, _)| !is_none(name));
         let variables: Vec<_> = variables.collect();
         let who = match (job.who, &self.tools.igor) {
