@@ -17,14 +17,19 @@
 //!
 //! A section entry holds its kind (4 bytes), its part (4: 0 for contents, 1 for the index), its offset (8) and its
 //! length in bytes (8). The index of a table holds one word offset per record, plus the end.
+//!
+//! The same contents always make the same file. The table of sections follows the header and names all of them, the empty
+//! ones too, in the order of [`Section`] and with the contents before the index. They follow each other in the same
+//! order, with zeros up to the next multiple of 64, and the file ends with the last one. So every byte of a file is
+//! either read or known, and no file has a place where something could hide.
 
 use std::marker::PhantomData;
 
 use crate::record::*;
-use crate::wire::{Cursor, Fault, Space, StrId, Wire, word_at};
+use crate::wire::{Cursor, DEEPEST, Fault, Space, StrId, Wire, word_at};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FRCX");
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 const KIND: u16 = 1;
 const HEADER: usize = 64;
 const ENTRY: usize = 24;
@@ -59,6 +64,14 @@ const SECTION_NAMES: [&str; SECTIONS] = [
     "strings", "bytes", "meta", "rejections", "files", "spans", "defs", "types", "adts", "layouts", "consts", "allocs",
     "statics", "abis", "bodies", "instances", "units", "callers",
 ];
+
+/// How many entries the table of sections has: contents and index for each, but constant memory has no index.
+const PARTS: usize = 2 * SECTIONS - 1;
+
+/// What a file consists of, in its order: each section with 0 for its contents and 1 for its index.
+fn parts() -> impl Iterator<Item = (usize, u32)> {
+    (0..SECTIONS).flat_map(|section| [(section, 0), (section, 1)]).filter(|part| *part != (Section::Bytes as usize, 1))
+}
 
 /// A record type with a table of its own.
 pub trait Record: Wire {
@@ -200,30 +213,36 @@ impl<'a> Export<'a> {
         if long(40) != (file.len() - HEADER) as u64 {
             return Err(Fault::Header("the length does not match, the file may be cut off"));
         }
+        if header[16..40].iter().chain(&header[56..]).any(|byte| *byte != 0) {
+            return Err(Fault::Header("a field that is always zero is not"));
+        }
+        if word(48) as usize != PARTS || word(52) as usize != HEADER {
+            return Err(Fault::Header("another number of sections, or another place for their table"));
+        }
         let mut export = Export { contents: [&[]; SECTIONS], index: [&[]; SECTIONS], crate_id: long(8) };
-        let mut seen = [[false; 2]; SECTIONS];
-        let table = word(52) as usize;
-        for number in 0..word(48) as usize {
-            let entry = number
-                .checked_mul(ENTRY)
-                .and_then(|offset| table.checked_add(offset))
-                .and_then(|start| file.get(start..start.checked_add(ENTRY)?))
-                .ok_or(Fault::Header("the section table ends early"))?;
+        let mut end = HEADER + PARTS * ENTRY;
+        let table = file.get(HEADER..end).ok_or(Fault::Header("the section table ends early"))?;
+        for (entry, (section, part)) in table.chunks(ENTRY).zip(parts()) {
             let mut fields = Cursor::new(entry);
-            let (section, part) = (u32::get(&mut fields)? as usize, u32::get(&mut fields)? as usize);
-            let (offset, len) = (u64::get(&mut fields)?, u64::get(&mut fields)?);
-            let bytes = usize::try_from(offset)
-                .ok()
-                .zip(usize::try_from(len).ok())
-                .and_then(|(start, len)| file.get(start..start.checked_add(len)?))
-                .ok_or(Fault::Header("a section reaches past the end"))?;
-            let seen = seen.get_mut(section).and_then(|parts| parts.get_mut(part));
-            match seen {
-                Some(seen) if !*seen => *seen = true,
-                Some(_) => return Err(Fault::Header("a section occurs twice")),
-                None => return Err(Fault::Header("unknown section")),
+            if (u32::get(&mut fields)?, u32::get(&mut fields)?) != (section as u32, part) {
+                return Err(Fault::Header("the sections are not in their order"));
             }
+            let (offset, len) = (u64::get(&mut fields)?, u64::get(&mut fields)?);
+            let start = end.next_multiple_of(ALIGN);
+            if offset != start as u64 {
+                return Err(Fault::Header("a section does not follow the one before it"));
+            }
+            let past = Fault::Header("a section reaches past the end");
+            let bytes =
+                usize::try_from(len).ok().and_then(|len| file.get(start..start.checked_add(len)?)).ok_or(past)?;
+            if file[end..start].iter().any(|byte| *byte != 0) {
+                return Err(Fault::Header("there is something between two sections"));
+            }
+            end = start + bytes.len();
             if part == 0 { export.contents[section] = bytes } else { export.index[section] = bytes }
+        }
+        if end != file.len() {
+            return Err(Fault::Header("there is something behind the last section"));
         }
         Ok(export)
     }
@@ -273,9 +292,21 @@ impl<'a> Export<'a> {
             .ok_or(Fault::End { at: all.len() / 4 })
     }
 
-    /// Validates the whole file: every record decodes, uses exactly its own words, and names only things that exist.
-    /// Instances must have as many slots as their body.
+    /// Validates the form of the whole file: every record decodes, uses exactly its own words, and names only things that
+    /// exist. Nothing contains itself, and instances have as many slots as their body.
+    ///
+    /// Whether the contents make sense is another question, which [`Tables::checked`](crate::Tables::checked) answers.
     pub fn check(&self) -> Result<(), Fault> {
+        for (section, _) in parts().filter(|(_, part)| *part == 1) {
+            let (index, contents) = (self.index[section], self.contents[section]);
+            // Strings are counted in bytes, and everything else in words.
+            let size = if section == Section::Strings as usize { 1 } else { 4 };
+            let ends = (word_at(index, 0), word_at(index, (index.len() / 4).saturating_sub(1)));
+            let whole = index.len().is_multiple_of(4) && contents.len().is_multiple_of(size);
+            if !whole || ends.0 != Some(0) || ends.1.is_none_or(|end| end as usize != contents.len() / size) {
+                return Err(Fault::Header("an index does not cover its section"));
+            }
+        }
         let meta = self.table::<Meta>().len();
         if meta != 1 {
             return Err(Fault::Header("there is not exactly one crate record"));
@@ -295,6 +326,11 @@ impl<'a> Export<'a> {
         self.check_table::<Static>()?;
         self.check_table::<Abi>()?;
         self.check_table::<Unit>()?;
+        self.check_table::<Caller>()?;
+        for (index, span) in (0..).zip(self.table::<Span>().iter()) {
+            outwards("Span", index, index, span?.call_site.map(|to| to.0))?;
+        }
+        Parts::new(self)?.check()?;
         for (index, alloc) in (0..).zip(self.table::<Alloc>().iter()) {
             let alloc = alloc?;
             self.check_ids(&alloc, index, None)?;
@@ -307,6 +343,9 @@ impl<'a> Export<'a> {
         for (index, body) in (0..).zip(bodies.iter()) {
             let body = body?;
             self.check_ids(&body, index, Some(&body))?;
+            for (at, scope) in (0..).zip(&body.scopes) {
+                outwards("Body", index, at, scope.parent.map(|to| to.0))?;
+            }
             slots.push([body.types.len(), body.consts.len(), body.links.len(), body.blocks.len()]);
         }
         for (index, instance) in (0..).zip(self.table::<Instance>().iter()) {
@@ -359,6 +398,70 @@ impl<'a> Export<'a> {
             }
         });
         fault.map_or(Ok(()), Err)
+    }
+}
+
+/// Whoever follows a way outwards arrives somewhere, because each step leads to something earlier.
+fn outwards(record: &'static str, index: u32, at: u32, to: Option<u32>) -> Result<(), Fault> {
+    match to {
+        Some(to) if to >= at => Err(Fault::Order { record, index, to }),
+        _ => Ok(()),
+    }
+}
+
+/// Finds out how deep types and constants go into each other.
+struct Parts {
+    types: Vec<Type>,
+    consts: Vec<Const>,
+    /// How deep each one goes, first the types and then the constants. [`UNKNOWN`] before anybody has looked.
+    deep: Vec<u32>,
+}
+
+const UNKNOWN: u32 = u32::MAX;
+
+impl Parts {
+    fn new(x: &Export<'_>) -> Result<Parts, Fault> {
+        let (types, consts) = (x.all::<Type>()?, x.all::<Const>()?);
+        Ok(Parts { deep: vec![UNKNOWN; types.len() + consts.len()], types, consts })
+    }
+
+    fn check(mut self) -> Result<(), Fault> {
+        for at in 0..self.deep.len() {
+            self.follow(at, 1).map_err(|at| match at.checked_sub(self.types.len()) {
+                None => Fault::Deep { record: Type::NAME, index: at as u32 },
+                Some(at) => Fault::Deep { record: Const::NAME, index: at as u32 },
+            })?;
+        }
+        Ok(())
+    }
+
+    /// How deep one goes that is this many steps below the one that somebody asked for. If it is too deep, that one is the
+    /// error. So is one that contains itself.
+    fn follow(&mut self, at: usize, steps: u32) -> Result<u32, usize> {
+        if self.deep[at] != UNKNOWN {
+            // Both numbers count this one.
+            return if self.deep[at] + steps > DEEPEST + 1 { Err(at) } else { Ok(self.deep[at]) };
+        }
+        if steps > DEEPEST {
+            return Err(at);
+        }
+        let mut parts = Vec::new();
+        let types = self.types.len();
+        let mut note = |space, id: u32| match space {
+            Space::Ty => parts.push(id as usize),
+            Space::Const => parts.push(types + id as usize),
+            _ => {}
+        };
+        match at.checked_sub(types) {
+            None => self.types[at].walk(&mut note),
+            Some(at) => self.consts[at].walk(&mut note),
+        }
+        let mut deep = 1;
+        for part in parts {
+            deep = deep.max(self.follow(part, steps + 1)? + 1);
+        }
+        self.deep[at] = deep;
+        Ok(deep)
     }
 }
 

@@ -3,6 +3,19 @@
 //! Every type of the format is declared once with [`wire!`]. The declaration yields the Rust type, its encoder, its
 //! bounds-checked decoder and the walk over the identifiers it contains, so writer, reader and validator cannot
 //! disagree about the layout.
+//!
+//! | Value | Words |
+//! |---|---|
+//! | `u32` or an identifier | one |
+//! | `u64`, `u128` | two and four, the lowest bits first |
+//! | `bool` | 0 or 1 |
+//! | `Option` | 0, or 1 and then the value |
+//! | `Vec` | the number of entries, and then the entries |
+//! | a struct | its fields, in the order of the declaration |
+//! | an enum | the number in front of the variant in the declaration, and then the fields of this variant |
+//!
+//! Nothing stands between two values. A record has to use up all of its words. An identifier is the number of a record in
+//! its table, or of an entry in a list of the same body, and [`Space`] says in which.
 
 use std::any::Any;
 use std::fmt;
@@ -20,6 +33,10 @@ pub enum Fault {
     Range { what: &'static str, id: u32, limit: u32 },
     /// A record that refers to something the file does not hold.
     Dangling { record: &'static str, index: u32, to: Space, id: u32, limit: u32 },
+    /// A type or constant that contains itself, or whose parts have parts and so on for more than [`DEEPEST`] steps.
+    Deep { record: &'static str, index: u32 },
+    /// A place in the source or a scope that leads outwards to one that is not before it.
+    Order { record: &'static str, index: u32, to: u32 },
     /// Text that is not UTF-8.
     Text { id: u32 },
     /// The header is not one of ours, or of another version.
@@ -40,6 +57,12 @@ impl fmt::Display for Fault {
             Fault::Dangling { record, index, to, id, limit } => {
                 write!(f, "{record} {index} refers to {to:?} {id}, but there are {limit}")
             }
+            Fault::Deep { record, index } => {
+                write!(f, "{record} {index} contains itself, or has parts of parts more than {DEEPEST} steps deep")
+            }
+            Fault::Order { record, index, to } => {
+                write!(f, "{record} {index} leads outwards to {to}, which comes later")
+            }
             Fault::Text { id } => write!(f, "string {id} is not UTF-8"),
             Fault::Header(why) => write!(f, "not an export file: {why}"),
             Fault::Version { found, expected } => {
@@ -51,15 +74,24 @@ impl fmt::Display for Fault {
 
 impl std::error::Error for Fault {}
 
+/// How many steps it takes at most from a type or constant to the last of its parts. Whoever follows one may call itself
+/// for each step. The types of `rustc` end at its recursion limit, which is 128 unless a crate asks for more.
+pub const DEEPEST: u32 = 1_000;
+
+/// How deep lists can be inside of lists in one record. The format itself needs no more than five.
+const MOST_LISTS: u32 = 16;
+
 /// Reads words out of a byte slice.
 pub struct Cursor<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// The lists that the next word is in.
+    lists: u32,
 }
 
 impl<'a> Cursor<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Cursor { bytes, at: 0 }
+        Cursor { bytes, at: 0, lists: 0 }
     }
 
     /// Words read so far.
@@ -200,10 +232,16 @@ impl<T: Wire> Wire for Vec<T> {
         if len > from.left() {
             return Err(Fault::End { at });
         }
+        // Whatever contains itself does so through a list, and reading it calls this again.
+        if from.lists == MOST_LISTS {
+            return Err(Fault::Range { what: "depth of lists", id: from.lists, limit: MOST_LISTS });
+        }
+        from.lists += 1;
         let mut list = Vec::with_capacity(len);
         for _ in 0..len {
             list.push(T::get(from)?);
         }
+        from.lists -= 1;
         Ok(list)
     }
     fn walk(&self, visit: &mut dyn FnMut(Space, u32)) {

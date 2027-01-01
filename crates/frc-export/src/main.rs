@@ -38,8 +38,15 @@ fn main() -> ExitCode {
             let export = Export::open(&bytes).map_err(|e| e.to_string())?;
             let text = match command.as_str() {
                 "check" => {
-                    export.check().map_err(|e| e.to_string())?;
-                    return places::check(&export).map(|_| String::new());
+                    let good = |(_, Found { instances, places })| {
+                        format!("{file}: good, with {instances} instances and {places} places in them\n")
+                    };
+                    return Tables::checked(export).map(good).map_err(|flaw| match flaw.at {
+                        At::Record("Instance", n) | At::Code { inst: Some(InstId(n)), .. } => {
+                            format!("{flaw}, in {}", text::instance(&export, InstId(n)).unwrap_or_default())
+                        }
+                        _ => flaw.to_string(),
+                    });
                 }
                 "uses" => uses(&export, &mut used).map(|()| String::new()),
                 "info" => info(&export),

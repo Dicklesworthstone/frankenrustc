@@ -1,212 +1,228 @@
-//! Whether an export says where everything is that its instances touch.
+//! What the places, operands and constants of an instance are.
 //!
-//! [`Export::check`] shows that references lead somewhere. This check shows that they suffice: it follows every place in
-//! every instance from the type of its local, step by step, and finds each field in the layout of the type before it.
-//! Whatever is loaded, stored, copied or stepped over must have a layout as well, and every call that hands on a location
-//! must have a [`Caller`].
+//! Each place is followed from the type of its local, step by step, and every field is looked up in the layout of the type
+//! before it. So what code reads and writes is known to exist, and how large it is.
 
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
 
+use crate::check::{Beside, Checked, Checker, Rule, need};
 use crate::*;
 
-/// Follows all places that can be reached. Returns how many there are, or the first that leads nowhere.
-pub fn check(x: &Export<'_>) -> Result<usize, String> {
-    let fault = |fault: Fault| fault.to_string();
-    let mut types = Types { types: Vec::new(), consts: Vec::new(), layouts: HashMap::new() };
-    for ty in x.table::<Type>().iter() {
-        types.types.push(ty.map_err(fault)?);
-    }
-    for value in x.table::<Const>().iter() {
-        types.consts.push(value.map_err(fault)?.ty);
-    }
-    for layout in x.table::<Layout>().iter() {
-        let layout = layout.map_err(fault)?;
-        types.layouts.insert(layout.ty, layout);
-    }
-    let mut callers = HashSet::new();
-    for caller in x.table::<Caller>().iter() {
-        callers.insert(caller.map_err(fault)?.span);
-    }
-    if !callers.is_empty() {
-        types.layout(x.meta().map_err(fault)?.location.ok_or("callers, but no type for their locations")?)?;
-    }
-    let mut instances = Vec::new();
-    for instance in x.table::<Instance>().iter() {
-        instances.push(instance.map_err(fault)?);
-    }
-    let mut found = 0;
-    for (id, instance) in (0..).zip(&instances) {
-        let Some(filled) = &instance.filled else { continue };
-        let body = x.table::<Body>().get(filled.body.0).map_err(fault)?;
-        let here = Here { types: &types, body: &body, filled };
-        let (mut wrong, mut unknown) = (None, None);
-        let mut see = |part: &dyn Part| {
-            let part = part as &dyn Any;
-            let result = if let Some(place) = part.downcast_ref::<Place>() {
-                found += 1;
-                here.place(place).map(|_| ()).map_err(|why| format!("{place:?}: {why}"))
-            } else if let Some(operand @ Operand::Const { .. }) = part.downcast_ref::<Operand>() {
-                here.operand(operand).map(|_| ()).map_err(|why| format!("{operand:?}: {why}"))
-            } else if let Some(Rvalue::Binary { op: Binary::Offset, a, .. }) = part.downcast_ref::<Rvalue>() {
-                here.behind(a).map_err(|why| format!("offset from {a:?}: {why}"))
-            } else if let Some(StatementKind::CopyNonOverlapping { from, .. }) = part.downcast_ref::<StatementKind>() {
-                here.behind(from).map_err(|why| format!("copy from {from:?}: {why}"))
-            } else {
-                return;
-            };
-            if let Err(why) = result {
-                wrong.get_or_insert(why);
-            }
-        };
-        body.variables.visit(&mut see);
-        for (number, block) in (0..).zip(&body.blocks) {
-            if !filled.dead.contains(&Block(number)) {
-                block.visit(&mut see);
-                let (link, span) = match &block.end.kind {
-                    TerminatorKind::Call { link, fn_span, .. } => (link, *fn_span),
-                    TerminatorKind::Assert { link, .. } => (link, block.end.span),
-                    _ => continue,
-                };
-                let hands_on = match filled.links.get(link.index()) {
-                    Some(Link::Code { inst } | Link::Variadic { inst, .. }) => {
-                        instances.get(inst.index()).is_some_and(|callee| callee.track_caller)
-                    }
-                    _ => false,
-                };
-                let span = body.caller(instance.track_caller, span, block.end.scope).filter(|_| hands_on);
-                if let Some(span) = span.filter(|span| !callers.contains(span)) {
-                    unknown.get_or_insert(format!(
-                        "the call in block {number} hands on a location, but {span:?} has none"
-                    ));
-                }
-            }
-        }
-        if let Some(why) = wrong.or(unknown) {
-            return Err(format!("{}: {why}", text::instance(x, InstId(id)).map_err(fault)?));
-        }
-    }
-    Ok(found)
+/// One instance with its body.
+pub(crate) struct Here<'c, 't, 'a> {
+    pub c: &'c Checker<'t, 'a>,
+    pub body: &'c Body,
+    pub filled: &'c Filled,
+    /// Whether anything leads to the block that is looked at.
+    pub runs: Cell<bool>,
+    /// How many places were followed.
+    pub found: Cell<usize>,
 }
 
-struct Types {
-    types: Vec<Type>,
-    consts: Vec<Option<TyId>>,
-    layouts: HashMap<TyId, Layout>,
-}
-
-impl Types {
-    fn layout(&self, ty: TyId) -> Result<&Layout, String> {
-        self.layouts.get(&ty).ok_or_else(|| format!("{ty:?} has no layout"))
+impl<'t> Here<'_, 't, '_> {
+    pub fn slot(&self, slot: TySlot) -> TyId {
+        self.filled.types[slot.index()]
     }
 
-    fn pointee(&self, ty: TyId) -> Result<TyId, String> {
-        match self.types.get(ty.index()) {
-            Some(Type::Ref { to, .. } | Type::RawPtr { to, .. }) => Ok(*to),
-            other => Err(format!("{ty:?} is no pointer but {other:?}")),
+    pub fn local(&self, local: Local) -> TyId {
+        self.slot(self.body.locals[local.index()].ty)
+    }
+
+    pub fn link(&self, slot: LinkSlot) -> &Link {
+        &self.filled.links[slot.index()]
+    }
+
+    /// The layout of what code touches.
+    pub fn layout(&self, ty: TyId) -> Checked<&'t Layout> {
+        self.c.layout(ty).map_err(|why| (Rule::Place, why))
+    }
+
+    /// The type of the elements of an array or a slice, and how many there are. Nothing is known about those of a slice.
+    fn elements(&self, ty: TyId) -> Checked<(TyId, Option<u64>)> {
+        let layout = self.layout(ty)?;
+        match &layout.shape {
+            Shape::Array { of, count, .. } => Ok((*of, layout.sized.then_some(*count))),
+            _ => Err((Rule::Place, format!("{} has no elements", self.c.name(ty)))),
         }
     }
 
     /// The types of the fields that have an offset, in one variant or outside of all. Nothing for a variant that no
     /// value can have.
-    fn fields(&self, ty: TyId, variant: Option<u32>) -> Result<Option<Vec<TyId>>, String> {
+    pub fn fields(&self, ty: TyId, variant: Option<u32>) -> Checked<Option<Vec<TyId>>> {
         let layout = self.layout(ty)?;
         let placed = |fields: &[Placed]| Some(fields.iter().map(|field| field.ty).collect());
+        let (is_enum, count) = match self.c.ty(ty) {
+            Type::Adt { def, .. } => {
+                let adt = self.c.t.adt(*def);
+                (adt.is_some_and(|adt| adt.kind == AdtKind::Enum), adt.map(|adt| adt.variants.len()))
+            }
+            _ => (false, None),
+        };
+        let is_made_of_fields = matches!(
+            self.c.ty(ty),
+            Type::Adt { .. }
+                | Type::Tuple { .. }
+                | Type::Closure { .. }
+                | Type::Coroutine { .. }
+                | Type::CoroutineClosure { .. }
+        );
+        need!(Place, is_made_of_fields, "{} has no fields", self.c.name(ty));
         match (variant, &layout.variants) {
-            (Some(at), Variants::Many { all, .. }) => match all.get(at as usize) {
-                Some(variant) => Ok(placed(&variant.fields)),
-                None => Err(format!("{ty:?} has no variant {at}")),
-            },
-            (Some(_), Variants::None) => Ok(None),
-            (Some(at), Variants::One { index }) if at != *index => Ok(None),
-            _ => match &layout.shape {
-                Shape::Struct { fields } => Ok(placed(fields)),
-                Shape::Union { fields } => Ok(Some(fields.clone())),
-                other => Err(format!("{ty:?} has no fields but is {other:?}")),
-            },
+            (Some(at), variants) => {
+                let count = match variants {
+                    Variants::Many { all, .. } => all.len(),
+                    _ => count.unwrap_or(0),
+                };
+                need!(Place, (at as usize) < count, "{} has no variant {at}", self.c.name(ty));
+                match variants {
+                    Variants::Many { all, .. } => return Ok(placed(&all[at as usize].fields)),
+                    Variants::One { index } if *index == at => {}
+                    Variants::None | Variants::One { .. } => return Ok(None),
+                }
+            }
+            (None, _) => need!(Place, !is_enum, "a field of {}, but of no variant", self.c.name(ty)),
         }
-    }
-}
-
-/// One instance.
-struct Here<'a> {
-    types: &'a Types,
-    body: &'a Body,
-    filled: &'a Filled,
-}
-
-impl Here<'_> {
-    fn slot(&self, slot: TySlot) -> Result<TyId, String> {
-        self.filled.types.get(slot.index()).copied().ok_or_else(|| format!("no {slot:?}"))
-    }
-
-    /// The type of the elements of an array or a slice, and how many there are.
-    fn elements(&self, ty: TyId) -> Result<(TyId, u64), String> {
-        match &self.types.layout(ty)?.shape {
-            Shape::Array { of, count, .. } => Ok((*of, *count)),
-            other => Err(format!("{ty:?} has no elements but is {other:?}")),
+        match &layout.shape {
+            Shape::Struct { fields } => Ok(placed(fields)),
+            Shape::Union { fields } => Ok(Some(fields.clone())),
+            _ => Err((Rule::Place, format!("{} has no fields", self.c.name(ty)))),
         }
     }
 
     /// The type of a place, if every step on the way to it has a layout.
-    fn place(&self, place: &Place) -> Result<TyId, String> {
-        let local = self.body.locals.get(place.local.index()).ok_or("no such local")?;
-        let mut ty = self.slot(local.ty)?;
+    pub fn place(&self, place: &Place) -> Checked<TyId> {
+        self.found.set(self.found.get() + 1);
+        let mut ty = self.local(place.local);
         let mut variant = None;
         for step in &place.projection {
             let within = variant.take();
             ty = match step {
-                Projection::Deref => self.types.pointee(ty)?,
+                Projection::Deref => match self.c.t.pointee(ty) {
+                    Some(to) => to,
+                    None => return Err((Rule::Place, format!("{} is no pointer", self.c.name(ty)))),
+                },
                 Projection::Field { index, ty: declared } => {
-                    let declared = self.slot(*declared)?;
-                    if let Some(fields) = self.types.fields(ty, within)? {
+                    let declared = self.slot(*declared);
+                    if let Some(fields) = self.fields(ty, within)? {
+                        let name = || self.c.name(ty);
                         match fields.get(*index as usize) {
-                            Some(found) if *found == declared => {}
-                            Some(found) => return Err(format!("field {index} is {found:?}, not {declared:?}")),
-                            None => return Err(format!("{ty:?} has {} fields, but no number {index}", fields.len())),
+                            Some(found) if self.c.same(*found, declared) => {}
+                            Some(found) => {
+                                let (found, declared) = (self.c.name(*found), self.c.name(declared));
+                                let why = format!("field {index} of {} is {found}, not {declared}", name());
+                                return Err((Rule::Place, why));
+                            }
+                            None => {
+                                let why = format!("{} has {} fields, but no number {index}", name(), fields.len());
+                                return Err((Rule::Place, why));
+                            }
                         }
                     }
                     declared
                 }
-                Projection::Index { .. } | Projection::ConstantIndex { .. } => self.elements(ty)?.0,
+                Projection::Index { local } => {
+                    let index = self.local(*local);
+                    let fits = *self.c.ty(index) == Type::Usize;
+                    need!(Place, fits, "{} is the number of an element", self.c.name(index));
+                    self.elements(ty)?.0
+                }
+                Projection::ConstantIndex { offset, min_length, from_end } => {
+                    let (of, count) = self.elements(ty)?;
+                    let fits = match from_end {
+                        true => (1..=*min_length).contains(offset),
+                        false => offset < min_length,
+                    };
+                    // Behind a bounds check that always fails `rustc` leaves the access, with a length to match.
+                    let fits = fits && (!self.runs.get() || count.is_none_or(|count| *min_length <= count));
+                    need!(Place, fits, "{step:?} of {}", self.c.name(ty));
+                    of
+                }
                 Projection::Subslice { from, to, from_end, ty: declared } => {
-                    let declared = self.slot(*declared)?;
+                    let declared = self.slot(*declared);
                     let ((of, count), (part_of, part)) = (self.elements(ty)?, self.elements(declared)?);
                     // The length of a slice is not known here, and its part is a slice as well.
-                    let fits =
-                        if *from_end { ty == declared } else { count >= *to && to.checked_sub(*from) == Some(part) };
-                    if of != part_of || !fits {
-                        return Err(format!("elements {from} to {to} of {ty:?} are not {declared:?}"));
-                    }
+                    let fits = match count {
+                        Some(count) => !from_end && *to <= count && to.checked_sub(*from) == part && part.is_some(),
+                        None => *from_end && part.is_none(),
+                    };
+                    let name = |ty| self.c.name(ty);
+                    need!(Place, self.c.same(of, part_of) && fits, "{step:?} of {} is no {}", name(ty), name(declared));
                     declared
                 }
                 Projection::Downcast { variant: to } => {
+                    let has_variants = matches!(self.c.ty(ty), Type::Adt { .. } | Type::Coroutine { .. });
+                    need!(Place, has_variants, "{} has no variants", self.c.name(ty));
                     variant = Some(*to);
                     ty
                 }
-                Projection::UnwrapBinder { ty } | Projection::OpaqueCast { ty } => self.slot(*ty)?,
-                step => return Err(format!("{step:?} has no meaning in a runtime body")),
+                Projection::UnwrapBinder { ty: declared } => {
+                    let (from, to) = (self.c.ty(ty), self.slot(*declared));
+                    let fits = matches!(from, Type::Binder { of } if self.c.same(*of, to));
+                    need!(Place, fits, "{} holds no {}", self.c.name(ty), self.c.name(to));
+                    to
+                }
+                Projection::OpaqueCast { .. }
+                | Projection::PhantomDeref
+                | Projection::MaybeDangling
+                | Projection::View { .. } => {
+                    return Err((Rule::Construct, format!("{step:?} has no meaning in a final body")));
+                }
             };
         }
-        self.types.layout(ty)?;
+        need!(Place, variant.is_none(), "a variant of {}, but no field of it", self.c.name(ty));
+        self.layout(ty)?;
         Ok(ty)
     }
 
-    fn operand(&self, operand: &Operand) -> Result<Option<TyId>, String> {
+    /// The type of a constant that code uses, if it is a value.
+    pub fn constant(&self, slot: ConstSlot) -> Checked<TyId> {
+        let id = self.filled.consts[slot.index()];
+        let Some(ty) = self.c.t.consts[id.index()].ty else {
+            return Err((Rule::Constant, format!("{id:?} has no type")));
+        };
+        self.layout(ty)?;
+        need!(Constant, self.c.values[id.index()], "{id:?} is no value of {}", self.c.name(ty));
+        Ok(ty)
+    }
+
+    pub fn operand(&self, operand: &Operand) -> Checked<TyId> {
         match operand {
-            Operand::Copy { place } | Operand::Move { place } => self.place(place).map(Some),
-            Operand::Const { value } => {
-                let value = self.filled.consts.get(value.index()).ok_or("no such constant slot")?;
-                let ty = self.types.consts.get(value.index()).ok_or("no such constant")?;
-                ty.map(|ty| self.types.layout(ty).map(|_| ty)).transpose()
+            Operand::Copy { place } | Operand::Move { place } => {
+                let ty = self.place(place)?;
+                Ok(ty)
             }
-            Operand::Check { .. } => Ok(None),
+            Operand::Const { value } => self.constant(*value),
+            Operand::Check { .. } => match self.c.bool_ {
+                Some(ty) => Ok(ty),
+                None => Err((Rule::Operation, "a check in a crate without the type of its result".to_string())),
+            },
         }
     }
 
-    /// Requires the layout of what an operand points to.
-    fn behind(&self, pointer: &Operand) -> Result<(), String> {
-        let ty = self.operand(pointer)?.ok_or("not a pointer")?;
-        self.types.layout(self.types.pointee(ty)?).map(|_| ())
+    /// The number of an operand that does not depend on what the program does.
+    pub fn known(&self, operand: &Operand) -> Option<u128> {
+        match operand {
+            Operand::Const { value } => match self.c.t.consts[self.filled.consts[value.index()].index()].value {
+                ConstValue::Bits { bits, .. } => Some(bits),
+                _ => None,
+            },
+            Operand::Check { which } => Some(match which {
+                RuntimeCheck::UndefinedBehaviour => self.c.t.meta.debug_assertions.into(),
+                RuntimeCheck::Overflow => self.c.t.meta.overflow_checks.into(),
+                RuntimeCheck::Contracts => 0,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What a raw pointer or reference leads to, and what it carries beside the address.
+    pub fn behind(&self, pointer: TyId) -> Checked<(TyId, Beside)> {
+        let Some(to) = self.c.t.pointee(pointer) else {
+            return Err((Rule::Operation, format!("{} is no pointer", self.c.name(pointer))));
+        };
+        match self.c.halves(self.layout(pointer)?) {
+            Some(beside) => Ok((to, beside)),
+            None => Err((Rule::Place, format!("nobody knows what {} consists of", self.c.name(pointer)))),
+        }
     }
 }

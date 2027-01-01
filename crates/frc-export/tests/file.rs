@@ -1,6 +1,7 @@
 //! A small export written by hand: what goes in comes out, and a damaged file is an error, never a panic.
 //!
-//! Real exports are tested where they are made, in `frc-igor/tests/agree.rs`.
+//! Real exports are tested where they are made, in `frc-igor/tests/agree.rs`, and every rule for what a file says in
+//! `frc-igor/tests/mutate`.
 
 use frc_export::file::VERSION;
 use frc_export::*;
@@ -13,6 +14,7 @@ struct Sample {
     def: Def,
     types: Vec<Type>,
     layouts: Vec<Layout>,
+    abi: Abi,
     body: Body,
     instance: Instance,
     unit: Unit,
@@ -51,7 +53,10 @@ fn sample() -> (Sample, Builder) {
         location: None,
         omitted: Vec::new(),
     };
-    let int = |bytes| Scalar { kind: ScalarKind::Int { bytes, signed: false }, valid: None };
+    let int = |bytes: u32| Scalar {
+        kind: ScalarKind::Int { bytes, signed: false },
+        valid: Some(Range { start: 0, end: u128::MAX >> (128 - 8 * bytes) }),
+    };
     let layout = |ty, size, align, repr, shape| Layout {
         ty,
         size,
@@ -69,6 +74,8 @@ fn sample() -> (Sample, Builder) {
     let place =
         Place { local: Local(1), projection: vec![Projection::Deref, Projection::Field { index: 0, ty: TySlot(0) }] };
     let (span, scope) = (SpanId(0), Scope(0));
+    let plain = PassAttributes { flags: 0, extend: None, pointee_size: 0, pointee_align: None };
+    let direct = |ty| Pass { ty, mode: PassMode::Direct { a: plain } };
     let body = Body {
         code: Code::Item { def: DefId(0) },
         promoted: None,
@@ -111,15 +118,24 @@ fn sample() -> (Sample, Builder) {
             layout(PAIR, 8, 4, AbiRepr::Pair { a: int(4), b: int(1), b_offset: 4 }, pair),
             layout(POINTER, 8, 8, AbiRepr::Scalar { value: pointer }, Shape::Primitive),
         ],
+        abi: Abi {
+            convention: other,
+            args: vec![direct(POINTER)],
+            ret: direct(U32),
+            variadic: false,
+            fixed: 1,
+            can_unwind: false,
+        },
         instance: Instance {
             code: Code::Item { def: DefId(0) },
             args: Vec::new(),
             symbol: Some(symbol),
             behind: None,
             objection: None,
+            sig: None,
             here: true,
             track_caller: false,
-            abi: None,
+            abi: Some(AbiId(0)),
             attributes: Attributes {
                 inline: Inline::None,
                 cold: false,
@@ -157,17 +173,17 @@ fn write((sample, mut out): (Sample, Builder)) -> Vec<u8> {
     out.push(&sample.def);
     sample.types.iter().for_each(|ty| _ = out.push(ty));
     sample.layouts.iter().for_each(|layout| _ = out.push(layout));
+    out.push(&sample.abi);
     out.push(&sample.body);
     out.push(&sample.instance);
     out.push(&sample.unit);
     out.finish(0x0123_4567_89ab_cdef)
 }
 
-/// Everything a reader can do with a file. Returns whether the file was accepted.
-fn read(file: &[u8]) -> Result<usize, String> {
+/// Everything a reader can do with a file. Returns how much is in it, or why it is refused.
+fn read(file: &[u8]) -> Result<Found, String> {
     let export = Export::open(file).map_err(|fault| fault.to_string())?;
-    let checked = export.check().map_err(|fault| fault.to_string());
-    let places = places::check(&export);
+    let checked = Tables::checked(export).map(|(_, found)| found).map_err(|flaw| flaw.to_string());
     for id in 0..export.table::<Body>().len() {
         _ = text::Printer::generic(export, BodyId(id)).and_then(|printer| printer.print());
     }
@@ -175,7 +191,7 @@ fn read(file: &[u8]) -> Result<usize, String> {
         _ = text::Printer::instance(export, InstId(id)).and_then(|printer| printer.map(|it| it.print()).transpose());
         _ = text::instance(&export, InstId(id));
     }
-    checked.and(places)
+    checked
 }
 
 #[test]
@@ -193,7 +209,7 @@ fn what_goes_in_comes_out() {
     assert_eq!(export.table::<Unit>().get(0).unwrap(), sample.unit);
     assert_eq!(export.str(sample.meta.target).unwrap(), "außen");
     // The result of the function, and the field behind the pointer.
-    assert_eq!(read(&file), Ok(2));
+    assert_eq!(read(&file), Ok(Found { instances: 1, places: 2 }));
     let text = text::Printer::instance(export, InstId(0)).unwrap().unwrap().print().unwrap();
     assert!(text.contains("_0 = copy ((*_1).0: u32);"), "{text}");
 }
@@ -207,20 +223,128 @@ fn refused(change: impl FnOnce(&mut Sample)) -> String {
 
 #[test]
 fn references_must_lead_somewhere() {
-    assert_eq!(refused(|s| s.types[2] = Type::Tuple { of: vec![TyId(4)] }), "Type 2 refers to Ty 4, but there are 4");
-    assert_eq!(refused(|s| s.body.locals[1].ty = TySlot(2)), "Body 0 refers to TySlot 2, but there are 2");
-    assert_eq!(refused(|s| s.def.path = StrId(4)), "Def 0 refers to Str 4, but there are 4");
+    let refused = |change: fn(&mut Sample)| refused(change).strip_suffix(" (rule Form)").map(str::to_owned);
+    let because = |why: &str| Some(why.to_owned());
+    let ty = refused(|s| s.types[2] = Type::Tuple { of: vec![TyId(4)] });
+    assert_eq!(ty, because("Type 2 refers to Ty 4, but there are 4"));
+    let slot = refused(|s| s.body.locals[1].ty = TySlot(2));
+    assert_eq!(slot, because("Body 0 refers to TySlot 2, but there are 2"));
+    assert_eq!(refused(|s| s.def.path = StrId(4)), because("Def 0 refers to Str 4, but there are 4"));
     let slots = refused(|s| _ = s.instance.filled.as_mut().unwrap().types.pop());
-    assert_eq!(slots, "number of slots 1 is out of range, there are 2");
+    assert_eq!(slots, because("number of slots 1 is out of range, there are 2"));
 }
 
 #[test]
 fn layouts_must_explain_the_places() {
     // `layouts[2]` is that of the tuple, which only the pointer mentions.
-    assert!(refused(|s| _ = s.layouts.remove(2)).ends_with("TyId(2) has no layout"));
-    assert!(refused(|s| s.layouts[2].shape = Shape::Struct { fields: Vec::new() }).contains("no number 0"));
-    let swapped = Shape::Struct { fields: vec![Placed { offset: 0, ty: U8 }, Placed { offset: 4, ty: U32 }] };
-    assert!(refused(|s| s.layouts[2].shape = swapped).ends_with("field 0 is TyId(1), not TyId(0)"));
+    let gone = refused(|s| _ = s.layouts.remove(2));
+    assert!(gone.starts_with("Body 0 for Instance 0, block 0, statement 0: "), "{gone}");
+    assert!(gone.contains("has no layout") && gone.ends_with("(rule Place)"), "{gone}");
+    let empty = refused(|s| s.layouts[2].shape = Shape::Struct { fields: Vec::new() });
+    assert!(empty.starts_with("Layout 2: ") && empty.ends_with("(rule Layout)"), "{empty}");
+    let swapped = refused(|s| {
+        s.types[2] = Type::Tuple { of: vec![U8, U32] };
+        let (a, b) = (s.layouts[1].repr, s.layouts[0].repr);
+        let (AbiRepr::Scalar { value: a }, AbiRepr::Scalar { value: b }) = (a, b) else {
+            panic!("numbers are scalars")
+        };
+        s.layouts[2].repr = AbiRepr::Pair { a, b, b_offset: 4 };
+        s.layouts[2].shape =
+            Shape::Struct { fields: vec![Placed { offset: 0, ty: U8 }, Placed { offset: 4, ty: U32 }] };
+    });
+    assert!(swapped.starts_with("Body 0 for Instance 0, block 0, statement 0: field 0 of "), "{swapped}");
+    assert!(swapped.ends_with("(rule Place)"), "{swapped}");
+}
+
+/// Gives the body another local, and returns two statements: `_2 = copy (*_1).0` and `_0 = copy _2`.
+fn with_a_local(s: &mut Sample) -> [Statement; 2] {
+    s.body.locals.push(s.body.locals[0]);
+    let first = s.body.blocks[0].statements[0].clone();
+    let StatementKind::Assign { to, value } = first.kind.clone() else { panic!("the sample is an assignment") };
+    let local = Place { local: Local(2), projection: Vec::new() };
+    let uses = Rvalue::Use { value: Operand::Copy { place: local.clone() } };
+    [(local, value), (to, uses)]
+        .map(|(to, value)| Statement { kind: StatementKind::Assign { to, value }, ..first.clone() })
+}
+
+/// Two ways lead to the last block, which uses what both of them have to make.
+fn with_two_ways(s: &mut Sample, both_make_it: bool) {
+    let [makes, uses] = with_a_local(s);
+    let last = s.body.blocks[0].end.clone();
+    let StatementKind::Assign { value: Rvalue::Use { value: on }, .. } = makes.kind.clone() else {
+        panic!("the sample uses a value");
+    };
+    let block = |statements: &[&Statement], kind| BlockData {
+        cleanup: false,
+        statements: statements.iter().copied().cloned().collect(),
+        end: Terminator { kind, ..last.clone() },
+    };
+    let goto = || TerminatorKind::Goto { to: Block(3), unroll: Vec::new() };
+    let other = if both_make_it { vec![&makes] } else { Vec::new() };
+    s.body.blocks = vec![
+        block(&[], TerminatorKind::Switch { on, values: vec![1], targets: vec![Block(1), Block(2)] }),
+        block(&[&makes], goto()),
+        block(&other, goto()),
+        block(&[&uses], TerminatorKind::Return),
+    ];
+}
+
+#[test]
+fn a_use_before_the_definition_is_refused_with_the_place() {
+    let accepted = |change: fn(&mut Sample)| {
+        let (mut sample, out) = sample();
+        change(&mut sample);
+        read(&write((sample, out)))
+    };
+    // The same statements in the right order, and both ways with a value, are good: so it is the order that counts.
+    assert!(accepted(|s| s.body.blocks[0].statements = with_a_local(s).to_vec()).is_ok());
+    assert!(accepted(|s| with_two_ways(s, true)).is_ok());
+    let why = "local 2 is used, but not every way here gives it a value (rule Defined)";
+    let too_late = refused(|s| {
+        let [makes, uses] = with_a_local(s);
+        s.body.blocks[0].statements = vec![uses, makes];
+    });
+    assert_eq!(too_late, format!("Body 0 for Instance 0, block 0, statement 0: {why}"));
+    let on_one_way = refused(|s| with_two_ways(s, false));
+    assert_eq!(on_one_way, format!("Body 0 for Instance 0, block 3, statement 0: {why}"));
+}
+
+/// Without the type `bool` nobody can say what such a check gives.
+#[test]
+fn a_check_needs_the_type_of_its_result() {
+    let why = refused(|s| {
+        if let StatementKind::Assign { value, .. } = &mut s.body.blocks[0].statements[0].kind {
+            *value = Rvalue::Use { value: Operand::Check { which: RuntimeCheck::Overflow } };
+        }
+    });
+    assert!(why.ends_with("a check in a crate without the type of its result (rule Operation)"), "{why}");
+}
+
+/// What everybody who makes code asks for.
+#[test]
+fn tables_answer_from_the_records() {
+    const ENUM: TyId = TyId(4);
+    let (mut sample, mut out) = sample();
+    let marked = out.push_str("\u{1}memcpy");
+    sample.body.phase = Phase::Checked;
+    sample.types.push(Type::Adt { def: DefId(0), args: Vec::new() });
+    let variant = |discriminant| Variant { name: marked, discriminant, fields: Vec::new() };
+    let no = AdtFlags { is_box: false, phantom_data: false, manually_drop: false, unsafe_cell: false, has_drop: false };
+    out.push(&Adt {
+        def: DefId(0),
+        kind: AdtKind::Enum,
+        flags: no,
+        repr: Repr { c: false, transparent: false, simd: false, align: None, pack: Some(2) },
+        variants: vec![variant(5), variant(u128::MAX)],
+    });
+    let file = write((sample, out));
+    let tables = Tables::new(Export::open(&file).unwrap()).unwrap();
+    assert_eq!(tables.body(BodyId(0)), Ok(None), "nobody makes code from an early form");
+    assert_eq!((tables.str(marked), tables.symbol(marked)), ("\u{1}memcpy", "memcpy"));
+    let declared = [0, 1, 2].map(|variant| tables.declared(ENUM, variant));
+    assert_eq!(declared, [Some(5), Some(u128::MAX), None]);
+    assert_eq!((tables.declared(PAIR, 0), tables.pack(ENUM), tables.pack(PAIR)), (None, Some(2), None));
+    assert_eq!((tables.pointee(POINTER), tables.pointee(PAIR)), (Some(PAIR), None));
 }
 
 /// Two constants are the same if nothing tells them apart, also through what they point to.

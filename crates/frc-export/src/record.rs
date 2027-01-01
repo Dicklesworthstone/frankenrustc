@@ -323,6 +323,8 @@ crate::wire! {
         /// For `assert_inhabited` and the like, if the type does not hold what they assert: the text to report. Absent if
         /// it does, and then there is nothing to do.
         objection: Option<ConstId>,
+        /// What an intrinsic takes and gives, with these arguments. Everything else has a convention that says it.
+        sig: Option<Signature>,
         /// Whether rustc generates code for it in this crate. Otherwise the symbol comes from elsewhere.
         ///
         /// rustc generates more than anything calls: the drop glue for the type of each static, and for trait objects,

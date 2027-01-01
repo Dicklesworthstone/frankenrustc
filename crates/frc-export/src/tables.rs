@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::check::{Checker, Flaw, Found};
 use crate::{Abi, Adt, Alloc, Body, BodyId, Const, DefId, Export, Fault, InstId, Instance, Layout, Meta, Phase};
 use crate::{StrId, TyId, Type};
 
@@ -43,6 +44,22 @@ impl<'a> Tables<'a> {
         })
     }
 
+    /// Takes an export from a file, if it keeps to every [`Rule`](crate::Rule). Also says how much there was to check.
+    pub fn checked(export: Export<'a>) -> Result<(Self, Found), Flaw> {
+        Tables::checked_by(export, |checker| checker.all())
+    }
+
+    /// The same, for callers that have several threads for the bodies.
+    pub fn checked_by<R>(
+        export: Export<'a>,
+        bodies: impl FnOnce(&Checker<'_, 'a>) -> Result<R, Flaw>,
+    ) -> Result<(Self, R), Flaw> {
+        export.check()?;
+        let tables = Tables::new(export)?;
+        let found = bodies(&Checker::new(&tables)?)?;
+        Ok((tables, found))
+    }
+
     /// A body, if it is in its final form. Nothing keeps it: bodies are the largest part of an export, and most of them are
     /// wanted once or never.
     pub fn body(&self, id: BodyId) -> Result<Option<Body>, Fault> {
@@ -69,10 +86,15 @@ impl<'a> Tables<'a> {
         self.layouts[ty.index()].as_ref()
     }
 
+    /// What a struct, enum or union was declared with.
+    pub fn adt(&self, def: DefId) -> Option<&Adt> {
+        self.adts.get(&def)
+    }
+
     /// The alignment that no field of a `repr(packed)` struct exceeds.
     pub fn pack(&self, ty: TyId) -> Option<u64> {
         match &self.types[ty.index()] {
-            Type::Adt { def, .. } => self.adts.get(def).and_then(|adt| adt.repr.pack),
+            Type::Adt { def, .. } => self.adt(*def).and_then(|adt| adt.repr.pack),
             _ => None,
         }
     }
@@ -80,7 +102,7 @@ impl<'a> Tables<'a> {
     /// The discriminant that a variant was declared with, if the type has such a variant.
     pub fn declared(&self, ty: TyId, variant: u32) -> Option<u128> {
         match &self.types[ty.index()] {
-            Type::Adt { def, .. } => self.adts.get(def)?.variants.get(variant as usize).map(|one| one.discriminant),
+            Type::Adt { def, .. } => self.adt(*def)?.variants.get(variant as usize).map(|one| one.discriminant),
             _ => None,
         }
     }
