@@ -3,7 +3,7 @@
 //! The lines, the order, the exit codes and what is said about a failure follow Cargo at commit
 //! 09f5d233d6a3eca7f7eeae6b6d637bf81bc3c00d: `src/ops/cargo_run.rs`, `src/ops/cargo_test.rs`,
 //! `crates/cargo-util/src/process_builder.rs` and `crates/cargo-util/src/process_error.rs`. Cargo is available under MIT or
-//! Apache-2.0, and so is the crate `shell-escape`, whose rule for quotes Cargo uses.
+//! Apache-2.0, and so is `shell-escape` 0.1.5, whose rule for quotes Cargo uses and `quoted` follows.
 
 use crate::job::Shared;
 use crate::screen::{Screen, Steps, time};
