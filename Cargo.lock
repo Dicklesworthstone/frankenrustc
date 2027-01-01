@@ -557,6 +557,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "frc-cargo"
+version = "0.0.0"
+dependencies = [
+ "asupersync",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "frc-cortex"
 version = "0.0.0"
 dependencies = [

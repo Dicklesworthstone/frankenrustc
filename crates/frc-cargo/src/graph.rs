@@ -1,9 +1,10 @@
 //! The unit graph: every step of a build, as Cargo prints it with `--unit-graph`.
 //!
-//! Units have the numbers that Cargo gives them. What the graph does not say, for example whether a test has a harness,
-//! comes from the manifests ([`crate::manifest`]).
+//! Units have the numbers that Cargo gives them, except where Cargo itself gives other ones each time. What the graph does
+//! not say, for example whether a test has a harness, comes from the manifests ([`crate::manifest`]).
 
 use crate::value::Value;
+use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::path::PathBuf;
 
 /// The version of the format that the pinned Cargo prints.
@@ -34,7 +35,7 @@ pub struct Unit {
 }
 
 /// A unit that has to be there before.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Need {
     pub unit: u32,
     /// What the crate is called in the source that uses it.
@@ -45,7 +46,7 @@ pub struct Need {
 }
 
 /// The library, a program, a test … of a package.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Target {
     pub kind: Kind,
     /// `lib`, `bin`, `proc-macro` …, as `--crate-type` takes them.
@@ -55,7 +56,7 @@ pub struct Target {
     pub edition: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Library,
     Program,
@@ -66,7 +67,7 @@ pub enum Kind {
     Script,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
     Build,
     /// Compile with the test harness, or with `cfg(test)`.
@@ -80,7 +81,7 @@ pub enum Mode {
 }
 
 /// How a unit is compiled. What is not set is left to rustc.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Profile {
     pub name: String,
     pub opt_level: String,
@@ -101,7 +102,7 @@ pub struct Profile {
 }
 
 /// The `lto` of a profile.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Lto {
     /// Not between crates.
     Local,
@@ -152,9 +153,44 @@ impl Graph {
         let read = |(n, unit)| Unit::read(unit).map_err(|what| format!("unit {n} of the unit graph: {what}"));
         let units: Vec<Unit> = units.iter().enumerate().map(read).collect::<Result<_, _>>()?;
         let roots = numbers(file.at(&["roots"])).ok_or("the unit graph has no roots")?;
-        let graph = Graph { units, roots };
+        let mut graph = Graph { units, roots };
         graph.check()?;
+        graph.settle();
         Ok(graph)
+    }
+
+    /// Gives units that differ only in what they need an order that follows from what they are. A crate that is built twice
+    /// with other features of a third one is such a pair. Cargo tells them apart by a hash that is another one each time, so
+    /// they change places from one answer to the next.
+    fn settle(&mut self) {
+        let units = &self.units;
+        let mut order: Vec<u32> = (0..units.len() as u32).collect();
+        // Cargo sorts by everything else first, so they are neighbours.
+        let look_alike = |one: &u32, other: &u32| self.unit(*one).itself() == self.unit(*other).itself();
+        if order.chunk_by(look_alike).all(|group| group.len() == 1) {
+            return;
+        }
+        let mut contents = vec![0; units.len()];
+        for n in self.order() {
+            let unit = self.unit(n);
+            let needs = unit.needs.iter().map(|need| Need { unit: 0, ..need.clone() });
+            let mut hasher = DefaultHasher::new();
+            unit.itself().hash(&mut hasher);
+            for (need, alone) in unit.needs.iter().zip(needs) {
+                (contents[need.unit as usize], alone).hash(&mut hasher);
+            }
+            contents[n as usize] = hasher.finish();
+        }
+        for group in order.chunk_by_mut(look_alike) {
+            group.sort_by_key(|n| contents[*n as usize]);
+        }
+        let mut now = vec![0; units.len()];
+        for (n, before) in (0..).zip(&order) {
+            now[*before as usize] = n;
+        }
+        self.units = order.iter().map(|before| self.unit(*before).clone()).collect();
+        let needs = self.units.iter_mut().flat_map(|unit| &mut unit.needs).map(|need| &mut need.unit);
+        needs.chain(&mut self.roots).for_each(|unit| *unit = now[*unit as usize]);
     }
 
     /// Whether every number means a unit, and no unit needs itself.
@@ -197,6 +233,11 @@ impl Graph {
 
 /// The parts of a unit. An error names the one that is missing or that we do not know.
 impl Unit {
+    /// Everything but what it needs.
+    fn itself(&self) -> impl PartialEq + Hash {
+        (&self.package, &self.target, &self.profile, &self.platform, self.mode, &self.features, self.is_std)
+    }
+
     fn read(unit: &Value) -> Result<Unit, String> {
         let text = |path: &[&str]| unit.at(path).and_then(Value::text).map(str::to_owned).ok_or_else(|| path.join("."));
         let texts = |path: &[&str]| unit.at(path).and_then(Value::texts).ok_or_else(|| path.join("."));
@@ -229,7 +270,8 @@ impl Unit {
                 source: text(&["target", "src_path"])?.into(),
                 edition: text(&["target", "edition"])?,
             },
-            profile: Profile::read(unit.at(&["profile"]).ok_or("profile")?).map_err(|what| format!("profile: {what}"))?,
+            profile: Profile::read(unit.at(&["profile"]).ok_or("profile")?)
+                .map_err(|what| format!("profile: {what}"))?,
             platform: unit.at(&["platform"]).and_then(Value::text).map(str::to_owned),
             mode,
             features: texts(&["features"])?,
@@ -272,8 +314,7 @@ impl Profile {
             return Err("`trim-paths` is not supported".into());
         }
         let debug = match profile.at(&["debuginfo"]) {
-            Some(Value::Word(word)) => (*word).to_owned(),
-            Some(Value::Text(text)) => text.clone().into_owned(),
+            Some(Value::Word(text) | Value::Text(text)) => text.clone().into_owned(),
             _ => return Err("debuginfo".into()),
         };
         // `"None"` or `{"Named": "symbols"}`. It stands behind a word that says whether Cargo could still change its mind.
@@ -303,5 +344,59 @@ impl Profile {
             strip: strip.ok_or("strip")?,
             rustflags: profile.at(&["rustflags"]).and_then(Value::texts).unwrap_or_default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+
+    /// Reads a graph of units that have a name and need others.
+    fn graph(units: &[(&str, &[u32])], roots: [u32; 2]) -> Graph {
+        let units = units.iter().map(|(name, needs)| {
+            let needs = needs.iter().map(|need| format!(r#"{{"index": {need}, "extern_crate_name": "x"}}"#));
+            format!(
+                r#"{{"pkg_id": "path+file:///{name}#1.0.0", "platform": null, "mode": "build", "features": [],
+                "target": {{"kind": ["lib"], "crate_types": ["lib"], "name": "{name}", "src_path": "/{name}.rs",
+                "edition": "2024"}}, "profile": {{"name": "dev", "opt_level": "0", "lto": "false", "debuginfo": 2,
+                "debug_assertions": true, "overflow_checks": true, "rpath": false, "incremental": false,
+                "panic": "unwind", "strip": {{"resolved": "None"}}, "trim_paths": "none"}}, "dependencies": [{}]}}"#,
+                needs.collect::<Vec<_>>().join(", ")
+            )
+        });
+        let units = units.collect::<Vec<_>>().join(", ");
+        let text = format!(r#"{{"version": 1, "units": [{units}], "roots": {roots:?}}}"#);
+        Graph::read(&json::read(&text).expect("JSON")).expect("a graph")
+    }
+
+    #[test]
+    fn units_that_look_alike_have_the_same_numbers_each_time() {
+        // There is a `low` that needs `a` and one that needs `b`, and a `high` for each. `one` is there for `a`.
+        let cargo = |lows: [u32; 2], highs: [u32; 2], for_one: u32| {
+            let low = |letter: u32| if lows[0] == letter { 2 } else { 3 };
+            let high = |letter: u32| if highs[0] == letter { 4 } else { 5 };
+            let units: [(&str, &[u32]); 8] = [
+                ("a", &[]),
+                ("b", &[]),
+                ("low", &[lows[0]]),
+                ("low", &[lows[1]]),
+                ("high", &[low(highs[0])]),
+                ("high", &[low(highs[1])]),
+                ("one", &[high(for_one)]),
+                ("two", &[0, high(1 - for_one)]),
+            ];
+            graph(&units, [high(0), 7])
+        };
+        let first = cargo([0, 1], [0, 1], 0);
+        assert_eq!(first.units.len(), 8);
+        for (lows, highs) in [([1, 0], [0, 1]), ([0, 1], [1, 0]), ([1, 0], [1, 0])] {
+            assert_eq!(cargo(lows, highs, 0), first, "{lows:?} {highs:?}");
+            assert_ne!(cargo(lows, highs, 1), first, "`one` needs something else: {lows:?} {highs:?}");
+        }
+        // What a unit needs is still the same one.
+        let needs = |n: u32| first.unit(n).needs[0].unit;
+        assert_eq!(first.unit(needs(needs(needs(6)))).target.name, "a");
+        assert_eq!(first.roots[0], needs(6));
     }
 }

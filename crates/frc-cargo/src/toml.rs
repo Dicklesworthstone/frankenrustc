@@ -211,8 +211,10 @@ impl<'a> Reader<'a> {
         let value = match word {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
-            "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan" => Value::Word(word),
-            _ if word.trim_start_matches(['+', '-']).starts_with(|c: char| c.is_ascii_digit()) => Value::Word(word),
+            "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan" => Value::Word(word.into()),
+            _ if word.trim_start_matches(['+', '-']).starts_with(|c: char| c.is_ascii_digit()) => {
+                Value::Word(word.into())
+            }
             _ => return Err(self.wrong("no value")),
         };
         self.at += end;
@@ -222,8 +224,8 @@ impl<'a> Reader<'a> {
     /// `'text'` or `'''text'''`, in which a backslash is a backslash.
     fn literal(&mut self) -> Result<&'a str, String> {
         let rest = self.rest();
-        let (start, end) = if rest.starts_with("'''") {
-            let start = 3 + first_newline(&rest[3..]);
+        let (start, end) = if let Some(text) = rest.strip_prefix("'''") {
+            let start = 3 + first_newline(text);
             let end = rest[start..].find("'''").ok_or_else(|| self.wrong("a string without an end"))?;
             // Up to two more quotes belong to the text.
             let more = rest[start + end + 3..].bytes().take(2).take_while(|byte| *byte == b'\'').count();
@@ -377,22 +379,53 @@ mod tests {
 
     #[test]
     fn words_end_where_they_should() {
-        let file = read("a = [1_000, +2,-3]\nb = 1979-05-27 07:32:00Z # x\nc = 1979-05-27\nd = {e = nan}\nf=0x1F").expect("valid");
+        let file = read("a = [1_000, +2,-3]\nb = 1979-05-27 07:32:00Z # x\nc = 1979-05-27\nd = {e = nan}\nf=0x1F")
+            .expect("valid");
         let numbers = file.at(&["a"]).and_then(Value::list).expect("a list");
         assert_eq!(numbers.iter().map(Value::number).collect::<Vec<_>>(), [Some(1000), Some(2), Some(-3)]);
-        assert_eq!(file.at(&["b"]), Some(&Value::Word("1979-05-27 07:32:00Z")));
-        assert_eq!(file.at(&["c"]), Some(&Value::Word("1979-05-27")));
-        assert_eq!(file.at(&["d", "e"]), Some(&Value::Word("nan")));
-        assert_eq!(file.at(&["f"]), Some(&Value::Word("0x1F")));
+        for (path, word) in
+            [(&["b"][..], "1979-05-27 07:32:00Z"), (&["c"], "1979-05-27"), (&["d", "e"], "nan"), (&["f"], "0x1F")]
+        {
+            assert_eq!(file.at(path), Some(&Value::Word(word.into())));
+        }
     }
 
     #[test]
     fn what_has_no_rule_is_an_error() {
         let wrong = [
-            "a", "a =", "= 1", "a = b", "a = 1 2", "a = 1\na = 2", "[a", "[a]]", "[[a]", "[]", "a = [1 2]", "a = {b = 1 c = 2}",
-            "a = \"x", "a = \"x\ny\"", "a = 'x\ny'", "a = \"\\q\"", "a = \"\\ud800\"", "a = \"\\u12\"", "a = '''x", "a = \"\"\"x",
-            "a = 1\n[a]", "a = 1\n[[a]]", "a = 1\na.b = 2", "a.b = 1\na = 2", "a = \"\\", "a = [", "a = {", "a..b = 1", "é = 1",
-            "a = [1]\n[a.b]", "a = 1 [b]", "a = \"\\+123\"", "a = \"\\u+123\"",
+            "a",
+            "a =",
+            "= 1",
+            "a = b",
+            "a = 1 2",
+            "a = 1\na = 2",
+            "[a",
+            "[a]]",
+            "[[a]",
+            "[]",
+            "a = [1 2]",
+            "a = {b = 1 c = 2}",
+            "a = \"x",
+            "a = \"x\ny\"",
+            "a = 'x\ny'",
+            "a = \"\\q\"",
+            "a = \"\\ud800\"",
+            "a = \"\\u12\"",
+            "a = '''x",
+            "a = \"\"\"x",
+            "a = 1\n[a]",
+            "a = 1\n[[a]]",
+            "a = 1\na.b = 2",
+            "a.b = 1\na = 2",
+            "a = \"\\",
+            "a = [",
+            "a = {",
+            "a..b = 1",
+            "é = 1",
+            "a = [1]\n[a.b]",
+            "a = 1 [b]",
+            "a = \"\\+123\"",
+            "a = \"\\u+123\"",
         ];
         for text in wrong {
             assert!(read(text).is_err(), "{text:?} was taken");

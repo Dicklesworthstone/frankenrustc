@@ -39,7 +39,7 @@ exit = "None planned. It belongs to the suite."
 
 [[crate]]
 name = "sha2"
-why = "macOS demands a SHA-256 of every page of a program. asupersync has the same version in its graph already."
+why = "macOS demands a SHA-256 of every page of a program, and stored unit graphs are found by the SHA-256 of what was asked. asupersync has the same version in its graph already."
 exit = "A kernel of our own in frc-unsafe-simd, if hashing shows on the critical chain."
 
 [[crate]]

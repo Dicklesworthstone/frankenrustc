@@ -7,110 +7,148 @@ use crate::toml;
 use crate::value::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, DirEntry};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-/// One thing that we asked about a path, and the answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Fact {
-    /// The digest of a file. Nothing if there is no such file.
-    Text(Option<[u8; 32]>),
-    /// Whether there is anything at this path.
-    There(bool),
-    /// The folders in a folder, sorted.
-    Folders(Vec<String>),
-    /// What Cargo makes targets of in a folder: files `*.rs`, and folders with a `main.rs`. Sorted.
-    Sources(Vec<String>),
-    /// The length and the time of the last change, for files that are too large to read each time.
-    Stamp(Option<(u64, u128)>),
-}
-
-/// The kinds of facts. There can be several about one path.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Question {
+/// What can be asked about a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Question {
+    /// What a file says, as a digest.
     Text,
+    /// Whether anything is there.
     There,
+    /// Whether a file is there.
+    File,
+    /// Which folders are in a folder.
     Folders,
+    /// What Cargo makes targets of in a folder: `NAME.rs` and `NAME/main.rs`.
     Sources,
+    /// The length of a file and when it was last changed. For files that are too large to read them each time.
     Stamp,
 }
 
+const QUESTIONS: [Question; 6] =
+    [Question::Text, Question::There, Question::File, Question::Folders, Question::Sources, Question::Stamp];
+
+/// A question, and the answer that we got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fact {
+    pub path: PathBuf,
+    pub question: Question,
+    /// Empty if there was nothing.
+    pub answer: Vec<String>,
+}
+
 impl Fact {
-    fn question(&self) -> Question {
-        match self {
-            Fact::Text(_) => Question::Text,
-            Fact::There(_) => Question::There,
-            Fact::Folders(_) => Question::Folders,
-            Fact::Sources(_) => Question::Sources,
-            Fact::Stamp(_) => Question::Stamp,
+    /// Whether the answer is still the same.
+    pub fn holds(&self) -> bool {
+        ask(&self.path, self.question) == self.answer
+    }
+
+    /// Whether nobody has changed what we looked at since a moment, as far as the times of the files can tell.
+    pub fn is_older_than(&self, moment: SystemTime) -> bool {
+        // If nothing is there, something may have been removed. Then the folder around it was changed.
+        let Some(data) = self.path.ancestors().find_map(|path| fs::metadata(path).ok()) else { return false };
+        // This is the time of the last change of anything, also of the name. Nobody can set it.
+        let (Ok(seconds), Ok(part)) = (u64::try_from(data.ctime()), u32::try_from(data.ctime_nsec())) else {
+            return false;
+        };
+        // The clock for files runs in steps, in some file systems of whole seconds.
+        let step = if part == 0 { Duration::from_secs(2) } else { Duration::from_millis(50) };
+        SystemTime::UNIX_EPOCH + Duration::new(seconds, part) + step < moment
+    }
+
+    pub fn write(&self) -> Value<'static> {
+        let number = QUESTIONS.iter().position(|question| *question == self.question).unwrap_or_default();
+        let answer = self.answer.iter().map(|part| Value::Text(part.clone().into()));
+        let path = Value::Text(self.path.display().to_string().into());
+        Value::List([path, Value::Word(number.to_string().into())].into_iter().chain(answer).collect())
+    }
+
+    pub fn read(value: &Value) -> Option<Fact> {
+        let [path, question, answer @ ..] = value.list()? else { return None };
+        Some(Fact {
+            path: path.text()?.into(),
+            question: *QUESTIONS.get(usize::try_from(question.number()?).ok()?)?,
+            answer: answer.iter().map(|part| part.text().map(str::to_owned)).collect::<Option<_>>()?,
+        })
+    }
+}
+
+fn ask(path: &Path, question: Question) -> Vec<String> {
+    let yes = |is: bool| if is { vec!["yes".to_owned()] } else { Vec::new() };
+    match question {
+        Question::Text => fs::read(path).map(|bytes| vec![digest(&bytes)]).unwrap_or_default(),
+        Question::There => yes(path.exists()),
+        Question::File => yes(path.is_file()),
+        Question::Folders => names(path, |entry, name| entry.path().is_dir().then_some(name)),
+        Question::Sources => names(path, |entry, name| {
+            // Hidden names do not count, and a link to a folder is not a folder for Cargo.
+            if name.starts_with('.') {
+                None
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                entry.path().join("main.rs").exists().then(|| format!("{name}/main.rs"))
+            } else {
+                name.ends_with(".rs").then_some(name)
+            }
+        }),
+        Question::Stamp => {
+            let Ok(data) = fs::metadata(path) else { return Vec::new() };
+            let time = data.modified().ok().and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+            vec![data.len().to_string(), time.unwrap_or_default().as_nanos().to_string()]
         }
     }
-
-    /// Whether the answer is still the same.
-    pub fn holds(&self, path: &Path) -> bool {
-        ask(path, self.question()) == *self
-    }
 }
 
-fn ask(path: &Path, question: Question) -> Fact {
-    match question {
-        Question::Text => Fact::Text(std::fs::read(path).ok().map(|bytes| digest(&bytes))),
-        Question::There => Fact::There(path.exists()),
-        Question::Folders => Fact::Folders(names(path, |entry| entry.is_dir())),
-        Question::Sources => Fact::Sources(names(path, |entry| {
-            if entry.is_dir() { entry.join("main.rs").exists() } else { entry.extension().is_some_and(|end| end == "rs") }
-        })),
-        Question::Stamp => Fact::Stamp(std::fs::metadata(path).ok().map(|data| {
-            let time = data.modified().ok().and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-            (data.len(), time.unwrap_or_default().as_nanos())
-        })),
-    }
-}
-
-/// The names in a folder that pass a test. Hidden ones never do, as in Cargo.
-fn names(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> Vec<String> {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    let names = entries.filter(|entry| is_wanted(&entry.path())).filter_map(|entry| entry.file_name().into_string().ok());
-    let mut names: Vec<String> = names.filter(|name| !name.starts_with('.')).collect();
+/// What a test makes of the names in a folder, sorted.
+fn names(folder: &Path, wanted: impl Fn(&DirEntry, String) -> Option<String>) -> Vec<String> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut names: Vec<String> =
+        entries.filter_map(|entry| wanted(&entry, entry.file_name().into_string().ok()?)).collect();
     names.sort();
     names
 }
 
-pub fn digest(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+pub fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Reads files and remembers what it saw.
 #[derive(Default)]
 pub struct Files {
-    seen: BTreeMap<(PathBuf, Question), Fact>,
+    seen: BTreeMap<(PathBuf, Question), Vec<String>>,
     tables: HashMap<PathBuf, Option<Rc<Value<'static>>>>,
-    /// Folders below which nothing ever changes: what Cargo has downloaded.
+    /// Folders in which nothing ever changes: what Cargo has downloaded.
     constant: Vec<PathBuf>,
 }
 
 impl Files {
-    pub fn new(constant: Vec<PathBuf>) -> Files {
-        Files { constant, ..Files::default() }
+    /// `home` is Cargo's own folder.
+    pub fn new(home: &Path) -> Files {
+        Files { constant: vec![home.join("registry/src"), home.join("git/checkouts")], ..Files::default() }
     }
 
-    fn ask(&mut self, path: &Path, question: Question) -> &Fact {
+    fn ask(&mut self, path: &Path, question: Question) -> &[String] {
         self.seen.entry((path.to_owned(), question)).or_insert_with(|| ask(path, question))
     }
 
     pub fn is_there(&mut self, path: &Path) -> bool {
-        *self.ask(path, Question::There) == Fact::There(true)
+        !self.ask_once(path, Question::There).is_empty()
+    }
+
+    pub fn is_file(&mut self, path: &Path) -> bool {
+        !self.ask_once(path, Question::File).is_empty()
     }
 
     pub fn folders(&mut self, path: &Path) -> Vec<String> {
-        let Fact::Folders(names) = self.ask(path, Question::Folders) else { unreachable!("the answer to another question") };
-        names.clone()
+        self.ask_once(path, Question::Folders)
     }
 
     pub fn sources(&mut self, path: &Path) -> Vec<String> {
-        let Fact::Sources(names) = self.ask(path, Question::Sources) else { unreachable!("the answer to another question") };
-        names.clone()
+        self.ask_once(path, Question::Sources)
     }
 
     /// Remembers which version of a large file is there.
@@ -123,9 +161,18 @@ impl Files {
         self.ask(path, Question::Text);
     }
 
-    /// Whether Cargo has downloaded this file. It checks what it downloads, and never changes it again.
-    pub fn is_constant(&self, path: &Path) -> bool {
-        self.constant.iter().any(|folder| path.starts_with(folder))
+    /// The same as `ask`, but nothing is remembered about the inside of a package that Cargo has downloaded.
+    fn ask_once(&mut self, path: &Path, question: Question) -> Vec<String> {
+        if self.is_inside(path) { ask(path, question) } else { self.ask(path, question).to_vec() }
+    }
+
+    /// Whether a path is inside of something that Cargo has downloaded. The folder of a package itself is not: somebody can
+    /// remove it, and then Cargo has to download it again. It is the second one below `registry/src`.
+    fn is_inside(&self, path: &Path) -> bool {
+        self.constant
+            .iter()
+            .filter_map(|folder| path.strip_prefix(folder).ok())
+            .any(|rest| rest.components().count() > 2)
     }
 
     /// Reads a TOML file. Nothing if there is none.
@@ -133,18 +180,15 @@ impl Files {
         if let Some(table) = self.tables.get(path) {
             return Ok(table.clone());
         }
-        let text = std::fs::read(path).ok();
-        if self.is_constant(path) {
-            // One question for the whole package is enough. If somebody removed it, Cargo has to download it again.
-            self.is_there(path.parent().unwrap_or(path));
-        } else {
-            let fact = Fact::Text(text.as_deref().map(digest));
-            self.seen.insert((path.to_owned(), Question::Text), fact);
+        let bytes = fs::read(path).ok();
+        if !self.is_inside(path) {
+            let answer = bytes.as_deref().map(digest).into_iter().collect();
+            self.seen.insert((path.to_owned(), Question::Text), answer);
         }
-        let table = match text {
+        let table = match bytes {
             None => None,
-            Some(text) => {
-                let text = String::from_utf8(text).map_err(|_| format!("{}: not UTF-8", path.display()))?;
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", path.display()))?;
                 let table = toml::read(&text).map_err(|why| format!("{}: {why}", path.display()))?;
                 Some(Rc::new(table.into_owned()))
             }
@@ -154,7 +198,7 @@ impl Files {
     }
 
     /// Everything that we saw.
-    pub fn into_facts(self) -> Vec<(PathBuf, Fact)> {
-        self.seen.into_iter().map(|((path, _), fact)| (path, fact)).collect()
+    pub fn into_facts(self) -> Vec<Fact> {
+        self.seen.into_iter().map(|((path, question), answer)| Fact { path, question, answer }).collect()
     }
 }

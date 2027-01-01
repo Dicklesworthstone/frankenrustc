@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 asupersync = { version = "0.7.0", default-features = false, features = ["proc-macros"] }
-sha2 = "0.11"
+# The version that asupersync uses.
+sha2 = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true

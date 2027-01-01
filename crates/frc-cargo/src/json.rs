@@ -91,8 +91,10 @@ impl<'a> Reader<'a> {
             Some(b'"') => self.string().map(Value::Text),
             Some(b'-' | b'0'..=b'9') => self.number(),
             _ => {
-                for (word, value) in [("null", Value::Nothing), ("true", Value::Bool(true)), ("false", Value::Bool(false))] {
-                    if self.text[self.at..].starts_with(word) {
+                for (word, value) in
+                    [("null", Value::Nothing), ("true", Value::Bool(true)), ("false", Value::Bool(false))]
+                {
+                    if self.text.as_bytes()[self.at..].starts_with(word.as_bytes()) {
                         self.at += word.len();
                         return Ok(value);
                     }
@@ -127,7 +129,7 @@ impl<'a> Reader<'a> {
             self.at += usize::from(matches!(self.peek(), Some(b'+' | b'-')));
             self.digits()?;
         }
-        Ok(Value::Word(&self.text[start..self.at]))
+        Ok(Value::Word(self.text[start..self.at].into()))
     }
 
     fn string(&mut self) -> Result<Cow<'a, str>, String> {
@@ -159,18 +161,16 @@ impl<'a> Reader<'a> {
 
     /// The character that stands behind a backslash.
     fn escape(&mut self) -> Result<char, String> {
-        let byte = self.peek();
+        let byte = self.peek().ok_or_else(|| self.wrong("a string without an end"))?;
         self.at += 1;
         Ok(match byte {
-            Some(b'"') => '"',
-            Some(b'\\') => '\\',
-            Some(b'/') => '/',
-            Some(b'b') => '\u{8}',
-            Some(b'f') => '\u{C}',
-            Some(b'n') => '\n',
-            Some(b'r') => '\r',
-            Some(b't') => '\t',
-            Some(b'u') => {
+            b'"' | b'\\' | b'/' => char::from(byte),
+            b'b' => '\u{8}',
+            b'f' => '\u{C}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
                 let mut code = self.unit()?;
                 // Characters above U+FFFF are written as two halves.
                 if let 0xD800..=0xDBFF = code
@@ -190,9 +190,50 @@ impl<'a> Reader<'a> {
     fn unit(&mut self) -> Result<u32, String> {
         let digits = self.text.get(self.at..self.at + 4).filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
         let unit = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
+        let unit = unit.ok_or_else(|| self.wrong("no four digits after `\\u`"))?;
         self.at += 4;
-        unit.ok_or_else(|| self.wrong("no four digits after `\\u`"))
+        Ok(unit)
     }
+}
+
+/// Writes a value so that [`read`] gives the same one again. Every `Word` in it must be a number.
+pub fn write(value: &Value, text: &mut String) {
+    match value {
+        Value::Nothing => text.push_str("null"),
+        Value::Bool(yes) => text.push_str(if *yes { "true" } else { "false" }),
+        Value::Word(word) => text.push_str(word),
+        Value::Text(string) => write_string(string, text),
+        Value::List(list) => {
+            text.push('[');
+            for (n, value) in list.iter().enumerate() {
+                text.push_str(if n == 0 { "" } else { "," });
+                write(value, text);
+            }
+            text.push(']');
+        }
+        Value::Table(table) => {
+            text.push('{');
+            for (n, (name, value)) in table.iter().enumerate() {
+                text.push_str(if n == 0 { "" } else { "," });
+                write_string(name, text);
+                text.push(':');
+                write(value, text);
+            }
+            text.push('}');
+        }
+    }
+}
+
+fn write_string(string: &str, text: &mut String) {
+    text.push('"');
+    for character in string.chars() {
+        match character {
+            '"' | '\\' => text.extend(['\\', character]),
+            '\0'..='\x1F' => text.push_str(&format!("\\u{:04x}", u32::from(character))),
+            _ => text.push(character),
+        }
+    }
+    text.push('"');
 }
 
 #[cfg(test)]
@@ -205,7 +246,7 @@ mod tests {
         let value = read(text).expect("valid");
         let list = value.at(&["a"]).and_then(Value::list).expect("a list");
         assert_eq!(list[0].number(), Some(1));
-        assert_eq!(list[1], Value::Word("-0.5e+3"));
+        assert_eq!(list[1], Value::Word("-0.5e+3".into()));
         assert_eq!((list[2].bool(), list[3].bool()), (Some(true), Some(false)));
         assert_eq!(list[4..], [Value::Nothing, Value::Table(Table::new()), Value::List(Vec::new())]);
         assert_eq!(value.at(&["b\n\"\\/"]).and_then(Value::text), Some("é🦀 x"));
@@ -214,11 +255,49 @@ mod tests {
     }
 
     #[test]
+    fn what_is_written_is_read_again() {
+        let text = r#"{"a":[1,-0.5e+3,true,false,null,{},[]],"b\n\"\\\u0000\u001f":"é🦀/"}"#;
+        let value = read(text).expect("valid");
+        let mut written = String::new();
+        write(&value, &mut written);
+        assert_eq!(read(&written).as_ref(), Ok(&value), "{written}");
+        assert!(written.is_char_boundary(written.len()) && !written.contains(|c: char| c < ' '), "{written}");
+    }
+
+    #[test]
     fn what_is_not_json_is_an_error() {
         let wrong = [
-            "", "{", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "{a:1}", "01", "1.", "-", "1e", ".5", "nul", "[1] 2", "\"a", "\"\u{1}\"",
-            "\"\\x\"", "\"\\u12\"", "\"\\u12g4\"", "\"\\ud800\"", "\"\\ud800\\u0041\"", "\"\\udc00\"", "{\"a\":1,\"a\":2}", "'a'",
-            "\"\\u+123\"", "\"\\", "\"\\u",
+            "",
+            "{",
+            "[1,]",
+            "{\"a\":1,}",
+            "{\"a\" 1}",
+            "{a:1}",
+            "01",
+            "1.",
+            "-",
+            "1e",
+            ".5",
+            "nul",
+            "[1] 2",
+            "\"a",
+            "\"\u{1}\"",
+            "\"\\x\"",
+            "\"\\u12\"",
+            "\"\\u12g4\"",
+            "\"\\ud800\"",
+            "\"\\ud800\\u0041\"",
+            "\"\\udc00\"",
+            "{\"a\":1,\"a\":2}",
+            "'a'",
+            "\"\\u+123\"",
+            "\"\\",
+            "\"\\u",
+            "é",
+            "[é]",
+            "\"\\é\"",
+            "\"\\u12é\"",
+            "\"\\ud83eé",
         ];
         for text in wrong {
             assert!(read(text).is_err(), "{text:?} was taken");

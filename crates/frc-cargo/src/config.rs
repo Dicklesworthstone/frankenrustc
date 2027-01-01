@@ -26,7 +26,12 @@ pub struct Config<'a> {
 
 impl<'a> Config<'a> {
     /// Reads the files that count in a folder. `home` is Cargo's own folder.
-    pub fn read(files: &mut Files, folder: &'a Path, home: &Path, environment: &'a Environment) -> Result<Self, String> {
+    pub fn read(
+        files: &mut Files,
+        folder: &'a Path,
+        home: &Path,
+        environment: &'a Environment,
+    ) -> Result<Self, String> {
         let mut layers = Vec::new();
         let mut is_home_done = false;
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -77,7 +82,10 @@ impl<'a> Config<'a> {
 
     /// The names that a table has in any file, sorted.
     fn names(&self, path: &[&str]) -> BTreeSet<&str> {
-        self.values(path).filter_map(|(_, value)| value.table()).flat_map(|table| table.keys().map(|name| name.as_ref())).collect()
+        self.values(path)
+            .filter_map(|(_, value)| value.table())
+            .flat_map(|table| table.keys().map(|name| name.as_ref()))
+            .collect()
     }
 
     /// Why what we compute from this configuration could differ from what Cargo does, if there is such a reason.
@@ -93,13 +101,15 @@ impl<'a> Config<'a> {
             ("RUSTC_WRAPPER", "rustc-wrapper"),
             ("RUSTC_WORKSPACE_WRAPPER", "rustc-workspace-wrapper"),
         ] {
-            let value = self.environment.get(name).map(String::as_str).or_else(|| Some(self.text(&["build", setting])?.0));
+            let value =
+                self.environment.get(name).map(String::as_str).or_else(|| Some(self.text(&["build", setting])?.0));
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 return Err(format!("`{value}` is configured as `{setting}`"));
             }
         }
         for platform in self.names(&["target"]).into_iter().filter(|name| !name.starts_with("cfg(")) {
-            let is_table = |name: &&str| self.values(&["target", platform, name]).any(|(_, value)| value.table().is_some());
+            let is_table =
+                |name: &&str| self.values(&["target", platform, name]).any(|(_, value)| value.table().is_some());
             if let Some(library) = self.names(&["target", platform]).into_iter().find(is_table) {
                 return Err(format!("the configuration replaces the build script for the library `{library}`"));
             }
@@ -112,14 +122,25 @@ impl<'a> Config<'a> {
         self.variable(&["build", "target"]).is_some() || self.values(&["build", "target"]).next().is_some()
     }
 
+    /// The names in the `[env]` table. What is in there can depend on whether we have a variable of this name.
+    pub fn variable_names(&self) -> impl Iterator<Item = &str> {
+        self.names(&["env"]).into_iter()
+    }
+
     /// The `[env]` table: variables for everything that Cargo starts.
     pub fn variables(&self) -> Vec<(String, String)> {
         let mut variables = Vec::new();
         for name in self.names(&["env"]) {
-            let is = |what| self.values(&["env", name, what]).filter_map(|(_, value)| value.bool()).next_back() == Some(true);
-            let long = self.values(&["env", name, "value"]).filter_map(|(folder, value)| Some((folder, value.text()?)));
-            let short = self.values(&["env", name]).filter_map(|(folder, value)| Some((folder, value.text()?)));
-            let Some((folder, value)) = short.chain(long).next_back() else { continue };
+            let is = |what| {
+                self.values(&["env", name, what]).filter_map(|(_, value)| value.bool()).next_back() == Some(true)
+            };
+            let path = ["env", name];
+            // `NAME = "value"` or `NAME = { value = "value", … }`
+            let mut found = self.values(&path).filter_map(|(folder, value)| {
+                let text = value.text().or_else(|| value.at(&["value"])?.text());
+                Some((folder, text?))
+            });
+            let Some((folder, value)) = found.next_back() else { continue };
             if is("force") || !self.environment.contains_key(name) {
                 let value = if is("relative") { folder.join(value).display().to_string() } else { value.to_owned() };
                 variables.push((name.to_owned(), value));
@@ -128,8 +149,9 @@ impl<'a> Config<'a> {
         variables
     }
 
-    /// The flags for rustc that apply to a platform. `cfg` is what rustc says about the platform, if we know that already.
-    pub fn rustflags(&self, platform: &str, cfg: &[Cfg]) -> Vec<String> {
+    /// The flags for rustc that apply to a platform. `cfg` is what rustc says about the platform. As long as we do not know
+    /// that, no `target.'cfg(…)'` applies, not even `cfg(not(windows))`.
+    pub fn rustflags(&self, platform: &str, cfg: Option<&[Cfg]>) -> Vec<String> {
         // The first of these that is there wins. They do not add up.
         if let Some(text) = self.environment.get("CARGO_ENCODED_RUSTFLAGS") {
             return if text.is_empty() { Vec::new() } else { text.split('\x1F').map(str::to_owned).collect() };
@@ -138,7 +160,7 @@ impl<'a> Config<'a> {
             return text.split(' ').map(str::trim).filter(|word| !word.is_empty()).map(str::to_owned).collect();
         }
         let mut flags = self.words(&["target", platform, "rustflags"]).unwrap_or_default();
-        for condition in self.conditions(cfg) {
+        for condition in cfg.into_iter().flat_map(|cfg| self.conditions(cfg)) {
             flags.extend(self.words(&["target", condition, "rustflags"]).unwrap_or_default());
         }
         if flags.is_empty() { self.words(&["build", "rustflags"]).unwrap_or_default() } else { flags }
@@ -177,7 +199,8 @@ impl<'a> Config<'a> {
         }
         for (folder, value) in self.values(&["patch"]) {
             let tables = value.table().into_iter().flat_map(|sources| sources.values()).filter_map(Value::table);
-            let paths = tables.flat_map(|packages| packages.values()).filter_map(|package| package.at(&["path"])?.text());
+            let paths =
+                tables.flat_map(|packages| packages.values()).filter_map(|package| package.at(&["path"])?.text());
             patches.extend(paths.map(|path| folder.join(path)));
         }
         patches
@@ -286,7 +309,7 @@ fn words(text: &str) -> Option<Vec<Word<'_>>> {
 fn holds(words: &[Word], at: &mut usize, cfg: &[Cfg]) -> Option<bool> {
     let word = words.get(*at)?;
     *at += 1;
-    let mut takes = |sign: char, at: &mut usize| {
+    let takes = |sign: char, at: &mut usize| {
         let is_next = words.get(*at) == Some(&Word::Sign(sign));
         *at += usize::from(is_next);
         is_next
@@ -333,10 +356,37 @@ fn holds(words: &[Word], at: &mut usize, cfg: &[Cfg]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::toml;
+
+    #[test]
+    fn a_platform_has_one_linker() {
+        let environment = BTreeMap::new();
+        let linker = |text: &str| {
+            let layer = Rc::new(toml::read(text).expect("TOML").into_owned());
+            let config =
+                Config { layers: vec![("/w".into(), layer)], environment: &environment, folder: Path::new("/w") };
+            config.linker("the-platform", &[cfg("unix"), cfg("target_os=\"linux\"")])
+        };
+        let unix = "[target.'cfg(unix)']\nlinker = \"tools/cc\"\n";
+        let linux = "[target.'cfg(target_os = \"linux\")']\nlinker = \"clang\"\n";
+        let windows = "[target.'cfg(windows)']\nlinker = \"link\"\n";
+        let named = "[target.the-platform]\nlinker = \"own-cc\"\n";
+        assert_eq!(linker(windows), Ok(None));
+        assert_eq!(linker(&[unix, windows].concat()), Ok(Some("/w/tools/cc".into())));
+        assert!(linker(&[unix, linux].concat()).is_err_and(|why| why.contains("several linkers")));
+        // The name of the platform decides before any condition.
+        assert_eq!(linker(&[unix, linux, named].concat()), Ok(Some("own-cc".into())));
+    }
 
     #[test]
     fn conditions_are_what_cargo_makes_of_them() {
-        let platform = ["unix", "target_os=\"linux\"", "target_family=\"unix\"", "target_feature=\"sse2\"", "target_feature=\"fxsr\""];
+        let platform = [
+            "unix",
+            "target_os=\"linux\"",
+            "target_family=\"unix\"",
+            "target_feature=\"sse2\"",
+            "target_feature=\"fxsr\"",
+        ];
         let platform = platform.map(cfg);
         for (condition, is_true) in [
             ("cfg(unix)", true),
